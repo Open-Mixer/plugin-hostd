@@ -9,7 +9,7 @@
  * @brief The descriptions store as plugin-hostd reads it, and the ask for a plugin it does not hold.
  *
  * omx-panel docs/descriptions-store.md, section 7. At an add the daemon reads the store entry of the plugin's key (its
- * binary's SHA-256, its format and uri, through libomx-panel-store) with the plugin's source as installed: a grouped
+ * binary's SHA-256, its format and uri, through libomx-panel-db) with the plugin's source as installed: a grouped
  * verdict's groups replace the declared pg:group for the LV2 pages, and anything else keeps the declared ones. The
  * daemon infers no group. A plugin no layer holds is asked for, once per key while the daemon runs: after the add's
  * scan, plugin-qualify-sync --plugin, omx-panel describe --plugin ... --store and the LV2 generators with that plugin's

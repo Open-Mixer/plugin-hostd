@@ -75,7 +75,7 @@ OMXDSP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags-only-I omx-dsp 2>/dev/null)
 # the qualification store's reader, plugin-qualification-db (<plugin-qualification-db/pqdb.h>): pkg-config when it is installed, a
 # checkout of it otherwise (PQDB_DIR, its library built in place). Its DDL builds the fixtures of the tests: the installed
 # one (pkg-config --variable=schema), else PQDB_SCHEMA, else the checkout's schema/qualification.sql; the daemon reads the store through the library only, never a file of records
-PQDB_DIR ?= ../plugin-db-qualification
+PQDB_DIR ?= ../plugin-qualification-db
 ifeq ($(shell $(PKG_CONFIG) --exists plugin-qualification-db && echo true), true)
 PQDB_CFLAGS = $(shell $(PKG_CONFIG) --cflags plugin-qualification-db)
 PQDB_LIBS = $(shell $(PKG_CONFIG) --libs plugin-qualification-db)
@@ -86,11 +86,11 @@ PQDB_LIBS = -L$(PQDB_DIR) -lplugin-qualification-db -Wl,-rpath,$(abspath $(PQDB_
 PQDB_SCHEMA ?= $(PQDB_DIR)/schema/qualification.sql
 endif
 
-# the descriptions store's reader, omx-panel's libomx-panel-store (<omx-panel/store.h>, omx-panel-store-devel,
-# libomx-panel-store-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
-# build with no store library has no description_get to answer. Its command, omx-panel-store, writes the tests' stores
-PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-store)
-PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-store)
+# the descriptions store's reader, omx-panel's libomx-panel-db (<omx-panel/db.h>, omx-panel-db-devel,
+# libomx-panel-db-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
+# build with no store library has no description_get to answer. Its command, omx-panel-db, writes the tests' stores
+PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-db)
+PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-db)
 
 # CLAP headers for the test plugin: pkg-config when clap-devel is installed, CLAP_CFLAGS=-I<dir> otherwise
 CLAP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags clap 2>/dev/null)
@@ -600,8 +600,8 @@ test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/daemon_test.py
 
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
-# ask and description_changed, over a store of each test's own written with the installed omx-panel-store command
-# (tests/description_test.py). Required here: a build host with no omx-panel-store fails it rather than skipping it
+# ask and description_changed, over a store of each test's own written with the installed omx-panel-db command
+# (tests/description_test.py). Required here: a build host with no omx-panel-db fails it rather than skipping it
 test-description: $(PROG_TEST) $(FAKE)
 	DESCRIPTION_TEST_REQUIRED=1 PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/description_test.py
 

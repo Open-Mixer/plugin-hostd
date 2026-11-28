@@ -483,6 +483,6 @@ def with_plugin_qualify_sync_absent_ask_unknown_1_logs_the_reason_once_and_auto_
 
 if __name__ == "__main__":
     if not have_command():
-        print("skipping description_test: omx-panel-store is not installed (omx-panel-store, from omx-panel)", file=sys.stderr)
+        print("skipping description_test: omx-panel-db is not installed (omx-panel-db, from omx-panel)", file=sys.stderr)
         sys.exit(77 if os.environ.get("DESCRIPTION_TEST_REQUIRED") else 0)
     sys.exit(run_tests(TESTS))

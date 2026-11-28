@@ -352,7 +352,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
+`libomx-panel-db`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store

@@ -13,7 +13,7 @@
 #ifndef PLUGIN_HOSTD_DESCRIPTIONS_OPEN_H
 #define PLUGIN_HOSTD_DESCRIPTIONS_OPEN_H
 
-#include <omx-panel/store.h>
+#include <omx-panel/db.h>
 
 /**
  * @brief How the store is opened: omx_panel_store_open of the scope of the effective uid when NULL (the packaged

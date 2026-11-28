@@ -322,7 +322,7 @@ jobs:
 
       # the OpenMixer channel: where the Build-Depends Debian does not carry (omx-clap-host-tests) come from
       # off main it reads the staging channel too: a devel wave's Build-Depends (omx-contract 0.23.x, omx-clap-core 0.35.0,
-      # plugin-db-qualification) are served there alone, and staging is pinned above the released channel
+      # plugin-qualification-db) are served there alone, and staging is pinned above the released channel
       - name: Add the OpenMixer channel
         uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
         with:

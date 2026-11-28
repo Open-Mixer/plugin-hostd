@@ -38,10 +38,10 @@ BuildRequires: libplugin-qualification-db-devel
 # the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
 BuildRequires: sqlite-devel >= 3.37.0
 Requires: sqlite-libs >= 3.37.0
-# the reader of the descriptions store, <omx-panel/store.h> (src/descriptions.c): a plugin's port groups and the
-# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-store,
+# the reader of the descriptions store, <omx-panel/db.h> (src/descriptions.c): a plugin's port groups and the
+# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-db,
 # which writes the stores of make test-description
-BuildRequires: omx-panel-store-devel
+BuildRequires: omx-panel-db-devel
 # the shared libraries the daemon links (the protocol library, the qualification store's and the descriptions store's
 # readers, the domain loader, plugin-db's and cJSON) are required through rpm's automatic soname dependencies, never
 # typed here; sqlite's floor above is a third-party API fact and stays
