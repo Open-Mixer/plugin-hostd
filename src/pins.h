@@ -34,8 +34,11 @@
 /* The pins by URI: policy, like placement, and not in the ledger. Two layers. The host's: pin_set, a pin file at start,
  * and (pin_mode first-use) the daemon itself, which keeps what it learned in the pin store. The packages': the *.pins
  * files of a directory, read at start and never written. The host's pin of a uri holds over the package's, except a
- * package pin of verdict=refused, which always holds. One line format for all: <uri> <path>=<sha256>[,...]
- * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. */
+ * package pin of verdict=refused, which always holds. One line format for all: <uri> <path>=<digest>[,...]
+ * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. A file's digest is plugin-db's (pin.h,
+ * phd_pin_fd_digest): elf-load/1 of an ELF file, the segments the loader maps, so a debug-only rebuild keeps the pin;
+ * file/1, all its bytes, of every other. A digest recorded before the schemes, file/1 of an ELF file, holds for the very
+ * file it was taken of, and a learned pin then keeps the file's own (pins_check, docs/guide.md). */
 
 /** @brief reads the pins at start
  *
