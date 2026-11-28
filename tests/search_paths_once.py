@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The plugin search lists are written once, in plugin-hostd/search_paths.h (#212), a header of plugin-hostd-protocol:
+# The plugin search lists are written once, in plugin-hostd-protocol/search_paths.h (#212), a header of plugin-hostd-protocol:
 # the settings' defaults (its JSON of the protocol, docs/guide.md) and the readers of the list (tools/search-paths.py,
 # the benchmark, the Zynthian scripts) show what the header says, and no source spells a list of its own. The header is
 # read where the compiler finds it (tests/declared.py): the tree's own copy first. Usage: search_paths_once.py [tree]
@@ -71,7 +71,7 @@ for rel in ("bench/lib/bench.py", "tools/zynthian/test-chain.py", "tools/zynthia
     body = read(rel)
     check("search-paths" in body or "search_paths" in body, rel + " reads the list from tools/search-paths.py")
     check(not re.search(r"/usr/(local/)?lib(64)?/(lv2|clap)", body), rel + " spells no search folder of its own")
-check("#include <plugin-hostd/search_paths.h>" in protocol_files.read_header("protocol.h", ROOT), "protocol.h takes the header's lists")
+check("#include <plugin-hostd-protocol/search_paths.h>" in protocol_files.read_header("protocol.h", ROOT), "protocol.h takes the header's lists")
 check(re.search(r"conf_merge_extra\(&g_conf\)[^;]*conf_check\(&g_conf\)", read("src/main.c")) is not None,
       "the daemon merges lv2_extra into lv2_path before it checks the settings")
 check(not re.search(r'#define PHD_DEFAULT_(LV2|CLAP)_PATH', protocol_files.read_header("protocol.h", ROOT)),

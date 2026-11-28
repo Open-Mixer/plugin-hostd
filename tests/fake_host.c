@@ -157,13 +157,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/mod-host.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
-#include <protocol.h>
-#include <socket.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <plugin-hostd-protocol/commands.h>
+#include <plugin-hostd-protocol/socket.h>
+#include <plugin-hostd-protocol/utils.h>
 
 #include "../src/verbs.h"
 

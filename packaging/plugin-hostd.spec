@@ -18,12 +18,12 @@ BuildRequires: plugin-db-devel
 BuildRequires: cjson-devel
 # the LV2 vocabulary the daemon reads a bundle's properties with: <lv2/patch/patch.h> and its siblings, headers only
 BuildRequires: lv2-devel
-# the protocol library and the declared protocol: <plugin-hostd/protocol.h> and the headers it includes, the protocol's
+# the protocol library and the declared protocol: <plugin-hostd-protocol/surface.h> and the headers it includes, the protocol's
 # JSON and mod-host's, whose words and texts the docs are generated from
 BuildRequires: plugin-hostd-protocol-devel
 # the probe runner's default rates, the protocol's parameter scales and the probe output's shared words are read from
 # omx-contract's C headers, its JSON string literals are spelled by omx-contract's one writer
-# (<omxcontract/omx_json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
+# (<omx_json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
 # this spec names its files by)
 BuildRequires: omx-contract-devel
 # the C loader of the contract's domains: the probe runner, the daemon and the schema generator read the machine domain
@@ -38,7 +38,7 @@ BuildRequires: libplugin-qualification-db-devel
 # the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
 BuildRequires: sqlite-devel >= 3.37.0
 Requires: sqlite-libs >= 3.37.0
-# the reader of the descriptions store, <omx-panel/omx_panel_store.h> (src/descriptions.c): a plugin's port groups and the
+# the reader of the descriptions store, <omx-panel/store.h> (src/descriptions.c): a plugin's port groups and the
 # key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-store,
 # which writes the stores of make test-description
 BuildRequires: omx-panel-store-devel
@@ -90,7 +90,7 @@ Its documentation is on openmixer.org.
 Summary: Talk to plugin-hostd from your own controller without retyping its protocol
 BuildArch: noarch
 Requires: %{name}-contract = %{version}-%{release}
-# the declared protocol, <plugin-hostd/protocol.h>, which plugin-hostd.pc requires
+# the declared protocol, <plugin-hostd-protocol/surface.h>, which plugin-hostd.pc requires
 Requires: plugin-hostd-protocol-devel
 # <plugin-db/pin.h>, which plugin-hostd.pc requires
 Requires: plugin-db-devel
@@ -189,7 +189,7 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %files devel
 %license COPYING
 %doc README.md
-%{_includedir}/plugin-hostd/plugin_hostd_vocabulary.h
+%{_includedir}/plugin-hostd/vocabulary.h
 %{_datadir}/pkgconfig/plugin-hostd.pc
 %{_datadir}/plugin-hostd/probe-output.schema.json
 %{_datadir}/plugin-hostd/preset.schema.json

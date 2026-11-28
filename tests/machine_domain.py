@@ -27,7 +27,7 @@ arms 1 to 8.
    domain whose family codes are swapped is refused by item at the call.
 
 Environment: OMX_CONTRACT (the command, default omx-contract), INSTALL_CONTRACT_DIR (the installer, default found by
-pkg-config), DOMAIN_CFLAGS and DOMAIN_LIBS (the loader, default pkg-config libomx-domain), CC. Exit 0 all green, 1 a
+pkg-config), DOMAIN_CFLAGS and DOMAIN_LIBS (the loader, default pkg-config omx-contract-domain), CC. Exit 0 all green, 1 a
 FAIL line. Arms 3, 5 and 6 also take PROBE (default ./plugin-hostd-probe), PROBE_CHILD (tests/probe-child), STRESS_CLAP
 (tests/stress.clap) and GEN (tools/protocol-gen), built by make test-machine-domain.
 """
@@ -187,8 +187,8 @@ def arm7():
         for rel in ("machine/machine.json", "machine/catalogs/ca.json"):
             if not os.path.isfile(os.path.join(installed, rel)):
                 fail("arm 7: %s is not installed under %s" % (rel, pc))
-        cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-        libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+        cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+        libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
         exe = os.path.join(tmp, "machine_domain_open")
         cc = shlex.split(os.environ.get("CC", "cc")) + ["-Wall", "-Wextra", "-Werror", "-o", exe, "tests/machine_domain_open.c"]
         b = run(cc + shlex.split(cflags) + shlex.split(libs))
@@ -304,8 +304,8 @@ def arm5(tmp):
     # the daemon reads no path and no variable for the contract (main.c reads other variables, so the name is checked)
     if "OMX_CONTRACT_PATH" in open(os.path.join(ROOT, "src", "main.c")).read():
         fail("arm 5: src/main.c names OMX_CONTRACT_PATH: the daemon reads the installed contract directory only")
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     contract = os.environ.get("CONTRACT_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract"]).stdout.strip()
     exe = os.path.join(tmp, WORDS_OPEN)
     cc = shlex.split(os.environ.get("CC", "cc")) + ["-Wall", "-Wextra", "-Werror", "-std=gnu99", "-D_GNU_SOURCE", "-Isrc", "-Iinclude", "-o", exe,
@@ -435,8 +435,8 @@ GOLDEN_COUNTS = "6,5,4"
 
 def words_open(dirs, tmp):
     """the call: tests/machine_words_open.c over machine_words_open(dirs); the process, or None when it does not build"""
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     contract = os.environ.get("CONTRACT_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract"]).stdout.strip()
     exe = os.path.join(tmp, WORDS_OPEN + "-9")
     if not os.path.exists(exe):

@@ -23,11 +23,11 @@ CJSON_CFLAGS = os.environ["CJSON_CFLAGS"] if "CJSON_CFLAGS" in os.environ else \
     subprocess.run([PKG_CONFIG, "--cflags", "libcjson"], capture_output=True, text=True, check=True).stdout
 CJSON_LIBS = os.environ["CJSON_LIBS"] if "CJSON_LIBS" in os.environ else \
     subprocess.run([PKG_CONFIG, "--libs", "libcjson"], capture_output=True, text=True, check=True).stdout
-# the machine domain's loader (libomx-domain): the Makefile's DOMAIN_CFLAGS and DOMAIN_LIBS, else pkg-config's
+# the machine domain's loader (omx-contract-domain): the Makefile's DOMAIN_CFLAGS and DOMAIN_LIBS, else pkg-config's
 DOMAIN_CFLAGS = (os.environ["DOMAIN_CFLAGS"] if "DOMAIN_CFLAGS" in os.environ else
-                 subprocess.run([PKG_CONFIG, "--cflags", "libomx-domain"], capture_output=True, text=True, check=True).stdout).split()
+                 subprocess.run([PKG_CONFIG, "--cflags", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
 DOMAIN_LIBS = (os.environ["DOMAIN_LIBS"] if "DOMAIN_LIBS" in os.environ else
-               subprocess.run([PKG_CONFIG, "--libs", "libomx-domain"], capture_output=True, text=True, check=True).stdout).split()
+               subprocess.run([PKG_CONFIG, "--libs", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
 # the CLIs read the machine domain from OMX_CONTRACT_PATH: this checkout's own document
 # (then the installed contract directory)
 MACHINE_ENV = dict(os.environ, OMX_CONTRACT_PATH=":".join(
@@ -83,7 +83,7 @@ def param_scales(dirs=None):
 
 
 # the default rates of a run are omx-dsp's ORACLE_FLOOR_RATES (the sorting pass, V25: the oracle rates left omx-contract),
-# read from omx-dsp's package of the contract directory and, in C, from its rendered omxdsp/omxdsp_definitions.h
+# read from omx-dsp's package of the contract directory and, in C, from its rendered omx-dsp/definitions.h
 GOLDEN_FLOOR = "44100,48000,96000,192000"  # omx-dsp's ORACLE_FLOOR_RATES
 
 
@@ -101,12 +101,12 @@ def dsp_data(name):
 
 
 def dsp_header():
-    out = subprocess.run([PKG_CONFIG, "--cflags-only-I", "omxdsp"], capture_output=True, text=True).stdout.split()
+    out = subprocess.run([PKG_CONFIG, "--cflags-only-I", "omx-dsp"], capture_output=True, text=True).stdout.split()
     for flag in out + ["-I/usr/include"]:
         path = os.path.join(flag[2:], "omxdsp", "omxdsp_definitions.h")
         if flag.startswith("-I") and os.path.exists(path):
             return path
-    raise SystemExit("omx-dsp's rendered omxdsp/omxdsp_definitions.h is not installed (omx-dsp-devel)")
+    raise SystemExit("omx-dsp's rendered omx-dsp/definitions.h is not installed (omx-dsp-devel)")
 
 
 def header(name="omx_contract_limits.h"):
@@ -147,13 +147,13 @@ PROBE_SRC = re.search(r"^PROBE_SRC = (.*)$", open(os.path.join(ROOT, "Makefile")
 PIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "plugin-db"], capture_output=True, text=True, check=True).stdout.split()
 PIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "plugin-db"], capture_output=True, text=True, check=True).stdout.split()
 # the C loader of the contract's domains (libomx-domain): the probe and the schema generator read the qualification domain through it
-DOMAIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "libomx-domain"], capture_output=True, text=True, check=True).stdout.split()
-DOMAIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "libomx-domain"], capture_output=True, text=True, check=True).stdout.split()
+DOMAIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout.split()
+DOMAIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout.split()
 
 
 def build_probe(include_first, out):
     cmd = [CC, "-I" + include_first, "-I" + os.path.join(ROOT, "include"), "-I" + declared_protocol.include_dir()] + \
-          pkg("--cflags").split() + subprocess.run([PKG_CONFIG, "--cflags-only-I", "omxdsp"], capture_output=True, text=True).stdout.split() + PIN_CFLAGS + CJSON_CFLAGS.split() + DOMAIN_CFLAGS + ["-I" + os.path.join(ROOT, "src"), "-O2", "-std=gnu99", "-D_GNU_SOURCE",
+          pkg("--cflags").split() + subprocess.run([PKG_CONFIG, "--cflags-only-I", "omx-dsp"], capture_output=True, text=True).stdout.split() + PIN_CFLAGS + CJSON_CFLAGS.split() + DOMAIN_CFLAGS + ["-I" + os.path.join(ROOT, "src"), "-O2", "-std=gnu99", "-D_GNU_SOURCE",
                                      "-DPROBE_VERSION=\"0\"", "-o", out] + \
           [os.path.join(ROOT, f) for f in PROBE_SRC] + PIN_LIBS + ["-lm"] + DOMAIN_LIBS + CJSON_LIBS.split()
     return subprocess.run(cmd, capture_output=True, text=True)

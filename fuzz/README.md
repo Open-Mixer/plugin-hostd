@@ -20,7 +20,7 @@ The harnesses
 | `fuzz_reply` | the feedback reader of `src/relay.c`: `drain`, the gesture table, `relay_remove`, `relay_instance_gone`, `relay_event` | up to 512 operations: a worker writes, is read, closes, is removed; an instance goes; the controller takes short sends or goes away |
 
 The recorder stands in for the supervisor, the pins, the descriptors and the socket's send. It answers every call with
-the reply its verb declares in `include/plugin-hostd/protocol.h`, or with the refusal the input chose, and folds what an
+the reply its verb declares in `include/plugin-hostd-protocol/surface.h`, or with the refusal the input chose, and folds what an
 accepted call changes into a digest of the daemon's state. `fuzz_reply` includes `src/relay.c` and answers its `recv`
 and `send` itself, and builds it with a line limit of 6000 bytes so that small inputs reach the drop of a long line.
 

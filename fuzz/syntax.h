@@ -18,7 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-/* The declared syntax of <plugin-hostd/protocol.h> (plugin-hostd-protocol's) read as words, the way its generators write it into
+/* The declared syntax of <plugin-hostd-protocol/surface.h> (plugin-hostd-protocol's) read as words, the way its generators write it into
  * docs/guide.md and the protocol's JSON: the arguments of a verb ("<uri> <instance> [own | pool:<name> | chain:<chain> | default]"),
  * the shape of its reply ("resp 0 <worker> <pid>"), and mod-host's command formats ("remove %i", "add %s %i ...").
  *

@@ -18,8 +18,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <omxdsp/omx_curve.h>
-#include <plugin-hostd/protocol.h>
+#include <omx-dsp/curve.h>
+#include <plugin-hostd-protocol/surface.h>
 
 /* a number as the protocol writes an x: four significant digits */
 static void put_x(double x)

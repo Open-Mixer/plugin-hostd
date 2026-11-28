@@ -34,9 +34,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <host-errors.h>
+#include <plugin-hostd-protocol/host-errors.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "formats.h"
 #include "fsutil.h"

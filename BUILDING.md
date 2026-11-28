@@ -5,7 +5,7 @@ Building plugin-hostd
 
 The protocol is `libplugin-hostd-protocol.so.0`, the plugin-hostd protocol as a
 library of its own (Open-Mixer/plugin-hostd-protocol, 0.4.5 or later, before 0.5), with the
-declared protocol beside it (`<plugin-hostd/protocol.h>` and the headers it
+declared protocol beside it (`<plugin-hostd-protocol/surface.h>` and the headers it
 includes, the protocol's JSON and mod-host's, the verb table), from
 `pkg-config plugin-hostd-protocol` when it is installed (its `make install`, or
 the plugin-hostd-protocol-devel and libplugin-hostd-protocol-dev packages),
@@ -19,13 +19,13 @@ JSON is read with the system cJSON, from `pkg-config libcjson` (`cjson-devel`,
 `libcjson-dev`).
 
 The probe runner and the page generator also read omx-contract's C headers,
-`<omxcontract/omx_contract_limits.h>` and `<omxcontract/omx_vocabulary.h>`, and the
+`<omx_contract.h>` and `<omx_vocabulary.h>`, and the
 daemon and the runner spell their JSON string literals through its one writer,
-`<omxcontract/omx_json_write.h>`, from `pkg-config omx-contract` (`omx-contract-devel`,
+`<omx_json_write.h>`, from `pkg-config omx-contract` (`omx-contract-devel`,
 `libomx-contract-dev`, 3.9.0 or later; `CONTRACT_CFLAGS=-I<dir>` for one that is not
 installed). The contract directory has no schema-major level: a package is
 `<contractdir>/<package>/`, and a document states its format (`x-omx-contract`). The runner's
-default rates are omx-dsp's `ORACLE_FLOOR_RATES` (its `omxdsp/omxdsp_definitions.h`), and the generator refuses
+default rates are omx-dsp's `ORACLE_FLOOR_RATES` (its `omx-dsp/definitions.h`), and the generator refuses
 to build or run when the protocol's parameter scales are not the contract's
 `PARAM_SCALES`.
 
@@ -34,7 +34,7 @@ which is plugin-hostd-protocol's (`contract.d/probe/probe.json` there, shipped b
 `plugin-hostd-protocol-contract`; read the same way, refused by name with 78 when absent; `make
 test-probe-domain`, `make test-probe-owner`). The protocol header's lists give the probe the ids of reasons, outcomes and steps, and
 the words are the domain's, which the test holds to the header's, word for word. `PROBE_SIGNALS` is marked `x-c-codes`: the
-signal codes of `src/probe_words.h` come from `<plugin-hostd/probe_codes.h>`, the render protocol installs with its headers.
+signal codes of `src/probe_words.h` come from `<plugin-hostd-protocol/probe_codes.h>`, the render protocol installs with its headers.
 
 The scopes of a field dump that `describe` reads (`SCAN_FIELD_SCOPES`) are omx-clap-core's scan domain
 (`contract.d/scan/scan.json` there, shipped by `omx-clap-contract`; no version is asked of it), read once at the start
@@ -50,7 +50,7 @@ fails when it is not the render), and the qualification words (`QUALIFICATION_ME
 items) are this tree's third domain, `contract.d/qualification/qualification.json`, shipped by `plugin-hostd-contract`
 (`make test-qualification-domain-owned`); this tree renders nothing of it. Both are read
 through one function, `domain_words_open` (`src/domain_words.c`), over omx-contract's C loader (`libomx-domain`,
-`pkg-config libomx-domain`, `omx-contract-devel` / `libomx-domain-devel`; no version is asked of either domain).
+`pkg-config omx-contract-domain`, `omx-contract-devel` / `libomx-domain-devel`; no version is asked of either domain).
 The probe runner opens both once at start-up and ends it with status 78 and the loader's code, naming the domain, when
 one is absent or invalid. The probe and the schema generator read `OMX_CONTRACT_PATH` (a ':' list, the first
 directory holding the domain wins: their test entry, which the Makefile points at this checkout's `contract.d`
@@ -79,7 +79,7 @@ Regenerating the protocol tables
 --------------------------------
 
 The tables in docs/guide.md marked `BEGIN GENERATED protocol:...`, the key list of the man page and the probe output's
-schema are generated from `<plugin-hostd/protocol.h>`, plugin-hostd-protocol's: `make gen` rewrites them and `make
+schema are generated from `<plugin-hostd-protocol/surface.h>`, plugin-hostd-protocol's: `make gen` rewrites them and `make
 check-generated` fails on any drift. The protocol's JSON, mod-host's, the verb table and the protocol page are
 plugin-hostd-protocol's, generated and checked there; `make check-no-protocol-copy` fails when a copy of any of them,
 or of its headers, is back in this tree.
@@ -96,7 +96,7 @@ domain and omx-clap's from its domains `omx-clap` and `host` of the contract dir
 first directory of `OMX_CONTRACT_PATH` that holds each; its verbs, HOST_REPLY_CODES, HOST_TRACK_KINDS and HOST_EVENTS are read from those domains only (one in the package is refused, one missing from the domains fails).
 
 The words of this tree's domains `plugin-hostd/grouping` and `plugin-hostd/history` (`contract.d/plugin-hostd/`) are rendered by `omx-contract render`
-into `include/plugin-hostd/plugin_hostd_vocabulary.h`, which is committed: `make render-verbs` rewrites it and records
+into `include/plugin-hostd/vocabulary.h`, which is committed: `make render-verbs` rewrites it and records
 the omx-contract version that rendered it beside it (`plugin_hostd_vocabulary.h.rendered-with`), and `make
 check-rendered` fails on any drift. The package builds run `make check-rendered RENDERED_COMPARE=recorded`: with
 another omx-contract installed than the recorded one, the header is not compared and the check says so, so a release

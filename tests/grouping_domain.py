@@ -6,7 +6,7 @@
 # test of the sorting pass row V17:
 #   a. golden: planner_reason_word, the planner's real read (compiled against the committed vocabulary header), gives the
 #      16 reasons frozen from data/grouping.json at 2235c68, in that order, and the domain holds them with their groups
-#   b. the committed include/plugin-hostd/plugin_hostd_vocabulary.h is the render of the domain, byte for byte (the
+#   b. the committed include/plugin-hostd/vocabulary.h is the render of the domain, byte for byte (the
 #      render with --with-domain for each domain), and data/grouping.json is gone
 #   c. sabotage: a scratch domain with no-pin renamed no-pin-x renders a header whose planner_reason_word says no-pin-x,
 #      and with PLUGIN_HOSTD_GROUPING_REASONS removed from a scratch domain the planner does not build

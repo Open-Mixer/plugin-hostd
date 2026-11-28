@@ -74,7 +74,7 @@ if [ ! -f "$LOG" ]; then
 fi
 # doxygen read a header when it wrote its file page. It names the page after the file name, or, when two headers share
 # the name, after their paths below the directory they have in common, with _ written __, . written _8 and / written _2
-# (doxygen 1.9.8: probe_lock.h is probe__lock_8h.html, plugin-hostd/protocol.h beside protocol.h is
+# (doxygen 1.9.8: probe_lock.h is probe__lock_8h.html, plugin-hostd-protocol/surface.h beside protocol.h is
 # plugin-hostd_2protocol_8h.html)
 nopage=$(awk '
     { path[NR] = $0; n = split($0, part, "/"); base[NR] = b = part[n]; count[b]++

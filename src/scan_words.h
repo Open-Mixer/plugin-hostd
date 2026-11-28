@@ -30,7 +30,7 @@
  * scope name is a literal of the parser.
  */
 
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 #include <stddef.h>
 
 /** the domain the scopes are read from */

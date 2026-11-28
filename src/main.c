@@ -26,9 +26,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <socket.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/socket.h>
+#include <plugin-hostd-protocol/utils.h>
 
 #include "conf.h"
 #include "descriptions.h"

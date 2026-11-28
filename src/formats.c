@@ -24,8 +24,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <host-errors.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "formats.h"
 #include "pins.h"

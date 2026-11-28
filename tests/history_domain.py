@@ -6,7 +6,7 @@
 # test of the sorting pass row V18:
 #   a. golden: history_line, the daemon's real writer of a history record (compiled against the committed vocabulary
 #      header), writes the 15 keys frozen from data/history.json at 2235c68, in that order, and the domain holds them
-#   b. the committed include/plugin-hostd/plugin_hostd_vocabulary.h is the domains' render byte for byte, and
+#   b. the committed include/plugin-hostd/vocabulary.h is the domains' render byte for byte, and
 #      data/history.json is gone
 #   c. sabotage: a scratch domain with pss_mb_solo renamed pss_x renders a header whose history_line writes pss_x=, and
 #      with PLUGIN_HOSTD_HISTORY_KEYS removed the history does not build

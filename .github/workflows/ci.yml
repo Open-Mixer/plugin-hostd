@@ -452,7 +452,7 @@ jobs:
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
-              /usr/include/plugin-hostd/plugin_hostd_vocabulary.h \
+              /usr/include/plugin-hostd/vocabulary.h \
               /usr/share/plugin-hostd/probe-output.schema.json /usr/share/plugin-hostd/preset.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
@@ -690,7 +690,7 @@ jobs:
           bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb python3 \
             python3-plugin-hostd-client
           dpkg -L plugin-hostd-dev | tee dev.txt
-          grep -qx /usr/include/plugin-hostd/plugin_hostd_vocabulary.h dev.txt
+          grep -qx /usr/include/plugin-hostd/vocabulary.h dev.txt
           ! grep -q /usr/include/plugin-hostd/pin.h dev.txt
           # the protocol's headers are plugin-hostd-protocol's: no copy here
           ! grep -q '/usr/include/plugin-hostd/\(protocol\|search_paths\|plugin_hostd_host_verbs\|omx_clap_core_\)' dev.txt

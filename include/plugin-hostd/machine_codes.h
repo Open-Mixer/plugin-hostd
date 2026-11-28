@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
-#ifndef OMX_MACHINE_CODES_H
-#define OMX_MACHINE_CODES_H
+#ifndef PLUGIN_HOSTD_MACHINE_CODES_H
+#define PLUGIN_HOSTD_MACHINE_CODES_H
 /*
  * GENERATED: DO NOT EDIT BY HAND.
  * Produced by `omx-contract render --target c --package machine` from the domain machine: the codes of its items marked
@@ -33,4 +33,4 @@
 #define OMX_MACHINE_FAMILIES_UNKNOWN 3u
 #define OMX_MACHINE_FAMILIES_COUNT 4u
 
-#endif /* OMX_MACHINE_CODES_H */
+#endif /* PLUGIN_HOSTD_MACHINE_CODES_H */

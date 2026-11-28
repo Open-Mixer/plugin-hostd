@@ -1000,7 +1000,7 @@ def _jalv_scratch():
 
 
 def _search_paths():
-    """tools/search-paths.py: the lists plugin-hostd searches, written once in plugin-hostd-protocol's plugin-hostd/search_paths.h"""
+    """tools/search-paths.py: the lists plugin-hostd searches, written once in plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h"""
     import importlib.util
     # SEARCH_PATHS_TOOL names it for a copy of bench/ that lives outside the checkout (bench/tests/sabotage.sh)
     path = os.environ.get("SEARCH_PATHS_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",

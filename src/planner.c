@@ -22,8 +22,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <plugin-hostd/plugin_hostd_vocabulary.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd/vocabulary.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "planner.h"
 

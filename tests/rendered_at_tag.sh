@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail=0
-record=include/plugin-hostd/plugin_hostd_vocabulary.h.rendered-with
+record=include/plugin-hostd/vocabulary.h.rendered-with
 mkdir -p "$t/bin" "$t/tree"
 real_pc=$(command -v pkg-config)
 cat > "$t/bin/pkg-config" <<S

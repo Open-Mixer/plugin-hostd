@@ -9,7 +9,7 @@
 
 #include "transforms.h"
 
-#include <omxcontract/omx_json_write.h>
+#include <omx_json_write.h>
 
 #include <math.h>
 #include <stdio.h>

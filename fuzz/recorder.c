@@ -24,13 +24,13 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <utils.h>
+#include <plugin-hostd-protocol/utils.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
-#include <socket.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/mod-host.h>
+#include <plugin-hostd-protocol/socket.h>
 
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "descriptions.h"
 #include "descriptors.h"

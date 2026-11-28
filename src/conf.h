@@ -29,7 +29,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 /** @brief the size, in bytes with its NUL, of a string setting of size word */
 #define CONF_SIZE_word 32

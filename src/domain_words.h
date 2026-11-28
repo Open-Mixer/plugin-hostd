@@ -28,7 +28,7 @@
  * absent or invalid; it asks the domain for no version. No function here reads the environment: a command-line tool passes
  * OMX_CONTRACT_PATH as @c dirs (its test entry), a library entry passes NULL.
  */
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 #include <stddef.h>
 
 /**

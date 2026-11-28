@@ -2,7 +2,7 @@ The panel a plugin publishes, served to a host
 ==============================================
 
 A plugin of omx-plugins states how its panel is laid out through the CLAP extension
-`org.openmixer.panel-description/1` (omx-clap-core's `src/omx_clap_ext.h`, omx-plugins' `include/omx_panel_description.h`):
+`org.openmixer.panel-description/1` (omx-clap-core's `include/omx-clap/ext.h`, omx-plugins' `include/omx_panel_description.h`):
 its family, a fingerprint, and five tables, the sections, the controls (each with its parameter, section, widget and
 visibility rule), the roles, the displays and the placement defaults. A host that draws the panel itself, such as
 Zynthian's engine, reads it from the daemon with `panel_get`.

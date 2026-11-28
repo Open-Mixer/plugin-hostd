@@ -43,7 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <plugin-db/plugin_db_vocabulary.h>
+#include <plugin-db/vocabulary.h>
 
 #include "confine.h"
 #include "proc.h"
