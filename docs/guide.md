@@ -289,7 +289,7 @@ Verbs the daemon adds
 | `policy_set` | `<format \| *> own \| pool:<name>` | `resp 0` | the placement of an add that says default |
 | `pool_config` | `<name> <max_instances>` | `resp 0` | the instances a pool holds before a sibling opens |
 | `worker_env` | `<format \| *> <cpu-list\|-> <nice\|->` | `resp 0` | the cpu list and the nice value of the workers of a format, at spawn and on the ones running |
-| `pin_set` | `<uri> <path>=<sha256>[,<path>=<sha256>...] <scheme>:<sha256> [verdict=<verdict>] [pool=<pool>]` | `resp 0` | the pin of one plugin: the SHA-256 of every file the host loads for it, a path relative to the bundle (the directory of a single-file format's file), its layout fingerprint and, when they are known, the verdict of its qualification and whether its worker gets the CLAP thread pool; it replaces an earlier pin of the uri; -516 for a plugin whose pins_dir pin carries verdict=refused, which only the user's pin_accept overrides. The pin store, a pin_file and a pins_dir file hold the same line, with or without the verb |
+| `pin_set` | `<uri> <path>=<sha256>[,<path>=<sha256>...] <scheme>:<sha256> [verdict=<verdict>] [pool=<pool>]` | `resp 0` | the pin of one plugin: the digest of every file the host loads for it (plugin-db's: elf-load/1 of an ELF file, file/1 of every other), a path relative to the bundle (the directory of a single-file format's file), its layout fingerprint and, when they are known, the verdict of its qualification and whether its worker gets the CLAP thread pool; it replaces an earlier pin of the uri; -516 for a plugin whose pins_dir pin carries verdict=refused, which only the user's pin_accept overrides. The pin store, a pin_file and a pins_dir file hold the same line, with or without the verb |
 | `pin_clear` | `<uri> \| all` | `resp 0` | forget the pin of one plugin, or of every one; a pins_dir pin is read-only and holds again |
 | `pin_reload` | none | `resp 0` | read the pin_file and the pins_dir files again and put the pins in at once, without a restart; the daemon also does this by itself when one of those files changes. Running instances keep running: one the new pins refuse is logged and its id in worker_list is followed by !. The pin_set pins of the controller are kept. -902 under pin_mode off or when the pin_file is gone or has a line outside the grammar, and the earlier pins hold |
 | `pin_changed` | `[<uri>] [files \| layout]` | `resp 0` | the notice the package sync sends to every daemon it knows after it rewrote the pin file: the same as pin_reload, with or without the pin_changed event's words after it; more words than those are -902 |
@@ -746,8 +746,16 @@ file cannot slip in unchecked. The layout pin also protects the controls: preset
 mapped to the plugin's parameters, and a changed layout would send values to the wrong ones. It also leaves a record
 you can audit: the exact plugin build that processed the audio.
 
-With `require_pins` on, the default, `add` admits only a plugin that has a pin: the SHA-256 of
-every file the host loads for it, and its parameter layout fingerprint. Before any worker is spawned or sees the
+With `require_pins` on, the default, `add` admits only a plugin that has a pin: the digest of
+every file the host loads for it, and its parameter layout fingerprint. The digest is plugin-db's (`pin.h`, its README
+"The digest of a file"): of an ELF file (a `.clap`, an LV2 binary) the SHA-256 of the segments the loader maps
+(`elf-load/1`: the `PT_LOAD` segments, the section header fields and the GNU build id read as zeros), of every other
+file (a `.ttl`) the SHA-256 of all its bytes (`file/1`). So a rebuild that changes only the debug info, the build id or
+the `.gnu_debuglink` CRC keeps the pin, and with it the verdict; a byte of code or data does not. A pin line recorded
+before the schemes holds the `file/1` digest of an ELF file: when that is the digest of the very file installed, the pin
+holds (the daemon says so on stderr, naming both digests), and a pin of the store keeps the file's `elf-load/1` digest
+from then on (the store is written again: its migration, never a new measurement); a `pin_file` or a pins_dir file is
+never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
 the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin

@@ -79,8 +79,10 @@ What the code assumes and enforces
   `src/session.c`, `src/main.c`).
 - Worker feedback: a line longer than 1 MiB (`LINE_LIMIT`, `src/relay.c`) is dropped and its buffer stays bounded.
 - Pins (`src/pins.c`): `pins_check` runs before any worker sees an `add`. Every file the format names must be held by
-  the pin, and each pinned file is opened once, checked to be a regular file, and SHA-256 hashed on that descriptor
-  (`hash_file`). Missing pin: `-508`; changed, missing or unheld file: `-509`; `verdict=refused`: `-516` unless the
+  the pin, and each pinned file is opened once, checked to be a regular file, and hashed on that descriptor
+  (`hash_file`; plugin-db's digest: elf-load/1, the loaded segments, of an ELF file, file/1 of every other). What the
+  elf-load/1 digest leaves out (section headers, sections that are not loaded, the build id) is never mapped, so the
+  code a worker runs is all hashed; a pin of before (file/1 of an ELF file) holds only for the very file it was taken of. Missing pin: `-508`; changed, missing or unheld file: `-509`; `verdict=refused`: `-516` unless the
   user's `pin_accept`. Pin paths are relative, without `..` or empty components, and percent-escaped (`path_valid`,
   `full_path`). A `pin_set` line that does not fit `line_max` is refused. The device, inode, size and change time of each
   hashed descriptor are kept; once the worker answers the `add` (and each replayed `add`), every pinned path must still
