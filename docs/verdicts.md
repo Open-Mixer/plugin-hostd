@@ -37,9 +37,11 @@ What each verdict does
 | nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends |
 
 A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
-`qualify_requested <uri>`. Where plugin-qualify's spool service runs (the console, Zynthian), it checks the plugin on
-the cores the audio does not use, at idle priority, and writes the result into the store. The insert then goes live by
-itself, in the worker its verdict places it in, or stays bypassed if the check refused it.
+`qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
+on the cores the audio does not use, at idle priority, and writes the result into the store. The insert then goes live
+by itself, in the worker its verdict places it in, or stays bypassed if the check refused it. The packages do not run
+the runner for you yet (plugin-qualify#221): until they do, a plugin with no verdict waits for the next
+plugin-qualify-sync pass, or for your `pin_accept`.
 
 When the check crashed, ran out of memory or timed out
 -------------------------------------------------------
