@@ -1,3 +1,13 @@
+plugin-hostd (0.22.5) unstable; urgency=medium
+
+  * the qualification domain 0.1.2 (plugin-hostd-contract):
+    QUALIFICATION_STEP_RESULTS gains cores, and the new items
+    QUALIFICATION_GROUPABLE_CONDITIONAL_CODES and
+    QUALIFICATION_NO_FIGURES_REASONS, so plugin-qualification-db 0.1.5
+    builds before the pins come from the store
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 29 Nov 2026 02:12:44 +0100
+
 plugin-hostd (0.22.4) unstable; urgency=medium
 
   * the tests' qualification store fixture is at the user_version the

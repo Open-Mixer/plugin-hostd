@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.22.4
+Version: 0.22.5
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -209,6 +209,13 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.22.5-1
+- the qualification domain 0.1.2 (plugin-hostd-contract):
+  QUALIFICATION_STEP_RESULTS gains cores, and the new items
+  QUALIFICATION_GROUPABLE_CONDITIONAL_CODES and
+  QUALIFICATION_NO_FIGURES_REASONS, so plugin-qualification-db 0.1.5 builds
+  before the pins come from the store
+
 * Sat Nov 28 2026 Pau Aliagas <linuxnow@gmail.com> - 0.22.4-1
 - the tests' qualification store fixture is at the user_version the installed
   plugin-qualification-db header declares, so the cost and estimate tests read
