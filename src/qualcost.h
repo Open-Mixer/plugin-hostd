@@ -112,7 +112,7 @@ int qualcost_memory(pqdb *db, const char *id, int rate, int quantum, qualcost_me
 typedef struct QUALCOST_PIN_T {
     char verdict[16];   /**< in-process, isolated, refused, or "" for none */
     char pool[8];       /**< cores, off, or "" for none */
-    char layout[160];   /**< the layout pin, <scheme>:<sha256> */
+    char layout[160];   /**< the layout pin, \<scheme\>:\<sha256\> */
 } qualcost_pin_t;
 
 /** The history class the adjusted verdicts are read under (the host_class setting, else the class of this machine).
