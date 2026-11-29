@@ -3551,7 +3551,7 @@ def no_figures_of(p, reason, digest=None):
 
 @test
 def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_pin_file():
-    """the pins come from the qualification store (docs/design/specs/2026-11-28-pins-from-the-store.md): a record whose
+    """the pins come from the qualification store (docs/pins-from-the-store.md): a record whose
     file list is exactly the plugin's files, hashed now, is its pin, with no pin_file and no pin_set; a record of other
     bytes pins nothing; a record whose verdict is unsuitable refuses the add with -516 and no worker sees it"""
     p = Plugins()

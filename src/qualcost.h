@@ -107,7 +107,7 @@ int qualcost_memory(pqdb *db, const char *id, int rate, int quantum, qualcost_me
  * runs a plugin under plugin-hostd (its CLAP worker, and its LV2 adapter). */
 #define QUALCOST_HOST_PROFILE "omx-clap-host"
 
-/** What the store's records of one installed plugin give its pin (docs/design/specs/2026-11-28-pins-from-the-store.md,
+/** What the store's records of one installed plugin give its pin (docs/pins-from-the-store.md,
  * section 4). */
 typedef struct QUALCOST_PIN_T {
     char verdict[16];   /**< in-process, isolated, refused, or "" for none */

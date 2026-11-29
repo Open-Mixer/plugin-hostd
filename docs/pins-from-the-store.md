@@ -20,7 +20,7 @@ verdicts into it are REMOVED. No compatibility path, no fallback to the file.
 ## 2. What the store holds, and what its reader does not give yet
 
 The store (plugin-db-qualification `schema/qualification.sql`, user_version 2; its spec
-`docs/design/specs/qualification-sqlite.md`, section 3.7 "Binary identity, the key's SHA-256 and the pin") already holds
+plugin-db-qualification's `qualification-sqlite.md`, section 3.7 "Binary identity, the key's SHA-256 and the pin") already holds
 every fact a pin needs. **No column is missing, so no migration**:
 
 | a pin needs | the store holds it in | the reader gives it today |

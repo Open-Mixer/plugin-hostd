@@ -75,7 +75,7 @@ static pin_t *g_pkg;
 static int g_npkg;
 
 /* The store's pins: what the qualification store's records of a plugin's files give it (pins_resolve), read only, never
- * written, forgotten when the store changes (docs/design/specs/2026-11-28-pins-from-the-store.md). The handle is kept so
+ * written, forgotten when the store changes (docs/pins-from-the-store.md). The handle is kept so
  * a change is noticed by pqdb_changed at every tick, with no restart */
 static pin_t *g_qual;
 static int g_nqual;

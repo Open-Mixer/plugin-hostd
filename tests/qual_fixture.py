@@ -132,7 +132,7 @@ def build(schema, out, cells, user_version=None, bad_word=False):
 
 
 def build_pins(schema, out, records, user_version=None, no_figures=()):
-    """Write a store fixture of records that give pins (docs/design/specs/2026-11-28-pins-from-the-store.md): each record a
+    """Write a store fixture of records that give pins (docs/pins-from-the-store.md): each record a
     dict of format, uri (the CLAP id or the LV2 URI), files [(path, sha256)] in byte order of the path (the first is the
     binary), layout (scheme, sha256), rating (the omx-clap-host verdict's), and optionally measured (1), reasons
     [(rating, code)], steps [(step, result)], history [(history class, [(host, measured, adjusted)])], unpinnable,
