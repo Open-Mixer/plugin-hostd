@@ -480,7 +480,7 @@ SABOTAGE = [
      "a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own"),
     ("the user's choice is not kept past a restart", "src/pins.c", "        accepted_read();\n", "",
      "a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own"),
-    # the pins from the qualification store (docs/design/specs/2026-11-28-pins-from-the-store.md)
+    # the pins from the qualification store (docs/pins-from-the-store.md)
     ("the store's pins are never looked at", "src/pins.c",
      "    q = find_in(g_qual, g_nqual, uri);\n", "    q = NULL;\n",
      "under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_pin_file"),

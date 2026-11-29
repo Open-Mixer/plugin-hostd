@@ -36,7 +36,7 @@
  * what the qualification store's records of a plugin's files give it (pins_resolve), read only. The packages': the *.pins
  * files of a directory, read at start and never written. A package pin of verdict=refused always holds; then a
  * controller's pin_set; then the store's pin; then the host's other pins; then the package's
- * (docs/design/specs/2026-11-28-pins-from-the-store.md). One line format for the files: <uri> <path>=<sha256>[,...]
+ * (docs/pins-from-the-store.md). One line format for the files: <uri> <path>=<sha256>[,...]
  * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. */
 
 /** @brief reads the pins at start
