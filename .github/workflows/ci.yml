@@ -988,7 +988,5 @@ jobs:
       arm: false  # aarch64/arm64 build at release only
       # a pull request into devel, or a dispatch off main (devel, a devel-wave head), builds against the staging channel
       staging: ${{ (startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
-      # and the wave's own devel channel (vars.OMX_DEVEL_CHANNEL, devel/<wave>), as its merge to devel will; the base waves
-      # (OMX_DEVEL_BASE) come with that level (build-rpm.yml's level step). Empty elsewhere: main and a tag read the real channel
       channel-level: ${{ ((startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && vars.OMX_DEVEL_CHANNEL || '' }}
 
