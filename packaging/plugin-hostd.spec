@@ -225,6 +225,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
   QUALIFICATION_GROUPABLE_CONDITIONAL_CODES and
   QUALIFICATION_NO_FIGURES_REASONS, so plugin-qualification-db 0.1.5 builds
   before the pins come from the store
+- pins: no pin file; pin_file is no setting of plugin-hostd-protocol 0.22.0,
+  the pins come from pin_set, the pin store and pins_dir
 
 * Sat Nov 28 2026 Pau Aliagas <linuxnow@gmail.com> - 0.22.4-1
 - the tests' qualification store fixture is at the user_version the installed
