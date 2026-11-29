@@ -1,3 +1,28 @@
+plugin-hostd (0.23.0) unstable; urgency=medium
+
+  * pins: the daemon reads every pin and verdict from the qualification
+    store (pqdb_pin_of); no pin_file and no sync export
+  * pins: the store pin takes the history-adjusted verdict of this machine's
+    class; a quick check that ended with no figures refuses its files
+  * qualification domain 0.1.2: cores, a pool step's result, the groupable
+    reason codes and the reasons a quick check ended with no figures
+  * ci: a job reading the wave's devel channel reads its base wave too
+  * ci, docs: Debian is trixie only
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 29 Nov 2026 02:30:00 +0100
+
+plugin-hostd (0.22.5) unstable; urgency=medium
+
+  * the qualification domain 0.1.2 (plugin-hostd-contract):
+    QUALIFICATION_STEP_RESULTS gains cores, and the new items
+    QUALIFICATION_GROUPABLE_CONDITIONAL_CODES and
+    QUALIFICATION_NO_FIGURES_REASONS, so plugin-qualification-db 0.1.5
+    builds before the pins come from the store
+  * pins: no pin file; pin_file is no setting of plugin-hostd-protocol
+    0.22.0, the pins come from pin_set, the pin store and pins_dir
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 29 Nov 2026 02:12:44 +0100
+
 plugin-hostd (0.22.4) unstable; urgency=medium
 
   * the tests' qualification store fixture is at the user_version the
