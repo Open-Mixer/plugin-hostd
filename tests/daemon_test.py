@@ -3385,10 +3385,54 @@ def rewrite_pins(path, lines):
 
 
 @test
+def a_store_written_under_a_running_daemon_is_read_again_and_no_restart_is_needed():
+    """issue 255, with the pins from the store: the daemon notices a qualification store that changed at the next add
+    (pqdb_changed), puts the new pins in at once, and answers the add by them; an instance that runs keeps running when
+    the store no longer pins its bytes or refuses them, and worker_list marks it; a controller's pin_set outlives a
+    reload"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    refused = resp("PIN_REFUSED")
+    put_store(store, [store_pin(p, "suitable")])
+    d = p.daemon(env=env)
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        _, w = d.holder(0)
+        # the plugin was upgraded and re-qualified: the store now holds other bytes, and the next add reads them
+        put_store(store, [store_pin(p, "suitable", digest="0" * 64)])
+        d.expect("add %s 1" % p.clap_uri, resp("PIN_ABSENT"))
+        _, now = d.holder(0)
+        check(now["pid"] == w["pid"] and now["state"] == "up", "the running instance keeps its worker: %s" % now)
+        check(now["pin_refused"] == [0], "worker_list marks the instance the new pins refuse: %s" % now)
+        check("the reloaded pins refuse it" in d.log(), "and the daemon logs it: %s" % d.log())
+        # requalified the other way: the add is hosted again, with no restart, and the mark is gone
+        put_store(store, [store_pin(p, "suitable")])
+        d.expect("add %s 1" % p.clap_uri, "resp 1")
+        check(d.holder(0)[1]["pin_refused"] == [], "the mark goes with the refusal: %s" % d.holder(0)[1])
+        # a verdict that turns refused is the same
+        put_store(store, [store_pin(p, "unsuitable")])
+        d.expect("add %s 2" % p.clap_uri, refused)
+        check(d.holder(0)[1]["pin_refused"] == [0], "a refused verdict is marked too: %s" % d.workers())
+        # the explicit verbs
+        put_store(store, [store_pin(p, "suitable")])
+        d.expect("pin_reload", "resp 0")
+        d.expect("pin_changed %s files" % p.clap_uri, "resp 0")
+        d.expect("pin_reload x", "resp -902")
+        d.expect("add %s 2" % p.clap_uri, "resp 2")
+        # a pin_set of the controller is in no store and outlives a reload, over the store's pin
+        d.expect(p.clap_pin() + " verdict=refused", "resp 0")
+        d.expect("pin_reload", "resp 0")
+        d.expect("add %s 3" % p.clap_uri, refused)
+    finally:
+        d.close()
+        p.close()
+
+@test
 def a_settings_line_naming_pin_file_is_refused_by_name():
-    """pin_file is no setting (plugin-hostd-protocol 0.22.0, the owner's ruling of 2026-11-28): a settings file that
-    names pin_file, with a value or none, stops the daemon and names the setting; settings that do not name it start
-    and read no pin file, whatever the machine holds"""
+    """pin_file is removed entirely (the owner's ruling of 2026-11-28): the pins come only from the qualification store, a
+    controller's pin_set and the packages' pins_dir. A settings file that names pin_file, with a value or none, stops
+    the daemon and names the setting; settings that do not name it start"""
     p = Plugins()
     pins = os.path.join(p.dir, "qualified.pins")
     rewrite_pins(pins, [pin_line(p)])
@@ -3401,9 +3445,204 @@ def a_settings_line_naming_pin_file_is_refused_by_name():
             else:
                 d.close()
                 raise Fail("a daemon started with a pin_file line (%r)" % value)
-        d = p.daemon()
+        d = p.daemon(env={"PLUGIN_HOSTD_TEST_DEFAULT_PIN_FILE": pins})
         try:
             d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+def store_pin(p, rating, digest=None, layout=None, **kw):
+    """a qualification store record of the test's CLAP: its one file at its own digest (or another), the fake's layout"""
+    scheme, _, hexd = (layout or fake_layout()).partition(":")
+    r = {"format": "clap", "uri": p.clap_uri.rsplit("#", 1)[1], "files": [("omx-fault.clap", digest or sha(p.clap))],
+         "layout": (scheme, hexd), "rating": rating}
+    r.update(kw)
+    return r
+
+
+def put_store(path, records, no_figures=()):
+    """the store the test build of the daemon reads, written whole and renamed over the earlier one"""
+    qual_fixture.build_pins(qual_fixture.schema_path(), path, records, no_figures=no_figures)
+
+
+def no_figures_of(p, reason, digest=None):
+    """the store's record of a quick check of the test's CLAP that ended with no figures"""
+    return ("clap", p.clap_uri.rsplit("#", 1)[1], "omx-clap-host", reason, [("omx-fault.clap", digest or sha(p.clap))])
+
+
+@test
+def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_pin_file():
+    """the pins come from the qualification store (docs/pins-from-the-store.md): a record whose
+    file list is exactly the plugin's files, hashed now, is its pin, with no pin_file and no pin_set; a record of other
+    bytes pins nothing; a record whose verdict is unsuitable refuses the add with -516 and no worker sees it"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        put_store(store, [store_pin(p, "suitable", digest="0" * 64)])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+            check(d.workers() == {}, "a record of other bytes pins nothing: %s" % d.workers())
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "suitable")])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["state"] == "up", "the record's pin admitted it: %s" % d.workers())
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "unsuitable")])
+        before = len(p.received())
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_REFUSED"))
+            check(d.workers() == {} and p.received()[before:] == [], "no worker saw the refused plugin: %s" % p.received()[before:])
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def under_first_use_the_store_places_a_plugin_by_its_verdict():
+    """first-use: a record that says in-process (suitable) lets the plugin share a worker; one whose isolated step ran
+    it alone says isolated, and it gets a worker of its own; a learned pin is not needed for either"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        put_store(store, [store_pin(p, "suitable")])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            w = d.holder(0)[1]
+            check(w["place"] == "pool:shared", "in-process follows the policy into a shared worker: %s" % w)
+            check(spool_requests(p) == {}, "a plugin with a verdict asks for no check: %s" % spool_requests(p))
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "own", "isolated runs alone whatever the policy: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
+    """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
+    the check writes into the store while the daemon runs is noticed at the next idle tick, with no restart and no
+    pin_reload, and the insert goes live"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.workers() == {}, "bypassed first: %s" % d.workers())
+            d.wait_event("qualify_requested %s" % p.clap_uri)
+            put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+            wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
+            w = d.holder(0)[1]
+            check(w["place"] == "own" and w["state"] == "up", "it is live, by the store's verdict: %s" % w)
+            check(spool_requests(p) == {}, "its request is answered: %s" % spool_requests(p))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def the_store_pin_takes_the_history_adjusted_verdict_of_this_class():
+    """the daemon reads the history-adjusted verdict as the store records it (the owner's ruling of 2026-11-28): a record
+    measured suitable whose adjust block of this daemon's history class (host_class) says refused refuses the add; the
+    block of another class leaves the measured verdict"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    klass = "x86_64/test/class"
+    try:
+        put_store(store, [store_pin(p, "suitable", history=[(klass, [("omx-clap-host", "in-process", "refused")])])])
+        d = p.daemon(conf={"host_class": klass}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_REFUSED"))
+        finally:
+            d.close()
+        d = p.daemon(conf={"host_class": "aarch64/other/class"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept():
+    """decided by the coordinator 2026-11-28 (the owner to confirm), as the pin file made it: a quick check that crashed,
+    outgrew its memory limit or ran past its budget is a record of the store with no figures, and the daemon answers
+    -516 for those very files, each of the three; other bytes are no match; under first-use pin_accept loads it alone"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    refused = resp("PIN_REFUSED")
+    try:
+        for reason in ("probe.crashed", "probe.memory-limit", "probe.timeout"):
+            put_store(store, [], no_figures=[no_figures_of(p, reason)])
+            d = p.daemon(env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, refused)
+                check(reason in d.log(), "stderr names the reason %s: %s" % (reason, d.log()))
+            finally:
+                d.close()
+        put_store(store, [], no_figures=[no_figures_of(p, "probe.timeout", digest="0" * 64)])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+        finally:
+            d.close()
+        put_store(store, [], no_figures=[no_figures_of(p, "probe.crashed")])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused)
+            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "own", "the accepted plugin runs alone: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def pin_accept_loads_a_plugin_the_store_refused_alone():
+    """a failed qualification in the store is advice: under first-use pin_accept of the refused plugin loads it, alone
+    in a worker of its own; pin_clear takes the choice back and the store's refusal holds again"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    refused = resp("PIN_REFUSED")
+    try:
+        put_store(store, [store_pin(p, "unsuitable")])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused)
+            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "own", "the accepted plugin runs alone: %s" % d.workers())
+            d.expect("pin_clear %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 1" % p.clap_uri, refused)
         finally:
             d.close()
     finally:
@@ -3413,7 +3652,7 @@ def a_settings_line_naming_pin_file_is_refused_by_name():
 @test
 def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
     """issue 42, decisions of 2026-10-18: a pins.d pin of verdict=refused wins over another pins.d pin of its uri in
-    either name order, and nothing of the host overrides it: not the store, not pin_set, not
+    either name order, and nothing of the host overrides it: not the pin store, not the qualification store, not pin_set, not
     pin_clear. Only the user's pin_accept does (a_user_can_load_a_plugin_its_package_refused)"""
     p = Plugins()
     refused = resp("PIN_REFUSED")
@@ -3426,13 +3665,15 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
             r = add_answer(p, {})
             check(r == refused, "a refusal wins whichever file or line comes last (%s): %r" % (sorted(files), r))
         pins_d(p, {"10-a.pins": [pin_line(p, "refused"), pin_line(p, "isolated", uri=other_uri, clap=other)]})
-        # the store holds the same files as isolated
+        # the pin store and the qualification store both hold the same files as isolated
         os.makedirs(os.path.dirname(p.store), exist_ok=True)
         write(p.store, ("pin_set %s\n" % pin_line(p, "isolated")).encode())
-        d = p.daemon(conf={"pin_mode": "first-use"})
+        qual = os.path.join(p.dir, "qualification.sqlite")
+        put_store(qual, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": qual})
         try:
             r = d.send("add %s 0" % p.clap_uri)
-            check(r == refused, "the store does not override a pins.d refusal: %r" % r)
+            check(r == refused, "the pin store and the qualification store do not override a pins.d refusal: %r" % r)
             r = d.send("pin_set %s" % pin_line(p, "isolated"))
             check(r == refused, "pin_set of a uri a pins.d pin refuses answers PIN_REFUSED: %r" % r)
             d.expect("pin_clear %s" % p.clap_uri, "resp 0")
@@ -3510,6 +3751,45 @@ def a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own():
         try:
             d.expect("add %s 0" % p.clap_uri, refused)
             d.expect("pin_set %s" % pin_line(p, "isolated"), refused)
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_user_can_load_a_plugin_the_store_refused_and_the_choice_outlives_a_reload():
+    """the qualification sync of a device writes its refusals in the store and writes it again: the user's pin_accept of
+    such a plugin holds over the refused record through pin_reload and a restart, the plugin runs alone, and pin_clear
+    takes the choice back"""
+    p = Plugins()
+    refused = resp("PIN_REFUSED")
+    try:
+        pins = os.path.join(p.dir, "qualification.sqlite")
+        put_store(pins, [store_pin(p, "unsuitable")])
+        conf = {"pin_mode": "first-use"}
+        env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": pins}
+        d = p.daemon(conf=conf, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused)
+            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "own", "it runs alone: %s" % d.workers())
+            d.expect("remove 0", "resp 0")
+            # the sync writes the store again: the refused record is read again, the user's choice holds
+            put_store(pins, [store_pin(p, "unsuitable")])
+            d.expect("pin_reload", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "own", "after a reload it still runs alone: %s" % d.workers())
+        finally:
+            d.close()
+        d = p.daemon(conf=conf, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            d.expect("remove 0", "resp 0")
+            d.expect("pin_clear %s" % p.clap_uri, "resp 0")
+            d.expect("pin_reload", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, refused)
         finally:
             d.close()
     finally:
@@ -4048,8 +4328,6 @@ def pin_accept_and_first_use_are_not_strict():
         d.close()
         p.close()
 
-
-# ---------------------------------------------------------------- who runs an LV2 plugin
 
 class Programs:
     """two programs for the two workers, so a test sees which one ran a plugin: each wrapper notes its pid, its name and the

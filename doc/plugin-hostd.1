@@ -1,4 +1,4 @@
-.TH PLUGIN\-HOSTD 1 "November 2026" "plugin-hostd 0.22.5" "User Commands"
+.TH PLUGIN\-HOSTD 1 "November 2026" "plugin-hostd 0.23.0" "User Commands"
 .SH NAME
 plugin\-hostd \- supervisor of plugin host processes behind one mod\-host protocol socket
 .SH SYNOPSIS
@@ -147,7 +147,7 @@ With require_pins on,
 admits only a plugin that has a pin.
 With pin_mode strict the pin comes from
 .BR pin_set ,
-the pin store or a
+from the qualification store's record of the plugin's files, or from a
 .B pins_dir
 pin; with pin_mode first\-use, the default, the first
 .B add
@@ -165,19 +165,20 @@ file of
 (by default
 .IR /usr/share/plugin\-hostd/pins.d )
 is read at start, in name order, in the same line format.
-A pin there with verdict=refused holds until the user chooses otherwise: neither the pin store nor
+A pin there with verdict=refused holds until the user chooses otherwise: neither the pin store, the qualification store
+nor
 .B pin_set
 overrides it, and
 .B pin_set
 of its uri answers \-516.
 Under pin_mode first\-use,
 .B pin_accept
-of such a plugin records the user's choice (in the file
+of such a plugin, or of one the qualification store refuses, records the user's choice (in the file
 .IR <pin_store>.accepted )
 and its files as its pin with no verdict, so it runs alone in a worker of its own;
 .B pin_clear
 takes the choice back, and under pin_mode strict it counts for nothing.
-Any other package pin is under the host's: a pin of the same uri in the store or from
+Any other package pin is under the host's: a pin of the same uri in the pin store, the qualification store or from
 .B pin_set
 holds over it, and
 .B pin_clear

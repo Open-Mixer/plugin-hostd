@@ -209,18 +209,28 @@ static void a_record_file_of_the_old_qualification_dir_is_not_read(void)
     CHECK(qualcost_cell(g_db, "org.example.old", 48000, 128, &c) == QUALCOST_CELL_NO_RECORD, "the file's cell is read");
 }
 
-static int source_holds(const char *needle)
+/* how many times src/qualcost.c holds `needle` */
+static int source_count(const char *needle)
 {
     char text[1 << 16];
     FILE *f = fopen(QUALCOST_SOURCE, "r");
+    const char *at;
     size_t n;
+    int count = 0;
 
     if (!f)
         exit(2);
     n = fread(text, 1, sizeof(text) - 1, f);
     fclose(f);
     text[n] = '\0';
-    return strstr(text, needle) != NULL;
+    for (at = strstr(text, needle); at; at = strstr(at + 1, needle))
+        count++;
+    return count;
+}
+
+static int source_holds(const char *needle)
+{
+    return source_count(needle) > 0;
 }
 
 /* no dual read, no fallback (the qualification store spec, section 10): the reader names no directory of records, reads
@@ -235,7 +245,9 @@ static void the_reader_names_no_record_directory_variable_or_test_entry(void)
         CHECK(!source_holds(banned[k]), "src/qualcost.c names '%s'", banned[k]);
     CHECK(source_holds("pqdb_open("), "src/qualcost.c does not open the store through pqdb_open");
     /* a zeroed pqdb_query asks for rate 0 and quantum 0 and matches nothing: every query starts from PQDB_QUERY_ANY */
-    CHECK(source_holds("pqdb_query q = PQDB_QUERY_ANY"), "src/qualcost.c does not start its query from PQDB_QUERY_ANY");
+    CHECK(source_holds("pqdb_query q = PQDB_QUERY_ANY") && source_count("pqdb_query q") == source_count("pqdb_query q = PQDB_QUERY_ANY"),
+          "src/qualcost.c does not start every query from PQDB_QUERY_ANY (%d queries, %d from it)", source_count("pqdb_query q"),
+          source_count("pqdb_query q = PQDB_QUERY_ANY"));
 }
 
 /* plugin-hostd takes the system scope run as root and the user's otherwise (the rule its qualification_dir had) */
