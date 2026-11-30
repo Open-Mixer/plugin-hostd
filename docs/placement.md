@@ -108,10 +108,21 @@ and it travels in the plugin's pin as the word `pool=cores` (or `pool=off`) afte
 
 A CLAP or lv2-clap worker of a plugin whose pin says `pool=cores` (and is not a refusal) is started with
 `--thread-pool=on`, after the cpus above are set, so the mask it sizes the pool from is the one the policy gave it. The
-plugin runs in a worker of its own: the planner leaves it alone (`verdict-isolated`), a `pool:` placement and a chain
-are refused for it, and a respawn starts the worker with the option again. Every other worker is started with no
-option, the host's `qualified`, which grants the pool to no plugin. The pool's waits past the block are in the worker's
-`xruns` line, so they are attributed as any xrun is. Pins are read while `require_pins` is on, so the pool is too.
+plugin runs in a worker of its own, or as a member of a chain (`chain`, `add ... chain:<chain>`, a plan's segment), whose
+worker is then started with the option too (plugin-hostd#355, the owner's ruling of 2026-11-30): a rack keeps the cheap
+chain and still uses the cores. A `pool:` placement is refused for it, and a pool's worker never gets the option: it
+holds plugins that sit anywhere in the graph.
+
+omx-clap-host's `on` serves every instance of the worker that asks for `clap.thread-pool`; it has no grant per instance
+yet. So a chain's worker gets the option when a member's pin grants it and no member's pin says `pool=off`: a member
+its qualification measured not faster or not safe with the pool keeps the option away from the whole chain. A member
+that asks for the pool with no word in its pin runs its tasks on the helpers as the extension lets any host run them, in
+parallel and at the audio thread's priority (omx-clap-core docs/thread-pool.md). A granting member that joins a running
+chain whose worker was started without the option, or a `pool=off` member that joins one started with it, forms the
+chain again in a worker started as its members now say, a restart of the chain; a respawn starts it with the option
+again. Every other worker is started with no option, the host's `qualified`, which grants the pool to no plugin. The
+pool's waits past the block are in the worker's `xruns` line, so they are attributed as any xrun is. Pins are read while
+`require_pins` is on, so the pool is too.
 
 Measured
 --------

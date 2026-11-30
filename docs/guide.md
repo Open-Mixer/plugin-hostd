@@ -315,8 +315,9 @@ A `<state>` is `up` (accepting commands), `starting` (spawned, not yet accepting
 A record's place holds a colon (`pool:p`), so a `worker_list` record is read from both ends: six fields on the
 left, the instance list on the right, the place in between. The fifth is the audio core the setting `placement` pinned
 the worker to, `-` for none ([docs/placement.md](placement.md)). The sixth is the worker's thread pool: `on` for a
-worker started with `--thread-pool=on`, which only a CLAP or lv2-clap worker of one plugin whose pin carries `pool=cores`
-is, `qualified` for every other (the worker's default, which grants the pool to no plugin).
+worker started with `--thread-pool=on`, which a CLAP or lv2-clap worker is when it holds a plugin whose pin carries
+`pool=cores` alone, or as a member of a chain no member of which carries `pool=off` (plugin-hostd#355); `qualified` for
+every other, a pool's worker always (the worker's default, which grants the pool to no plugin).
 
 `panel_get` gives a host that draws a plugin's panel itself (Zynthian's engine, a console) the panel the plugin
 publishes, as the scan of its add read it: sections, controls with their widget and visibility rule, roles, displays
