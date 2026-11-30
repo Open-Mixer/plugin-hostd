@@ -133,7 +133,7 @@ expect "add $uri 0" "resp $OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP"
 [ "$(logged init)" -eq 0 ]; step $? "no plugin code ran for the swapped binary"
 
 # the true pin: the worker checks the layout and the plugin loads, is activated and processes
-expect "$OMX_VERB_PIN_SET $uri fake.clap=$digest $other" "resp 0"  # SABOTAGE: the true pin replaced by another layout's
+expect "$OMX_VERB_PIN_SET $uri fake.clap=$digest $pin" "resp 0"
 expect "add $uri 0" "resp 0"
 for _ in $(seq 30); do [ "$(logged process)" -ge 1 ] && break; sleep 0.1; done
 [ "$(logged activate)" -eq 1 ] && [ "$(logged process)" -eq 1 ]
