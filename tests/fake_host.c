@@ -131,7 +131,8 @@
  *   monitor_output_off <n> <sym>  "resp 0" always; the matching monitor_output, if any, sends nothing more
  *
  * Its layout is one CLAP parameter whose default is FAKE_LAYOUT_DEFAULT (0.5 without it); "fake-host -L" prints its
- * layout pin. With FAKE_LOG set, every command received is appended to that file as "<pid> <command>".
+ * layout pin; "fake-host -D <file>" prints the digest a pin holds for the file (plugin-db's phd_pin_fd_digest) and its
+ * scheme. With FAKE_LOG set, every command received is appended to that file as "<pid> <command>".
  * FAKE_WARN_BEFORE_READY=<n> writes n warning lines to stderr before "ready!", as lilv writes one for every entry of
  * a world that is no bundle (plugin-hostd#105: a world of a few dozen stray files buries the marker under 5 KB).
  * FAKE_READY_AFTER_MS=<ms> holds the "ready!" line that long after the start: a worker slow to come up, as on a host
@@ -1143,7 +1144,7 @@ int main(int argc, char **argv)
     /* omx-clap-host's --thread-pool=<qualified|off|on>: any other word is refused, as the host refuses it */
     static const struct option longs[] = {{"thread-pool", required_argument, NULL, 't'}, {NULL, 0, NULL, 0}};
 
-    while ((opt = getopt_long(argc, argv, "np:f:L", longs, NULL)) != -1)
+    while ((opt = getopt_long(argc, argv, "np:f:LD:", longs, NULL)) != -1)
         if (opt == 't')
         {
             if (strcmp(optarg, "qualified") && strcmp(optarg, "off") && strcmp(optarg, "on"))
@@ -1153,6 +1154,18 @@ int main(int argc, char **argv)
             port = atoi(optarg);
         else if (opt == 'f')
             fb_port = atoi(optarg);
+        else if (opt == 'D')
+        {
+            char hex[PHD_SHA256_HEX_LEN + 1];
+            int fd = open(optarg, O_RDONLY | O_CLOEXEC);
+            const char *scheme = fd < 0 ? NULL : phd_pin_fd_scheme(fd);
+
+            if (!scheme || phd_pin_fd_digest(fd, hex) != 0)
+                return EXIT_FAILURE;
+            printf("%s %s\n", hex, scheme);
+            close(fd);
+            return 0;
+        }
         else if (opt == 'L')
         {
             char pin[PHD_SHA256_HEX_LEN + 64];

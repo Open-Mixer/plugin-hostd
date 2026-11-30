@@ -36,8 +36,11 @@
  * what the qualification store's records of a plugin's files give it (pins_resolve), read only. The packages': the *.pins
  * files of a directory, read at start and never written. A package pin of verdict=refused always holds; then a
  * controller's pin_set; then the store's pin; then the host's other pins; then the package's
- * (docs/pins-from-the-store.md). One line format for the files: <uri> <path>=<sha256>[,...]
- * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. */
+ * (docs/pins-from-the-store.md). One line format for the files: <uri> <path>=<digest>[,...]
+ * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. A file's digest is plugin-db's (pin.h,
+ * phd_pin_fd_digest): elf-load/1 of an ELF file, the segments the loader maps, so a debug-only rebuild keeps the pin;
+ * file/1, all its bytes, of every other. A digest recorded before the schemes, file/1 of an ELF file, holds for the very
+ * file it was taken of, and a learned pin then keeps the file's own (pins_check, docs/guide.md). */
 
 /** @brief reads the pins at start
  *

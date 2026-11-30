@@ -352,7 +352,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the SHA-256 of its binary, its format and
+`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store
@@ -745,8 +745,16 @@ file cannot slip in unchecked. The layout pin also protects the controls: preset
 mapped to the plugin's parameters, and a changed layout would send values to the wrong ones. It also leaves a record
 you can audit: the exact plugin build that processed the audio.
 
-With `require_pins` on, the default, `add` admits only a plugin that has a pin: the SHA-256 of
-every file the host loads for it, and its parameter layout fingerprint. Before any worker is spawned or sees the
+With `require_pins` on, the default, `add` admits only a plugin that has a pin: the digest of
+every file the host loads for it, and its parameter layout fingerprint. The digest is plugin-db's (`pin.h`, its README
+"The digest of a file"): of an ELF file (a `.clap`, an LV2 binary) the SHA-256 of the segments the loader maps
+(`elf-load/1`: the `PT_LOAD` segments, the section header fields and the GNU build id read as zeros), of every other
+file (a `.ttl`) the SHA-256 of all its bytes (`file/1`). So a rebuild that changes only the debug info, the build id or
+the `.gnu_debuglink` CRC keeps the pin, and with it the verdict; a byte of code or data does not. A pin line recorded
+before the schemes holds the `file/1` digest of an ELF file: when that is the digest of the very file installed, the pin
+holds (the daemon says so on stderr, naming both digests), and a pin of the store keeps the file's `elf-load/1` digest
+from then on (the store is written again: its migration, never a new measurement); a pins_dir file is
+never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
 the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin
@@ -863,7 +871,7 @@ nowhere and no verb writes it from outside; `history_clear <uri | all>` deletes 
 at quit. `history_window_s` 0 keeps none.
 
 The first line is `# plugin-hostd history/1`, then one line per key, `history <uri> <binary digest> <host class>
-key=value ...`. The binary digest is the SHA-256 of the first file the plugin's pin holds, so a plugin with no pin has
+key=value ...`. The binary digest is the digest of the first file the plugin's pin holds (plugin-db's: elf-load/1 of an ELF file), so a plugin with no pin has
 no history and a changed plugin starts a record of its own, the old one kept and not read. The host class is
 `arch/cores/clock` as the probe writes it (`x86_64/5-8/2.5-3.5GHz`), or the `host_class` setting. The keys are the
 words of `PLUGIN_HOSTD_HISTORY_KEYS` in [the domain plugin-hostd/history](../contract.d/plugin-hostd/history/history.json): `first`, `last`, `windows_solo`,

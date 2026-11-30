@@ -1,3 +1,12 @@
+plugin-hostd (0.23.1) unstable; urgency=medium
+
+  * pins: a debug-only rebuild keeps the pin (plugin-db's elf-load/1
+    digest), and a pin of the whole file holds for that file alone; a
+    learned one is migrated in the pin store
+  * ci: the workflows read the wave a devel merge and a dry run build in
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 29 Nov 2026 12:52:57 +0100
+
 plugin-hostd (0.23.0) unstable; urgency=medium
 
   * pins: the daemon reads every pin and verdict from the qualification

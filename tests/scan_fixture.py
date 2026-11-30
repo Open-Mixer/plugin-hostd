@@ -2,7 +2,8 @@
 # What the scan of an add runs over, for the tests that drive a daemon: a CLAP file and an LV2 bundle of the compressor
 # on disk, and a scanner that runs the real describe and panel over the recorded field dumps and logs every target it
 # is run for. tests/daemon_test.py and tests/verbs_declared.py both read it.
-import hashlib, os, shutil, tempfile
+import hashlib
+import subprocess, os, shutil, tempfile
 
 import format_tables
 
@@ -52,9 +53,16 @@ def safe(text):
     return "".join(c if c.isascii() and (c.isalnum() or c in "._-") else "_" for c in text)
 
 
+def pin_sha(path):
+    """the digest a pin holds for the file, plugin-db's (elf-load/1 of an ELF file, file/1 of every other), through the
+    fake host's pin.h (fake-host -D)"""
+    fake = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
+    return subprocess.check_output([fake, "-D", path], text=True).split()[0]
+
+
 def descriptor_name(root, plugin_id, version, binary):
-    """<id>@<version>-<the first 12 hex digits of the binary's SHA-256>.json"""
-    return os.path.join(root, "%s@%s-%s.json" % (safe(plugin_id), safe(version), sha(binary)[:12]))
+    """<id>@<version>-<the first 12 hex digits of the binary's digest, the pin's>.json"""
+    return os.path.join(root, "%s@%s-%s.json" % (safe(plugin_id), safe(version), pin_sha(binary)[:12]))
 
 
 class Scan:

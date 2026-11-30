@@ -1225,10 +1225,13 @@ int pins_loaded(const char *uri, pid_t worker, const char *binary)
     return SUCCESS;
 }
 
-/* the file of a pin hashed over one open descriptor, its identity kept for pins_loaded */
-static int hash_file(const char *root, const char *path, const char *want, const char *uri)
+/* the file of a pin hashed over one open descriptor, its identity kept for pins_loaded. A digest recorded before the
+ * schemes (plugin-db's README, The digest of a file) is the file/1 digest of the whole file, an ELF file's too: when it is
+ * that of this very file, the pin holds, and `*migrated` is set with the file's own digest in `want`, which a learned pin
+ * (the store's) then keeps; a pin file or a package's pins file is never written, and its digest holds for this file */
+static int hash_file(const char *root, const char *path, char want[PHD_SHA256_HEX_LEN + 1], const char *uri, int *migrated)
 {
-    char full[PATH_MAX * 2], hex[PHD_SHA256_HEX_LEN + 1];
+    char full[PATH_MAX * 2], hex[PHD_SHA256_HEX_LEN + 1], whole[PHD_SHA256_HEX_LEN + 1];
     struct stat st;
     int fd, rc = SUCCESS;
 
@@ -1239,9 +1242,22 @@ static int hash_file(const char *root, const char *path, const char *want, const
         return pin_refuse(uri, path, "is missing");
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         rc = pin_refuse(uri, path, "is not a file");
-    else if (phd_pin_fd_digest(fd, hex) != 0 || strcmp(hex, want))
+    else if (phd_pin_fd_digest(fd, hex) != 0)
         rc = pin_refuse(uri, path, "differs from its pin");
-    else if (seen_add(full, &st) != 0)
+    else if (strcmp(hex, want))
+    {
+        if (phd_pin_fd_is_elf(fd) == 1 && phd_pin_fd_digest_file(fd, whole) == 0 && !strcmp(whole, want))
+        {
+            fprintf(stderr, "plugin-hostd: %s: %s: its pin holds the digest of the whole file (" PHD_PIN_FILE_SCHEME_FILE
+                            "), recorded before " PHD_PIN_FILE_SCHEME_ELF_LOAD ": it is this file, now pinned by %s\n",
+                    uri, path, hex);
+            memcpy(want, hex, sizeof(hex));
+            *migrated = 1;
+        }
+        else
+            rc = pin_refuse(uri, path, "differs from its pin");
+    }
+    if (rc == SUCCESS && seen_add(full, &st) != 0)
         rc = ERR_MEMORY_ALLOCATION;
     close(fd);
     return rc;
@@ -1493,14 +1509,14 @@ int pins_set_layout(const char *uri, const char *layout)
 
 int pins_check(const format_t *format, const char *uri, const char *search, const char **layout)
 {
-    const pin_t *p;
+    pin_t *p;
 
     /* the store's record of the files as they are now, before any other pin is looked at */
     pins_resolve(format, uri, search);
     p = find(bare(uri));
     char root[PATH_MAX];
     names_t files = { NULL, 0 };
-    int n, rc;
+    int n, rc, migrated = 0;
 
     if (!p || (strcmp(p->layout, PHD_PIN_LAYOUT_UNKNOWN) && strcmp(p->scheme, PHD_PIN_LAYOUT_SCHEME)))
     {
@@ -1516,7 +1532,11 @@ int pins_check(const format_t *format, const char *uri, const char *search, cons
             rc = pin_refuse(uri, files.name[n], "is named by the plugin and not held by the pin");
     names_free(&files);
     for (n = 0; n < p->nfiles && rc == SUCCESS; n++)
-        rc = hash_file(root, p->path[n], p->digest[n], uri);
+        rc = hash_file(root, p->path[n], p->digest[n], uri, &migrated);
+    /* a learned pin of the whole-file digest of these very files keeps their own digest from now on (the store's
+     * migration, never a new measurement) */
+    if (rc == SUCCESS && migrated && p->learned)
+        store_save();
     /* the verdict is about these very files: only once they are the pinned ones does a refused one refuse the add */
     if (rc == SUCCESS && !strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))
     {
