@@ -3313,6 +3313,82 @@ def a_pin_whose_verdict_is_refused_refuses_the_add_with_its_own_code():
         p.close()
 
 
+def pin_digest(path):
+    """the digest a pin holds for a file and its scheme, through plugin-db's pin.h (fake-host -D)"""
+    return subprocess.check_output([FAKE, "-D", path], text=True).split()
+
+
+def build_elf(p, out, folder, define="42"):
+    """a shared object built from one source in `folder` (another folder: another build directory in its debug info,
+    so another build id), -g, as a distribution builds a plugin"""
+    src = os.path.join(p.dir, folder, "fx.c")
+    os.makedirs(os.path.dirname(src), exist_ok=True)
+    write(src, b"int fx_answer(void) { return ANSWER; }\n")
+    subprocess.check_call([os.environ.get("CC", "cc"), "-shared", "-fPIC", "-O2", "-g", "-Wl,--build-id=sha1",
+                           "-DANSWER=%s" % define, "-o", out, "fx.c"], cwd=os.path.dirname(src))
+
+
+@test
+def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_that_file_alone():
+    """the pin of an ELF file is plugin-db's elf-load/1 digest, of the segments the loader maps: the same source built
+    in another directory (another build id, other debug info) keeps it, a code change does not. A pin line recorded
+    before the schemes holds the whole file's digest: it holds for that very file, a learned one is rewritten in the
+    store with the file's elf-load/1 digest, and it does not hold for the debug-only rebuild"""
+    p = Plugins()
+    one, two, code = (os.path.join(p.dir, n) for n in ("one.so", "two.so", "code.so"))
+    build_elf(p, one, "one/build")
+    build_elf(p, two, "two/deeper/build")
+    build_elf(p, code, "one/build", define="43")
+    check(sha(one) != sha(two), "the injection landed: the debug-only rebuild is other bytes (%s, %s)" % (sha(one)[:12], sha(two)[:12]))
+    pin_one, scheme = pin_digest(one)
+    check(scheme == "elf-load/1" and pin_one != sha(one), "an ELF file's pin is elf-load/1, not the whole file: %s %s" % (scheme, pin_one))
+    check(pin_digest(two)[0] == pin_one, "the debug-only rebuild has the same pin: %s %s" % (pin_digest(two)[0], pin_one))
+    check(pin_digest(code)[0] != pin_one, "a code change has another pin")
+    line = lambda digest, verb="pin_set ": "%s%s omx-fault.clap=%s %s" % (verb, p.clap_uri, digest, fake_layout())
+    try:
+        # the job: pinned, rebuilt with only its debug info changed, added again: admitted
+        shutil.copyfile(one, p.clap)
+        d = p.daemon()
+        try:
+            d.expect(line(pin_one), "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            shutil.copyfile(two, p.clap)
+            d.expect("add %s 1" % p.clap_uri, "resp 1")
+            shutil.copyfile(code, p.clap)
+            d.expect("add %s 2" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
+        finally:
+            d.close()
+        # a learned pin of the whole file (a store written before the schemes): it holds for that file, and the store
+        # keeps the file's own digest from then on
+        shutil.copyfile(one, p.clap)
+        os.makedirs(os.path.dirname(p.store), exist_ok=True)
+        write(p.store, (line(sha(one)) + " verdict=in-process\n").encode())
+        d = p.daemon(conf={"pin_mode": "first-use"})
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check("its pin holds the digest of the whole file (file/1)" in d.log(), "stderr names the migration: %s" % d.log())
+            held = [w for l in store_lines(p) for w in l if w.startswith("omx-fault.clap=")]
+            check(held == ["omx-fault.clap=%s" % pin_one], "the store holds the file's elf-load/1 digest now: %s" % held)
+        finally:
+            d.close()
+        # an old pin of the whole file of ONE build, in a package's pins_dir file (read only; no pin_file since the
+        # pins come from the store), does not hold for another build, debug-only or not
+        os.remove(p.store)
+        pins_d(p, {"10-old.pins": [line(sha(one), verb="") + " verdict=in-process"]})
+        pins = os.path.join(p.pins_dir, "10-old.pins")
+        shutil.copyfile(two, p.clap)
+        d = p.daemon()
+        try:
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
+            shutil.copyfile(one, p.clap)
+            d.expect("add %s 1" % p.clap_uri, "resp 1")
+        finally:
+            d.close()
+        check(open(pins).read() == line(sha(one), verb="") + " verdict=in-process\n", "a pins_dir file is never written")
+    finally:
+        p.close()
+
+
 def pin_line(p, verdict=None, good=True, uri=None, clap=None):
     """a pin line as a pins.d file holds it, no verb: the CLAP's real digest, or one that is not its own"""
     clap = clap or p.clap

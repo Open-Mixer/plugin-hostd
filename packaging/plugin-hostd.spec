@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.0
+Version: 0.23.1
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -209,6 +209,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.1-1
+- pins: a debug-only rebuild keeps the pin (plugin-db's elf-load/1 digest),
+  and a pin of the whole file holds for that file alone; a learned one is
+  migrated in the pin store
+- ci: the workflows read the wave a devel merge and a dry run build in
+
 * Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.0-1
 - pins: the daemon reads every pin and verdict from the qualification store
   (pqdb_pin_of); no pin_file and no sync export

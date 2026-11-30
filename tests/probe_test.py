@@ -13,6 +13,7 @@ except ImportError:
     sys.exit("the probe runner test needs python3-jsonschema (dnf install python3-jsonschema, apt install python3-jsonschema)")
 
 import format_tables
+import scan_fixture
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
@@ -92,8 +93,8 @@ def a_run_that_ends_well_is_a_complete_document():
     valid(doc)
     check(doc["run"]["outcome"] == "probe.ok" and doc["run"]["complete"], "outcome %s" % doc["run"]["outcome"])
     check([s["step"] for s in doc["steps"]] == ["hash", "instantiate", "latency", "lifecycle"], "steps %s" % [s["step"] for s in doc["steps"]])
-    check(doc["binary"]["sha256"] == subprocess.run(["sha256sum", CLAP], capture_output=True, text=True).stdout.split()[0],
-          "the binary is pinned by its own hash")
+    check(doc["binary"]["sha256"] == scan_fixture.pin_sha(CLAP),
+          "the binary is pinned by its own digest, plugin-db's (elf-load/1 of the ELF build): %s" % doc["binary"]["sha256"])
 
 
 @test
