@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.2
+Version: 0.23.3
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -209,6 +209,11 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.3-1
+- A chain's worker gets the CLAP thread pool when a member's pin grants it
+  and none says pool=off; a plugin whose pin grants the pool may join a
+  chain (#355)
+
 * Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.2-1
 - pins: an LV2 plugin's record is asked for in the store's byte order of its
   files, so a plugin whose files sort before manifest.ttl takes its pin from

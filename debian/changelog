@@ -1,3 +1,11 @@
+plugin-hostd (0.23.3) unstable; urgency=medium
+
+  * A chain's worker gets the CLAP thread pool when a member's pin grants it
+    and none says pool=off; a plugin whose pin grants the pool may join a
+    chain (#355)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Mon, 30 Nov 2026 11:25:23 +0100
+
 plugin-hostd (0.23.2) unstable; urgency=medium
 
   * pins: an LV2 plugin's record is asked for in the store's byte order of
