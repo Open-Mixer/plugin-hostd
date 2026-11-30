@@ -5522,7 +5522,7 @@ def pool_pin(p, n, verdict, pool):
 def a_worker_of_a_plugin_whose_pin_says_pool_cores_starts_with_the_thread_pool_on_and_no_other_does():
     """plugin-hostd#236: the pool is the plugin's qualification's to give. The worker of 1 (pool=cores) is started with
     --thread-pool=on; those of 2 (no word) and 3 (pool=off) with no option, and 4 (pool=cores, refused) is not started;
-    worker_list says which; the plan keeps 1 apart from an in-process neighbour, and a pool placement is refused for it"""
+    worker_list says which, and a pool placement is refused for it (a chain is not, since #355: the next test)"""
     p = Plugins()
     d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"})
     try:
@@ -5539,16 +5539,76 @@ def a_worker_of_a_plugin_whose_pin_says_pool_cores_starts_with_the_thread_pool_o
             check([a for a in args if a.startswith("--thread-pool")] == (["--thread-pool=on"] if on else []),
                   "instance %d: worker started as %s" % (n, args))
             check(w["pool"] == ("on" if on else "qualified"), "instance %d: worker_list says %r" % (n, w["pool"]))
-        expect_plan(d, "plan 1 1 2", "resp 0 1;2")
-        check("1:verdict-isolated" in d.send("plan_get 1"), "plan_get names the reason of the member with the pool")
         _, w1 = d.wait_up(1)
-        check(w1["place"] == "own" and w1["inst"] == [1] and w1["pool"] == "on", "1 stays alone with its pool: %s" % d.workers())
+        check(w1["place"] == "own" and w1["inst"] == [1] and w1["pool"] == "on",
+              "1, added with no placement, runs alone with its pool: %s" % d.workers())
         d.expect("add %s 6 pool:p" % clap_n(p, 1), resp("PLACEMENT_INVALID"))
         os.kill(w1["pid"], signal.SIGKILL)
         back = wait_for(lambda: next((w for w in d.workers().values() if w["inst"] == [1] and w["state"] == "up" and
                                       w["pid"] != w1["pid"]), None), "instance 1 up again")
         check("--thread-pool=on" in cmdline(back["pid"]) and back["pool"] == "on",
               "a respawned worker is started with the pool again: %s" % cmdline(back["pid"]))
+    finally:
+        d.close()
+        p.close()
+
+
+def pool_arg(pid):
+    """the --thread-pool options a worker was started with"""
+    return [a for a in cmdline(pid) if a.startswith("--thread-pool")]
+
+
+@test
+def a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off():
+    """plugin-hostd#355 (the owner's ruling of 2026-11-30): the CLAP thread pool is granted to a chain's worker too, when a
+    member's pin says pool=cores, so a rack keeps the cheap chain and still uses the cores. A chain with no granting
+    member stays qualified; one that also holds a member whose pin says pool=off stays qualified, since omx-clap-host's
+    on serves every member that asks; a granting member that joins a running chain forms it again with the pool; the
+    plan lets the granting member share a segment, whose worker has the pool; a pool:<name> placement is still refused
+    for it, and a pool's worker never gets the pool."""
+    p = Plugins()
+    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"})
+    try:
+        d.expect(pool_pin(p, 1, "in-process", "cores"), "resp 0")
+        d.expect(pool_pin(p, 2, "in-process", None), "resp 0")
+        d.expect(pool_pin(p, 3, "in-process", "off"), "resp 0")
+        d.expect(pool_pin(p, 4, "in-process", None), "resp 0")
+        # a chain of a granting member and a plain one: the chain's worker starts with the pool
+        d.expect("add %s 1 chain:1" % clap_n(p, 1), "resp 1")
+        d.expect("add %s 2 chain:1" % clap_n(p, 2), "resp 2")
+        (k, w), = chain_of(d, 1).items()
+        check(sorted(w["inst"]) == [1, 2], "1 and 2 share the chain's worker: %s" % d.workers())
+        check(pool_arg(w["pid"]) == ["--thread-pool=on"] and w["pool"] == "on",
+              "the chain's worker has the pool: %s, worker_list says %r" % (cmdline(w["pid"]), w["pool"]))
+        # a chain with no granting member keeps no option
+        d.expect("add %s 5 chain:2" % clap_n(p, 2), "resp 5")
+        d.expect("add %s 6 chain:2" % clap_n(p, 4), "resp 6")
+        (_, w2), = chain_of(d, 2).items()
+        check(pool_arg(w2["pid"]) == [] and w2["pool"] == "qualified", "no member grants it: %s" % w2)
+        # a granting member and one measured off: no pool for the worker that runs both
+        d.expect("add %s 7 chain:3" % clap_n(p, 1), "resp 7")
+        d.expect("add %s 8 chain:3" % clap_n(p, 3), "resp 8")
+        (_, w3), = chain_of(d, 3).items()
+        check(sorted(w3["inst"]) == [7, 8] and pool_arg(w3["pid"]) == [] and w3["pool"] == "qualified",
+              "a member says pool=off: %s %s" % (w3, cmdline(w3["pid"])))
+        # a granting member joins a chain whose worker runs without the pool: the chain is formed again, with it
+        mark = d.mark()
+        d.expect("add %s 9 chain:2" % clap_n(p, 1), "resp 9")
+        d.wait_event("chain_formed 2 ", since=mark)
+        back = wait_for(lambda: next((w for w in chain_of(d, 2).values() if sorted(w["inst"]) == [5, 6, 9] and
+                                      w["state"] == "up"), None), "chain 2 up again with 9")
+        check(pool_arg(back["pid"]) == ["--thread-pool=on"] and back["pool"] == "on",
+              "chain 2 formed again with the pool: %s" % cmdline(back["pid"]))
+        # the plan lets the granting member share a segment, and that segment's worker has the pool
+        d.expect("add %s 11 own" % clap_n(p, 1), "resp 11")
+        d.expect("add %s 12 own" % clap_n(p, 2), "resp 12")
+        expect_plan(d, "plan 7 11 12", "resp 0 11,12")
+        check("11:verdict-isolated" not in d.send("plan_get 7"), "the granting member is not left alone: %s" % d.send("plan_get 7"))
+        seg = wait_for(lambda: next((w for w in plan_of(d, 7).values() if sorted(w["inst"]) == [11, 12] and w["state"] == "up"),
+                                    None), "plan 7's segment up")
+        check(pool_arg(seg["pid"]) == ["--thread-pool=on"] and seg["pool"] == "on", "the segment's worker has the pool: %s" % seg)
+        # a pool is never granted it
+        d.expect("add %s 13 pool:p" % clap_n(p, 1), resp("PLACEMENT_INVALID"))
     finally:
         d.close()
         p.close()

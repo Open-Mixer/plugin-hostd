@@ -807,6 +807,59 @@ int sup_placement_init(void)
     return 0;
 }
 
+/* whether a worker's place is a chain's, chain:<chain> or a plan's segment chain:<plan>.<k> */
+static int chain_place(const worker_t *w)
+{
+    return w->chain || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX));
+}
+
+/* one plugin's say in the CLAP thread pool of a chain's worker (plugin-hostd#355), folded into *granted: -1 when its pin
+ * says pool=off, which keeps the option away whatever the others say. omx-clap-host's --thread-pool=on serves every member
+ * that asks for clap.thread-pool, so the grant of one member is the worker's, and a member its qualification measured
+ * off vetoes it. A member that asks without a word in its pin runs its tasks on the helpers as the extension's contract
+ * allows any host to: in parallel, at the audio thread's priority (omx-clap-core docs/thread-pool.md) */
+static int pool_say(const char *uri, int *granted)
+{
+    if (!uri)
+        return 0;
+    if (pins_pool_off(uri))
+        return -1;
+    *granted |= pins_pool_cores(uri);
+    return 0;
+}
+
+/* whether a worker is started with the CLAP thread pool: the plugins' qualification's to give, in their pins, while pins
+ * are read, and only by a format whose worker takes the option. A worker that holds one plugin alone gets it when that
+ * pin grants it; a chain's worker when a member's pin, or uri's (a member about to join, NULL for none), grants it and
+ * none says pool=off; a pool's worker (pool:<name>) never: it holds plugins that sit anywhere in the graph */
+static int worker_wants_pool(const worker_t *w, const char *uri)
+{
+    int k, granted = 0;
+
+    if (!g_conf.require_pins || !format_at(w->fmt)->thread_pool)
+        return 0;
+    if (!chain_place(w))
+        return !w->pool && uri && pins_pool_cores(uri);
+    for (k = 0; k < w->ninst; k++)
+        if (pool_say(w->inst[k]->uri, &granted) < 0)
+            return 0;
+    return pool_say(uri, &granted) < 0 ? 0 : granted;
+}
+
+/* the same of a chain's members as declared now, the quarantined left out: what a worker that runs them all is started
+ * with */
+static int chain_wants_pool(const chain_t *c)
+{
+    int k, granted = 0;
+
+    if (!c->n || !g_conf.require_pins || !format_at(chain_row_of(c->ids, c->n))->thread_pool)
+        return 0;
+    for (k = 0; k < c->n; k++)
+        if (g_inst[c->ids[k]] && !meta_of(c->ids[k])->quarantined && pool_say(g_inst[c->ids[k]]->uri, &granted) < 0)
+            return 0;
+    return granted;
+}
+
 static int worker_start(worker_t *w, const char *uri)
 {
     char logfile[PATH_MAX];
@@ -819,10 +872,9 @@ static int worker_start(worker_t *w, const char *uri)
     snprintf(logfile, sizeof(logfile), "%s/w%d.log", g_root, w->k);
     world = narrow_world(w, uri);
     w->state = W_STARTING;
-    /* the CLAP thread pool is granted by the plugin's qualification, in its pin, and only to a worker that holds that
-     * plugin alone: a worker of a pool or a chain keeps the option away, and so does a plugin with no word */
-    w->thread_pool = g_conf.require_pins && format_at(w->fmt)->thread_pool && !w->pool && !w->chain && uri &&
-                     pins_pool_cores(uri);
+    /* the CLAP thread pool is granted by the plugins' qualification, in their pins: to a worker that holds a granting
+     * plugin alone, or a chain's worker (worker_wants_pool); a pool's worker keeps the option away */
+    w->thread_pool = worker_wants_pool(w, uri);
     env.thread_pool = w->thread_pool;
     /* the policy pins a worker whose format worker_env gave no cpus to all the audio cores, never to one of them: a
      * chain of workers linked in series wakes each next one in turn, and a worker pinned to a core of its own is woken
@@ -2343,9 +2395,17 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
             snprintf(place, sizeof(place), PHD_PLACE_OWN);
         }
         /* first-use: only a plugin qualified for a shared worker is placed in one */
-        else if ((first_use && !pins_in_process(fwd)) || (format->thread_pool && pins_pool_cores(fwd)))
+        else if (first_use && !pins_in_process(fwd))
         {
             if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))
+                return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+            snprintf(place, sizeof(place), PHD_PLACE_OWN);
+        }
+        /* a plugin whose pin grants the CLAP thread pool runs where its worker has it: alone, or in a chain (named
+         * above, placed there below), whose worker then has it too (plugin-hostd#355); never in a pool */
+        else if (format->thread_pool && pins_pool_cores(fwd))
+        {
+            if (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX)))
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
             snprintf(place, sizeof(place), PHD_PLACE_OWN);
         }
@@ -2549,6 +2609,11 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
         free(reply);
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
+    /* a member that changes the chain's CLAP thread pool (a grant joins a worker started without it, or a pool=off
+     * joins one started with it) forms the chain again, in a worker started as its members now say (#355) */
+    if (chain_id >= 0 && g_chain[chain_id] && w->chain == g_chain[chain_id] && w->state == W_UP &&
+        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)
+        chain_form(g_chain[chain_id]);
     return reply;
 }
 
@@ -3800,6 +3865,9 @@ static int chain_in_place(const chain_t *c)
 
     if (!c->w || c->w->state != W_UP || c->rejoin)
         return 0;
+    /* the running worker's CLAP thread pool is fixed at its start: members that change it need a worker of their own */
+    if (chain_wants_pool(c) != c->w->thread_pool)
+        return 0;
     for (k = 0; k < c->n; k++)
     {
         instance_t *i = g_inst[c->ids[k]];
@@ -3899,8 +3967,7 @@ out:
  * its members' worlds, so what a format pins in a world of its own holds there and is judged by chain_world_found */
 static int must_run_own(const instance_t *i)
 {
-    if (g_conf.require_pins && format_at(i->fmt)->thread_pool && pins_pool_cores(i->uri))
-        return 1;
+    /* a plugin whose pin grants the CLAP thread pool may share a chain: the chain's worker then has the pool (#355) */
     return g_conf.require_pins && !format_at(i->fmt)->pinned_own_only && conf_pins_first_use(&g_conf) &&
            !pins_in_process(i->uri);
 }
@@ -4139,8 +4206,9 @@ static int plan_pin(const char *uri)
 
     if (!verdict)
         return PLANNER_PIN_NONE;
+    /* a grant of the CLAP thread pool keeps no plugin alone: its segment's worker has the pool (#355) */
     if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))
-        return pins_pool_cores(uri) ? PLANNER_PIN_ISOLATED : PLANNER_PIN_IN_PROCESS;
+        return PLANNER_PIN_IN_PROCESS;
     if (!strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))
         return PLANNER_PIN_ISOLATED;
     if (!strcmp(verdict, PHD_PIN_VERDICT_REFUSED))
