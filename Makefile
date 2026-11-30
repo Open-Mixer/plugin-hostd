@@ -1017,7 +1017,7 @@ test-qualification-pin-from:
 
 # the probe runner over the stress plugin: crash, hang and a process left behind each give the named outcome in a document
 # that validates
-test-probe: $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so $(LV2_FIXTURE)
+test-probe: $(PROBE) $(PROBE_LOCK) $(FAKE) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so $(LV2_FIXTURE)
 	python3 tests/probe_test.py
 
 # lv2_measure's arguments and lines, with no lilv and no interposer: the LV2 tests of the runner load the fixture with it
