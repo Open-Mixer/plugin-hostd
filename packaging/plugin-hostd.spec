@@ -175,6 +175,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 # the probe's lock preload, which the runner preloads into the measured child
 %dir %{_libexecdir}/plugin-hostd
 %{_libexecdir}/plugin-hostd/probe-lock.so
+# the measurement protocol the runner takes with --protocol
+%{_datadir}/plugin-hostd/probe-protocol.json
 %{_mandir}/man1/plugin-hostd.1*
 %{_mandir}/man1/plugin-hostd-probe.1*
 # the read-only pins of packages: a package that ships pins co-owns it with %dir

@@ -1,5 +1,6 @@
 usr/bin/plugin-hostd
 usr/bin/plugin-hostd-probe
 usr/libexec/plugin-hostd/probe-lock.so
+usr/share/plugin-hostd/probe-protocol.json
 usr/share/man/man1/plugin-hostd.1
 usr/share/man/man1/plugin-hostd-probe.1
