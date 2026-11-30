@@ -5614,6 +5614,209 @@ def a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_of
         p.close()
 
 
+# ---------------------------------------------------------------- one add with a placement (#354, the owner's ruling of 2026-11-30)
+
+def placed(reply):
+    """resp <instance> <placement> <reasons> -> (instance, placement, [reason words, values kept])"""
+    parts = reply.split()
+    check(len(parts) == 4 and parts[0] == "resp", "a placed reply: %r" % reply)
+    return int(parts[1]), parts[2], parts[3].split(",")
+
+
+def place_daemon():
+    """five pinned plugins of one file under first-use: 1, 4 and 5 in-process, 3 in-process and dear (60 % of a core at
+    48 kHz, over group_cost_max 50), 2 isolated; 6 never given a verdict. 1 costs 24 %"""
+    p = Plugins()
+    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on", "group_cost_max": 50, "group_rate": 48000,
+                       "group_quantum": 128})
+    for n in (1, 3, 4, 5):
+        d.expect(pin_n(p, n, "in-process"), "resp 0")
+    d.expect(pin_n(p, 2, "isolated"), "resp 0")
+    record_for(d, "org.openmixer.fault.1", 5000)
+    record_for(d, "org.openmixer.fault.3", 12500)
+    return p, d
+
+
+def place_of(d, inst):
+    return d.holder(inst)[1]["place"]
+
+
+def runs_in(d, inst, place):
+    """waits until a worker of that place, up, holds the instance"""
+    return wait_for(lambda: next((w for w in d.workers().values() if inst in w["inst"] and w["place"] == place and
+                                  w["state"] == "up"), None), "%d up in %s" % (inst, place))
+
+
+@test
+def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
+    """add <uri> <instance> to <rack>, no place=: auto. An in-process plugin joins the rack's chain and says why, its
+    measured cost too; an isolated one runs own, pinned and needing isolation; one whose measured cost is over
+    group_cost_max runs own and says so; one with no rack runs own (no-rack)"""
+    p, d = place_daemon()
+    try:
+        i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
+        check((i, where) == (1, "chain") and why[:2] == ["pinned", "qualified-shared"] and "measured-cost:0.240" in why,
+              "1: %s %s" % (where, why))
+        check(place_of(d, 1) == "chain:5", "1 runs in the rack's chain: %s" % d.workers())
+        i, where, why = placed(d.send("add %s 2 to 5" % clap_n(p, 2)))
+        check(where == "own" and why[:2] == ["pinned", "needs-isolation"], "2: %s %s" % (where, why))
+        check(place_of(d, 2) == "own", "2 runs own: %s" % d.workers())
+        i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
+        check(where == "own" and "cost-over" in why and "measured-cost:0.600" in why, "3: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 4 place=auto" % clap_n(p, 4)))
+        check(where == "own" and "no-rack" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/own")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost():
+    """the person names chain for a plugin auto would run own for its cost: it runs in the chain, and the reply says it
+    was the person's choice and what the plugin costs"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        i, where, why = placed(d.send("add %s 3 to 5 place=chain" % clap_n(p, 3)))
+        check(where == "chain" and why[0] == "person-choice" and "cost-over" in why and "measured-cost:0.600" in why,
+              "3: %s %s" % (where, why))
+        check(place_of(d, 3) == "chain:5" and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_safety_conflict_is_refused_by_name_and_moves_nothing():
+    """chain or pool for an isolated plugin, or for one with no verdict: resp -546 <mode> own <reason>, REFUSED placement
+    <mode>: plugin requires own; no instance is made and no worker moves; own is taken"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        before = d.workers()
+        d.expect("add %s 2 to 5 place=chain" % clap_n(p, 2), resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+        d.expect("add %s 2 to 5 place=pool:fx" % clap_n(p, 2), resp("PLACEMENT_REFUSED") + " pool:fx own needs-isolation")
+        d.expect("add %s 6 to 5 place=chain" % clap_n(p, 6), resp("PLACEMENT_REFUSED") + " chain own not-qualified-shared")
+        check(d.workers() == before, "a refused placement moves nothing: %s" % d.workers())
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain")
+        i, where, why = placed(d.send("add %s 2 to 5 place=own" % clap_n(p, 2)))
+        check(where == "own" and why[0] == "person-choice" and "needs-isolation" in why, "own is taken: %s %s" % (where, why))
+        d.expect("add %s 7 place=chain" % clap_n(p, 1), resp("PLACEMENT_INVALID"))
+        for bad in ("add %s 8 to x" % clap_n(p, 1), "add %s 8 to 5 place=everywhere" % clap_n(p, 1),
+                    "add %s 8 to 5 own" % clap_n(p, 1)):
+            d.expect(bad, "resp -902")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load():
+    """rack_get gives each member's request, the mode its add asked for: an explicit one as it is, auto as auto. A rack
+    loaded again from it keeps the explicit placement and decides auto again: a plugin whose verdict turned isolated
+    since runs own"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 1 to 7" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        placed(d.send("add %s 4 to 7 place=own" % clap_n(p, 4)))
+        placed(d.send("add %s 5 to 7" % clap_n(p, 5)))
+        saved = d.send("rack_get 7")
+        check(saved == "resp 0 auto 1/auto/chain,4/own/own,5/auto/chain", "the requests persist: %s" % saved)
+        # the qualification store changed: 1 is isolated now
+        d.expect(pin_n(p, 1, "isolated"), "resp 0")
+        # the controller loads the rack again from what it saved
+        members = [m.split("/") for m in saved.split()[3].split(",")]
+        for inst, _, _ in members:
+            d.expect("remove %s" % inst, "resp 0")
+        got = {}
+        for inst, request, _ in members:
+            got[int(inst)] = placed(d.send("add %s %s to 7 place=%s" % (clap_n(p, int(inst)), inst, request)))
+        check(got[1][1] == "own" and "needs-isolation" in got[1][2], "auto is decided again: 1 %s" % (got[1],))
+        check(got[4][1] == "own" and got[4][2][0] == "person-choice", "the explicit placement stands: 4 %s" % (got[4],))
+        check(got[5][1] == "chain", "5 is in the chain again: %s" % (got[5],))
+        d.expect("rack_get 7", "resp 0 auto 1/auto/own,4/own/own,5/auto/chain")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_rack_default_placement_is_taken_by_an_add_that_names_none():
+    p, d = place_daemon()
+    try:
+        d.expect("rack_set 8 placement=own", "resp 0")
+        i, where, why = placed(d.send("add %s 1 to 8" % clap_n(p, 1)))
+        check(where == "own" and why[0] == "rack-default", "1 takes the rack's own: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 4 to 8 place=chain" % clap_n(p, 4)))
+        check(where == "chain" and why[0] == "person-choice", "a member's own place= overrides it: %s %s" % (where, why))
+        d.expect("rack_get 8", "resp 0 own 1/own/own,4/chain/chain")
+        d.expect("rack_get 9", "resp 0 auto -")
+        for bad in ("rack_set 8 placement=everywhere", "rack_set 8 own", "rack_set x placement=own", "rack_get x"):
+            d.expect(bad, "resp -902")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def place_moves_a_running_plugin_and_says_the_restart():
+    """place <instance> <mode>: the plugin moves, its state replayed where it lands, and the reply names the placement,
+    its reasons and restart; a move to where it runs already says unchanged; a mode the qualification forbids is refused
+    and moves nothing"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 1 to 9" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        placed(d.send("add %s 4 to 9" % clap_n(p, 4)))
+        placed(d.send("add %s 2 to 9" % clap_n(p, 2)))
+        d.expect("param_set 4 gain 0.4000", "resp 0")
+        old = d.holder(4)[1]["pid"]
+        r = d.send("place 4 own").split()
+        check(r[:3] == ["resp", "0", "own"] and r[3].split(",")[0] == "person-choice" and r[4] == "restart", "place 4 own: %s" % r)
+        _, w4 = d.wait_up(4)
+        check(w4["place"] == "own" and w4["pid"] != old, "4 runs own now: %s" % d.workers())
+        d.expect("param_get 4 gain", "resp 0 0.4000")
+        r = d.send("place 4 own").split()
+        check(r[2] == "own" and r[4] == "unchanged", "place 4 own again: %s" % r)
+        r = d.send("place 4 chain").split()
+        check(r[2] == "chain" and r[4] == "restart", "place 4 chain: %s" % r)
+        runs_in(d, 4, "chain:9")
+        d.expect("param_get 4 gain", "resp 0 0.4000")
+        r = d.send("place 4 pool:fx").split()
+        check(r[2] == "pool:fx" and r[4] == "restart", "place 4 pool:fx: %s" % r)
+        runs_in(d, 4, "pool:fx")
+        d.expect("rack_get 9", "resp 0 auto 1/auto/chain,4/pool:fx/pool:fx,2/auto/own")
+        before = d.workers()
+        d.expect("place 2 chain", resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+        check(d.workers() == before, "a refused place moves nothing: %s" % d.workers())
+        d.expect("place 99 own", "resp -3")
+        for bad in ("place 4 everywhere", "place x own", "place 4"):
+            d.expect(bad, "resp -902")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def the_old_placement_words_and_verbs_are_aliases_that_log_their_deprecation():
+    """own, pool:<name>, chain:<chain> and default of add, and the verbs chain and plan, answer as they did for one
+    release, and each use writes deprecated: to stderr with what it is an alias of"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 1 own" % clap_n(p, 1), "resp 1")
+        d.expect("add %s 4 chain:3" % clap_n(p, 4), "resp 4")
+        d.expect("chain 3 4 1", "resp 0")
+        log = d.log()
+        for alias in ("add <uri> <instance> own is an alias of add <uri> <instance> place=own",
+                      "add <uri> <instance> chain:<chain> is an alias of",
+                      "chain <chain> <instance> ... is an alias of"):
+            check(("deprecated: " + alias) in log, "the log names %r: %s" % (alias, log[-1500:]))
+        check("removed in plugin-hostd-protocol 0.23.0" in log, "and the release that removes it")
+    finally:
+        d.close()
+        p.close()
+
+
 @test
 def pin_set_takes_pool_after_or_before_the_verdict_once_and_only_cores_or_off():
     p = Plugins()

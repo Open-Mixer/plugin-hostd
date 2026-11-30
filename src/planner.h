@@ -137,6 +137,28 @@ typedef struct PLANNER_PLAN_T {
 int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, planner_plan_t *out);
 
 /**
+ * @brief The reason one member would be left alone whatever its neighbours, as planner_plan judges it.
+ *
+ * A placement decides from it (the add of a rack, src/supervisor.c): its pin, its world, its history and its own cost
+ * against group_cost_max, before any neighbour is weighed.
+ *
+ * @param s the settings
+ * @param m the member
+ * @return PLANNER_REASON_REFUSED to PLANNER_REASON_COST_OVER, or PLANNER_REASON_NONE when no rule leaves it alone
+ * @pre s and m are not NULL.
+ */
+int planner_alone_reason(const planner_settings_t *s, const planner_member_t *m);
+
+/**
+ * @brief The cost the planner counts for a member: its own, or the solo cost of its history when that is higher.
+ *
+ * @param m the member
+ * @return a fraction of one core, PLANNER_COST_UNKNOWN for none
+ * @pre m is not NULL.
+ */
+double planner_member_cost(const planner_member_t *m);
+
+/**
  * @brief The word of a reason: the one of the domain plugin-hostd/grouping.
  *
  * @param reason a PLANNER_REASON_* value

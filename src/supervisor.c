@@ -102,6 +102,7 @@ static plan_t *g_plan[MAX_INSTANCE];
 static int g_nplans;
 
 static int chain_form(chain_t *c);
+static void rack_forget(int id);
 static void chain_refused(chain_t *c);
 static int plan_worker_refused(plan_t *p);
 static void plans_replan_for(int id);
@@ -3044,6 +3045,7 @@ char *sup_remove(int id)
         g_inst[id] = NULL;
         chain_leave(i);
         instance_free(i);
+        rack_forget(id);
         return sup_resp(SUCCESS);
     }
     if (w->state == W_UP)
@@ -3069,6 +3071,7 @@ char *sup_remove(int id)
     chain_leave(i);
     ckpt_forget(id);
     instance_free(i);
+    rack_forget(id);
     if (w->ninst == 0)
         worker_retire(w);
     else if (w->chain)
@@ -4955,4 +4958,540 @@ char *sup_estimate(int rate, int quantum, const char *const *uris, int n)
         unknown, unknown ? list : PHD_WORD_NONE, used_word, added_word, budget_word, ram_unknown, verdict, reason);
     free(list);
     return reply;
+}
+
+/* ---------------------------------------------------------------- racks (the owner's ruling of 2026-11-30) */
+
+/* One add with an optional placement (docs/groupings.md, "Placement: one add command"): add <uri> <instance> to <rack>
+ * [place=<mode>]. A rack is a number the controller chooses; its members are the instances added to it, in the order
+ * they were added, the signal order. Its chain is the chain of the same number, the one worker every member placed
+ * chain runs in, in that order. What persists in the rack is each member's request, the mode its add or place asked
+ * for (auto as auto); what it runs in is decided from the request at every add, so a controller that loads a rack again
+ * sends the requests rack_get gives and auto is decided again from the qualification store as it is then. */
+
+enum { RACK_BY_AUTO, RACK_BY_PERSON, RACK_BY_RACK };
+
+typedef struct RACK_MEMBER_T {
+    int id;                 /* the instance */
+    char request[48];       /* the mode its add or place asked for: auto, own, chain, pool or pool:<name> */
+} rack_member_t;
+
+typedef struct RACK_T {
+    rack_member_t *m;       /* the members, in signal order */
+    int n, cap;
+    char deflt[48];         /* the rack's placement=, auto until rack_set names another */
+} rack_t;
+
+static rack_t *g_rack[MAX_INSTANCE];
+static int g_rack_of[MAX_INSTANCE];     /* the rack of an instance plus one, 0 for none */
+
+/* a placement mode: auto, own, chain, pool or pool:<name> */
+static int mode_valid(const char *mode)
+{
+    size_t n = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL);
+
+    if (!strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN) ||
+        !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL))
+        return 1;
+    return !strncmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, n + 1) &&
+           strlen(mode) < sizeof(((rack_member_t *)0)->request) && phd_pool_name_valid(mode + n + 1);
+}
+
+static int mode_is(const char *mode, const char *word)
+{
+    size_t n = strlen(word);
+
+    return !strncmp(mode, word, n) && (!mode[n] || !strcmp(word, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL));
+}
+
+static rack_t *rack_at(int rack, int make)
+{
+    if (rack < 0 || rack >= MAX_INSTANCE)
+        return NULL;
+    if (!g_rack[rack] && make)
+    {
+        g_rack[rack] = calloc(1, sizeof(rack_t));
+        if (g_rack[rack])
+            snprintf(g_rack[rack]->deflt, sizeof(g_rack[rack]->deflt), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO);
+    }
+    return g_rack[rack];
+}
+
+static rack_member_t *rack_member(int id)
+{
+    rack_t *r = id >= 0 && id < MAX_INSTANCE && g_rack_of[id] ? g_rack[g_rack_of[id] - 1] : NULL;
+    int k;
+
+    for (k = 0; r && k < r->n; k++)
+        if (r->m[k].id == id)
+            return &r->m[k];
+    return NULL;
+}
+
+/* the instance leaves its rack: its remove */
+static void rack_forget(int id)
+{
+    rack_t *r = id >= 0 && id < MAX_INSTANCE && g_rack_of[id] ? g_rack[g_rack_of[id] - 1] : NULL;
+    int k;
+
+    if (!r)
+        return;
+    for (k = 0; k < r->n; k++)
+        if (r->m[k].id == id)
+        {
+            memmove(&r->m[k], &r->m[k + 1], (r->n - k - 1) * sizeof(rack_member_t));
+            r->n--;
+            break;
+        }
+    g_rack_of[id] = 0;
+}
+
+static int rack_join(int rack, int id, const char *request)
+{
+    rack_t *r = rack_at(rack, 1);
+
+    if (!r)
+        return -1;
+    if (r->n == r->cap)
+    {
+        rack_member_t *m = realloc(r->m, (r->cap ? 2 * r->cap : 8) * sizeof(rack_member_t));
+
+        if (!m)
+            return -1;
+        r->m = m;
+        r->cap = r->cap ? 2 * r->cap : 8;
+    }
+    r->m[r->n].id = id;
+    snprintf(r->m[r->n].request, sizeof(r->m[r->n].request), "%s", request);
+    r->n++;
+    g_rack_of[id] = rack + 1;
+    return 0;
+}
+
+/* the placement an instance runs in now, as a reply names it: own, chain or pool:<name> (a full pool's sibling is its pool) */
+static void placed_of(const instance_t *i, char *out, size_t size)
+{
+    const char *place = i->w ? i->w->place : i->byp_place ? i->byp_place : PHD_PLACE_OWN;
+    size_t n = strlen(PHD_PLACE_POOL_PREFIX);
+
+    if (i->chain || !strncmp(place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)))
+        snprintf(out, size, "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
+    else if (!strncmp(place, PHD_PLACE_POOL_PREFIX, n))
+        snprintf(out, size, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR "%.*s",
+                 (int)strcspn(place + n, PHD_POOL_SIBLING_SEPARATOR), place + n);
+    else
+        snprintf(out, size, "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+}
+
+/* what the placement of one plugin is decided as */
+typedef struct DECISION_T {
+    char placed[48];        /* own, chain or pool:<name>; never auto */
+    char reasons[320];      /* words of PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS joined by ',' */
+    char why[48];           /* a safety conflict: the reason word that requires own; empty for none */
+    int invalid;            /* chain asked for with no rack: -501 */
+} decision_t;
+
+static void reason(decision_t *d, const char *word, const char *value)
+{
+    size_t used = strlen(d->reasons);
+
+    snprintf(d->reasons + used, sizeof(d->reasons) - used, "%s%s%s%s", used ? PHD_PLACE_REASON_SEPARATOR : "", word,
+             value ? PHD_PLACE_REASON_VALUE_SEPARATOR : "", value ? value : "");
+}
+
+/* the cost of the members the rack's chain holds now, known costs only: what a member that joins it is added to, as the
+ * planner adds a segment's (group_cost_max) */
+static double rack_chain_cost(int rack)
+{
+    chain_t *c = rack >= 0 && rack < MAX_INSTANCE ? g_chain[rack] : NULL;
+    double sum = 0, cost;
+    int k;
+
+    for (k = 0; c && k < c->n; k++)
+        if (g_inst[c->ids[k]] && (cost = plan_cost(g_inst[c->ids[k]]->uri)) != PLANNER_COST_UNKNOWN)
+            sum += cost;
+    return sum;
+}
+
+/* the placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
+ * auto decides from the qualification store, its pin, isolation verdict, history and cost, as the planner judges one
+ * member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one */
+static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, decision_t *d)
+{
+    planner_settings_t s;
+    planner_member_t m;
+    planner_history_t h;
+    char cost_text[32];
+    double cost;
+    int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    const char *alone_word = NULL;
+
+    memset(d, 0, sizeof(*d));
+    plan_settings(&s);
+    memset(&m, 0, sizeof(m));
+    m.klass = plan_class(fmt);
+    m.pin = pin;
+    m.world_ok = world_found(fmt, &fwd, 1) > 0;
+    g_qual = qualcost_open();
+    m.cost = plan_cost(fwd);
+    m.history = plan_history(fwd, 0, &h);
+    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && g_chain[rack])
+        cost = rack_chain_cost(rack) + m.cost;
+    else
+        cost = m.cost;
+    qualcost_close(g_qual);
+    g_qual = NULL;
+    alone = planner_alone_reason(&s, &m);
+    switch (alone)
+    {
+        case PLANNER_REASON_REFUSED:
+        case PLANNER_REASON_VERDICT_ISOLATED:
+            safety = 1;
+            alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NEEDS_ISOLATION;
+            break;
+        case PLANNER_REASON_NO_PIN:
+        case PLANNER_REASON_NO_VERDICT:
+        case PLANNER_REASON_FORMAT_WORLD:
+            safety = 1;
+            alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NOT_QUALIFIED_SHARED;
+            break;
+        case PLANNER_REASON_HISTORY_CRASHED:
+        case PLANNER_REASON_HISTORY_XRUNS:
+            perf = 1;
+            alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_HISTORY;
+            break;
+        case PLANNER_REASON_COST_OVER:
+            perf = 1;
+            alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_COST_OVER;
+            break;
+        default:
+            break;
+    }
+    /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read */
+    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only)
+    {
+        safety = 1;
+        alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NOT_QUALIFIED_SHARED;
+    }
+    /* the rack's chain past group_cost_max with this member in it: a performance conflict, as the planner's group-cost */
+    if (!safety && !perf && s.group_cost_max > 0 && cost != PLANNER_COST_UNKNOWN && cost > s.group_cost_max &&
+        (mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO)))
+    {
+        perf = 1;
+        alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_COST_OVER;
+    }
+    if (m.cost != PLANNER_COST_UNKNOWN)
+        snprintf(cost_text, sizeof(cost_text), "%.3f", m.cost);
+
+    if (by == RACK_BY_PERSON)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PERSON_CHOICE, NULL);
+    else if (by == RACK_BY_RACK)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_RACK_DEFAULT, NULL);
+
+    if (!strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+    {
+        if (safety || perf || rack < 0)
+            snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+        else
+            snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
+    }
+    else if (mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN))
+        snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+    else if (mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    {
+        if (rack < 0)
+        {
+            d->invalid = 1;
+            return;
+        }
+        snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
+    }
+    else if (!strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL))
+    {
+        /* a bare pool is the rack's own, rack<rack>; with no rack, the pool of that word's name */
+        if (rack >= 0)
+            snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR
+                     PHD_RACK_POOL_PREFIX "%d", rack);
+        else
+            snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR
+                     "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL);
+    }
+    else
+        snprintf(d->placed, sizeof(d->placed), "%s", mode);
+
+    /* a safety conflict: a shared worker the qualification forbids is refused by name, never placed elsewhere */
+    if (safety && strcmp(d->placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN))
+    {
+        snprintf(d->why, sizeof(d->why), "%s", alone_word);
+        return;
+    }
+    if (!s.require_pins)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PINS_OFF, NULL);
+    else if (pin != PLANNER_PIN_NONE)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PINNED, NULL);
+    if (safety)
+        reason(d, alone_word, NULL);
+    else if (s.require_pins && pin == PLANNER_PIN_IN_PROCESS)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_QUALIFIED_SHARED, NULL);
+    if (!safety && !perf && rack < 0 && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NO_RACK, NULL);
+    /* a performance conflict: auto runs it own; a mode a person named stands, and the reasons say what it costs */
+    if (perf)
+        reason(d, alone_word, NULL);
+    if (m.cost != PLANNER_COST_UNKNOWN)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_MEASURED_COST, cost_text);
+    else
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_COST_UNKNOWN, NULL);
+    if (pool_cores && s.require_pins && !mode_is(d->placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL))
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_THREAD_POOL, NULL);
+}
+
+/* resp -546 <mode> own <reason>: the safety refusal, REFUSED placement <mode>: plugin requires own (<reason>) */
+static char *refusal(const char *mode, const decision_t *d)
+{
+    char buf[160];
+
+    snprintf(buf, sizeof(buf), "resp %d %s %s %s", OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_REFUSED_RESP, mode,
+             OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN, d->why);
+    return strdup(buf);
+}
+
+/* the placement word the add of a decision takes: own, chain:<rack>, pool:<name> */
+static void add_place(const decision_t *d, int rack, char *out, size_t size)
+{
+    size_t n = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR);
+
+    if (!strcmp(d->placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+        snprintf(out, size, PHD_PLACE_CHAIN_PREFIX "%d", rack);
+    else if (!strncmp(d->placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, n))
+        snprintf(out, size, PHD_PLACE_POOL_PREFIX "%s", d->placed + n);
+    else
+        snprintf(out, size, "%s", PHD_PLACE_OWN);
+}
+
+char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
+{
+    const char *fwd, *request = mode ? mode : NULL;
+    int fmt = format_of_uri(uri, &fwd), by = RACK_BY_PERSON;
+    rack_t *r = rack_at(rack, 0);
+    decision_t d;
+    char place[64], *reply, *out;
+    size_t size;
+
+    if ((rack != -1 && (rack < 0 || rack >= MAX_INSTANCE)) || (mode && !mode_valid(mode)))
+        return sup_resp(ERR_INVALID_OPERATION);
+    if (id < 0 || id >= MAX_INSTANCE)
+        return sup_resp(ERR_INSTANCE_INVALID);
+    if (g_inst[id])
+        return sup_resp(ERR_INSTANCE_ALREADY_EXISTS);
+    fmt = format_route(&g_conf, fmt, fwd);
+    /* no place=: the rack's placement=, auto when it named none */
+    if (!request)
+    {
+        request = r ? r->deflt : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO;
+        by = strcmp(request, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) ? RACK_BY_RACK : RACK_BY_AUTO;
+    }
+    else if (!strcmp(request, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+        by = RACK_BY_AUTO;
+    sup_pins_poll();
+    decide(fwd, fmt, request, by, rack, &d);
+    if (d.invalid)
+        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+    if (d.why[0])
+        return refusal(request, &d);
+    add_place(&d, rack, place, sizeof(place));
+    reply = add(uri, id, place, client, -1);
+    if (resp_code(reply) < 0)
+        return reply;
+    /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */
+    if (rack >= 0 && rack_join(rack, id, mode ? mode : by == RACK_BY_RACK ? request : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)
+    {
+        free(reply);
+        free(sup_remove(id));
+        return sup_resp(ERR_MEMORY_ALLOCATION);
+    }
+    if (g_inst[id])
+        placed_of(g_inst[id], d.placed, sizeof(d.placed));
+    size = strlen(reply) + strlen(d.placed) + strlen(d.reasons) + 4;
+    out = malloc(size);
+    if (!out)
+        return reply;
+    snprintf(out, size, "%s %s %s", reply, d.placed, d.reasons[0] ? d.reasons : PHD_WORD_NONE);
+    free(reply);
+    return out;
+}
+
+/* the members of a rack placed chain, in rack order, with id moved in or left out as `in` says */
+static int rack_chain_ids(int rack, int id, int in, int *ids)
+{
+    rack_t *r = g_rack[rack];
+    int k, n = 0;
+
+    for (k = 0; r && k < r->n; k++)
+    {
+        instance_t *i = g_inst[r->m[k].id];
+
+        if (!i)
+            continue;
+        if (r->m[k].id == id ? in : (i->chain && i->chain->id == rack))
+            ids[n++] = r->m[k].id;
+    }
+    return n;
+}
+
+/* an instance into a pool's worker: one that runs and has room takes it as a chain's worker takes a member that
+ * joins (its add, its state, its ledger, its connections); else a new worker of that pool is started with it */
+static int to_pool(instance_t *i, const char *name)
+{
+    int full, unavailable;
+    worker_t *w = pool_worker(i->fmt, name, &full, &unavailable);
+    char place[64], dir[PATH_MAX], msg[PATH_MAX + 16];
+
+    if (!w)
+    {
+        int siblings = pool_siblings(i->fmt, name);
+
+        if (siblings)
+            snprintf(place, sizeof(place), PHD_PLACE_POOL_PREFIX "%s" PHD_POOL_SIBLING_SEPARATOR "%d", name, siblings + 1);
+        else
+            snprintf(place, sizeof(place), PHD_PLACE_POOL_PREFIX "%s", name);
+        w = worker_new(i->fmt, place);
+        if (!w)
+            return ERR_MEMORY_ALLOCATION;
+        evict(i);
+        worker_attach(w, i);
+        respawn(w);
+        return SUCCESS;
+    }
+    if (worker_reserve(w, w->ninst + 1) != 0)
+        return ERR_MEMORY_ALLOCATION;
+    evict(i);
+    worker_attach(w, i);
+    if (replay_add(w, i) < 0)
+        return SUCCESS;
+    if (!i->unreplayed && i->has_ckpt && ckpt_alone(i->id, dir, sizeof(dir)))
+    {
+        snprintf(msg, sizeof(msg), STATE_LOAD, dir);
+        if (replay_line(w, msg) != RPC_OK)
+        {
+            rm_tree(dir);
+            on_death(w, i->id);
+            return SUCCESS;
+        }
+        rm_tree(dir);
+    }
+    if (!i->unreplayed && replay_tail(w, i) >= 0 && replay_conns(w, i) >= 0)
+        event(PHD_EVENT_INSTANCE_RESTORED_FMT, i->id, w->k);
+    return SUCCESS;
+}
+
+char *sup_place(int id, const char *mode)
+{
+    instance_t *i = id >= 0 && id < MAX_INSTANCE ? g_inst[id] : NULL;
+    rack_member_t *member = rack_member(id);
+    int rack = member ? g_rack_of[id] - 1 : -1, by, ids[MAX_INSTANCE > 4096 ? 4096 : MAX_INSTANCE], n, rc = SUCCESS;
+    char now[48], *out, *r;
+    decision_t d;
+    pid_t before;
+    size_t size;
+
+    if (!mode_valid(mode))
+        return sup_resp(ERR_INVALID_OPERATION);
+    if (!i)
+        return sup_resp(ERR_INSTANCE_NON_EXISTS);
+    by = strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) ? RACK_BY_PERSON : RACK_BY_AUTO;
+    decide(i->uri, i->fmt, mode, by, rack, &d);
+    if (d.invalid)
+        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+    if (d.why[0])
+        return refusal(mode, &d);
+    placed_of(i, now, sizeof(now));
+    before = i->w ? i->w->pid : 0;
+    if (strcmp(now, d.placed))
+    {
+        size_t pn = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR);
+
+        /* out of its chain first: the chain declared again without it sends it to a worker of its own */
+        if (i->chain)
+        {
+            chain_t *c = i->chain;
+            int cid = c->id, k;
+
+            for (k = n = 0; k < c->n && n < (int)(sizeof(ids) / sizeof(ids[0])); k++)
+                if (c->ids[k] != id && g_inst[c->ids[k]])
+                    ids[n++] = c->ids[k];
+            if (n)
+                r = sup_chain(cid, ids, n);
+            else
+                r = sup_chain_clear(cid);
+            rc = resp_code(r);
+            free(r);
+        }
+        if (rc == SUCCESS && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+        {
+            n = rack_chain_ids(rack, id, 1, ids);
+            r = sup_chain(rack, ids, n);
+            rc = resp_code(r);
+            free(r);
+        }
+        else if (rc == SUCCESS && !strncmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, pn))
+            rc = to_pool(i, d.placed + pn);
+        else if (rc == SUCCESS && g_inst[id] && g_inst[id]->w && strncmp(g_inst[id]->w->place, PHD_PLACE_OWN, strlen(PHD_PLACE_OWN)))
+            to_own(g_inst[id]);
+        if (rc != SUCCESS)
+            return sup_resp(rc);
+    }
+    i = g_inst[id];
+    if (member)
+        snprintf(member->request, sizeof(member->request), "%s", mode);
+    if (i)
+        placed_of(i, d.placed, sizeof(d.placed));
+    size = strlen(d.placed) + strlen(d.reasons) + 32;
+    out = malloc(size);
+    if (!out)
+        return sup_resp(ERR_MEMORY_ALLOCATION);
+    snprintf(out, size, "resp 0 %s %s %s", d.placed, d.reasons[0] ? d.reasons : PHD_WORD_NONE,
+             i && i->w && i->w->pid == before && before ? PHD_PLACE_UNCHANGED : PHD_PLACE_RESTART);
+    return out;
+}
+
+char *sup_rack_set(int rack, const char *mode)
+{
+    rack_t *r;
+
+    if (!mode_valid(mode))
+        return sup_resp(ERR_INVALID_OPERATION);
+    r = rack_at(rack, 1);
+    if (!r)
+        return sup_resp(rack < 0 || rack >= MAX_INSTANCE ? ERR_INVALID_OPERATION : ERR_MEMORY_ALLOCATION);
+    snprintf(r->deflt, sizeof(r->deflt), "%s", mode);
+    return sup_resp(SUCCESS);
+}
+
+char *sup_rack_get(int rack)
+{
+    rack_t *r;
+    char *buf, placed[48];
+    size_t used = 0, cap = 256;
+    int k, any = 0;
+
+    if (rack < 0 || rack >= MAX_INSTANCE)
+        return sup_resp(ERR_INVALID_OPERATION);
+    buf = malloc(cap);
+    r = g_rack[rack];
+    put(&buf, &used, &cap, "resp 0 %s ", r ? r->deflt : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO);
+    for (k = 0; r && k < r->n; k++)
+    {
+        instance_t *i = g_inst[r->m[k].id];
+
+        if (!i)
+            continue;
+        placed_of(i, placed, sizeof(placed));
+        put(&buf, &used, &cap, "%s%d" PHD_RACK_MEMBER_SEPARATOR "%s" PHD_RACK_MEMBER_SEPARATOR "%s", any ? "," : "",
+            r->m[k].id, r->m[k].request, placed);
+        any = 1;
+    }
+    if (!any)
+        put(&buf, &used, &cap, PHD_WORD_NONE);
+    return buf ? buf : sup_resp(ERR_MEMORY_ALLOCATION);
 }

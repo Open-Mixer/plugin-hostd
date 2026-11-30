@@ -160,8 +160,12 @@ isolated drives, four plugins alone) and 10 workers once those four share the po
 Placement: one add command, owner ruling 2026-11-30
 ---------------------------------------------------
 
-Status: RULED by the owner 2026-11-30, accepted as proposed. This section is law for how a plugin is placed; the
-arrangements above stay what they are, and become the values of one placement. The code follows in a later wave:
+Status: RULED by the owner 2026-11-30, accepted as proposed, and implemented (plugin-hostd#354, #355). This section is
+law for how a plugin is placed; the arrangements above stay what they are, and become the values of one placement. On
+the wire the add is `add <uri> <instance> to <rack> [place=<mode>]`, answered `resp <instance> <placement> <reasons>`;
+a safety refusal is `resp -546 <mode> own <reason>`; `rack_set <rack> placement=<mode>` is the rack's default and
+`rack_get <rack>` gives each member as `<instance>/<request>/<placed>`, the request being what persists. A rack's chain
+is the chain of the rack's number. The issues:
 plugin-hostd-protocol#216 (the words), plugin-hostd#354 (the command), plugin-hostd#355 (the thread pool of a chain),
 zynthian-ui#187 (the plugin card).
 
