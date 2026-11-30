@@ -804,7 +804,10 @@ def window_xruns(counted, logged):
     """(xruns, note) of one window from its two sources: what the probe's callback counted (the driver's overrun of
     the period, sent to every client) and the events the server's own log names (a client that missed the cycle,
     sent to that client alone, which the probe never hears). The row's count is the larger, so a deaf probe or a
-    quiet log never understates; when the two disagree past XRUN_TOLERANCE the note carries both"""
+    quiet log never understates; when the two disagree past XRUN_TOLERANCE the note carries both. `logged` None is a
+    server with no such log (PipeWire, --stack pipewire): the probe's count alone"""
+    if logged is None:
+        return counted, ""
     note = ""
     if not xrun_sources_agree(counted, logged):
         note = "xruns: the probe counted %d, jackd logged %d event(s)" % (counted, logged)
@@ -966,6 +969,11 @@ def program_version(name):
         if m:
             return m.group(0) + " (not packaged)"
     return "not packaged"
+
+
+def pipewire_software():
+    """--stack pipewire's server versions, over software()'s jackd"""
+    return {"jack": program_version("pipewire"), "wireplumber": program_version("wireplumber")}
 
 
 def software(plugin_files):
@@ -1299,6 +1307,75 @@ def jackd_argv(server, rate, frames, priority, alsa=None, periods=None):
     return ["jackd", "-P", str(priority), "-n", server] + driver + ["-r", str(rate), "-p", str(frames)]
 
 
+# --stack pipewire: the same graph on PipeWire, the JACK clients on pipewire-jack's libjack (the directory pw-jack puts
+# first on LD_LIBRARY_PATH), sessions by WirePlumber, as the OpenMixer console runs
+STACKS = ("jack2", "pipewire")
+PIPEWIRE_JACK_GLOB = "/usr/lib/*/pipewire-0.3/jack"
+
+
+def alsa_card_index(device, asound="/proc/asound"):
+    """the ALSA card number of hw:N or hw:NAME (hw:3, hw:M2), or None"""
+    m = re.match(r"^(?:plug)?hw:([^,]+)", device or "")
+    if not m:
+        return None
+    card = m.group(1)
+    if card.isdigit():
+        return int(card)
+    target = os.path.realpath(os.path.join(asound, card))
+    m = re.search(r"card(\d+)$", target)
+    return int(m.group(1)) if m else None
+
+
+def pipewire_files(server, rate, frames, priority, alsa=None, periods=None, shipped="/usr/share/pipewire/pipewire.conf",
+                   asound="/proc/asound"):
+    """{path under XDG_CONFIG_HOME: text} of the private PipeWire that stands where jackd_argv's server would: its
+    socket named `server` (core.name, so JACK_DEFAULT_SERVER reaches it as it reaches jackd -n), the clock fixed at
+    rate/frames (forced: no client may move it), its real-time priority `priority` (module-rt's rt.prio, jackd's
+    -P), the default device's ports named system:capture_N / system:playback_N as jackd names them. With `alsa` the
+    card alone is enabled, all its channels (pro-audio profile), `periods` periods of `frames`, never suspended; without
+    it two null nodes driven by PipeWire's own timer stand for jackd's dummy driver (a clock that is the CPU's)"""
+    text = open(shipped).read() if os.path.exists(shipped) else ""
+    text = re.sub(r"(rt\.prio\s*=\s*)\d+", r"\g<1>%d" % priority, text)
+    files = {"pipewire/pipewire.conf": text}
+    conf = ("context.properties = {\n    core.name = \"%s\"\n    default.clock.rate = %d\n"
+            "    default.clock.allowed-rates = [ %d ]\n    default.clock.quantum = %d\n    default.clock.min-quantum = %d\n"
+            "    default.clock.max-quantum = %d\n    default.clock.force-quantum = %d\n    default.clock.force-rate = %d\n}\n"
+            % (server, rate, rate, frames, frames, frames, frames, rate))
+    if not alsa:
+        node = ("  { factory = adapter args = { factory.name = support.null-audio-sink node.name = \"%s\" "
+                "media.class = \"%s\" audio.position = [ AUX0 AUX1 ] node.driver = true priority.driver = 100000 "
+                "priority.session = 100000 node.always-process = true object.linger = true } }\n")
+        conf += ("context.objects = [\n" + node % ("omx-bench-dummy-playback", "Audio/Sink")
+                 + node % ("omx-bench-dummy-capture", "Audio/Source/Virtual") + "]\n")
+    files["pipewire/pipewire.conf.d/omx-bench.conf"] = conf
+    files["pipewire/jack.conf.d/omx-bench.conf"] = (
+        "jack.properties = {\n    jack.default-as-system = true\n    node.latency = %d/%d\n}\n" % (frames, rate))
+    card = alsa_card_index(alsa, asound)
+    rules = ['  { matches = [ { device.name = "~alsa_card.*" } ] actions = { update-props = { device.disabled = true } } }']
+    if card is not None:
+        rules.append('  { matches = [ { api.alsa.card = "%d" } ] actions = { update-props = { device.disabled = false, '
+                     'device.profile = "pro-audio" } } }' % card)
+        rules.append('  { matches = [ { node.name = "~alsa_.*" } ] actions = { update-props = { api.alsa.period-size = '
+                     '%d, api.alsa.period-num = %d, session.suspend-timeout-seconds = 0, node.pause-on-idle = false, '
+                     'priority.driver = 100000, priority.session = 100000 } } }'
+                     % (frames, periods if periods is not None else ALSA_DEFAULT_PERIODS))
+    files["wireplumber/wireplumber.conf.d/omx-bench.conf"] = (
+        "monitor.alsa.rules = [\n" + "\n".join(rules) + "\n]\nmonitor.bluez.enabled = false\n"
+        "wireplumber.profiles = { main = { monitor.libcamera = disabled, monitor.v4l2 = disabled } }\n")
+    return files
+
+
+def pipewire_env(work, server):
+    """what a JACK client, PipeWire and WirePlumber of --stack pipewire need in their environment. pipewire-jack does
+    not read the JACK server name (JACK_DEFAULT_SERVER, jack_client_open's): it connects to PIPEWIRE_REMOTE, else
+    pipewire-0, so the socket is named there too"""
+    jack = sorted(glob.glob(PIPEWIRE_JACK_GLOB))
+    run_dir = os.path.join(work, "pw-run")
+    return {"LD_LIBRARY_PATH": ":".join(jack[:1] + [p for p in os.environ.get("LD_LIBRARY_PATH", "").split(":") if p]),
+            "XDG_CONFIG_HOME": os.path.join(work, "pw-config"), "XDG_RUNTIME_DIR": run_dir,
+            "PIPEWIRE_RUNTIME_DIR": run_dir, "PIPEWIRE_REMOTE": server}
+
+
 def rt_threads(proc="/proc"):
     """[(pid, comm, rt_priority)] of every SCHED_FIFO or SCHED_RR thread on the machine"""
     out = []
@@ -1368,6 +1445,11 @@ class Runner:
         os.makedirs(self.logdir, exist_ok=True)
         self.server = "bench%d" % os.getpid()
         self.procs = Procs(self.logdir, self.server)
+        self.stack = getattr(args, "stack", "jack2")
+        self.wireplumber = None
+        if self.stack == "pipewire":
+            self.procs.env.update(pipewire_env(self.work, self.server))
+            os.makedirs(self.procs.env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
         self.env = dict(self.procs.env)
         self.env["XDG_STATE_HOME"] = os.path.join(self.work, "state")
         self.env["XDG_RUNTIME_DIR"] = self.env.get("XDG_RUNTIME_DIR") or os.path.join(self.work, "run")
@@ -1410,9 +1492,29 @@ class Runner:
     def jack_argv(self, rate, frames):
         return jackd_argv(self.server, rate, frames, self.args.jack_priority, self.args.alsa, self.args.periods)
 
+    def server_spawn(self, rate, frames):
+        """the server of the cell: jackd, or (--stack pipewire) PipeWire then WirePlumber on its socket. self.jackd is
+        the process that runs the graph either way: its pid is the one the rows read the server's threads of"""
+        if self.stack != "pipewire":
+            return self.procs.spawn(self.jack_argv(rate, frames), "jackd-%d-%d" % (rate, frames))
+        a = self.args
+        for rel, text in pipewire_files(self.server, rate, frames, a.jack_priority, a.alsa, a.periods).items():
+            path = os.path.join(self.procs.env["XDG_CONFIG_HOME"], rel)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as f:
+                f.write(text)
+        server = self.procs.spawn(["pipewire"], "pipewire-%d-%d" % (rate, frames))
+        sock = os.path.join(self.procs.env["PIPEWIRE_RUNTIME_DIR"], self.server)
+        end = time.monotonic() + READY_LIMIT_S
+        while not os.path.exists(sock) and server.poll() is None and time.monotonic() < end:
+            time.sleep(0.05)
+        self.wireplumber = self.procs.spawn(["wireplumber"], "wireplumber-%d-%d" % (rate, frames),
+                                            {"PIPEWIRE_REMOTE": self.server})
+        return server
+
     def jack_start(self, rate, frames):
         self.jack_stop()
-        self.jackd = self.procs.spawn(self.jack_argv(rate, frames), "jackd-%d-%d" % (rate, frames))
+        self.jackd = self.server_spawn(rate, frames)
         end = time.monotonic() + READY_LIMIT_S
         while "system" not in ports(self.env):
             if self.jackd.poll() is not None or time.monotonic() > end:
@@ -1422,13 +1524,18 @@ class Runner:
         if note:
             log("WARNING " + note)
         self.probe = ProbeProcess(self.server, self.procs)
-        self.jack_log = os.path.join(self.logdir, "jackd-%d-%d.log" % (rate, frames))
-        self.jack_log_end = jack_log_xruns(self.jack_log, 0)[1]
+        # PipeWire keeps no per-client xrun log: its rows count the probe's xruns alone (window_xruns, logged None)
+        self.jack_log = (os.path.join(self.logdir, "jackd-%d-%d.log" % (rate, frames))
+                         if self.stack != "pipewire" else None)
+        self.jack_log_end = jack_log_xruns(self.jack_log, 0)[1] if self.jack_log else 0
 
     def jack_stop(self):
         if self.probe:
             self.probe.close()
             self.probe = None
+        if getattr(self, "wireplumber", None):
+            self.procs.stop(self.wireplumber)
+            self.wireplumber = None
         if self.jackd:
             self.procs.stop(self.jackd)
             self.jackd = None
@@ -1603,9 +1710,10 @@ class Runner:
             jackd_before = samples([self.jackd.pid])
             t_start = time.monotonic()
             x_before = self.probe.count()
-            self.jack_log_end = jack_log_xruns(self.jack_log, self.jack_log_end)[1]
+            self.jack_log_end = jack_log_xruns(self.jack_log, self.jack_log_end)[1] if self.jack_log else 0
             loads = self.dsp_window(self.args.window)
-            logged, self.jack_log_end = jack_log_xruns(self.jack_log, self.jack_log_end)
+            logged, self.jack_log_end = (jack_log_xruns(self.jack_log, self.jack_log_end) if self.jack_log
+                                         else (None, 0))
             r["xruns"], xrun_note = window_xruns(self.probe.count() - x_before, logged)
             if xrun_note:
                 notes.append(xrun_note)
@@ -1795,6 +1903,9 @@ class Runner:
         jack = {self.jackd.pid} if self.jackd and self.jackd.poll() is None else set()
         if self.probe and self.probe.proc:
             jack.add(self.probe.proc.pid)
+        wp = getattr(self, "wireplumber", None)
+        if wp and wp.poll() is None:
+            jack.add(wp.pid)  # --stack pipewire: the session manager is the server's, as the probe is
         stray = [(p, c) for p, c in marked() if p not in jack]
         if stray:
             stop_strays(stray)
@@ -1874,6 +1985,8 @@ class Runner:
         alsa driver, and what was read of the machine that the priority does not answer for"""
         a = self.args
         jack = {"driver": "alsa" if a.alsa else "dummy", "priority": a.jack_priority}
+        if getattr(a, "stack", "jack2") != "jack2":
+            jack["server"] = a.stack
         if a.alsa:
             jack["device"] = a.alsa
             jack["periods"] = a.periods if a.periods is not None else ALSA_DEFAULT_PERIODS
@@ -1885,7 +1998,8 @@ class Runner:
         self.governor_on()
         doc = {"schema": "omx-bench/1", "id": self.doc_id(), "machine": machine(self.args.cls),
                **({"stress_guard": shlex.join(self.args.stress_guard)} if self.args.stress_guard else {}),
-               "software": software(self.cat.files()), "jack": self.jack_doc(), "scenarios": []}
+               "software": dict(software(self.cat.files()), **(
+                   pipewire_software() if getattr(self, "stack", "jack2") == "pipewire" else {})), "jack": self.jack_doc(), "scenarios": []}
         path = os.path.join(self.args.out, doc["id"] + ".json")
         rows = self.plan()
         for rate in self.args.rates:
@@ -1982,6 +2096,9 @@ def main():
                     "server it started was not read at that priority" % JACK_PRIORITY)
     ap.add_argument("--periods", type=int, default=None, metavar="N",
                     help="periods of the buffer of the alsa driver (jackd -n; its default is %d); needs --alsa" % ALSA_DEFAULT_PERIODS)
+    ap.add_argument("--stack", choices=STACKS, default="jack2",
+                    help="the audio server: jack2 (jackd, the default) or pipewire (PipeWire + WirePlumber, the clients "
+                         "on pipewire-jack's libjack; same rate, frames, priority, device and periods)")
     ap.add_argument("--alsa", metavar="DEVICE", default=None,
                     help="run the private JACK server on this ALSA device (hw:X), paced by the card, instead of the "
                     "dummy driver; the rates and frame counts of the run must be ones the card takes")
@@ -2001,6 +2118,14 @@ def main():
     for prog in ("jackd", "jack_simple_client", "jack_lsp", "jack_connect"):
         if not shutil.which(prog):
             ap.error(prog + " is needed (packages jackd2 and jack-example-tools)")
+    if args.stack == "pipewire":
+        for prog in ("pipewire", "wireplumber"):
+            if not shutil.which(prog):
+                ap.error(prog + " is needed by --stack pipewire (packages pipewire, wireplumber)")
+        if not glob.glob(PIPEWIRE_JACK_GLOB):
+            ap.error("--stack pipewire needs pipewire-jack's libjack (package pipewire-jack)")
+        if args.alsa and alsa_card_index(args.alsa) is None:
+            ap.error("--stack pipewire takes --alsa as hw:N or hw:NAME of a card that is there")
     threads = rt_threads()
     why = priority_refusal(threads, args.jack_priority)
     if why:
