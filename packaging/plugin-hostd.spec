@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.1
+Version: 0.23.2
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -209,6 +209,11 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.2-1
+- pins: an LV2 plugin's record is asked for in the store's byte order of its
+  files, so a plugin whose files sort before manifest.ttl takes its pin from
+  the store (#352)
+
 * Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.1-1
 - pins: a debug-only rebuild keeps the pin (plugin-db's elf-load/1 digest),
   and a pin of the whole file holds for that file alone; a learned one is
@@ -224,6 +229,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
   reason codes and the reasons a quick check ended with no figures
 - ci: a job reading the wave's devel channel reads its base wave too
 - ci, docs: Debian is trixie only
+- pins: an LV2 plugin whose files sort before its manifest.ttl finds its
+  record in the store, which lists the files ascending by path (#352)
 
 * Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.22.5-1
 - the qualification domain 0.1.2 (plugin-hostd-contract):

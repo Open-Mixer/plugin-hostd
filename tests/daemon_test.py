@@ -3614,6 +3614,65 @@ def under_first_use_the_store_places_a_plugin_by_its_verdict():
         p.close()
 
 
+LV2_STORE_MANIFEST = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix ui: <http://lv2plug.in/ns/extensions/ui#> .
+<%s> a lv2:Plugin ; lv2:binary <3BandEQ_dsp.so> ; rdfs:seeAlso <3BandEQ_dsp.ttl> .
+<%s#ui> a ui:X11UI ; ui:binary <3BandEQ_ui.so> ; rdfs:seeAlso <3BandEQ_dsp.ttl> .
+"""
+
+
+@test
+def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_store():
+    """plugin-hostd#352: the store lists a record's files ascending by path (store spec 3.7), and the daemon hashed them in
+    the order the format names them, manifest.ttl first. A bundle whose files sort before manifest.ttl (3BandEQ_dsp.so,
+    an upper-case name: 917 of the 1320 LV2 records of the Zynthian Pi's store) matched no record, so the plugin had no
+    pin: under strict -508, under first-use learned and bypassed, its param_set -503. The bundle also holds a UI binary
+    the record does not list, as tuna.lv2 holds tunaUI_gl.so: the pin is the plugin's files, not the bundle's"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        for f in ("manifest.ttl", "pinned.so", "pinned.ttl"):
+            os.unlink(os.path.join(p.bundle, f))
+        write(os.path.join(p.bundle, "manifest.ttl"), (LV2_STORE_MANIFEST % (LV2_URI, LV2_URI)).encode())
+        write(os.path.join(p.bundle, "3BandEQ_dsp.so"), b"lv2 binary")
+        write(os.path.join(p.bundle, "3BandEQ_dsp.ttl"), b"lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .")
+        write(os.path.join(p.bundle, "3BandEQ_ui.so"), b"lv2 ui binary")
+        files = [(f, sha(os.path.join(p.bundle, f))) for f in ("3BandEQ_dsp.so", "3BandEQ_dsp.ttl", "manifest.ttl")]
+        check(sorted(files) == files and files[-1][0] == "manifest.ttl", "the fixture's files sort before its manifest")
+        scheme, _, hexd = fake_layout().partition(":")
+        record = {"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable",
+                  "steps": [("isolated", "isolated")]}
+        put_store(store, [record])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            check(d.holder(0)[1]["state"] == "up", "under strict the store's record is its pin: %s" % d.workers())
+            check("no pin" not in d.log(), "the daemon found its pin: %s" % d.log()[-400:])
+        finally:
+            d.close()
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            w = d.holder(0)[1]
+            check(w["state"] == "up" and w["place"] == "own", "under first-use it is live, isolated by the store: %s" % w)
+            check(spool_requests(p) == {}, "a plugin with a verdict asks for no check: %s" % spool_requests(p))
+            check(not os.path.exists(p.store) or LV2_URI not in open(p.store).read(),
+                  "and nothing was learned for it: %s" % (open(p.store).read() if os.path.exists(p.store) else ""))
+        finally:
+            d.close()
+        # positive control: a record of other bytes still pins nothing
+        put_store(store, [dict(record, files=[(f, "0" * 64) for f, _ in files])])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % LV2_URI, resp("PIN_ABSENT"))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 @test
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that

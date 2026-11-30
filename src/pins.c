@@ -826,11 +826,12 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
 {
     const char *key = bare(uri), *worker_uri, *hash, *id, *store_format;
     char root[PATH_MAX], (*hex)[PHD_SHA256_HEX_LEN + 1] = NULL, *words = NULL;
+    char **sorted = NULL, (*sorted_hex)[PHD_SHA256_HEX_LEN + 1] = NULL;
     names_t files = { NULL, 0 };
     qualcost_pin_t got;
     size_t cap = 1;
     pin_t pin, *grown;
-    int n, found = 0;
+    int n, k, found = 0;
 
     qual_drop(key);
     if (!g_qdb)
@@ -845,6 +846,23 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
         if (digest_of(root, files.name[n], hex[n]) != 0)
             goto out;
         cap += strlen(files.name[n]) + PHD_SHA256_HEX_LEN + 2;
+    }
+    /* the store lists a record's files ascending by path (store spec 3.7), and the format names them in its own order (an
+     * LV2 bundle's manifest.ttl first): the record is asked for in the store's order, so a bundle whose files sort before
+     * manifest.ttl is found (#352). The pin keeps the format's order */
+    sorted = calloc((size_t)files.n, sizeof(*sorted));
+    sorted_hex = calloc((size_t)files.n, sizeof(*sorted_hex));
+    if (!sorted || !sorted_hex)
+        goto out;
+    for (n = 0; n < files.n; n++)
+    {
+        for (k = n; k > 0 && strcmp(sorted[k - 1], files.name[n]) > 0; k--)
+        {
+            sorted[k] = sorted[k - 1];
+            memcpy(sorted_hex[k], sorted_hex[k - 1], sizeof(sorted_hex[k]));
+        }
+        sorted[k] = files.name[n];
+        memcpy(sorted_hex[k], hex[n], sizeof(sorted_hex[k]));
     }
     /* the store names a plugin by its format word and its id: a CLAP by the id after # (and its .clap by its name), an LV2
      * plugin by its URI */
@@ -863,7 +881,7 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
         store_format = "lv2";
     }
     if (!qualcost_pin(g_qdb, store_format, id, !strcmp(store_format, "clap") && files.n == 1 ? files.name[0] : NULL,
-                      files.n, files.name, (const char (*)[65])hex, &got))
+                      files.n, sorted, (const char (*)[65])sorted_hex, &got))
         goto out;
     words = calloc(1, cap);
     if (!words)
@@ -889,6 +907,8 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
 out:
     names_free(&files);
     free(hex);
+    free(sorted);
+    free(sorted_hex);
     free(words);
     return found;
 }
