@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Break the daemon on purpose, one guard at a time, and require the named test to go red; the unbroken daemon must
 # pass the same test first, or a red proves nothing. A guard whose sabotage leaves its test green is decoration.
-import os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import declared
 import sabotage_pool
@@ -30,6 +30,19 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # installed document, protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json, and renders it into that copy, as plugin-hostd-protocol renders it.
 PROTOCOL_HEADERS = set(declared.headers())
 PROTOCOL_VERBS = "protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json"
+
+
+def next_reply_code():
+    """the code a word appended to the declared reply codes takes: a code is the word's place in the order, so the
+    count of the codes the installed domain declares (omx-contract refuses any other, contract.file.invalid)"""
+    try:
+        with open(declared.domain_json()) as f:
+            return len(json.load(f)["components"]["schemas"]["PLUGIN_HOSTD_PROTOCOL_REPLY_CODES"]["oneOf"])
+    except (OSError, KeyError, ValueError):
+        return -1  # no domain to read: the arm that appends a code fails on its render, by name
+
+
+NEXT_REPLY_CODE = next_reply_code()
 
 
 def protocol_overlay(tree, path):
@@ -1130,7 +1143,7 @@ SABOTAGE = [
     ("a number the domain host names is named again by the domain plugin-hostd-protocol", PROTOCOL_VERBS,
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
      ',\n          {\n            "const": "reply.plugin-hostd.invalid-operation",\n            "title": "invalidOperation",\n'
-     '            "description": "a second name for -902",\n            "x-code": 39,\n'
+     '            "description": "a second name for -902",\n            "x-code": ' + str(NEXT_REPLY_CODE) + ',\n'
      '            "x-text": "The operation is not valid here; choose another.",\n            "x-args": [],\n'
      '            "x-name": "invalidOperation",\n            "x-resp": -902\n          }'
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
@@ -1856,7 +1869,8 @@ SABOTAGE = [
      "    if (!word)\n",
      "preset_show_counts_a_quoted_key_as_one_word_and_asks_the_holder_alone"),
     ("the handler of a declared verb is deleted: plan", "src/verbs.c",
-     "    if (!strcmp(verb, OMX_VERB_PLAN))\n        return plan_words(tok, ntok);\n", "", "verbs_declared", "verbs"),
+     "    if (!strcmp(verb, OMX_VERB_PLAN))\n    {\n        deprecated(ALIAS_PLAN);\n        return plan_words(tok, ntok);\n    }\n", "",
+     "verbs_declared", "verbs"),
 ]
 
 
