@@ -157,6 +157,45 @@ fails unless the daemon forms the pool from exactly the plugins moved into it.
 `grp16` repeats the same five-plugin cycle over 16 plugins: 13 segments in the plan (three chains of two comps, six
 isolated drives, four plugins alone) and 10 workers once those four share the pool.
 
+Placement: one add command, owner ruling 2026-11-30
+---------------------------------------------------
+
+Status: RULED by the owner 2026-11-30, accepted as proposed. This section is law for how a plugin is placed; the
+arrangements above stay what they are, and become the values of one placement. The code follows in a later wave:
+plugin-hostd-protocol#216 (the words), plugin-hostd#354 (the command), plugin-hostd#355 (the thread pool of a chain),
+zynthian-ui#187 (the plugin card).
+
+**The ruling.** Today a placement takes five verbs (`add` with `own | pool:<name> | chain:<chain> | default`, `chain`,
+`plan`, `policy_set` and the pool). plugin-hostd gets ONE add command with an optional placement:
+
+    add <plugin> to <rack> [place=auto|own|chain|pool[:<name>]]
+
+- **`auto` is the default.** plugin-hostd decides from the qualification store: the plugin's cost, its pin and its
+  isolation verdict, as the planner does today.
+- **Every reply names the placement chosen and its reason**, under `auto` too, for example
+  `placed own: pinned, needs isolation (verdict <date>)`.
+- **A conflict decided by performance:** the person's choice wins, and the reply notes the measured cost.
+- **A conflict decided by safety** (the verdict requires isolation, or the plugin is not qualified for shared workers):
+  REFUSED by name, for example `REFUSED placement chain: plugin requires own (qualification verdict)`. Never silently
+  overridden, never quietly placed somewhere else.
+- **Persistence.** An explicit placement persists in the rack. `auto` is decided again at every load, so a new verdict
+  or a new cost moves it. A rack has a default `placement=`, and a plugin may override it.
+- **Moving a running plugin:** `place <instance> <mode>`. It restarts that plugin, a short audio gap; the reply says so,
+  and a UI warns before it sends the move.
+- **The old verbs.** `own`, `chain`, `plan` and `pool` stay ONE release as aliases of add and place, then are removed
+  (the rename rule: a renamed word is kept one release).
+- **Contract words.** The `placement` enum and the reason words are contract words in plugin-hostd-protocol; a
+  controller reads them from there and retypes none.
+- **Controllers.** Zynthian's plugin card gets "Advanced → Placement": Auto (recommended) / Alone / In chain / Shared
+  pool, showing plugin-hostd's reason line. The console's isolated trips keep sending `auto`.
+
+**The thread pool of a chain (a separate issue, plugin-hostd#355).** Today only a worker that holds one plugin, `own`,
+whose pin grants it, gets the CLAP thread pool (`worker_start` in src/supervisor.c: a worker of a pool or a chain keeps
+the option away). The ruling grants it to chain workers too. On a Pi 5, 48 voices at 256 frames, the pool takes the
+mean process time from 2086 µs to 537 µs; a chain costs 62 MB and 167 k context switches where the same plugins `own`
+cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). With the pool a rack keeps the cheap chain
+and still uses the Pi's cores.
+
 The comparison
 --------------
 
