@@ -1118,6 +1118,62 @@ def the_measured_child_locks_its_memory_or_the_record_says_why_not():
     ml = doc["run"]["memoryLock"]
     check(ml["locked"] is False and "/nonexistent/lock.so" in ml.get("reason", ""), "memoryLock %s" % ml)
 
+PROTOCOL_DOC = os.path.join(ROOT, "protocol", "probe-protocol.json")
+
+
+def standard_quanta():
+    """omx-contract's STANDARD_QUANTA, read from its package of the installed contract directory"""
+    base = subprocess.run(["pkg-config", "--variable=contractdir", "omx-contract"], capture_output=True, text=True, check=True).stdout.strip()
+    for top, _, files in os.walk(os.path.join(base, "omx-contract")):
+        for f in files:
+            if f.endswith(".json") and f != "MANIFEST.json":
+                data = json.load(open(os.path.join(top, f)))
+                if isinstance(data, dict) and "STANDARD_QUANTA" in data:
+                    return data["STANDARD_QUANTA"]["values"]
+    raise AssertionError("omx-contract declares no STANDARD_QUANTA")
+
+
+@test
+def the_protocol_document_is_version_1_of_the_named_protocol_over_the_declared_rates_and_quanta():
+    doc = json.load(open(PROTOCOL_DOC))
+    check(doc["name"] == "plugin-hostd.probe-protocol" and doc["version"] == 1, "name and version %s %s" % (doc["name"], doc["version"]))
+    check(doc["grid"]["rates"] == floor_rates(), "grid.rates %s, ORACLE_FLOOR_RATES %s" % (doc["grid"]["rates"], floor_rates()))
+    check(doc["grid"]["quanta"] == standard_quanta(), "grid.quanta %s, STANDARD_QUANTA %s" % (doc["grid"]["quanta"], standard_quanta()))
+    check((doc["warmupBlocks"], doc["blocks"], doc["minBlocks"]) == (64, 512, 64), "warm-up and lengths %s" % doc)
+    check(doc["stimulus"]["cost"]["amplitude"] == 0.5 and doc["stimulus"]["cost"]["frequencyHz"] == 1000, "stimulus %s" % doc["stimulus"])
+
+
+@test
+def a_run_under_the_protocol_measures_its_rates_and_blocks_and_names_it():
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-test.")
+    argv_file = os.path.join(work, "argv")
+    code, doc, _, _, err = run(rates=None, extra=("--protocol", PROTOCOL_DOC), env={"PROBE_CHILD_ARGV": argv_file})
+    check(code == 0, "exit status %d: %s" % (code, err))
+    valid(doc)
+    got = open(argv_file).read().split("\n")
+    want = ",".join(str(r) for r in json.load(open(PROTOCOL_DOC))["grid"]["rates"])
+    check(got[got.index("--rates") + 1] == want and got[got.index("--blocks") + 1] == "512",
+          "the child is given the document's rates and blocks: %s" % got)
+    check(doc["run"]["protocol"] == {"name": "plugin-hostd.probe-protocol", "version": 1}, "run.protocol %s" % doc["run"]["protocol"])
+    check(sorted({p["rate"] for p in doc["grid"]}) == sorted(int(r) for r in want.split(",")) and
+          {p["quantum"] for p in doc["grid"]} == {256}, "grid points %s" % [(p["rate"], p["quantum"]) for p in doc["grid"]])
+
+
+@test
+def a_protocol_beside_a_shaping_flag_or_off_its_grid_or_of_another_version_is_refused_with_no_document():
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-test.")
+    other = os.path.join(work, "v2.json")
+    d = json.load(open(PROTOCOL_DOC))
+    d["version"] = 2
+    json.dump(d, open(other, "w"))
+    for extra, rates, word in ((("--protocol", PROTOCOL_DOC), "48000", "--rates"),
+                               (("--protocol", PROTOCOL_DOC, "--blocks", "8"), None, "--blocks"),
+                               (("--protocol", PROTOCOL_DOC, "--quantum", "100"), None, "--quantum 100"),
+                               (("--protocol", other), None, "the document is another"),
+                               (("--protocol", os.path.join(work, "none.json")), None, "not a JSON document")):
+        code, doc, _, _, err = run(rates=rates, extra=extra)
+        check(code == 2 and doc is None and word in err, "%s: exit %d, document %s, %s" % (extra, code, doc is not None, err))
+
 
 for t in tests:
     if ONLY and t.__name__ != ONLY:

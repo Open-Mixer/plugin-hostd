@@ -64,6 +64,18 @@ and
 and without
 .BR RestrictRealtime= .
 .PP
+.BI \-\-protocol " file"
+measures under the standard protocol,
+.IR /usr/share/plugin\-hostd/probe\-protocol.json :
+its grid's rates and its block count replace the runner's defaults, so
+.B \-\-rates
+and
+.B \-\-blocks
+beside it are refused, and
+.B \-\-quantum
+must be one of its grid's quanta. A document of another name or version is refused, exit 2, with no output. The grid
+is omx\-dsp's ORACLE_FLOOR_RATES with omx\-contract's STANDARD_QUANTA, written in when plugin\-hostd is built.
+.PP
 The document follows
 .IR plugin\-hostd/probe\-output.schema.json .
 Nothing a plugin prints can enter it.
