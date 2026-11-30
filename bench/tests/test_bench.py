@@ -967,6 +967,27 @@ class Table(unittest.TestCase):
     def test_a_scenario_that_is_not_a_family_is_left_out(self):
         self.assertFalse([x for x in table.table(family_doc()) if "idle" in x])
 
+    def test_documents_with_and_without_a_periods_count_render_together(self):
+        # zynthian-sys#54: the Pi run of 2026-11-29 wrote an ALSA document (jack.periods 3) and a dummy one (no
+        # periods); rendered together, the cells' keys held 3 and None and sorting them raised TypeError
+        def doc(periods, rate):
+            d = family_doc()
+            d["jack"] = dict(d.get("jack") or {}, periods=periods)
+            for r in d["scenarios"]:
+                r["rate"] = rate
+            d["scenarios"] += [run_row(id="cvc8", host="H1", mode="chain", rate=rate, dsp_load_avg=3.0),
+                               run_row(id="cvl8", host="H1", mode="chain", rate=rate, dsp_load_avg=4.5)]
+            return d
+        docs = [doc(3, 48000), doc(None, 48000), doc(3, 96000), doc(None, 96000)]
+        text = "\n".join(table.render_all(docs))
+        self.assertIn("| cvc8 | H1 | chain | 256 | 3 | none | 96000/48000 | 3.00/3.00 | 1.00x |", text)
+        self.assertIn("| cvc8 | H1 | chain | 256 | - | none | 96000/48000 | 3.00/3.00 | 1.00x |", text)
+        self.assertEqual(table.format_pairs(docs)[2:], [
+            "| 8 | H1 | chain | 48000/256 | - | none | 3.00 | 4.50 | 1.50x | ~0.5 | ~0.5 |",
+            "| 8 | H1 | chain | 48000/256 | 3 | none | 3.00 | 4.50 | 1.50x | ~0.5 | ~0.5 |",
+            "| 8 | H1 | chain | 96000/256 | - | none | 3.00 | 4.50 | 1.50x | ~0.3 | ~0.3 |",
+            "| 8 | H1 | chain | 96000/256 | 3 | none | 3.00 | 4.50 | 1.50x | ~0.3 | ~0.3 |"])
+
 
 class Pins(unittest.TestCase):
     store = ("pin_set clap:/c#comp /c.clap=aa omx-layout/1:11\n"

@@ -33,6 +33,12 @@ def figure(row, key, digits=None):
     return text
 
 
+def jack_periods(doc):
+    """the document's JACK periods count, 0 where it names none (the dummy backend has no periods): a cell's key holds
+    it, and keys from documents with and without one are sorted together (zynthian-sys#54); 0 is shown as -"""
+    return (doc.get("jack") or {}).get("periods") or 0
+
+
 def family_rows(doc):
     """the rows of the scenarios that compare ways of running the same strip: cvp<N>, cvc<N>, cvl<N> and grp<N>"""
     return [r for r in doc["scenarios"] if re.match(r"^(cvp|cvc|cvl|grp)[0-9]+$", r["id"]) and "mode" in r]
@@ -126,7 +132,7 @@ def format_pairs(docs, bad=frozenset()):
     two wrappers, so the difference is the format and nothing else. A cell either side of which is unstable is left out"""
     cells = {}
     for doc in docs:
-        periods = (doc.get("jack") or {}).get("periods")
+        periods = jack_periods(doc)
         for r in family_rows(doc):
             m = re.match(r"^(cvc|cvl)([0-9]+)$", r["id"])
             if m and r["host"] in ("H1", "H2") and r["status"] == "ok" and id(r) not in bad:
@@ -147,7 +153,7 @@ def rate_ratios(docs, bad=frozenset()):
     """the DSP load at the higher rate over the lower one, for the same cell, from cells that passed the gate only"""
     cells = {}
     for doc in docs:
-        periods = (doc.get("jack") or {}).get("periods")
+        periods = jack_periods(doc)
         for r in family_rows(doc):
             if r["status"] == "ok" and id(r) not in bad and r.get("dsp_load_avg"):
                 cells[(r["id"], r["host"], r["mode"], r["frames"], periods, r.get("stress", "none"), r["rate"])] = r
