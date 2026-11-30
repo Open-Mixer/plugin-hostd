@@ -215,8 +215,17 @@ jobs:
           set -euo pipefail
           bounded-install dnf install -y --setopt=retries=10 jq
           rpm -q omx-clap-host omx-clap-host-tests
+          # PROOF ONLY, reverted before hand-back: omx-clap 0.37.0 is not served yet (line 7 of n20), so this run builds
+          # omx-clap-core#278's head and installs its fixtures into a scratch root, standing in for the package
+          git clone -q https://github.com/Open-Mixer/omx-clap-core /tmp/occ
+          git -C /tmp/occ checkout -q 8dd0164d795dcd4bbfca2bf165fe3e2a318dcf0f
+          bounded-install dnf builddep -y --setopt=retries=10 /tmp/occ/packaging/omx-clap-host.spec
+          make -C /tmp/occ -j2 omx-clap-host
+          make -C /tmp/occ install-tests DESTDIR=/tmp/occ-root PREFIX=/usr
+          fixtures=$(dirname "$(find /tmp/occ-root -name clap_layout_pin)")
+          ls -l "$fixtures"
           if unshare --user --map-root-user --net --pid --fork --mount-proc true; then
-            make test-clap-host OMX_CLAP_HOST=/usr/bin/omx-clap-host OMX_CLAP_HOST_TESTS=/usr/libexec/omx-clap-host/tests
+            make test-clap-host OMX_CLAP_HOST=/tmp/occ/omx-clap-host OMX_CLAP_HOST_TESTS="$fixtures"
           else
             echo "::error::test-clap-host did not run: this runner refuses a private user and pid namespace with its own /proc"
             exit 1
