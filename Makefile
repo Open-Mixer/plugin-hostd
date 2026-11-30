@@ -837,6 +837,27 @@ test-preset-identity: $(PROG_TEST) plugin-hostd-probe tests/stress.clap tests/ja
 test-jack2:
 	$(MAKE) test-jack JACK_SERVER=jackd
 
+# omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: a lower layer tests
+# against nothing above it, so the tests that need this daemon live here): layout pinning with require_pins 1
+# (tests/clap-host/hostd_pin_e2e.sh) and a chain's crash drill (tests/clap-host/hostd_chain_e2e.sh), each over jack in a
+# PipeWire of its own, against the INSTALLED omx-clap-host (OMX_CLAP_HOST) and the fixtures omx-clap-host-tests installs
+# (OMX_CLAP_HOST_TESTS): never an omx-clap-core checkout. What they read of the protocol is plugin-hostd-protocol's and
+# plugin-db's headers, preprocessed here.
+OMX_CLAP_HOST_TESTS ?= /usr/libexec/omx-clap-host/tests
+HASH := \#
+phd_declared = $(shell printf '$(HASH)include <plugin-hostd/protocol.h>\n$(HASH)include <plugin-db/pin.h>\n%s\n' $(1) | $(CC) $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -E -P - | tail -n 1 | sed -e 's/^[("]//' -e 's/[)"]$$//')
+CLAP_HOST_PIN_DECLARED = $(foreach n,OMX_REPLY_HOST_PIN_ABSENT_RESP OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP OMX_REPLY_HOST_PIN_LAYOUT_MISMATCH_RESP OMX_VERB_PIN_EXPECT OMX_VERB_PIN_SET OMX_VERB_PIN_CLEAR PHD_PIN_LAYOUT_SCHEME PHD_READY_LINE OMX_REPLY_HOST_NO_PARAM_CONTRACT_RESP PHD_EVENT_REMOTE_PAGES_CHANGED PHD_PIN_MODE_STRICT,$(n)='$(call phd_declared,$(n))')
+CLAP_HOST_CHAIN_DECLARED = $(foreach n,PHD_READY_LINE OMX_VERB_CHAIN PHD_EVENT_CHAIN_FORMED PHD_EVENT_INSTANCE_QUARANTINED OMX_VERB_WORKER_LIST PHD_PLACE_CHAIN_PREFIX,$(n)='$(call phd_declared,$(n))')
+
+.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain
+test-clap-host: test-clap-host-pin test-clap-host-chain
+test-clap-host-pin: $(PROG_TEST)
+	$(CLAP_HOST_PIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_pin_e2e.sh
+test-clap-host-chain: $(PROG_TEST)
+	$(CLAP_HOST_CHAIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_chain_e2e.sh
+
 # the LV2 adapter of a real omx-clap-host behind the daemon, with the real mod-host (MOD_HOST, default the one on PATH),
 # over jack in a PipeWire of its own: omx-clap-host and its fixture bundles are built in an omx-clap-core checkout
 # (OMX_CLAP_HOST_SRC) against this tree's headers; without OMX_CLAP_HOST_SRC the target says it skipped

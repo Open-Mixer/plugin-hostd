@@ -147,6 +147,17 @@ Zynthian runs. `JACK_SERVER=jackd` makes `tests/jack_e2e.sh` start a private `ja
 wait for it with `jack_lsp`, and export `JACK_DEFAULT_SERVER` to it, before running the same `tests/jack_e2e.py`.
 `JACK_SERVER=pipewire`, the default, is `test-jack` unchanged.
 
+    make test-clap-host [OMX_CLAP_HOST=<omx-clap-host>] [OMX_CLAP_HOST_TESTS=<its fixtures>]
+
+runs the tests of omx-clap-host behind this daemon that came from omx-clap-core, which tests against nothing above
+it (omx-clap-core#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
+the true layout `clap_layout_pin` computes and with another, an unpinned plugin and a wrong binary digest) and
+`tests/clap-host/hostd_chain_e2e.sh` (`test-clap-host-chain`: a chain of three is one node, its middle member aborts,
+is quarantined into a worker of its own and the other two rejoin in order, bit for bit). Each runs over jack in a
+PipeWire of its own against the installed omx-clap-host (default the one on `PATH`) and the fixtures
+omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap-core checkout. A fixture
+that is not there stops the run by name (exit 2).
+
     make test-lv2-adapter OMX_CLAP_HOST_SRC=<omx-clap-core checkout> [MOD_HOST=<mod-host>]
 
 runs `tests/lv2_adapter_e2e.py` in the same private namespace: the daemon in front of a real omx-clap-host and a real
