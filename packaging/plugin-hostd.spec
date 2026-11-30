@@ -218,6 +218,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
   reason codes and the reasons a quick check ended with no figures
 - ci: a job reading the wave's devel channel reads its base wave too
 - ci, docs: Debian is trixie only
+- pins: an LV2 plugin whose files sort before its manifest.ttl finds its
+  record in the store, which lists the files ascending by path (#352)
 
 * Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.22.5-1
 - the qualification domain 0.1.2 (plugin-hostd-contract):
