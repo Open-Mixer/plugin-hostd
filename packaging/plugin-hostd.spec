@@ -213,6 +213,10 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 - A chain's worker gets the CLAP thread pool when a member's pin grants it
   and none says pool=off; a plugin whose pin grants the pool may join a
   chain (#355)
+- tests: omx-clap-host's pin and chain tests behind this daemon came from
+  omx-clap-core, which no longer tests against this layer
+  (omx-clap-core#277); make test-clap-host runs them against the installed
+  omx-clap-host and omx-clap-host-tests
 
 * Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.2-1
 - pins: an LV2 plugin's record is asked for in the store's byte order of its
