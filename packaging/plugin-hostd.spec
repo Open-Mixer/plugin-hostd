@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.1
+Version: 0.23.2
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -209,6 +209,11 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.2-1
+- pins: an LV2 plugin's record is asked for in the store's byte order of its
+  files, so a plugin whose files sort before manifest.ttl takes its pin from
+  the store (#352)
+
 * Sun Nov 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.1-1
 - pins: a debug-only rebuild keeps the pin (plugin-db's elf-load/1 digest),
   and a pin of the whole file holds for that file alone; a learned one is
