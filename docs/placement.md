@@ -127,6 +127,26 @@ pool's waits past the block are in the worker's `xruns` line, so they are attrib
 Measured
 --------
 
+**The thread pool of a chain (plugin-hostd#355), a build host, 2026-11-30.** `bench/chain-thread-pool.sh`: a chain of two
+members, omx-clap-core's pool fixture (`fake_pool`, 16 tasks a block of 48 sine voices each, made an effect by
+`bench/fake_pool_effect.patch`) then a passthrough, added `chain:1` under `require_pins 1`, the workers on cpus 4-7
+(`worker_env`), a private PipeWire at 48000 Hz and 256 frames (budget 5333.3 µs), 60 s each (11 249 blocks), the chain
+node's duration per block from `pw-profiler`. The host (Intel Core Ultra 9 285K) was shared with other jobs, load 16 to 27 on
+24 cores; omx-clap-host 0.36.0. Before, the devel daemon (0.23.2) refused the fixture's pin with `pool=cores` in the
+chain (`resp -501`), and the chain ran with it pinned without the word, serial:
+
+| daemon | pin | worker | mean µs | p50 µs | p99 µs | p99.9 µs | max µs | over budget |
+|---|---|---|---|---|---|---|---|---|
+| devel 0d7c3f54 (before) | `pool=cores` refused, then none | `qualified` | 564.7 | 554.5 | 647.1 | 666.5 | 1248.1 | 0 |
+| this branch (after) | `pool=cores` | `on`, `--thread-pool=on` | 233.8 | 207.6 | 420.5 | 543.9 | 591.0 | 0 |
+| this branch, control | none | `qualified` | 573.9 | 566.9 | 653.3 | 678.8 | 976.3 | 0 |
+
+The chain's block takes 2.7 times less at the median with the pool, 1.5 times less at p99, on four cores (three
+helpers); the control shows the difference is the pool and not the daemon. The Pi 5 figure the ruling cites (48 voices,
+256 frames, the fixture alone in omx-clap-core's bench: 2086 µs serial, 537 µs pooled) is the same fixture on slower
+cores; a chain under plugin-hostd on the Pi is not measured here.
+
+
 On a Pi 5 (docs/evidence/placement-pi5-2026-10-29/): two and three LV2 instruments (Obxd, Monique) in
 workers of their own, 60 s each, under the first `spread` (one core each). The workers sat on cores 1-3 and the daemon
 on 0, and core 0 fell from 7-9 % busy to under 2 %; the sum over the cores was 2-3 points lower. Neither mode had an
