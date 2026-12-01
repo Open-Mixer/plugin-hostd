@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.6
+Version: 0.23.7
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,6 +211,10 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.7-1
+- the idle tick walks the chain and plan tables to the highest number in use
+  (#367)
+
 * Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.6-1
 - probe-protocol.json and --protocol, the measurement protocol document
   (#322)
