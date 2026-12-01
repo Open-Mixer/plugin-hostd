@@ -22,9 +22,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MOVED = [
     "protocol/plugin-hostd.json", "protocol/mod-host.json", "protocol/plugin-hostd.schema.json",
     "protocol/plugin-hostd-protocol.json", "data/verbs.json", "contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json", "docs/protocol.md", "docs/zynthian/verbs.tsv",
-    "include/plugin-hostd/protocol.h", "include/plugin-hostd/search_paths.h",
-    "include/plugin-hostd/plugin_hostd_host_verbs.h", "include/plugin-hostd/plugin_hostd_protocol_host_verbs.h",
-    "include/plugin-hostd/plugin_hostd_protocol_vocabulary.h", "include/plugin-hostd/omx_clap_host_verbs.h",
+    "include/plugin-hostd-protocol/surface.h", "include/plugin-hostd-protocol/search_paths.h",
+    "include/plugin-hostd/plugin_hostd_host_verbs.h", "include/plugin-hostd-protocol/host_verbs.h",
+    "include/plugin-hostd-protocol/vocabulary.h", "include/plugin-hostd/omx_clap_host_verbs.h",
     "include/plugin-hostd/omx_clap_vocabulary.h", "tools/mod-host-json.py", "tools/protocol-doc.py",
     "tools/protocol-table.py", "tools/abnf-gen.py", "tests/verb_table.py", "tests/mod_host_json.py",
     "tests/protocol_schema.py",
@@ -74,7 +74,7 @@ def copies(tree):
 def self_test():
     plants = [
         ("protocol/plugin-hostd.json", '{\n  "protocol": "plugin-hostd",\n  "version": 1\n}\n'),
-        ("include/plugin-hostd/protocol.h", "#ifndef PLUGIN_HOSTD_PROTOCOL_H\n#define PLUGIN_HOSTD_PROTOCOL_H\n#endif\n"),
+        ("include/plugin-hostd-protocol/surface.h", "#ifndef PLUGIN_HOSTD_PROTOCOL_H\n#define PLUGIN_HOSTD_PROTOCOL_H\n#endif\n"),
         ("src/verbs_copy.h", "#define PHD_VERBS(X) \\\n    X(A, \"a\", \"\", \"\", \"\")\n"),
         ("include/plugin-hostd/old_verbs.h", '#define OMX_VERB_CHAIN_FMT "chain %i %i ..."\n'),
         ("contract.d/more.json", '{\n  "V": {\n    "kind": "verbs",\n    "verbs": {}\n  }\n}\n'),

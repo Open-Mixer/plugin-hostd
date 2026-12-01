@@ -4,12 +4,12 @@
 
 The test builds of the daemon read the store the directory PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE names (src/main.c,
 OMX_QUALIFICATION_TEST_STORE): base.sqlite, system.sqlite and user.sqlite in it, the installed contract directory for
-the words. An entry is put with omx-panel-store, the store's own writer, into the layer of the effective uid; nothing
+the words. An entry is put with omx-panel-db, the store's own writer, into the layer of the effective uid; nothing
 here writes the SQLite itself, so the test reads what the writer wrote. The base is an empty one, built by the command.
 """
 import json, os, shutil, subprocess, tempfile
 
-CMD = os.environ.get("OMX_PANEL_STORE", "omx-panel-store")
+CMD = os.environ.get("OMX_PANEL_STORE", "omx-panel-db")
 SEAM = "PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE"
 
 
@@ -42,7 +42,7 @@ class Store:
         if base:
             status, _, err = run(["build", "--out", self.base, "--built-from", "b" * 40], stdin="[]")
             if status != 0:
-                raise RuntimeError("omx-panel-store build: %s" % err)
+                raise RuntimeError("omx-panel-db build: %s" % err)
         self.rules = int(run(["rules"])[1])
 
     def places(self):
@@ -57,7 +57,7 @@ class Store:
         """omx_panel_store_source of the plugin as installed: the LV2 bundle directory, the CLAP descriptor file"""
         status, out, err = run(["source", "--format", fmt, "--path", path])
         if status != 0:
-            raise RuntimeError("omx-panel-store source: %s" % err)
+            raise RuntimeError("omx-panel-db source: %s" % err)
         return out
 
     def put(self, sha256, fmt, uri, source, groups=None):
@@ -72,12 +72,12 @@ class Store:
         status, _, err = run(["put", "--sha256", sha256, "--format", fmt, "--uri", uri], stdin=json.dumps(entry),
                              env=self.places())
         if status != 0:
-            raise RuntimeError("omx-panel-store put: %s" % err)
+            raise RuntimeError("omx-panel-db put: %s" % err)
 
     def remove(self, sha256, fmt, uri):
         status, _, err = run(["remove", "--sha256", sha256, "--format", fmt, "--uri", uri], env=self.places())
         if status != 0:
-            raise RuntimeError("omx-panel-store remove: %s" % err)
+            raise RuntimeError("omx-panel-db remove: %s" % err)
 
     def layer(self):
         """the layer a writer of this uid writes: system as root, user otherwise"""

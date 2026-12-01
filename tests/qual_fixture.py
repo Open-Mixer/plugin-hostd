@@ -7,7 +7,7 @@ Usage: qual_fixture.py <schema.sql> <out.sqlite> [options] [cell ...]
 
 The schema is the library's installed DDL (pkg-config --variable=schema plugin-qualification-db), else PQDB_SCHEMA, else the
 checkout's schema/qualification.sql (the Makefile takes it in that order); its fractional reason params and adapter params
-tables are the correction of plugin-db-qualification 1d8b2e2f2, which a cell needs none of: they take no placeholder row.
+tables are the correction of plugin-qualification-db 1d8b2e2f2, which a cell needs none of: they take no placeholder row.
 
   --user-version N   PRAGMA user_version (default: the PQDB_SCHEMA_VERSION of the library's own header, the version its
                      reader reads; 0 is a file that is no store)
@@ -51,13 +51,13 @@ def header_path():
     if os.environ.get("PQDB_HEADER"):
         return os.environ["PQDB_HEADER"]
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(os.environ.get("PQDB_DIR", os.path.join(root, "..", "plugin-db-qualification")), "include",
+    return os.path.join(os.environ.get("PQDB_DIR", os.path.join(root, "..", "plugin-qualification-db")), "include",
                         "plugin-qualification-db", "pqdb.h")
 
 
 def schema_version():
     """The user_version the library's reader reads: its header's PQDB_SCHEMA_VERSION, never a number kept here (a fixture at 1
-    is refused as schema-other by a reader at 2, plugin-db-qualification 519c68e6c)."""
+    is refused as schema-other by a reader at 2, plugin-qualification-db 519c68e6c)."""
     with open(header_path(), encoding="utf-8") as f:
         m = re.search(r"^#define PQDB_SCHEMA_VERSION (\d+)\b", f.read(), re.M)
     if not m:

@@ -76,10 +76,10 @@
 
 #include <linux/capability.h>
 
-#include <omxdsp/omxdsp_definitions.h>
-#include <omxcontract/omx_vocabulary.h>
+#include <omx-dsp/definitions.h>
+#include <omx_vocabulary.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 #if PHD_PROBE_FORMAT_MAJOR != 2
 /* the cost unit is "nsPerSample", omx-contract's RESOURCE_UNITS id: that is format 2 (plugin-hostd#269), so a header
  * of another major would write a document its schema refuses */

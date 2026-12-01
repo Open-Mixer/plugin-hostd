@@ -21,7 +21,7 @@ that the qualification store checks its record columns against. Arms 1 to 6.
 
 7. the call-level read (probe_signal_word, sorting pass V8): the word of each of the thirteen signals the probe names, the
    word for any other and the number of signal words one handle holds are the golden ones frozen from the hand copy of
-   src/probe_words.h; the codes the call indexes by are the domain's own header (include/plugin-hostd/probe_codes.h, one
+   src/probe_words.h; the codes the call indexes by are the domain's own header (include/plugin-hostd-protocol/probe_codes.h, one
    source: no hand-written signal list in src/probe_words.h); and a temporary domain with a signal word renamed gives
    the renamed word at the call, with two signal codes swapped it is refused by item.
 
@@ -51,7 +51,7 @@ PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd
 CHILD = os.path.abspath(os.environ.get("PROBE_CHILD", os.path.join(ROOT, "tests", "probe-child")))
 CLAP = os.path.abspath(os.environ.get("STRESS_CLAP", os.path.join(ROOT, "tests", "stress.clap")))
 GEN = os.path.abspath(os.environ.get("GEN", os.path.join(ROOT, "tools", "protocol-gen")))
-HEADER = os.environ.get("PROTOCOL_HEADER", "/usr/include/plugin-hostd-protocol/plugin-hostd/protocol.h")
+HEADER = os.environ.get("PROTOCOL_HEADER", "/usr/include/plugin-hostd-protocol/plugin-hostd-protocol/surface.h")
 ITEMS = ("PROBE_REASONS", "PROBE_OUTCOMES", "PROBE_STEPS", "PROBE_SIGNALS")
 LISTS = {"PROBE_REASONS": "PHD_PROBE_REASONS", "PROBE_OUTCOMES": "PHD_PROBE_OUTCOMES", "PROBE_STEPS": "PHD_PROBE_STEPS"}
 UNKNOWN_SIGNAL = "SIGNAL"
@@ -343,8 +343,8 @@ HEADER_CODES = os.path.join(os.path.dirname(HEADER), "probe_codes.h")
 def signal_word_call(dirs, tmp):
     """the call: tests/probe_signal_word.c over probe_words_open(dirs) and probe_signal_word(); the process, or None when it does
     not build"""
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     proto = os.path.dirname(os.path.dirname(HEADER))
     exe = os.path.join(tmp, "probe_signal_word")
     if not os.path.exists(exe):

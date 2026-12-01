@@ -21,7 +21,7 @@
 /** @file relay.h
  * @brief The daemon's feedback port, and the workers' feedback read on a thread of its own and written to it.
  *
- * PHD_RELAY in \<plugin-hostd/protocol.h\>. The daemon's own events and the workers' lines share one writer under one
+ * PHD_RELAY in \<plugin-hostd-protocol/surface.h\>. The daemon's own events and the workers' lines share one writer under one
  * lock, so no two lines are ever cut into each other. Unless a function says otherwise it takes that lock and may be
  * called from any thread.
  */

@@ -5,9 +5,9 @@
 (contract.d/probe there, shipped by plugin-hostd-protocol-contract), and this tree reads them from there (sorting pass V8):
 (a) golden: probe_words_open and probe_signal_word, over the protocol package's domain, give the thirteen golden signal
     words and the word for any other (tests/probe_signal_word.c, built from this tree's sources);
-(b) the old source is gone: this tree holds no contract.d/probe, no include/plugin-hostd/probe_codes.h, no install or check
+(b) the old source is gone: this tree holds no contract.d/probe, no include/plugin-hostd-protocol/probe_codes.h, no install or check
     rule for them, and plugin-hostd-contract ships no probe domain; src/probe_words.h includes the header protocol installs
-    (the compile finds <plugin-hostd/probe_codes.h> in the protocol include directory alone);
+    (the compile finds <plugin-hostd-protocol/probe_codes.h> in the protocol include directory alone);
 (c) sabotage: a temporary directory holding the domain with SIGSEGV changed, first on OMX_CONTRACT_PATH, gives the changed word at
     the call;
 (d) packaging: the spec and debian/control name plugin-hostd-protocol (-devel, -contract), whose domain plugin-hostd-protocol
@@ -39,10 +39,10 @@ def source_dir():
 
 
 def main():
-    header = os.environ.get("PROTOCOL_HEADER", "/usr/include/plugin-hostd-protocol/plugin-hostd/protocol.h")
+    header = os.environ.get("PROTOCOL_HEADER", "/usr/include/plugin-hostd-protocol/plugin-hostd-protocol/surface.h")
     proto = os.path.dirname(os.path.dirname(header))
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     src = source_dir()
     with tempfile.TemporaryDirectory() as tmp:
         exe = os.path.join(tmp, "probe_signal_word")
@@ -67,7 +67,7 @@ def main():
         r = subprocess.run([exe, scratch + ":" + src], cwd=ROOT, capture_output=True, text=True) if b.returncode == 0 else None
         check(r is not None and "SIGSEGV=SIGSEGV-x " in r.stdout, "(c) a changed signal word is the call's result")
     # (b) the old source
-    for rel in ("contract.d/probe", "include/plugin-hostd/probe_codes.h"):
+    for rel in ("contract.d/probe", "include/plugin-hostd-protocol/probe_codes.h"):
         check(not os.path.exists(os.path.join(ROOT, rel)), "(b) %s is gone from this tree" % rel)
     mk = open(os.path.join(ROOT, "Makefile")).read()
     check("install_probe_domain" not in mk and "check-probe-codes" not in mk, "(b) the Makefile has no install or check rule for the probe domain")

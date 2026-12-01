@@ -83,10 +83,10 @@ def report(root):
 def self_test():
     arms = (
         ("the protocol's copy included", "src/proc.c",
-         lambda t: t.replace("#include <plugin-db/plugin_db_vocabulary.h>", "#include <plugin-hostd/plugin_db_vocabulary.h>", 1),
+         lambda t: t.replace("#include <plugin-db/vocabulary.h>", "#include <plugin-hostd/plugin_db_vocabulary.h>", 1),
          "plugin-hostd-protocol's copy"),
         ("src/pins.h's plugin-db include dropped", "src/pins.h",
-         lambda t: t.replace("#include <plugin-db/plugin_db_constants.h>", "", 1),
+         lambda t: t.replace("#include <plugin-db/constants.h>", "", 1),
          "reaches no <plugin-db/...> header"),
         ("a plugin-db word in a file that reaches no plugin-db header", "tools/protocol-gen.c",
          lambda t: t + "\nstatic const unsigned planted = OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN;\n",

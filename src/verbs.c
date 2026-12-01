@@ -24,10 +24,10 @@
 #include <string.h>
 #include <sys/socket.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
-#include <protocol.h>
-#include <socket.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/mod-host.h>
+#include <plugin-hostd-protocol/commands.h>
+#include <plugin-hostd-protocol/socket.h>
 
 #include "descriptions.h"
 #include "descriptors.h"

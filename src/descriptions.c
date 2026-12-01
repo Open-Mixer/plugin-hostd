@@ -30,8 +30,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "confine.h"
 #include "descriptions.h"

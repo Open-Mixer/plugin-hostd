@@ -91,7 +91,7 @@ See Pins in the [guide](guide.md#pins).
 
 What to read next: `man plugin-hostd`; the verbs and error codes in the [guide](guide.md); `remote_pages` and `remote_page_get` for
 the plugin's own pages of controls; the machine-readable protocol at
-`/usr/share/plugin-hostd-protocol/plugin-hostd.json`; a C consumer can include `plugin-hostd/protocol.h`
+`/usr/share/plugin-hostd-protocol/plugin-hostd.json`; a C consumer can include `plugin-hostd-protocol/surface.h`
 (`pkg-config --cflags plugin-hostd-protocol`, package `libplugin-hostd-protocol-dev`).
 
 Measuring plugins at real-time priority

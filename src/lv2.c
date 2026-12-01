@@ -33,12 +33,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <host-errors.h>
+#include <plugin-hostd-protocol/host-errors.h>
 #include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
 #include <lv2/patch/patch.h>
-#include <mod-host.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/mod-host.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "descriptions.h"
 #include "domain_words.h"

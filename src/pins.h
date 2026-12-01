@@ -27,7 +27,7 @@
 
 #include <sys/types.h>
 
-#include <plugin-db/plugin_db_constants.h>
+#include <plugin-db/constants.h>
 
 #include "formats.h"
 

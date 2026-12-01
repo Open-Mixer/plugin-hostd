@@ -101,7 +101,7 @@ protocol for a reader of another host, mod-host's verbs on plugin-hostd and the 
 [doc/protocol.md](https://github.com/Open-Mixer/plugin-hostd-protocol/blob/main/doc/protocol.md).
 
 What it declares is installed with that library's development package (`plugin-hostd-protocol-devel`,
-`libplugin-hostd-protocol-dev`): the header `<plugin-hostd/protocol.h>` with the placement syntax, the error codes, the
+`libplugin-hostd-protocol-dev`): the header `<plugin-hostd-protocol/surface.h>` with the placement syntax, the error codes, the
 feedback events, the settings and the verbs (`pkg-config --cflags plugin-hostd-protocol`); the one verb table, its
 grammar, and the protocol and mod-host's as JSON (`pkg-config --variable=table`, `grammar`, `protocoljson` and
 `modhostjson` of `plugin-hostd-protocol`). The verbs the daemon adds are its package of omx-contract's contract
@@ -203,7 +203,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `require_pins` | 1  | 1: add admits only a plugin that has a pin (see pin_mode), its files hashed before any worker sees it, and a plugin of a format whose pin holds only in a world of its own gets a worker of its own, its world the plugin's files (a default that resolves to a pool is placed own); 0: no pin is checked |
 <!-- END GENERATED protocol:config -->
 
-Where plugins are searched is written once, in `include/plugin-hostd/search_paths.h`. The LV2 default is Zynthian's own
+Where plugins are searched is written once, in `include/plugin-hostd-protocol/search_paths.h`. The LV2 default is Zynthian's own
 `LV2_PATH` order (`/usr/lib/lv2`, `/usr/lib/<multiarch>/lv2`, `/usr/local/lib/lv2`, `/usr/local/lib/<multiarch>/lv2`)
 and then the lib64 folders; the CLAP rule is CLAP's own, `$CLAP_PATH`, then `~/.clap`, then `/usr/lib/clap`. A site adds
 its own folders in `lv2_extra` (a Zynthian image: `/zynthian/zynthian-plugins/lv2` and the like), searched after
@@ -356,7 +356,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
+`libomx-panel-db`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store

@@ -27,7 +27,7 @@
  * (libomx-domain, through domain_words_open), never in a real-time path, and refused loudly by name when it is absent or invalid.
  */
 #include "domain_words.h"
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 #include <stddef.h>
 
 /** the domain's name */

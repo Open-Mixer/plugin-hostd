@@ -56,12 +56,12 @@ PROTOCOL_JSON = $(PROTOCOL_DIR)/protocol/plugin-hostd.json
 MODHOST_JSON = $(PROTOCOL_DIR)/protocol/mod-host.json
 endif
 
-# The declared protocol is plugin-hostd-protocol's (0.5.0 or later, before 0.6), never this tree's: <plugin-hostd/protocol.h> and
+# The declared protocol is plugin-hostd-protocol's (0.5.0 or later, before 0.6), never this tree's: <plugin-hostd-protocol/surface.h> and
 # the headers it includes are found through PROTOCOL_CFLAGS, after this tree's -Iinclude (which holds the
 # vocabulary of data/, and in a scratch tree of tests/sabotage.py a changed copy of the protocol headers); the JSON of
 # protocol.h (PROTOCOL_JSON) and mod-host's (MODHOST_JSON) are its files. make check-no-protocol-copy fails when a copy
 # of any of them is back in this tree.
-PROTOCOL_INCLUDE = $(firstword $(foreach d,$(patsubst -I%,%,$(filter -I%,$(PROTOCOL_CFLAGS))),$(if $(wildcard $(d)/plugin-hostd/protocol.h),$(d))))
+PROTOCOL_INCLUDE = $(firstword $(foreach d,$(patsubst -I%,%,$(filter -I%,$(PROTOCOL_CFLAGS))),$(if $(wildcard $(d)/plugin-hostd-protocol/surface.h),$(d))))
 # what is built from them depends on them, and on a scratch copy of them in include/plugin-hostd/ where one is
 PROTOCOL_HEADERS = $(wildcard include/plugin-hostd/*.h $(PROTOCOL_INCLUDE)/plugin-hostd/*.h)
 
@@ -70,12 +70,12 @@ PROTOCOL_HEADERS = $(wildcard include/plugin-hostd/*.h $(PROTOCOL_INCLUDE)/plugi
 CONTRACT_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-contract 2>/dev/null)
 # omx-dsp's rendered definitions (omx-dsp-devel, libomxdsp-dev): the probe runner's default rates are its ORACLE_FLOOR_RATES
 # (the oracle rates left omx-contract for omx-dsp); its include directory only, none of its floating-point flags
-OMXDSP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags-only-I omxdsp 2>/dev/null)
+OMXDSP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags-only-I omx-dsp 2>/dev/null)
 
 # the qualification store's reader, plugin-qualification-db (<plugin-qualification-db/pqdb.h>): pkg-config when it is installed, a
 # checkout of it otherwise (PQDB_DIR, its library built in place). Its DDL builds the fixtures of the tests: the installed
 # one (pkg-config --variable=schema), else PQDB_SCHEMA, else the checkout's schema/qualification.sql; the daemon reads the store through the library only, never a file of records
-PQDB_DIR ?= ../plugin-db-qualification
+PQDB_DIR ?= ../plugin-qualification-db
 ifeq ($(shell $(PKG_CONFIG) --exists plugin-qualification-db && echo true), true)
 PQDB_CFLAGS = $(shell $(PKG_CONFIG) --cflags plugin-qualification-db)
 PQDB_LIBS = $(shell $(PKG_CONFIG) --libs plugin-qualification-db)
@@ -86,11 +86,11 @@ PQDB_LIBS = -L$(PQDB_DIR) -lplugin-qualification-db -Wl,-rpath,$(abspath $(PQDB_
 PQDB_SCHEMA ?= $(PQDB_DIR)/schema/qualification.sql
 endif
 
-# the descriptions store's reader, omx-panel's libomx-panel-store (<omx-panel/omx_panel_store.h>, omx-panel-store-devel,
-# libomx-panel-store-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
-# build with no store library has no description_get to answer. Its command, omx-panel-store, writes the tests' stores
-PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-store)
-PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-store)
+# the descriptions store's reader, omx-panel's libomx-panel-db (<omx-panel/db.h>, omx-panel-db-devel,
+# libomx-panel-db-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
+# build with no store library has no description_get to answer. Its command, omx-panel-db, writes the tests' stores
+PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-db)
+PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-db)
 
 # CLAP headers for the test plugin: pkg-config when clap-devel is installed, CLAP_CFLAGS=-I<dir> otherwise
 CLAP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags clap 2>/dev/null)
@@ -122,8 +122,8 @@ INCS = -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(DOMAIN_CFLAGS) $(PQDB_CFLAGS
 # family ids of src/machine.h) are rendered, include/plugin-hostd/machine_codes.h. The probe and the generator read OMX_CONTRACT_PATH (their test entry: a ':' list, the first
 # directory holding the domain wins) and the daemon the installed contract directory only; the tests of this tree run the
 # CLIs over this checkout's own documents, the installed contract directory after it
-DOMAIN_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libomx-domain 2>/dev/null)
-DOMAIN_LIBS ?= $(shell $(PKG_CONFIG) --libs libomx-domain 2>/dev/null)
+DOMAIN_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-contract-domain 2>/dev/null)
+DOMAIN_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-contract-domain 2>/dev/null)
 INSTALLED_CONTRACT_DIR := $(shell $(PKG_CONFIG) --variable=contractdir omx-contract 2>/dev/null)
 # the caller's own OMX_CONTRACT_PATH, before this checkout's contract.d joins it: what a recipe that stages the package
 # plugin-hostd itself reads beside its staging (the checkout's contract.d/plugin-hostd/ holds the nested domains and no
@@ -140,7 +140,7 @@ OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
 # (render-verbs below); the daemon's verbs and reply codes are rendered in plugin-hostd-protocol, beside protocol.h
-RENDERED = include/plugin-hostd/plugin_hostd_vocabulary.h
+RENDERED = include/plugin-hostd/vocabulary.h
 # the error words of the extension errors: every refusal number the protocol declares a code for, written at build time
 # from plugin-hostd-protocol's JSON of the protocol (beside PROTOCOL_JSON) and never committed (src/session.c)
 .DEFAULT_GOAL := all
@@ -216,7 +216,7 @@ endif
 $(OBJ) src/main-test.o src/main-test-empty.o: $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS)
 
 # the host class of the history is the probe's machine class: the machine domain's band words; the JSON string literals of the
-# daemon and the probe are spelled by omx-contract's one writer, <omxcontract/omx_json_write.h> (check-no-json-escape-loop)
+# daemon and the probe are spelled by omx-contract's one writer, <omx_json_write.h> (check-no-json-escape-loop)
 src/machine.o src/json.o src/transforms.o: INCS += $(CONTRACT_CFLAGS)
 
 src/descriptors.o: src/descriptors.h src/describe.h src/json.h src/formats.h src/supervisor.h
@@ -358,7 +358,7 @@ render-verbs check-rendered:
 	for d in $(OWNER_DOMAINS); do sh $(INSTALL_CONTRACT_DIR) --domain contract.d/$$d $$tmp $(PROG) >/dev/null; done; \
 	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $$tmp $(OWNER_DOMAINS) >/dev/null; \
 	OMX_CONTRACT_PATH=$$tmp$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) \
-	  $(OMX_CONTRACT) render --target c --package $(PROG) --installed $(foreach d,$(VOCABULARY_DOMAINS),--with-domain contract.d/$(d)) --out include/plugin-hostd $(if $(filter check-rendered,$@),--check); \
+	  $(OMX_CONTRACT) render --target c --package $(PROG) --installed $(foreach d,$(VOCABULARY_DOMAINS),--with-domain contract.d/$(d)) --out include $(if $(filter check-rendered,$@),--check); \
 	if [ $@ = render-verbs ]; then test -n "$$renderer" || { echo "$@: pkg-config names no omx-contract version" >&2; exit 1; }; \
 	  echo "$$renderer" > $(RENDERED_WITH); fi
 
@@ -373,7 +373,7 @@ check-machine-codes:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; cp -r contract.d/machine $$tmp/; \
 	$(OMX_CONTRACT) validate --contract-dir $$tmp; \
 	$(OMX_CONTRACT) fmt --check --contract-dir $$tmp; \
-	$(OMX_CONTRACT) render --target c --package machine --contract-dir $$tmp --out include/plugin-hostd --check
+	$(OMX_CONTRACT) render --target c --package machine --contract-dir $$tmp --out include --check
 
 # the machine domain is a valid document, the codes header is its render, and the installed tree opens through the
 # loader (tests/machine_domain.py; DOMAIN_CFLAGS and DOMAIN_LIBS name a loader that pkg-config does not find)
@@ -387,12 +387,12 @@ test-machine-domain: $(PROBE) $(PROG_TEST) $(PROG_TEST_EMPTY) tools/protocol-gen
 .PHONY: test-probe-domain
 test-probe-domain: $(PROBE) tools/protocol-gen tests/probe-child tests/stress.clap
 	OMX_CONTRACT='$(OMX_CONTRACT)' INSTALL_CONTRACT_DIR='$(INSTALL_CONTRACT_DIR)' PROBE=./$(PROBE) GEN=./tools/protocol-gen \
-	  PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd/protocol.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_domain.py
+	  PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd-protocol/surface.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_domain.py
 
 # the probe words are plugin-hostd-protocol's domain and this tree reads them from there (tests/probe_owner_test.py)
 .PHONY: test-probe-owner
 test-probe-owner:
-	PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd/protocol.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_owner_test.py
+	PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd-protocol/surface.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_owner_test.py
 
 # plugin-db's words are read from plugin-db's own headers, never plugin-hostd-protocol's copy (#250, plugin-db#34):
 # tests/plugin_db_words_home.py, with its sabotage arms
@@ -434,7 +434,7 @@ check-no-protocol-copy:
 	python3 tests/no_protocol_copy.py --self-test
 
 # The JSON string literals of the daemon and the probe are spelled by omx-contract's one writer,
-# <omxcontract/omx_json_write.h>: no C file of this tree carries an escape loop of its own (tests/no_json_escape_loop.py,
+# <omx_json_write.h>: no C file of this tree carries an escape loop of its own (tests/no_json_escape_loop.py,
 # with its --self-test, which plants each shape of loop in a scratch tree and must see it red)
 check-no-json-escape-loop:
 	python3 tests/no_json_escape_loop.py
@@ -600,8 +600,8 @@ test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/daemon_test.py
 
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
-# ask and description_changed, over a store of each test's own written with the installed omx-panel-store command
-# (tests/description_test.py). Required here: a build host with no omx-panel-store fails it rather than skipping it
+# ask and description_changed, over a store of each test's own written with the installed omx-panel-db command
+# (tests/description_test.py). Required here: a build host with no omx-panel-db fails it rather than skipping it
 test-description: $(PROG_TEST) $(FAKE)
 	DESCRIPTION_TEST_REQUIRED=1 PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/description_test.py
 
@@ -688,7 +688,7 @@ test-proc-term: $(PROC_TERM_TEST)
 $(PROC_TERM_TEST): tests/proc_term_test.c src/proc.c src/confine.c src/conf.c src/proc.h src/confine.h src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/proc_term_test.c src/proc.c src/confine.c src/conf.c -pthread $(PIN_LIBS) $(CJSON_LIBS) -lm
 
-# the search settings (src/conf.c, plugin-hostd-protocol's plugin-hostd/search_paths.h): the default lists, $LV2_PATH, lv2_extra, $CLAP_PATH
+# the search settings (src/conf.c, plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h): the default lists, $LV2_PATH, lv2_extra, $CLAP_PATH
 test-conf: $(CONF_TEST)
 	./$(CONF_TEST)
 	python3 tests/search_paths_once.py
@@ -804,7 +804,7 @@ JACK_SERVER ?= pipewire
 # the reply curve_points must give, from omx-dsp's omx_curve_points_marked (header only) in the protocol's reply row (its
 # PHD_WORD_NONE for no mark): the real instances' curves are held
 # to it in tests/jack_e2e.py
-OMXDSP_TEST_CFLAGS = $(shell $(PKG_CONFIG) --cflags omxdsp 2>/dev/null)
+OMXDSP_TEST_CFLAGS = $(shell $(PKG_CONFIG) --cflags omx-dsp 2>/dev/null)
 tests/curve_reply: tests/curve_reply.c
 	@test -n "$(OMXDSP_TEST_CFLAGS)" || { echo "tests/curve_reply needs omx-dsp-devel" >&2; exit 1; }
 	$(CC) -std=gnu99 -Wall -Wextra -Werror -O2 $(OMXDSP_TEST_CFLAGS) $(PROTOCOL_CFLAGS) -o $@ $< -lm
@@ -888,7 +888,7 @@ tests/host_scenarios: $(PROTOCOL_RUNNER) $(PROTOCOL_LIB)
 tests/jack_levels: tests/jack_levels.c
 	$(CC) $(shell $(PKG_CONFIG) --cflags jack) $(CFLAGS) -Werror -o $@ $< $(shell $(PKG_CONFIG) --libs jack) $(PIN_LIBS) -lm
 
-# what <plugin-hostd/protocol.h> (plugin-hostd-protocol's) declares, written out in this tree's pages: docs/guide.md and the
+# what <plugin-hostd-protocol/surface.h> (plugin-hostd-protocol's) declares, written out in this tree's pages: docs/guide.md and the
 # man page between their markers, and the probe output's schema. The JSON of the protocol and mod-host's are
 # plugin-hostd-protocol's (PROTOCOL_JSON, MODHOST_JSON)
 GEN = tools/protocol-gen

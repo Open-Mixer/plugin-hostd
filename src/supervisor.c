@@ -33,10 +33,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/mod-host.h>
 #include <plugin-db/pin.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/utils.h>
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 

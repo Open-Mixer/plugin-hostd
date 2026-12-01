@@ -18,7 +18,7 @@
 
 #include "json.h"
 
-#include <omxcontract/omx_json_write.h>
+#include <omx_json_write.h>
 
 /* ---------------------------------------------------------------- strings that grow */
 
@@ -90,7 +90,7 @@ void sb_printf(sb_t *b, const char *fmt, ...)
 }
 
 /* a JSON string: the bytes of a valid UTF-8 text as they are, each one spelled by omx-contract's one JSON writer
- * (<omxcontract/omx_json_write.h>: a quote and a backslash backslashed, a control character \n or \u00XX, 0x7f and every
+ * (<omx_json_write.h>: a quote and a backslash backslashed, a control character \n or \u00XX, 0x7f and every
  * byte above it as it is); a byte that is not UTF-8 becomes U+FFFD, so the document stays a UTF-8 text */
 void sb_str(sb_t *b, const char *s)
 {

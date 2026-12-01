@@ -22,7 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "session.h"
 #include "reply_words.h"

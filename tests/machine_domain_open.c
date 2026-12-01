@@ -3,7 +3,7 @@
 /* machine_domain_open <dir> <item> <word> <text key> <lang>: opens the domain `machine` in the installed
  * directory <dir> (omx_domain_open_at), finds the word and one catalog text; exit 0 and one line on success, 1 and the
  * reason otherwise. A test's way to read an installed tree the way the loader does (tests/machine_domain.py). */
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 
 #include <stdio.h>
 

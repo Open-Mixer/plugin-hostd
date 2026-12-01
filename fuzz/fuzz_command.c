@@ -81,12 +81,12 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
-#include <protocol.h>
+#include <plugin-hostd-protocol/host-errors.h>
+#include <plugin-hostd-protocol/mod-host.h>
+#include <plugin-hostd-protocol/commands.h>
 
-#include <plugin-hostd/protocol.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <plugin-hostd-protocol/utils.h>
 
 #include "session.h"
 #include "supervisor.h"

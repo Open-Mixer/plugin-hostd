@@ -3,8 +3,8 @@
 # grammar, not ours: the "<verb> <instance_number>" lines of mod-host's README (plugin-hostd-protocol's doc/protocol.md) are the commands of verbs.c's table, no
 # more and no fewer, and each one's format in mod-host.h takes a number first. The type alone does not make an
 # instance verb: "transport %i" and "monitor_midi_program %i" take a number that is not one. And no verb is spelled in the C sources: a verb of mod-host.h, of
-# plugin-hostd/protocol.h or of the daemon's declaration (the domain plugin-hostd-protocol, rendered into
-# plugin-hostd/plugin_hostd_protocol_host_verbs.h) is read from its declaration, so a C string that starts with one, its
+# plugin-hostd-protocol/surface.h or of the daemon's declaration (the domain plugin-hostd-protocol, rendered into
+# plugin-hostd-protocol/host_verbs.h) is read from its declaration, so a C string that starts with one, its
 # word or its format, is a copy. The declarations are plugin-hostd-protocol's (tests/declared.py).
 import os, re, sys
 
