@@ -5094,6 +5094,73 @@ def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_cod
 
 
 @test
+def a_chain_at_the_top_of_the_table_is_still_watched_by_the_tick():
+    """the tick walks the chains up to the highest number in use, not the whole table (#367): a chain numbered 9999, the
+    last slot, that never forms is said stalled as one numbered 5 is, and once 9999 is gone 5 still is watched"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    refuse = harness.scratch_path("plugin-hostd-refuse-add.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_REFUSE_ADD": refuse}, conf={"chain_form_timeout_ms": "600"})
+    try:
+        for i in (1, 2, 3, 4):
+            d.expect("add clap:fake#top%d %d" % (i, i), "resp %d" % i)
+        open(refuse, "w").close()
+        mark = d.mark()
+        d.expect("chain 9999 1 2", "resp 0")
+        stalled = d.wait_event("chain_stalled 9999 ", since=mark)
+        check(stalled.startswith("chain_stalled 9999 1 add "), "the top slot's chain is watched: %s" % stalled)
+        d.expect("chain_clear 9999", "resp 0")
+        mark = d.mark()
+        d.expect("chain 5 3 4", "resp 0")
+        stalled = d.wait_event("chain_stalled 5 ", since=mark)
+        check(stalled.startswith("chain_stalled 5 3 add "), "a chain below a top that went is watched: %s" % stalled)
+    finally:
+        d.close()
+        for f in (log, refuse):
+            if os.path.exists(f):
+                os.unlink(f)
+
+
+def main_thread_cpu_us_per_s(pid, seconds=1.0, windows=3):
+    """the daemon's main thread, where the tick runs: its time on a CPU (schedstat, nanoseconds) per second, the least
+    of a few windows, so that a window another process disturbed does not count"""
+    def oncpu():
+        with open("/proc/%d/task/%d/schedstat" % (pid, pid)) as f:
+            return int(f.read().split()[0])
+    best = None
+    for _ in range(windows):
+        a = oncpu()
+        time.sleep(seconds)
+        v = (oncpu() - a) / seconds / 1e3
+        best = v if best is None else min(best, v)
+    return best
+
+
+@test
+def a_formed_chain_costs_the_idle_tick_next_to_nothing():
+    """the idle tick runs every idle_ms whatever the controller does: a daemon holding one formed chain spends on its
+    main thread about what it spends holding the same members unchained (#367). The tick walked the 10 000 slots of the
+    chain table three times, about 300 000 instructions a tick and four times the time of a tick with no chain"""
+    if not os.path.exists("/proc/self/task/%d/schedstat" % os.getpid()):
+        print("skipping a_formed_chain_costs_the_idle_tick_next_to_nothing: no schedstat", file=sys.stderr)
+        return
+    d = daemon()
+    try:
+        for i in (1, 2):
+            d.expect("add clap:fake#tick%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+        unchained = main_thread_cpu_us_per_s(d.proc.pid)
+        mark = d.mark()
+        d.expect("chain 1 1 2", "resp 0")
+        d.wait_event("chain_formed 1 ", since=mark)
+        time.sleep(0.5)
+        chained = main_thread_cpu_us_per_s(d.proc.pid)
+        check_timing(chained <= 1.5 * unchained + 200,
+                     "the tick with one chain: %.0f us/s on the main thread, unchained %.0f us/s" % (chained, unchained))
+    finally:
+        d.close()
+
+
+@test
 def under_require_pins_a_chain_of_lv2_members_runs_in_a_world_of_the_union_of_their_bundles():
     """an LV2 pin holds only in a world narrowed to the plugin's bundle: a chain's worker sees a world narrowed to the union
     of its members' bundles, each linked once, so a chain of pinned LV2 members forms under require_pins; a chain with a

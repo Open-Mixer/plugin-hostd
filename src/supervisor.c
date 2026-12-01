@@ -82,6 +82,8 @@ static int g_npools;
 static worker_env_t g_env[FORMATS_MAX];
 static chain_t *g_chain[MAX_INSTANCE];
 static int g_nchains;
+/* one past the highest chain number in use: what the tick walks, not the MAX_INSTANCE slots of the table (#367) */
+static int g_chain_top;
 /* the audio cores as a cpu list, while placement spread found any (docs/placement.md): every new worker is pinned to
  * the whole list, never to one core of it, so the kernel may keep a chain of workers linked in series on a warm core */
 static char g_audio_cpus[sizeof(((worker_env_t *)0)->cpus)];
@@ -100,6 +102,27 @@ typedef struct PLAN_T {
 } plan_t;
 static plan_t *g_plan[MAX_INSTANCE];
 static int g_nplans;
+/* one past the highest plan number in use, as g_chain_top is for the chains */
+static int g_plan_top;
+
+/* a chain's or a plan's slot set or cleared, and the top of its table kept: the slots at and past the top are empty */
+static void chain_slot(int id, chain_t *c)
+{
+    g_chain[id] = c;
+    if (c && id >= g_chain_top)
+        g_chain_top = id + 1;
+    while (g_chain_top > 0 && !g_chain[g_chain_top - 1])
+        g_chain_top--;
+}
+
+static void plan_slot(int id, plan_t *p)
+{
+    g_plan[id] = p;
+    if (p && id >= g_plan_top)
+        g_plan_top = id + 1;
+    while (g_plan_top > 0 && !g_plan[g_plan_top - 1])
+        g_plan_top--;
+}
 
 static int chain_form(chain_t *c);
 static void rack_forget(int id);
@@ -1905,17 +1928,17 @@ void sup_tick(void)
     history_tick(now / 1000);
     /* a plan is made again at a quarantine of a member and when its regroup timer is due, here and never mid-cycle of a
      * worker: before the chains are gathered, so that a segment the new plan dissolves is not formed first */
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         if (g_plan[n] && (g_plan[n]->replan || (g_plan[n]->regroup_ms && now >= g_plan[n]->regroup_ms)))
             plan_again(n);
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         if (g_chain[n] && g_chain[n]->rejoin)
         {
             g_chain[n]->rejoin = 0;
             if (!chain_whole(g_chain[n]))
                 chain_form(g_chain[n]);
         }
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
     {
         int k;
 
@@ -1929,9 +1952,9 @@ void sup_tick(void)
             }
     }
     /* a chain still forming past chain_form_timeout_ms is said once, with what held it */
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         chain_stall_check(g_chain[n], now);
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
     {
         int k;
 
@@ -1939,10 +1962,10 @@ void sup_tick(void)
             chain_stall_check(g_plan[n]->seg[k], now);
     }
     /* a worker that refused a chain on a respawn or a rejoin: no one is waiting for a reply, the event says it */
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         if (g_chain[n] && g_chain[n]->refused)
             chain_refused(g_chain[n]);
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         if (g_plan[n])
             plan_worker_refused(g_plan[n]);
 }
@@ -2136,7 +2159,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
         if (!c)
             goto out_of_memory;
         c->id = chain_id;
-        g_chain[chain_id] = c;
+        chain_slot(chain_id, c);
         g_nchains++;
     }
     ids = realloc(c->ids, (c->n + 1) * sizeof(int));
@@ -2184,7 +2207,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     else
     {
         w->chain = NULL;
-        g_chain[chain_id] = NULL;
+        chain_slot(chain_id, NULL);
         g_nchains--;
         free(c->ids);
         free(c);
@@ -2638,7 +2661,7 @@ static void chain_free(chain_t *c)
     }
     else
     {
-        g_chain[c->id] = NULL;
+        chain_slot(c->id, NULL);
         g_nchains--;
     }
     free(c->ids);
@@ -4060,7 +4083,7 @@ char *sup_chain(int id, const int *ids, int n)
             return sup_resp(ERR_MEMORY_ALLOCATION);
         }
         c->id = id;
-        g_chain[id] = c;
+        chain_slot(id, c);
         g_nchains++;
     }
     /* a member the new order leaves out goes back to a worker of its own */
@@ -4411,7 +4434,7 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
         if (at[k] && !formed[k] && !chain_whole(at[k]))
             formed[k] = 1;
     /* the new plan stands before its segments form: a member that leaves one finds it there */
-    g_plan[p->id] = p;
+    plan_slot(p->id, p);
     for (k = 0; k < pp->nseg; k++)
         if (formed[k])
             chain_form(at[k]);
@@ -4539,7 +4562,7 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
             memcpy(p->seg, old->seg, old->nseg * sizeof(chain_t *));
             p->nseg = old->nseg;
         }
-        g_plan[id] = p;
+        plan_slot(id, p);
     }
     if (!old || strcmp(old->segments, p->segments) || strcmp(old->reasons, p->reasons))
         event(PHD_EVENT_PLAN_REASON_FMT, id, p->reasons);
@@ -4646,7 +4669,7 @@ static void plans_replan_for(int id)
 {
     int n, k;
 
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id)
                 g_plan[n]->replan = 1;
@@ -4660,7 +4683,7 @@ static void plans_regroup(int id, int64_t now, int arm)
 
     if (g_conf.history_regroup_s <= 0)
         return;
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id && (arm || g_plan[n]->regroup_ms))
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
@@ -4707,7 +4730,7 @@ char *sup_plan_clear(int id)
         chain_free(c);
     }
     /* the members that share with no one are alone already: a plan that is cleared leaves them where they stand */
-    g_plan[id] = NULL;
+    plan_slot(id, NULL);
     g_nplans--;
     plan_free(p);
     return sup_resp(SUCCESS);
