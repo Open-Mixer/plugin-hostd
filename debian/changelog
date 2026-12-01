@@ -1,3 +1,10 @@
+plugin-hostd (0.23.9) unstable; urgency=medium
+
+  * bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
+    (#372)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Tue, 01 Dec 2026 09:06:12 +0100
+
 plugin-hostd (0.23.8) unstable; urgency=medium
 
   * the idle tick asks once whether any child exited, each worker only when
