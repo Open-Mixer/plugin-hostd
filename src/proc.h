@@ -120,6 +120,15 @@ int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **repl
 int proc_dead(pid_t pid);
 
 /**
+ * @brief Whether any child of this process has exited and is not reaped, in one call for all of them, reaping none.
+ *
+ * The tick asks this once and asks proc_dead of each worker only when it says 1 (#368).
+ *
+ * @return 1 when a child has exited, or when it cannot tell (no child at all, an error); 0 when every child still runs
+ */
+int proc_any_exited(void);
+
+/**
  * @brief Reaps `pid` if it has exited.
  *
  * @param pid the process; 0 or below counts as exited

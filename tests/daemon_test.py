@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # plugin-hostd against workers that are not plugin hosts (tests/fake-host). No jack, no plugin: the daemon's own
 # behaviour, over the wire, the way a controller sees it. tests/jack_e2e.sh runs the real workers.
-import errno, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, time
+import errno, json, os, re, resource, shutil, signal, struct, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -5091,6 +5091,45 @@ def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_cod
         for f in (log, refuse):
             if os.path.exists(f):
                 os.unlink(f)
+
+
+WAITID_COUNT = os.path.abspath(os.environ.get("WAITID_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "waitid-count.so")))
+
+
+@test
+def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
+    """the tick asks once for every child whether one exited, and asks each worker only when one did (#368): with 24
+    workers up and none dying, two seconds of ticks make no waitid of one pid, where each tick asked each of the 24;
+    and a worker killed then is still found dead and started again"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    counter = harness.scratch_path("plugin-hostd-waitid.")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 16)
+    d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
+    try:
+        for i in range(1, 25):
+            d.expect("add clap:fake#idle%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+
+        def read():
+            with open(counter, "rb") as f:
+                return struct.unpack("@2l", f.read(16))
+        pid0, all0 = read()
+        time.sleep(2.0)
+        pid1, all1 = read()
+        check(pid1 - pid0 < 24, "waitid of one pid in 2 s with 24 workers up and none dying: %d, and of every child %d" %
+              (pid1 - pid0, all1 - all0))
+        check(all1 - all0 > 0, "the tick ran and asked for every child at once: %d" % (all1 - all0))
+        k, w = d.holder(5)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("worker_respawned %s " % k, since=mark)
+        d.wait_event("instance_restored 5 ", since=mark)
+    finally:
+        d.close()
+        if os.path.exists(counter):
+            os.unlink(counter)
 
 
 @test

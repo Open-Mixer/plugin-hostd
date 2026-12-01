@@ -1886,11 +1886,13 @@ void sup_tick(void)
     int n;
     int64_t now = proc_now_ms();
     worker_t *list[1024];
-    int count = g_nworkers < 1024 ? g_nworkers : 1024;
+    int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
 
     sup_pins_poll();
     proc_term_poll();
     moved_dirty();
+    /* one waitid for every child: a worker is asked whether it died only when some child did (#368) */
+    exited = proc_any_exited();
     memcpy(list, g_workers, count * sizeof(worker_t *));
     for (n = 0; n < count; n++)
     {
@@ -1901,7 +1903,7 @@ void sup_tick(void)
             found |= g_workers[i] == w;
         if (!found)
             continue;
-        if (w->state == W_UP && proc_dead(w->pid))
+        if (w->state == W_UP && (exited || w->pid <= 0) && proc_dead(w->pid))
             on_death(w, -1);
         else if (w->leaving_pid > 0)
             leaving_tick(w);
