@@ -108,13 +108,44 @@ and it travels in the plugin's pin as the word `pool=cores` (or `pool=off`) afte
 
 A CLAP or lv2-clap worker of a plugin whose pin says `pool=cores` (and is not a refusal) is started with
 `--thread-pool=on`, after the cpus above are set, so the mask it sizes the pool from is the one the policy gave it. The
-plugin runs in a worker of its own: the planner leaves it alone (`verdict-isolated`), a `pool:` placement and a chain
-are refused for it, and a respawn starts the worker with the option again. Every other worker is started with no
-option, the host's `qualified`, which grants the pool to no plugin. The pool's waits past the block are in the worker's
-`xruns` line, so they are attributed as any xrun is. Pins are read while `require_pins` is on, so the pool is too.
+plugin runs in a worker of its own, or as a member of a chain (`chain`, `add ... chain:<chain>`, a plan's segment), whose
+worker is then started with the option too (plugin-hostd#355, the owner's ruling of 2026-11-30): a rack keeps the cheap
+chain and still uses the cores. A `pool:` placement is refused for it, and a pool's worker never gets the option: it
+holds plugins that sit anywhere in the graph.
+
+omx-clap-host's `on` serves every instance of the worker that asks for `clap.thread-pool`; it has no grant per instance
+yet. So a chain's worker gets the option when a member's pin grants it and no member's pin says `pool=off`: a member
+its qualification measured not faster or not safe with the pool keeps the option away from the whole chain. A member
+that asks for the pool with no word in its pin runs its tasks on the helpers as the extension lets any host run them, in
+parallel and at the audio thread's priority (omx-clap-core docs/thread-pool.md). A granting member that joins a running
+chain whose worker was started without the option, or a `pool=off` member that joins one started with it, forms the
+chain again in a worker started as its members now say, a restart of the chain; a respawn starts it with the option
+again. Every other worker is started with no option, the host's `qualified`, which grants the pool to no plugin. The
+pool's waits past the block are in the worker's `xruns` line, so they are attributed as any xrun is. Pins are read while
+`require_pins` is on, so the pool is too.
 
 Measured
 --------
+
+**The thread pool of a chain (plugin-hostd#355), a build host, 2026-11-30.** `bench/chain-thread-pool.sh`: a chain of two
+members, omx-clap-core's pool fixture (`fake_pool`, 16 tasks a block of 48 sine voices each, made an effect by
+`bench/fake_pool_effect.patch`) then a passthrough, added `chain:1` under `require_pins 1`, the workers on cpus 4-7
+(`worker_env`), a private PipeWire at 48000 Hz and 256 frames (budget 5333.3 µs), 60 s each (11 249 blocks), the chain
+node's duration per block from `pw-profiler`. The host (Intel Core Ultra 9 285K) was shared with other jobs, load 16 to 27 on
+24 cores; omx-clap-host 0.36.0. Before, the devel daemon (0.23.2) refused the fixture's pin with `pool=cores` in the
+chain (`resp -501`), and the chain ran with it pinned without the word, serial:
+
+| daemon | pin | worker | mean µs | p50 µs | p99 µs | p99.9 µs | max µs | over budget |
+|---|---|---|---|---|---|---|---|---|
+| devel 0d7c3f54 (before) | `pool=cores` refused, then none | `qualified` | 564.7 | 554.5 | 647.1 | 666.5 | 1248.1 | 0 |
+| this branch (after) | `pool=cores` | `on`, `--thread-pool=on` | 233.8 | 207.6 | 420.5 | 543.9 | 591.0 | 0 |
+| this branch, control | none | `qualified` | 573.9 | 566.9 | 653.3 | 678.8 | 976.3 | 0 |
+
+The chain's block takes 2.7 times less at the median with the pool, 1.5 times less at p99, on four cores (three
+helpers); the control shows the difference is the pool and not the daemon. The Pi 5 figure the ruling cites (48 voices,
+256 frames, the fixture alone in omx-clap-core's bench: 2086 µs serial, 537 µs pooled) is the same fixture on slower
+cores; a chain under plugin-hostd on the Pi is not measured here.
+
 
 On a Pi 5 (docs/evidence/placement-pi5-2026-10-29/): two and three LV2 instruments (Obxd, Monique) in
 workers of their own, 60 s each, under the first `spread` (one core each). The workers sat on cores 1-3 and the daemon

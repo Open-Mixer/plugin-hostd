@@ -160,8 +160,12 @@ isolated drives, four plugins alone) and 10 workers once those four share the po
 Placement: one add command, owner ruling 2026-11-30
 ---------------------------------------------------
 
-Status: RULED by the owner 2026-11-30, accepted as proposed. This section is law for how a plugin is placed; the
-arrangements above stay what they are, and become the values of one placement. The code follows in a later wave:
+Status: RULED by the owner 2026-11-30, accepted as proposed, and implemented (plugin-hostd#354, #355). This section is
+law for how a plugin is placed; the arrangements above stay what they are, and become the values of one placement. On
+the wire the add is `add <uri> <instance> to <rack> [place=<mode>]`, answered `resp <instance> <placement> <reasons>`;
+a safety refusal is `resp -546 <mode> own <reason>`; `rack_set <rack> placement=<mode>` is the rack's default and
+`rack_get <rack>` gives each member as `<instance>/<request>/<placed>`, the request being what persists. A rack's chain
+is the chain of the rack's number. The issues:
 plugin-hostd-protocol#216 (the words), plugin-hostd#354 (the command), plugin-hostd#355 (the thread pool of a chain),
 zynthian-ui#187 (the plugin card).
 
@@ -189,9 +193,10 @@ zynthian-ui#187 (the plugin card).
 - **Controllers.** Zynthian's plugin card gets "Advanced → Placement": Auto (recommended) / Alone / In chain / Shared
   pool, showing plugin-hostd's reason line. The console's isolated trips keep sending `auto`.
 
-**The thread pool of a chain (a separate issue, plugin-hostd#355).** Today only a worker that holds one plugin, `own`,
-whose pin grants it, gets the CLAP thread pool (`worker_start` in src/supervisor.c: a worker of a pool or a chain keeps
-the option away). The ruling grants it to chain workers too. On a Pi 5, 48 voices at 256 frames, the pool takes the
+**The thread pool of a chain (a separate issue, plugin-hostd#355).** Before it only a worker that held one plugin, `own`,
+whose pin grants it, got the CLAP thread pool (`worker_start` in src/supervisor.c: a worker of a pool or a chain kept
+the option away). The ruling grants it to chain workers too, and so it is now: a chain's worker is started with the pool
+when a member's pin grants it and no member's pin says `pool=off` ([placement.md](placement.md#the-clap-thread-pool)). On a Pi 5, 48 voices at 256 frames, the pool takes the
 mean process time from 2086 µs to 537 µs; a chain costs 62 MB and 167 k context switches where the same plugins `own`
 cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). With the pool a rack keeps the cheap chain
 and still uses the Pi's cores.
