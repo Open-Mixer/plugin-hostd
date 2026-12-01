@@ -1032,6 +1032,13 @@ int pins_pool_cores(const char *uri)
     return p && !strcmp(p->pool, PHD_PIN_POOL_CORES) && strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED);
 }
 
+int pins_pool_off(const char *uri)
+{
+    const pin_t *p = find(bare(uri));
+
+    return p && !strcmp(p->pool, PHD_PIN_POOL_OFF);
+}
+
 const char *pins_verdict(const char *uri)
 {
     const pin_t *p = find(bare(uri));

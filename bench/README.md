@@ -153,6 +153,16 @@ many it rated suitable.
 The DSP load of class `ci` comes from a container on a shared machine and tells nothing about a device; it is there to
 show the format. Compare rows of one document, or of documents of one class.
 
+The thread pool of a chain
+--------------------------
+
+`bench/chain-thread-pool.sh` is a measurement of its own, outside the matrix: one chain of omx-clap-core's pool fixture
+(`fake_pool`, made an effect by `fake_pool_effect.patch`) and a passthrough under one daemon, its worker started with
+the CLAP thread pool or without it, the chain node's duration per block from `pw-profiler` in a private PipeWire
+(plugin-hostd#355). Its header says how to build the fixture; `MODE`, `POOL_WORD` (`cores` or `none`) and
+`PLUGIN_HOSTD` choose the row, and one line per run goes to `$OUT/summary.txt`. The figures of 2026-11-30 are in
+[docs/placement.md](../docs/placement.md#measured).
+
 Tests
 -----
 

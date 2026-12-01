@@ -96,6 +96,16 @@ static int alone_reason(const planner_settings_t *s, const planner_member_t *m)
 }
 
 /* the median of the costs the segment holds that are known; 0 when none is: a member of unknown cost counts as that */
+int planner_alone_reason(const planner_settings_t *s, const planner_member_t *m)
+{
+    return alone_reason(s, m);
+}
+
+double planner_member_cost(const planner_member_t *m)
+{
+    return member_cost(m);
+}
+
 static double assumed_cost(const planner_member_t *m, int first, int count)
 {
     double known[PLANNER_MEMBERS_MAX];
