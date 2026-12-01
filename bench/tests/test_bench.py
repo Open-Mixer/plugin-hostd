@@ -1012,6 +1012,21 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["family"], table["modes"], sc["id"])
             self.assertTrue(set(sc.get("unshared", [])) <= set(sc["plugins"]), sc["id"])
 
+    def test_surge_is_a_clap_instrument_with_no_lv2_build(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            table = json.load(f)
+        sc = next(s for s in table["scenarios"] if s["id"] == "surge")
+        self.assertEqual(sc["plugins"], ["surge"])
+        p = table["plugins"]["surge"]
+        self.assertTrue(p["instrument"])
+        self.assertIn("clap", p)
+        self.assertNotIn("lv2", p)
+        cat = bench.Catalog(table, None)
+        for host in ("H3", "H4"):
+            with self.assertRaises(bench.Refused) as cm:
+                cat.for_host("surge", host)
+            self.assertIn("no LV2 build", str(cm.exception))
+
     def test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut(self):
         with open(os.path.join(BENCH, "scenarios.json")) as f:
             table = json.load(f)

@@ -80,6 +80,7 @@ for an instrument, wired through the plugins in series into the playback ports.
 | `chain3` | omx-comp, Calf Compressor, omx-delay; a chain under H2, three instances in series elsewhere |
 | `clap16` | 16 instances of omx-comp |
 | `pianoteq` | Pianoteq 9 playing chords |
+| `surge` | Surge XT playing chords: the CLAP build on H1 and H2; Surge XT has no LV2 build, so H3 and H4 read `unsupported`, and a machine without `SurgeXT.clap` on the CLAP path reads `unsupported` on all four |
 | `kill1` | omx-comp, then `kill -9` of the process that holds it |
 | `cvp3`, `cvp8`, `cvp16`, `cvp24`, `cvp32`, `cvp48` | chains vs processes: N plugins cycling omx-comp, Calf Compressor, omx-delay, omx-drive |
 | `cvc3` to `cvc48` | the same with CLAP plugins only: omx-comp, omx-delay, omx-drive. Under plugin-hostd's chain they share one JACK client, which a chain with an LV2 member does not |
