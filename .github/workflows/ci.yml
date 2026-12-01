@@ -204,6 +204,24 @@ jobs:
             exit 1
           fi
 
+      # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: the lower layer tests
+      # against nothing above it): layout pinning with require_pins 1, and a chain's crash drill, each over jack in a
+      # PipeWire of its own, against the INSTALLED omx-clap-host and the fixtures omx-clap-host-tests installs (fake.clap,
+      # clap_layout_pin, fake_compressor.clap, fake_state.clap, fault-14.clap, fault-0.clap, jack_identity), the omx-clap
+      # the channel serves. A fixture that is not installed fails the step by name (exit 2), never a skip. Same
+      # namespace rule as test-jack above.
+      - name: Test omx-clap-host behind the daemon, pins and a chain's crash drill
+        run: |
+          set -euo pipefail
+          bounded-install dnf install -y --setopt=retries=10 jq
+          rpm -q omx-clap-host omx-clap-host-tests
+          if unshare --user --map-root-user --net --pid --fork --mount-proc true; then
+            make test-clap-host OMX_CLAP_HOST=/usr/bin/omx-clap-host OMX_CLAP_HOST_TESTS=/usr/libexec/omx-clap-host/tests
+          else
+            echo "::error::test-clap-host did not run: this runner refuses a private user and pid namespace with its own /proc"
+            exit 1
+          fi
+
       # every guard broken on purpose (~52 minutes: 545 arms on a 4-core runner): push to main, tags and dispatch, never a
       # pull request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
       - name: Break every guard on purpose

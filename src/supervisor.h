@@ -250,6 +250,45 @@ int sup_reply_code(const char *reply);
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_add(const char *uri, int id, const char *placement, const char *client);
+/**
+ * @brief Adds an instance by the owner's ruling of 2026-11-30: add \<uri\> \<instance\> [to \<rack\>] [place=\<mode\>].
+ *
+ * The mode is decided as docs/groupings.md says (auto from the qualification store; a person's mode wins a performance
+ * conflict and is refused on a safety one) and the reply is resp \<instance\> \<placement\> \<reasons\>. The request
+ * persists in the rack, never the decision.
+ *
+ * @param uri the plugin, as the add names it.
+ * @param id the instance number.
+ * @param rack the rack, -1 for none.
+ * @param mode the place= mode, NULL for none (the rack's placement=, auto when it named none).
+ * @param client the jack client name, NULL for none.
+ * @return the reply, malloc'd: the add's, the placement and its reasons; -546 \<mode\> own \<reason\> on a safety
+ *         conflict; -501 for chain with no rack; -902 for a rack or a mode that is none.
+ */
+char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client);
+/**
+ * @brief Moves a running plugin to the placement a mode gives: place \<instance\> \<mode\>.
+ *
+ * @param id the instance.
+ * @param mode auto, own, chain, pool or pool:\<name\>.
+ * @return resp 0 \<placement\> \<reasons\> restart|unchanged, malloc'd; -546, -501, -1 or -902 as the protocol says.
+ */
+char *sup_place(int id, const char *mode);
+/**
+ * @brief A rack's default placement: rack_set \<rack\> placement=\<mode\>.
+ *
+ * @param rack the rack.
+ * @param mode the mode later adds to the rack take when they name no place=.
+ * @return resp 0, malloc'd; -902 for a rack or a mode that is none.
+ */
+char *sup_rack_set(int rack, const char *mode);
+/**
+ * @brief A rack read back: rack_get \<rack\>.
+ *
+ * @param rack the rack.
+ * @return resp 0 \<placement\> \<instance\>/\<request\>/\<placed\>,... (- for none), malloc'd.
+ */
+char *sup_rack_get(int rack);
 
 /**
  * @brief Sends a command that names one instance to its worker.

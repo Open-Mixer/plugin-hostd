@@ -83,7 +83,7 @@ def behave_modhost(exe, fake, include, gone):
     from harness import Daemon
     verb = modhost.commands(include)[MODHOST_EDIT[0]]
     code = modhost.errors(include)
-    add = next(v["name"] for v in harness.DECLARED["verbs"] if v["reply"] == "resp <instance>")
+    add = next(v["name"] for v in harness.DECLARED["verbs"] if v["reply"].startswith("resp <instance>"))
     d = Daemon(exe, fake)
     try:
         d.expect("%s 7 1" % verb, "resp %d" % code["ERR_INSTANCE_NON_EXISTS"])

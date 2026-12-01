@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Break the daemon on purpose, one guard at a time, and require the named test to go red; the unbroken daemon must
 # pass the same test first, or a red proves nothing. A guard whose sabotage leaves its test green is decoration.
-import os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import declared
 import sabotage_pool
@@ -30,6 +30,19 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # installed document, protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json, and renders it into that copy, as plugin-hostd-protocol renders it.
 PROTOCOL_HEADERS = set(declared.headers())
 PROTOCOL_VERBS = "protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json"
+
+
+def next_reply_code():
+    """the code a word appended to the declared reply codes takes: a code is the word's place in the order, so the
+    count of the codes the installed domain declares (omx-contract refuses any other, contract.file.invalid)"""
+    try:
+        with open(declared.domain_json()) as f:
+            return len(json.load(f)["components"]["schemas"]["PLUGIN_HOSTD_PROTOCOL_REPLY_CODES"]["oneOf"])
+    except (OSError, KeyError, ValueError):
+        return -1  # no domain to read: the arm that appends a code fails on its render, by name
+
+
+NEXT_REPLY_CODE = next_reply_code()
 
 
 def protocol_overlay(tree, path):
@@ -300,8 +313,56 @@ SABOTAGE = [
     ("a plugin with no pin is not given one", "src/supervisor.c", "        if (rc == OMX_REPLY_HOST_PIN_ABSENT_RESP && first_use && !pins_known(fwd))",
      "        if (0)", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
     ("a plugin pinned on first use may share a worker", "src/supervisor.c",
-     "        else if ((first_use && !pins_in_process(fwd)) || (format->thread_pool && pins_pool_cores(fwd)))",
-     "        else if (format->thread_pool && pins_pool_cores(fwd))", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
+     "        else if (first_use && !pins_in_process(fwd))\n",
+     "        else if (0)\n", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
+    ("a chain's worker is kept from the thread pool again (#355)", "src/supervisor.c",
+     "    if (!chain_place(w))\n        return !w->pool && uri && pins_pool_cores(uri);\n",
+     "    if (1)\n        return !w->pool && uri && pins_pool_cores(uri);\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a member whose pin says pool=off no longer keeps a chain's worker off", "src/supervisor.c",
+     "    if (pins_pool_off(uri))\n        return -1;\n", "",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a granting member joins a running chain and the worker keeps its option", "src/supervisor.c",
+     "        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)\n        chain_form(g_chain[chain_id]);\n",
+     "        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)\n        ;\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a plugin whose pin grants the pool is refused in a chain again", "src/supervisor.c",
+     "        else if (first_use && !pins_in_process(fwd))\n",
+     "        else if ((first_use && !pins_in_process(fwd)) || (format->thread_pool && pins_pool_cores(fwd)))\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a chain or a plan segment refuses a plugin whose pin grants the pool again", "src/supervisor.c",
+     "    /* a plugin whose pin grants the CLAP thread pool may share a chain: the chain's worker then has the pool (#355) */\n    return",
+     "    if (g_conf.require_pins && format_at(i->fmt)->thread_pool && pins_pool_cores(i->uri))\n        return 1;\n    return",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("the planner keeps a plugin whose pin grants the pool alone again", "src/supervisor.c",
+     "    if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))\n        return PLANNER_PIN_IN_PROCESS;\n",
+     "    if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))\n        return pins_pool_cores(uri) ? PLANNER_PIN_ISOLATED : PLANNER_PIN_IN_PROCESS;\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("an add's safety conflict is placed anyway (#354)", "src/supervisor.c",
+     "    if (d.why[0])\n        return refusal(request, &d);\n", "",
+     "a_safety_conflict_is_refused_by_name_and_moves_nothing"),
+    ("a place's safety conflict is moved anyway (#354)", "src/supervisor.c",
+     "    if (d.why[0])\n        return refusal(mode, &d);\n", "",
+     "place_moves_a_running_plugin_and_says_the_restart"),
+    ("a performance conflict overrides the person's choice (#354)", "src/supervisor.c",
+     "    /* a safety conflict: a shared worker the qualification forbids is refused by name, never placed elsewhere */\n",
+     "    if (perf)\n        snprintf(d->placed, sizeof(d->placed), \"%s\", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);\n",
+     "a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost"),
+    ("the rack keeps the decision, not the request (#354)", "src/supervisor.c",
+     "    if (rack >= 0 && rack_join(rack, id, mode ? mode : by == RACK_BY_RACK ? request : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "    if (rack >= 0 && rack_join(rack, id, d.placed) != 0)\n",
+     "an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load"),
+    ("an explicit placement is kept as auto (#354)", "src/supervisor.c",
+     "    if (rack >= 0 && rack_join(rack, id, mode ? mode : by == RACK_BY_RACK ? request : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "    if (rack >= 0 && rack_join(rack, id, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load"),
+    ("auto shares a plugin its verdict isolates (#354)", "src/supervisor.c",
+     "        case PLANNER_REASON_REFUSED:\n        case PLANNER_REASON_VERDICT_ISOLATED:\n            safety = 1;\n",
+     "        case PLANNER_REASON_REFUSED:\n        case PLANNER_REASON_VERDICT_ISOLATED:\n",
+     "an_auto_add_answers_its_placement_and_reason_from_the_qualification_store"),
+    ("an alias says nothing of its deprecation (#354)", "src/verbs.c",
+     "    fprintf(stderr, \"plugin-hostd: \" PHD_DEPRECATED_WORD", "    if (0) fprintf(stderr, \"plugin-hostd: \" PHD_DEPRECATED_WORD",
+     "the_old_placement_words_and_verbs_are_aliases_that_log_their_deprecation"),
     ("a changed plugin is refused and not announced", "src/supervisor.c",
      "    if (code == OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP)\n        event(PHD_EVENT_PIN_CHANGED_FMT, uri, PHD_PIN_CHANGED_FILES);\n",
      "    if (code == OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP)\n        ;\n", "a_plugin_changed_after_first_use_is_refused_with_an_event_until_accepted"),
@@ -1082,7 +1143,7 @@ SABOTAGE = [
     ("a number the domain host names is named again by the domain plugin-hostd-protocol", PROTOCOL_VERBS,
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
      ',\n          {\n            "const": "reply.plugin-hostd.invalid-operation",\n            "title": "invalidOperation",\n'
-     '            "description": "a second name for -902",\n            "x-code": 39,\n'
+     '            "description": "a second name for -902",\n            "x-code": ' + str(NEXT_REPLY_CODE) + ',\n'
      '            "x-text": "The operation is not valid here; choose another.",\n            "x-args": [],\n'
      '            "x-name": "invalidOperation",\n            "x-resp": -902\n          }'
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
@@ -1808,7 +1869,8 @@ SABOTAGE = [
      "    if (!word)\n",
      "preset_show_counts_a_quoted_key_as_one_word_and_asks_the_holder_alone"),
     ("the handler of a declared verb is deleted: plan", "src/verbs.c",
-     "    if (!strcmp(verb, OMX_VERB_PLAN))\n        return plan_words(tok, ntok);\n", "", "verbs_declared", "verbs"),
+     "    if (!strcmp(verb, OMX_VERB_PLAN))\n    {\n        deprecated(ALIAS_PLAN);\n        return plan_words(tok, ntok);\n    }\n", "",
+     "verbs_declared", "verbs"),
 ]
 
 

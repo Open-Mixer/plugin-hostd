@@ -171,6 +171,15 @@ const char *pins_store_dir_of(char *dir, size_t size);
  * @return 1 when it does, 0 otherwise or with no pin.
  */
 int pins_pool_cores(const char *uri);
+/** @brief whether the pin of a uri says pool=off: its qualification measured the CLAP thread pool not faster or not safe
+ *
+ * A chain's worker that holds such a plugin keeps no thread pool option, since omx-clap-host's on serves every member
+ * that asks (plugin-hostd#355).
+ *
+ * @param uri the plugin.
+ * @return 1 when it does, 0 otherwise or with no pin.
+ */
+int pins_pool_off(const char *uri);
 /** @brief the verdict of a uri's pin as the pin line spells it, one of PHD_PIN_VERDICTS
  *
  * @param uri the plugin.
