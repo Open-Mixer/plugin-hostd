@@ -34,12 +34,27 @@ void qualcost_use_opener(int (*opener)(pqdb **db, pqdb_error *err))
     g_opener = opener;
 }
 
+static int g_said_opening;
+
 pqdb *qualcost_open(void)
 {
     static char last[96];
     pqdb *db = NULL;
     pqdb_error err = { NULL, "" };
-    int status = g_opener ? g_opener(&db, &err) : pqdb_open(qualcost_scope(), &db, &err);
+    int status;
+
+    /* the first open of a daemon's life says so before it starts: the library migrates a store of the schema before this
+     * one inside the open (20 to 40 s on a Pi, rehashing a thousand records) and the readiness line is printed after it, so a
+     * caller that waits for that line with a bound (Zynthian's start helper: 10 s) tells a slow start from a dead one by this
+     * line, which is the log's last until the open returns (plugin-hostd#378). The library cannot say beforehand whether a
+     * migration will run, so the line is neutral. QUALCOST_OPENING_LINE is the text the start helper matches. */
+    if (!g_said_opening)
+    {
+        g_said_opening = 1;
+        fprintf(stderr, "%s\n", QUALCOST_OPENING_LINE);
+        fflush(stderr);
+    }
+    status = g_opener ? g_opener(&db, &err) : pqdb_open(qualcost_scope(), &db, &err);
 
     if (status == 0)
     {
