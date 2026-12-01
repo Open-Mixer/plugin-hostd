@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.5
+Version: 0.23.6
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,6 +211,10 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.6-1
+- probe-protocol.json and --protocol, the measurement protocol document
+  (#322)
+
 * Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.5-1
 - an add whose pin a records base older than the store's reader holds starts
   a worker and a JACK client: make test-clap-host-store holds it over the

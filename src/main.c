@@ -46,7 +46,7 @@
 #include "writer.h"
 
 #ifndef VERSION
-#define VERSION "0.23.5"
+#define VERSION "0.23.6"
 #endif
 
 #define SOCKET_DEFAULT_PORT     PHD_DEFAULT_COMMAND_PORT
