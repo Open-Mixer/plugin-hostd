@@ -39,6 +39,7 @@ tests/planner-test
 tests/qualcost-test
 tests/sched-refuse.so
 tests/slow-fsync.so
+tests/waitid-count.so
 src/reply_words.h
 tests/*.so
 tests/plugin-hostd-test

@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.4
+Version: 0.23.9
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -175,6 +175,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 # the probe's lock preload, which the runner preloads into the measured child
 %dir %{_libexecdir}/plugin-hostd
 %{_libexecdir}/plugin-hostd/probe-lock.so
+# the measurement protocol the runner takes with --protocol
+%{_datadir}/plugin-hostd/probe-protocol.json
 %{_mandir}/man1/plugin-hostd.1*
 %{_mandir}/man1/plugin-hostd-probe.1*
 # the read-only pins of packages: a package that ships pins co-owns it with %dir
@@ -209,6 +211,27 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.9-1
+- bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
+  (#372)
+
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.8-1
+- the idle tick asks once whether any child exited, each worker only when
+  one did (#368)
+
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.7-1
+- the idle tick walks the chain and plan tables to the highest number in use
+  (#367)
+
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.6-1
+- probe-protocol.json and --protocol, the measurement protocol document
+  (#322)
+
+* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.5-1
+- an add whose pin a records base older than the store's reader holds starts
+  a worker and a JACK client: make test-clap-host-store holds it over the
+  real omx-clap-host (#373; the reader's fix is plugin-db-qualification#122)
+
 * Mon Nov 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.4-1
 - One add with a placement: add <uri> <instance> to <rack>
   [place=auto|own|chain|pool[:<name>]], answered with the placement and its

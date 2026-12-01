@@ -42,6 +42,7 @@
       "additionalProperties": false,
       "properties": {
         "driver": { "enum": ["dummy", "alsa"] },
+        "server": { "enum": ["pipewire"] },
         "device": { "type": "string", "minLength": 1 },
         "priority": { "type": "integer", "minimum": 1 },
         "periods": { "type": "integer", "minimum": 2 },
