@@ -391,6 +391,27 @@ worker unchanged once the daemon has checked their words. A worker answers them 
 takes no notes on its socket, so for an LV2 instance on mod-host the daemon answers all four `-514`, and the plugin is
 played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap-core#122).
 
+MIDI 2.0 input (#363). JACK MIDI carries MIDI 1.0 bytes only, so on a JACK-only machine such as a Zynthian a MIDI 2.0
+controller reaches a plugin cut to 7 bits, with no per-note pitch or controllers. omx-clap-host can read the
+controller's ALSA sequencer port in UMP mode instead, beside JACK: set `OMX_CLAP_UMP_INPUT=alsa` in the daemon's
+environment, which every worker it starts inherits; on a systemd install, a drop-in for the unit:
+
+    # systemctl edit plugin-hostd
+    [Service]
+    Environment=OMX_CLAP_UMP_INPUT=alsa
+
+Every CLAP worker then opens one sequencer client, `omx-clap-host`, in UMP MIDI 2.0 mode (kernel 6.5 or later, alsa-lib
+1.2.10 or later), and each instance that takes notes reads them from a port of its own there and from nowhere else: it
+has no jack `midi_in`, so a controller cannot play it twice. `note_input <instance>` says where:
+`resp 0 alsa-seq:<client>:<port>`, which `aconnect <controller client>:<port> <client>:<port>` connects as it is
+(`resp 0 midi_in` without the setting). A PipeWire that sends MIDI reaches the same port through its ALSA sequencer
+bridge. Each message plays at its frame of the JACK cycle, one period late so their spacing is kept, and the plugin gets
+it in the note dialect it asks for: per-note pitch, per-note controllers and per-note pressure as CLAP note expressions
+on the right note, 16-bit velocity and 32-bit controllers whole; MIDI 2.0 unchanged to a plugin that reads MIDI 2.0;
+the standard MIDI 1.0 downgrade to one that reads MIDI or MPE. Under PipeWire's JACK, `OMX_CLAP_UMP_INPUT=jack` makes
+`midi_in` a port of PipeWire's raw UMP type instead. omx-clap-core's doc/reference.md has the details;
+`make test-clap-host-ump` runs it through this daemon on a desk.
+
 `preset_list` and `preset_get` list a plugin's presets the way `remote_pages` and `remote_page_get` list its pages; the
 key `preset_get` gives is the one `preset_load` takes. mod-host cannot list presets, so for an LV2 instance on mod-host
 the daemon answers both `-515`. omx-clap-host lists them with `preset_list` and `preset_get`.
