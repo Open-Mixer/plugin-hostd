@@ -174,6 +174,9 @@ $(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(wildcard contract.d/qu
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/qualification $(TEST_CONTRACT_TREE) $(PROG)
 	# plugin-db's domain lv2 as installed, whose LV2_UNIT_IDS give a port's unit its standard id (src/lv2.c, #215 M5)
 	mkdir -p $(TEST_CONTRACT_TREE)/lv2 && cp $(CONTRACTDIR)/lv2/lv2.json $(TEST_CONTRACT_TREE)/lv2/
+	# plugin-db's domain plugin-db as installed: a records base older than the store's reader is migrated on open, and
+	# the migration checks the words it adds against it (test-clap-host-store, #373)
+	mkdir -p $(TEST_CONTRACT_TREE)/plugin-db && cp $(CONTRACTDIR)/plugin-db/plugin-db.json $(TEST_CONTRACT_TREE)/plugin-db/
 
 $(TEST_CONTRACT_EMPTY):
 	mkdir -p $@
@@ -849,14 +852,20 @@ phd_declared = $(shell printf '$(HASH)include <plugin-hostd/protocol.h>\n$(HASH)
 CLAP_HOST_PIN_DECLARED = $(foreach n,OMX_REPLY_HOST_PIN_ABSENT_RESP OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP OMX_REPLY_HOST_PIN_LAYOUT_MISMATCH_RESP OMX_VERB_PIN_EXPECT OMX_VERB_PIN_SET OMX_VERB_PIN_CLEAR PHD_PIN_LAYOUT_SCHEME PHD_READY_LINE OMX_REPLY_HOST_NO_PARAM_CONTRACT_RESP PHD_EVENT_REMOTE_PAGES_CHANGED PHD_PIN_MODE_STRICT,$(n)='$(call phd_declared,$(n))')
 CLAP_HOST_CHAIN_DECLARED = $(foreach n,PHD_READY_LINE OMX_VERB_CHAIN PHD_EVENT_CHAIN_FORMED PHD_EVENT_INSTANCE_QUARANTINED OMX_VERB_WORKER_LIST PHD_PLACE_CHAIN_PREFIX,$(n)='$(call phd_declared,$(n))')
 
-.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain
-test-clap-host: test-clap-host-pin test-clap-host-chain
+CLAP_HOST_STORE_DECLARED = $(foreach n,PHD_READY_LINE PHD_PIN_MODE_FIRST_USE OMX_VERB_WORKER_LIST,$(n)='$(call phd_declared,$(n))')
+
+.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain test-clap-host-store
+test-clap-host: test-clap-host-pin test-clap-host-chain test-clap-host-store
 test-clap-host-pin: $(PROG_TEST)
 	$(CLAP_HOST_PIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_pin_e2e.sh
 test-clap-host-chain: $(PROG_TEST)
 	$(CLAP_HOST_CHAIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_chain_e2e.sh
+# an add whose pin comes from a records base older than the store's reader starts a worker and a JACK client (#373)
+test-clap-host-store: $(PROG_TEST)
+	$(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_store_base_e2e.sh
 
 # the LV2 adapter of a real omx-clap-host behind the daemon, with the real mod-host (MOD_HOST, default the one on PATH),
 # over jack in a PipeWire of its own: omx-clap-host and its fixture bundles are built in an omx-clap-core checkout
