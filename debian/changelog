@@ -1,3 +1,12 @@
+plugin-hostd (0.23.5) unstable; urgency=medium
+
+  * an add whose pin a records base older than the store's reader holds
+    starts a worker and a JACK client: make test-clap-host-store holds it
+    over the real omx-clap-host (#373; the reader's fix is plugin-db-
+    qualification#122)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Tue, 01 Dec 2026 05:17:33 +0100
+
 plugin-hostd (0.23.4) unstable; urgency=medium
 
   * One add with a placement: add <uri> <instance> to <rack>
