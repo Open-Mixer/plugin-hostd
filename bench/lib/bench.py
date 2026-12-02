@@ -1027,6 +1027,16 @@ def clap_uri(spec):
     return None, None
 
 
+def _names(manifest, uri):
+    """whether a manifest names a plugin, written whole (<uri>) or through one of its @prefix lines (fil4:stereo)"""
+    if "<%s>" % uri in manifest:
+        return True
+    for prefix, base in re.findall(r"@prefix\s+([\w-]*):\s*<([^>]*)>", manifest):
+        if base and uri.startswith(base) and re.search(r"(?m)(^|\s)%s:%s(\s|$)" % (re.escape(prefix), re.escape(uri[len(base):])), manifest):
+            return True
+    return False
+
+
 class Catalog:
     def __init__(self, table, pianoteq_dir):
         self.plugins = table["plugins"]
@@ -1069,7 +1079,7 @@ class Catalog:
             dirs = ([self.pianoteq_dir] if self.pianoteq_dir else []) + lv2_dirs()
             found = [m for d in dirs for pat in ("manifest.ttl", "*.lv2/manifest.ttl")
                      for m in glob.glob(os.path.join(d, pat))]
-            self.manifests[uri] = any(uri in read(m) for m in found)
+            self.manifests[uri] = any(_names(read(m), p["lv2"]) for m in found)
         if not self.manifests[uri]:
             raise Refused("%s is not installed (no LV2 bundle names %s)" % (p["name"], p["lv2"]))
 
@@ -1594,7 +1604,17 @@ class Runner:
             add_ms = (time.monotonic() - t0) * 1000 if insts else None
             if clients:
                 graph = ports(self.env)
+                if instrument:
+                    # an instrument that loads its patches (Surge XT on a Pi 5) may register its JACK client after
+                    # the add answers: wait for it, and a client that never comes fails the row, never the run
+                    deadline = time.monotonic() + READY_LIMIT_S
+                    while not all(c in graph for c in clients) and time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        graph = ports(self.env)
+                added = clients
                 clients = [c for c in clients if c in graph]
+                if not clients:
+                    raise Failed("no JACK client of %s is in the graph after the add" % ", ".join(map(str, added)))
                 last_out = wire(host, self.env, clients, instrument)
             if hkey == "H2" and insts:
                 ws = host.workers()

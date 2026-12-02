@@ -1912,5 +1912,16 @@ class PartialResults(unittest.TestCase):
             self.assertEqual([r["id"] for r in json.load(f)["scenarios"]], ["a", "b"])
 
 
+
+class ManifestNames(unittest.TestCase):
+    """a bundle names its plugin whole or through a @prefix line; a longer local name is another plugin"""
+
+    def test_prefixed_and_whole(self):
+        m = "@prefix fil4: <http://gareus.org/oss/lv2/fil4#> .\n\nfil4:mono\n\ta lv2:Plugin .\n\nfil4:stereo\n\ta lv2:Plugin .\n"
+        self.assertTrue(bench._names(m, "http://gareus.org/oss/lv2/fil4#stereo"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/fil4#ster"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/tuna#one"))
+        self.assertTrue(bench._names("<urn:x:y> a lv2:Plugin .", "urn:x:y"))
+
 if __name__ == "__main__":
     unittest.main()
