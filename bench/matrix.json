@@ -1,0 +1,91 @@
+{
+  "schema": "omx-bench-matrix/1",
+  "about": "The benchmark matrix: every run of bench/run.sh a full pass makes, in order. The playbook (openmixer-ops ops/playbooks/bench-matrix.yml) reads this file from the harness checkout and runs each step for each host whose class the step names, as `bench/run.sh --class <class> --out <out>/<step> --resume --matrix-step <step> <args>`, every key of `args` (and of the host's `args`) a long option, a list joined by commas, true a bare flag. bench/tests/test_matrix_plan.py parses every step with bench.py's own parser and checks every scenario and mode exists.",
+  "hosts": {
+    "rpi5": {
+      "class": "rpi5",
+      "args": { "alsa": "hw:Pro", "periods": 3, "keep-governor": false },
+      "audio_cores": ["1", "1-2", "1-3"],
+      "families": ["zynthian"]
+    },
+    "omx": {
+      "class": "desk",
+      "args": { "periods": 3 },
+      "audio_cores": ["1", "1-3", "1-5", "1-7"],
+      "families": []
+    }
+  },
+  "defaults": {
+    "rates": [48000, 96000, 192000],
+    "frames": [128, 256],
+    "repeats": 3,
+    "window": 60,
+    "warmup": 5,
+    "stress": "none"
+  },
+  "steps": [
+    {
+      "name": "warm",
+      "measured": false,
+      "args": {
+        "scenarios": ["idle", "idle-worker", "cvc16", "cvl16", "cvp16", "grp16", "grp32", "strip16", "strip96", "pianoteq", "surge", "pedal7"],
+        "rates": [48000], "frames": [256], "repeats": 1, "window": 10, "warmup": 0
+      }
+    },
+    {
+      "name": "before-377",
+      "only_when": "before-377",
+      "args": {
+        "scenarios": ["cvc16", "grp16", "strip16", "strip96"],
+        "modes": ["chain", "pool", "auto"], "pool-max": [8]
+      }
+    },
+    {
+      "name": "night-a",
+      "args": {
+        "scenarios": ["idle", "idle-worker", "cvc16", "cvl16", "cvp16", "grp16", "grp32", "strip16", "strip96"],
+        "modes": ["individual", "chain-add", "chain", "plan", "pool", "auto"], "pool-max": [8, 16]
+      }
+    },
+    {
+      "name": "night-b-instruments",
+      "args": {
+        "scenarios": ["pianoteq", "surge"], "modes": ["individual", "auto"], "polyphony": [1, 8, 16],
+        "thread-pool": ["pin", "off"]
+      }
+    },
+    {
+      "name": "night-b-rack",
+      "args": { "scenarios": ["pedal7"], "modes": ["individual", "chain-add", "pool-add", "auto"] }
+    },
+    {
+      "name": "night-b-recovery",
+      "args": { "scenarios": ["kill1", "kill-chain", "kill-pool"], "modes": ["individual", "chain", "pool"] }
+    },
+    {
+      "name": "night-b-stress",
+      "args": { "scenarios": ["cvc16", "strip16"], "modes": ["chain", "pool", "auto"], "pool-max": [8], "stress": "on" }
+    },
+    {
+      "name": "night-b-workers",
+      "per_audio_cores": true,
+      "args": { "scenarios": ["cvc16", "strip16", "pianoteq", "surge"], "modes": ["chain", "pool", "auto"], "pool-max": [8] }
+    },
+    {
+      "name": "night-b-thread-pool-off",
+      "args": { "scenarios": ["cvc16", "cvl16", "grp16"], "modes": ["chain"], "thread-pool": ["off"] }
+    },
+    {
+      "name": "night-b-long",
+      "args": {
+        "scenarios": ["cvc16", "strip16"], "modes": ["chain", "pool", "auto"], "pool-max": [8], "frames": [128],
+        "window": 600, "repeats": 1
+      }
+    },
+    {
+      "name": "nights-c-zynthian",
+      "family": "zynthian",
+      "args": { "family": "zynthian", "window": 20, "repeats": 3 }
+    }
+  ]
+}
