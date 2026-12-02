@@ -3402,10 +3402,14 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
         shutil.copyfile(one, p.clap)
         os.makedirs(os.path.dirname(p.store), exist_ok=True)
         write(p.store, (line(sha(one)) + " verdict=in-process\n").encode())
-        d = p.daemon(conf={"pin_mode": "first-use"})
+        # the store is written after the add's reply (docs/durable-writes.md): a slow disk makes a read that does not
+        # wait for it see the store of before on every run, not on a loaded runner alone
+        mark, env = slow_disk(p, 1000)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
             d.expect("add %s 0" % p.clap_uri, "resp 0")
             check("its pin holds the digest of the whole file (file/1)" in d.log(), "stderr names the migration: %s" % d.log())
+            writes_landed(d)
             held = [w for l in store_lines(p) for w in l if w.startswith("omx-fault.clap=")]
             check(held == ["omx-fault.clap=%s" % pin_one], "the store holds the file's elf-load/1 digest now: %s" % held)
         finally:
