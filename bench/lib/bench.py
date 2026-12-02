@@ -24,10 +24,13 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import soundness  # noqa: E402
+import native  # noqa: E402
 BENCH = os.path.dirname(HERE)
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
 HOSTS = ("H1", "H2", "H3", "H4")
+# the hosts that are no plugin host: the console's native strips (H0) and a Zynthian native engine (H5), lib/native.py
+ALL_HOSTS = native.NATIVE_HOSTS + HOSTS
 HOST_PROGRAM = {"H1": "omx-clap-host", "H2": "plugin-hostd", "H3": "mod-host", "H4": "jalv"}
 MARK = "OMX_BENCH_RUN"
 TAG = "omx-bench-%d" % os.getpid()
@@ -35,9 +38,6 @@ RECOVER_LIMIT_S = 30.0
 READY_LIMIT_S = 20.0
 POOL_MAX = 8  # plugin-hostd's pool_max, the default of --pool-max: a full pool opens <name>#2, which a row counts
 POOL_NAME = "fx"  # the pool every pooled row adds into (one pool shared by the strips of the row, --pool shared)
-# host id -> class: Host serves H1-H4; another module (bench/lib/native.py) registers its hosts here through its
-# register(bench) and names their programs in HOST_PROGRAM. A host id no class serves is refused by --hosts
-HOST_CLASSES = {}
 # the real-time priority asked of the private JACK server (jackd -P): the value Zynthian's jack2.service asks. It is
 # only asked: whether jackd got it is read back from /proc after it starts (server_priority_note), and the run refuses
 # to start when it could see a JACK server of someone else above it or an IRQ thread at or above it (priority_refusal).
@@ -1427,6 +1427,9 @@ class Catalog:
         return self.plugins[key]["name"]
 
     def needs(self, key):
+        if self.plugins[key].get("unresolved"):
+            # an item of the Zynthian family whose build tools/zynthian/engines-list.py --resolve did not find here
+            raise Refused(self.plugins[key]["unresolved"])
         if self.plugins[key].get("needs") == "pianoteq" and not self.pianoteq_dir:
             raise Refused("Pianoteq is not on this machine (no --pianoteq-dir)")
 
@@ -1792,7 +1795,7 @@ def fan(outs, ins):
     return pairs
 
 
-def wire(host, env, clients, instrument, side_chains=frozenset()):
+def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine"):
     """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
     step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
     unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
@@ -1802,7 +1805,7 @@ def wire(host, env, clients, instrument, side_chains=frozenset()):
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
         src = []
     else:
-        src = client_ports(graph, "sine", "audio_out")
+        src = client_ports(graph, source, "audio_out")
     for c in clients:
         if c not in graph:
             raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
@@ -1823,17 +1826,6 @@ VARIANT_KEYS = ("pool_max", "audio_cores", "thread_pool", "polyphony")
 POOLED_MODES = ("pool", "pool-add", "auto")  # the placements whose rows run at each --pool-max
 
 
-def chord(notes, base=48, step=3, loop=80000, length=70000):
-    """jack_midiseq's arguments for one chord of `notes` notes held `length` frames of a `loop`-frame loop: notes
-    base, base+step, ... Pre: 1 <= notes <= 32"""
-    if not 1 <= notes <= 32:
-        raise ValueError("chord: %r notes, 1 to 32" % (notes,))
-    out = [str(loop)]
-    for k in range(notes):
-        out += ["0", str(base + step * k), str(length)]
-    return out
-
-
 def variants(s, hkey, mode, args, instrument):
     """the variants of one planned row: every combination of the axes that apply to it, as dicts over VARIANT_KEYS
     (None where an axis does not apply). pool_max applies to a plugin-hostd row of a pooled placement, audio_cores to
@@ -1851,7 +1843,7 @@ def scenario_selected(args, s):
     names, family = getattr(args, "scenarios", None), getattr(args, "family", None)
     if not names and not family:
         return True
-    return bool(names and s["id"] in names) or bool(family and s.get("family") == family)
+    return bool(names and s["id"] in names) or bool(family and native.in_family(s, family))
 
 
 def cell_key(row):
@@ -2206,7 +2198,8 @@ class Runner:
             if s.get("family"):
                 pairs = [(m["host"], m["mode"]) for m in self.table["modes"][s["family"]] if m["host"] in mine]
             else:
-                pairs = [(h, None) for h in mine]
+                # H0 and H5 run only the scenarios whose family names them
+                pairs = [(h, None) for h in mine if h in HOSTS]
             pairs = [(h, m) for h, m in pairs if not (modes and h == "H2" and m and m not in modes)]
             for load in loads:
                 for h, m in pairs:
@@ -2254,10 +2247,15 @@ class Runner:
 
     def row(self, s, hkey, mode, rate, frames, stress=False, var=None):
         var = dict.fromkeys(VARIANT_KEYS) if var is None else var
+        if hkey in native.ROWS:
+            r = native.ROWS[hkey](self, sys.modules[__name__], s, mode, rate, frames, stress)
+            r.update({k: v for k, v in var.items() if v is not None})
+            return r
         cores = stress_cores()
         r = self.blank_row(s, hkey, mode, rate, frames, stress, var)
         host = None
         cycle = None
+        upstream = None
         sources = []
         try:
             keys = self.plugin_list(s)
@@ -2274,7 +2272,7 @@ class Runner:
                 raise Refused("%s is not installed" % HOST_PROGRAM[hkey])
             builds = list(dict.fromkeys(n for _, _, n in picks if n))
             notes = ["LV2 builds of " + ", ".join(builds)] if builds else []
-            instrument = any(self.cat.plugins[k].get("instrument") for k in keys)
+            instrument = any(self.cat.plugins[k].get("instrument") for k in keys) or bool(s.get("midi_only"))
             grouping = s.get("family") == "grouping-vs-processes"
             if var.get("pool_max") is not None:
                 r["pool_shape"] = getattr(self.args, "pool", "shared")
@@ -2293,7 +2291,7 @@ class Runner:
             extra = []
             if hkey == "H1" and var.get("thread_pool") in ("on", "off"):
                 extra = ["--thread-pool=" + var["thread_pool"]]
-            host = HOST_CLASSES.get(hkey, Host)(hkey, self.procs, self.env, wd, self.port, conf, extra)
+            host = Host(hkey, self.procs, self.env, wd, self.port, conf, extra)
             graph_before = graph_before_host(self.env)
             log_end = log_size(self.logdir, hkey)
             try:
@@ -2307,8 +2305,15 @@ class Runner:
                     reply = host.ctl.cmd("pool_config %s %d" % (self.pool_name(k), var["pool_max"]))
                     if reply != "resp 0":
                         raise Failed("pool_config %s %d answered '%s'" % (self.pool_name(k), var["pool_max"], reply))
-            if instrument:
-                notes_arg = chord(var["polyphony"]) if var.get("polyphony") else self.cat.midi["chords"]
+            if s.get("upstream"):
+                # a Zynthian native engine feeds the hosted effects instead of the sine (lib/native.py)
+                upstream = native.NativeEngine(native.engine_spec(self.table, s["upstream"]), sys.modules[__name__],
+                                               self.procs, self.env, rate, frames, native.polyphony_of(self, s),
+                                               s["upstream"])
+                want = upstream.start()
+                r["upstream"] = s["upstream"]
+            elif instrument:
+                notes_arg = native.chords(var["polyphony"]) if var.get("polyphony") else self.cat.midi["chords"]
                 sources.append(self.procs.spawn(["jack_midiseq", "seq"] + notes_arg, "midiseq"))
                 want = "seq"
             else:
@@ -2396,7 +2401,10 @@ class Runner:
                 # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
                 side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
                                            if hkey in ("H3", "H4") or u.startswith("lv2:")))
-                last_out = wire(host, self.env, clients, instrument, side)
+                if s.get("midi_only"):
+                    last_out = native.wire_midi_only(host, self.env, sys.modules[__name__], clients)
+                else:
+                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine")
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:
@@ -2524,6 +2532,8 @@ class Runner:
                 cycle.close()
             if host:
                 host.stop()
+            if upstream:
+                upstream.stop()
             for p in sources:
                 self.procs.stop(p)
             self.assert_only_jack("after %s %s %d/%d" % (s["id"], hkey, rate, frames))
@@ -2806,7 +2816,7 @@ class Runner:
         missing = {}
         for s, h, _mode, _stress, *_ in rows:
             prog = HOST_PROGRAM.get(h)
-            if prog and not shutil.which(prog) and h not in HOST_CLASSES:
+            if prog and not shutil.which(prog):
                 missing.setdefault(prog, "the host program %s (package %s)" % (prog, prog))
             for k in self.plugin_list(s):
                 try:
@@ -2948,34 +2958,23 @@ def csv_words(text):
 
 
 def load_table(bench=None):
-    """scenarios.json and every scenarios.<name>.json beside it (bench/scenarios.zynthian.json, generated), merged:
-    their plugins, midi, scenarios and modes together. A scenario id or plugin key given twice is refused"""
+    """scenarios.json with the generated family file beside it (bench/scenarios.zynthian.json) merged in
+    (native.merge_table, which refuses an id given twice)"""
     bench = bench or BENCH
     with open(os.path.join(bench, "scenarios.json")) as f:
         table = json.load(f)
-    for extra in sorted(glob.glob(os.path.join(bench, "scenarios.*.json"))):
-        with open(extra) as f:
-            more = json.load(f)
-        twice = set(more.get("plugins", {})) & set(table["plugins"]) | (
-            {s["id"] for s in more.get("scenarios", [])} & {s["id"] for s in table["scenarios"]})
-        if twice:
-            raise SystemExit("bench: %s names again %s" % (extra, ", ".join(sorted(twice))))
-        table["plugins"].update(more.get("plugins", {}))
-        table["scenarios"] += more.get("scenarios", [])
-        table["modes"].update(more.get("modes", {}))
-    return table
+    return native.merge_table(table, os.path.join(bench, "scenarios.zynthian.json"))
 
 
 def check_args(args, table):
     """the error of a command line against the scenario table, or None"""
-    if set(args.hosts) - set(HOSTS) - set(HOST_CLASSES):
-        return "--hosts takes " + ",".join(list(HOSTS) + sorted(HOST_CLASSES))
+    if set(args.hosts) - set(ALL_HOSTS):
+        return "--hosts takes " + ",".join(ALL_HOSTS)
     known = {s["id"] for s in table["scenarios"]}
     if args.scenarios and set(args.scenarios) - known:
         return "unknown scenario: " + ", ".join(sorted(set(args.scenarios) - known))
-    families = {s.get("family") for s in table["scenarios"]} - {None}
-    if args.family and args.family not in families:
-        return "unknown family: %s (%s)" % (args.family, ", ".join(sorted(families)))
+    if args.family and not any(native.in_family(s, args.family) for s in table["scenarios"]):
+        return "no scenario of family " + args.family
     modes = {m["mode"] for ms in table["modes"].values() for m in ms}
     if args.modes and set(args.modes) - modes:
         return "unknown mode: " + ", ".join(sorted(set(args.modes) - modes))
@@ -3011,7 +3010,7 @@ def parser():
     ap.add_argument("--rates", type=csv_ints, default=[48000, 96000])
     ap.add_argument("--frames", type=csv_ints, default=[128, 256])
     ap.add_argument("--scenarios", type=lambda t: [x for x in t.split(",") if x], default=None)
-    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(HOSTS))
+    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(ALL_HOSTS))
     ap.add_argument("--stress-guard", type=shlex.split, default=[], metavar="CMD",
                     help="run every stress process under this command prefix, for example a load guard "
                          "(`load-guard.sh bench --`) that refuses synthetic load on a machine that runs a live "
@@ -3056,14 +3055,15 @@ def parser():
     ap.add_argument("--resume", action="store_true",
                     help="continue the newest document of the class in --out: the cells it holds are not measured "
                     "again, the new ones are appended")
-    ap.add_argument("--family", default=None, help="every scenario of this family, beside --scenarios")
+    ap.add_argument("--family", default=None, help="every scenario of this family (its set or family), e.g. zynthian")
     ap.add_argument("--matrix-step", default=None, help="the step of bench/matrix.json this run is, recorded")
     ap.add_argument("--channel", default=None, help="the package channel the run's software came from, recorded")
     ap.add_argument("--channel-url", default=None, help="that channel's repository URL, recorded")
     ap.add_argument("--allow-unpackaged", action="store_true",
                     help="run with software from no channel (a local A/B); such a document is not published")
-    ap.add_argument("--native-strip-bench", default=None, metavar="PATH",
-                    help="openmixer's strip-native-bench.sh, for the console's native strips (host H0)")
+    ap.add_argument("--native-strip-bench", metavar="PATH", default=None,
+                    help="openmixer's strip-native-bench: the H0 rows of the strips scenarios (lib/native.py); without "
+                    "it those rows are unsupported")
     ap.add_argument("--cycle-probe", choices=["on", "off"], default="on",
                     help="the client at the end of the graph that records each cycle's end (cycle_end_p99 and the rest)")
     return ap
@@ -3132,23 +3132,6 @@ def main():
             code = 3
     sys.exit(code)
 
-
-def register_native():
-    """bench/lib/native.py, when it is there, registers its hosts (the console's native strips, the Zynthian engines)
-    into HOST_CLASSES and HOST_PROGRAM through register(bench)"""
-    try:
-        sys.path.insert(0, HERE)
-        import native  # noqa: F401
-    except ImportError:
-        return False
-    finally:
-        if sys.path[:1] == [HERE]:
-            sys.path.pop(0)
-    native.register(sys.modules[__name__])
-    return True
-
-
-register_native()
 
 if __name__ == "__main__":
     main()

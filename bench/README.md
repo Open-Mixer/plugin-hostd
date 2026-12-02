@@ -10,6 +10,8 @@ Benchmarks
 | H2 | `plugin-hostd -n -p P -c <conf>` | each plugin in a worker of its own, or a chain in one worker; omx-clap-host is the worker; the conf says `require_pins 0` |
 | H3 | `mod-host -n -p P` | every plugin in the one host process; LV2 only |
 | H4 | `jalv -i -n <name> <uri>` | one process per plugin; LV2 only |
+| H0 | openmixer's `strip-native-bench --lanes N --rate R --frames F --seconds S` (`--native-strip-bench PATH`) | the console's native strips (gate, EQ8, compressor, HPF/LPF) on the engine's own walk, no plugin host: the yardstick of the strips family. Its rows come from the program's stdout, one omx-bench/1 row per line, checked against the schema; without the option the row is `unsupported` (`lib/native.py`) |
+| H5 | the engine's own command, as Zynthian starts it | a Zynthian native engine (ZynAddSubFX, FluidSynth, setBfree, LinuxSampler, Aeolus): chords from `jack_midiseq` into its MIDI input, measured as the engine and its descendants. Only the scenarios whose family names H5 run it (`lib/native.py`) |
 
 Run it
 ------
@@ -39,6 +41,20 @@ publish installs `mod-host` and `jalv` explicitly; without them H3 and H4 read `
 | `--jack-priority N` | the real-time priority asked of the private JACK server, 70 by default; after it starts, the priority its threads actually run at is read from `/proc`, and a difference is logged as a warning |
 | `--periods N` | the periods of the alsa driver's buffer (`jackd -d alsa -n N`; 2 when not given, which is what every run had before), for a setting such as Zynthian's 48000/256 with 3 periods; the dummy driver has none, so it is refused without `--alsa`. The document's `jack` object records the driver, the priority asked and, for alsa, the device and the periods |
 | `--stack pipewire` | the same graph on PipeWire instead of jackd: a private `pipewire` (its socket named as the JACK server would be, so `JACK_DEFAULT_SERVER` reaches it; the clock forced to the rate and frames; module-rt at `--jack-priority`) and `wireplumber` on it, every JACK client (hosts, probe, `jack_lsp`) on pipewire-jack's libjack, the default device's ports named `system:…` (`jack.default-as-system`). With `--alsa hw:X` that card alone is enabled, pro-audio profile, `--periods` periods; without it two null nodes on PipeWire's own timer stand for the dummy driver. Needs the packages pipewire, pipewire-jack and wireplumber. The document's `jack` object says `"server": "pipewire"` and `software.jack` names PipeWire's version; the xruns are the probe's alone (PipeWire keeps no per-client xrun log). `jack2` (jackd) is the default |
+| `--native-strip-bench PATH` | the H0 rows of the strips scenarios: openmixer's `strip-native-bench.sh` |
+| `--family NAME` | every scenario whose `set` or `family` is NAME, beside `--scenarios`; `--family zynthian` is the Zynthian engines family |
+| `--modes a,b` | plugin-hostd's placements to run (below); the other hosts' rows run as their family declares them |
+| `--pool-max 8,16` | the instances a pool holds before `<name>#2` opens (`pool_config`), one row each, for the pooled placements (`pool`, `pool-add`, `auto`); the row says `pool_max`, and the overflow workers are counted in `processes` |
+| `--pool shared\|per-strip` | the strips of a row (`grp32`'s two) add into one pool `fx` (the default) or one each (`fx1`, `fx2`); the row says `pool_shape` |
+| `--audio-cores '1;1-2;1-3'` | plugin-hostd's `audio_cores`, one row each (`;` between cpu lists): the worker-count axis |
+| `--thread-pool pin,on,off` | the CLAP thread pool, one row each: `pin` as the installed pins give it, `on`/`off` the pins of the row with `pool=cores`/`pool=off` (and `--thread-pool=on\|off` for omx-clap-host) |
+| `--polyphony 1,8,16` | the notes held by an instrument scenario, one row each; `pianoteq` and `surge` run 1, 8 and 16 by default |
+| `--warmup S` | seconds dropped at the start of every window, 5 by default (it was one reading) |
+| `--warmup-pass` | one unmeasured pass of every row at the first rate and frames before the first measured cell (page cache, scans, store syncs) |
+| `--resume` | continue the newest document of the class in `--out`: the cells it holds (all but the failed ones) are not measured again and the new ones are appended. A stopped night continues where it was |
+| `--matrix-step NAME`, `--channel NAME`, `--channel-url URL` | recorded in the document: the step of `matrix.json`, the package channel and its URL. A run with `--matrix-step` writing into `<pass>/<step>` takes an id no sibling step holds |
+| `--allow-unpackaged` | run with software from no channel (a program no package owns, a package installed from a file): a local A/B, never published. Without it a `rpi5` or `desk` run refuses to start and names each one (class `ci` goes on) |
+| `--cycle-probe on\|off` | the client at the end of the graph that records when each cycle ends (on by default) |
 | `--alsa hw:X` | run the private JACK server on that ALSA device, paced by the card (`jackd -d alsa -d hw:X`), instead of the dummy driver; the rates and frame counts must be ones the card takes, or JACK does not start and the run says so |
 
 By default the run sets the CPU governor to `performance` and puts the old one back at the end, which needs root or
@@ -93,6 +109,7 @@ the one-worker chain read 3 to 7 dB above the same set one process per plugin (P
 | `cvp24-lv2` | `cvp24` with the LV2 builds on every host, plugin-hostd and omx-clap-host through the LV2 adapter |
 | `tp10` | chains vs processes: ten third-party LV2 effects in series, the set of `tools/zynthian/matrix/plugins.json` |
 | `pedal7` | a guitar pedalboard, every stomp on: x42 Instrument Tuner, then Hex Chain Input Trim (hum filter, 50 Hz), Drive, Wah, Modulation (Phaser), Delay and Reverb (guitaramp-suite.lv2), the chain of zynthian-sys's `003-Stomp pedalboard` example. LV2 on every host |
+| `zy-*` | the Zynthian engines family (`--family zynthian`), generated into `scenarios.zynthian.json` by `tools/zynthian/engines-list.py` from https://zynthian.org/engines: every native engine as Zynthian starts it (`zy-<engine>-native`, H5) and its LV2 build hosted (`zy-<engine>-hosted`, or the build's absence with its evidence), every plugin synth, MIDI item and effect (one row per plugin of a collection), the racks `zy-rack-synth-*` and `zy-rack-nam-*` (a heavy item into three effects) and `zy-native-rack-*` (a native engine feeding three hosted effects, row field `upstream`). `engines-list.py --fetch --resolve` on the bench host reads the page again, diffs it against the list pinned on 2026-12-02 (new items get rows, removed ones stay flagged) and finds each build (`lv2ls`, `dpkg -S`); it prints the run document's `zynthian_engines`. An item it found no build of is `unsupported`, naming it |
 | `grp8`, `grp16` | grouping vs processes: N CLAP plugins cycling omx-comp, omx-drive, omx-delay, omx-drive, omx-comp, where omx-drive is pinned `isolated` |
 
 A plugin of the table may carry `params`, symbol to value: the controls it runs with. Guitarix Flanger runs its LFO
@@ -109,21 +126,49 @@ Chains vs processes runs the same N plugins in each of these modes, one row per 
 
 | Mode | Host | Processes |
 |------|------|-----------|
-| `individual` | H2, no chain declared | the daemon and N workers |
+| `auto` | H2, each plugin added with the one add of plugin-hostd#354, `add <uri> <id> to <rack> place=auto`: what a user who does not choose gets. Every `placed <mode>: <reasons>` reply is kept in `placement_reply`; a daemon before #354 gets `add <uri> <id> default` and the row says so | as the daemon decides |
+| `individual` | H2, each plugin added `own` | the daemon and N workers |
 | `chain` | H2, `chain 1 <ids>` | the daemon and one worker |
+| `plan` | H2, `grouping on`, the pins of the row, `plan 1 <ids>`: the shape Zynthian's engine builds a chain with. Here no pin isolates anything, so one segment is the planner's answer, not a failure | the daemon and one worker per segment |
+| `pool` | H2, each plugin added `to <rack> place=pool:fx`, one pool shared by the strips of the row | the daemon and one pool worker per `pool_max` members |
+| `pool-add` | H2, each plugin added with the alias word `pool:fx` | the same |
 | `chain-add` | H2, each plugin added with `add <uri> <id> chain:1` (plugin-hostd#143): no worker per plugin and no move; a plugin the chain refuses (a width its head does not take) is added `own`, as Zynthian adds it, and the row says how many | the daemon and one worker, plus one per plugin added own |
 | `shared-process` | H1 | one omx-clap-host |
 | `shared-process` | H3 | one mod-host |
 | `individual` | H4 | N jalv processes |
 
-Grouping vs processes (`grp8`, `grp16`) runs one strip four ways under H2 only:
+Grouping vs processes (`grp8`, `grp16`, and `grp32`: two strips of 16 that share one pool) runs one strip five ways
+under H2 only:
 
 | Mode | How plugin-hostd runs the strip | Processes |
 |------|---------------------------------|-----------|
 | `individual` | no chain declared, `require_pins 0` | the daemon and N workers |
 | `chain` | `chain 1 <ids>`, `require_pins 0`: the case where every plugin may share | the daemon and one worker |
 | `plan` | `grouping on`, `require_pins 1`, a verdict per plugin; `plan 1 <ids>` | the daemon and one worker per segment |
-| `pool` | the same plan, then the members it left alone that the pins let share leave for `pool:g1` | the daemon, the chain workers, the isolated ones, one pool worker |
+| `pool` | the same plan, then the members it left alone that the pins let share leave for `pool:fx`; the second strip of `grp32` plans as chain 2 and its leftovers join the same pool (`--pool shared`) | the daemon, the chain workers, the isolated ones, the pool's workers |
+| `auto` | the same pins, each plugin added `place=auto`: the plan and pool decision the daemon takes itself | as the daemon decides |
+
+The strips family (`strip16`, `strip96`: N omx strips, HPF, LPF, gate, an EQ of 8 bands and the compressor on) runs
+`individual`, `chain`, `pool` and `auto` under H2, omx-clap-host as H1, and the console's native strips as H0: the
+measurement the 2026-11-30 ruling ("strip stages stay native") waits for. The recovery family (`kill-chain`, 16
+plugins; `kill-pool`, 8) kills the worker of the first member under `individual`, `chain` and `pool` and times its
+audio back. `idle-worker` is the daemon and one empty worker (a plugin added to `pool:fx` and removed), what a rack
+costs before its first plugin.
+
+A row runs at each value of the axes that apply to it: `pool_max` to a pooled placement, `audio_cores` to every
+plugin-hostd row, `thread_pool` to plugin-hostd and omx-clap-host rows, `polyphony` to an instrument; each is named in
+the row, and the soundness gate never takes two values of one axis for twins.
+
+Before the first row a preflight resolves every plugin and host program the planned rows need: a missing one stops a
+`rpi5` or `desk` run with exit 2, naming its package (scenarios.json `package`), so no document of `not installed` rows
+is written. A pairing that cannot exist (a plugin with no LV2 build under mod-host) is still an `unsupported` row.
+Every program of the run has a `HOME` (a scratch one when the bench has none): without it Surge XT does not load, the
+daemon's scan of it included (plugin-hostd#383).
+
+`matrix.json` is the one matrix a full pass runs, read by the ops playbook (`ops/playbooks/bench-matrix.yml`): its hosts
+(`rpi5`, `omx`), the fixed conditions (48000, 96000 and 192000 Hz; 128 and 256 frames; 3 repeats of 60 s; 5 s warm-up)
+and its steps, each one `bench/run.sh --resume --matrix-step <step>` with the step's options. The unit tests parse every
+step of it with the runner's own parser.
 
 A row of `plan` or `pool` needs a plugin-hostd with the planner (plugin-hostd#101). Without it the daemon refuses the
 `grouping` setting and the row says `unsupported`, with that as its note. The runner starts a daemon once to let it learn
@@ -139,7 +184,11 @@ Reading the numbers
 |-------|---------|
 | `dsp_load_avg`, `dsp_load_max` | JACK's DSP load in percent as the server computes it, read from its shared memory by the probe client (`jack_cpu_load` of `libjack`) once a second over the window, the first reading dropped. A reading of 0.0 on every sample is noted |
 | `samples` | how many readings |
-| `xruns` | JACK's xrun callbacks over the window, counted by a client of the run's private server (`libjack` through ctypes, no port and no process callback, so it adds no work to the cycle). That callback is the driver's overrun of the period, sent to every client; a client that missed its cycle is an xrun the server logs and tells that client alone, so the server's own log is read too, one event per burst of XRun lines. The row's count is the larger of the two, and when they differ by more than 2 or a tenth of the larger, the note carries both numbers |
+| `xruns`, `xruns_driver`, `xruns_clients`, `xruns_log` | three counters over the window. `xruns_clients`: the xrun callbacks a client of the run's private server heard (`libjack` through ctypes, no port and no process callback). jack2 sends that callback to every client once for each overrun of the driver and once for each client that missed the cycle (`JackEngine::CheckXRun`), so 16 late clients of one cycle count 16. `xruns_log`: the events of the server's own log, a burst of `client ... was not finished` lines being one. `xruns_driver`: the driver's overruns, the callbacks less the late-client lines of the log. The row's `xruns` is the driver's; no rule takes the larger (review 2026-12-02, F12: "the probe counted 36, jackd logged 3"). A probe that heard fewer callbacks than the log has lines leaves the driver's count unknown (null) and the row counts the log's events. Under `--stack pipewire` (no such log) the callbacks alone. When the counters differ by more than 2 or a tenth of the larger the note carries them |
+| `cycle_end_p50`, `cycle_end_p99`, `cycle_end_p999`, `cycle_end_max`, `period_us`, `misses_per_hour` | when each cycle ended, in µs from its start: a client (`omx-bench-cycle`) wired from the row's last output, so the graph runs it after every plugin, stores `jack_get_time()` less the cycle's start (`jack_get_cycle_times`) each cycle. A miss is a cycle that ended past its period. Its callback is one Python call a cycle in a process of its own (tens of µs on a Pi 5); `--cycle-probe off` leaves it out |
+| `pss_split` | PSS in MB by class: the daemon, the workers that are no pool's, the pool workers, the JACK server |
+| `sched_fifo` | every process that runs the plugins has a SCHED_FIFO (or RR) thread; false is a gate reason (`sched`); null when the JACK server itself has none (no real-time permission) |
+| `placement_reply` | the daemon's answer to every add that named a rack or a place=, `<instance> <placement> <reasons>` |
 | `latency_frames` | the capture latency JACK reports at `system:playback_1`, the longest of its range: what the clients on the path declared, not a measurement of the audio; a host that declares none contributes none |
 | `jack_clients` | the JACK clients the host put on the graph: every client with ports there after the plugins are wired that was not there before the host started, the source excepted |
 | `stress` | `none`, or `busy<cores>+mem<MiB>`: one busy loop pinned to each core the host may use, and a process that keeps touching 256 MiB, running beside the host for the whole window. The same name on the same machine is the same load. The same scenario with and without stress is two rows |
@@ -157,6 +206,12 @@ Reading the numbers
 | `status` | `ok`; `unsupported` when the host cannot run the scenario; `failed` when it ran and broke; the note says why |
 
 Under H1, H3 and H4 the killed process is the host itself, so `kill1` ends `failed` with the note `host process lost`.
+
+The document carries `harness` (the commit of the bench, or `OMX_BENCH_HARNESS_COMMIT` for an archive), `channel`,
+`software_channel` (the apt origin or dnf repository of each package), `window_s`, `warmup_s` and `matrix_step`;
+`software` names omx-clap-core, omx-dsp, plugin-qualify, the qualification store and the kernel beside the hosts.
+`machine.model` never holds a DMI placeholder ("Default string", "To be filled by O.E.M."): the board's name, else the
+hostname, and `machine.hostname` always.
 
 `xruns`, `latency_frames`, `jack_clients`, `stress`, `repeats` and `spread`, and the modes `plan` and `pool`, are additions to
 `omx-bench/1`: a document without them is valid, and a reader that ignores them reads the document as before.

@@ -1197,13 +1197,6 @@ class Variants(unittest.TestCase):
         self.assertEqual(bench.variants(s, "H3", "shared-process", args, False), [dict.fromkeys(bench.VARIANT_KEYS)])
         self.assertEqual([v["polyphony"] for v in bench.variants(s, "H3", None, args, True)], [1, 8])
 
-    def test_a_chord_holds_its_notes(self):
-        argv = bench.chord(3)
-        self.assertEqual(argv, ["80000", "0", "48", "70000", "0", "51", "70000", "0", "54", "70000"])
-        self.assertEqual(len(bench.chord(16)), 1 + 3 * 16)
-        with self.assertRaises(ValueError):
-            bench.chord(0)
-
     def test_a_cell_key_holds_the_variant(self):
         a = run_row(id="cvc16", host="H2", mode="pool", pool_max=8)
         b = run_row(id="cvc16", host="H2", mode="pool", pool_max=16)
@@ -1284,7 +1277,9 @@ class Preflight(unittest.TestCase):
         self.assertEqual(missing, ["the host program mod-host (package mod-host)"])
 
     def test_every_plugin_names_its_package(self):
-        for k, p in bench.load_table()["plugins"].items():
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            plugins = json.load(f)["plugins"]  # the generated Zynthian family resolves its own on the bench host
+        for k, p in plugins.items():
             self.assertTrue(p.get("package"), k)
 
 

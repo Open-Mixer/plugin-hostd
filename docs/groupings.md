@@ -140,10 +140,10 @@ drive is alone, and three plugins are alone because both their neighbours are is
 
 ### Pool
 
-H2, the same plan, then `pool:g1`.
+H2, the same plan, then `pool:fx`.
 
 Start from the plan. Every plugin the plan left in a worker of its own but whose pin lets it share is removed and added
-again with the placement `pool:g1`, so they all move into one shared worker. The isolated plugins stay alone. The row
+again with the placement `pool:fx`, so they all move into one shared worker. The isolated plugins stay alone. The row
 fails unless the daemon forms the pool from exactly the plugins moved into it.
 
 ![The same eight plugins in five workers: one violet pool worker holding 0 comp, 2 delay and 7 delay, one teal worker holding the chain of 4 comp and 5 comp, and three red isolated drives](img/grouping-pool.svg)
