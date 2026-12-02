@@ -260,6 +260,10 @@ break_unit table-rate lib/table.py 'and id(r) not in bad and r.get("dsp_load_avg
     'and r.get("dsp_load_avg")' TableSoundness.test_the_rate_ratio_is_made_from_cells_that_passed
 break_unit scenario-cvl scenarios.json '"id": "cvl32", ' \
     '"id": "cvx32", ' FormatScenarios.test_every_clap_chain_scenario_has_its_lv2_twin_on_h1_and_h2
+break_unit wire-fan-in lib/bench.py '    pairs += [(out, ins[-1]) for out in outs[len(ins):]]' \
+    '    pairs += []' Fan.test_wire_sums_a_stereo_client_into_a_mono_plugin
+break_unit wire-side-chain lib/bench.py 'if not side_chain_port(p, side_chains)]' \
+    'if p]' SideChains.test_wire_leaves_a_side_chain_unwired_and_sums_into_the_main_input
 green "unit tests as they are" python3 -I "$here/tests/test_bench.py"
 
 # --- the teardown

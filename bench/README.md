@@ -70,7 +70,11 @@ Scenarios
 ---------
 
 The table is `scenarios.json`. The source is `jack_simple_client`'s sine, or `jack_midiseq` playing five-note chords
-for an instrument, wired through the plugins in series into the playback ports.
+for an instrument, wired through the plugins in series into the playback ports as Zynthian routes a chain and as a
+chain's worker runs one: a mono input after a stereo client takes both sides (JACK sums them, L+R), a stereo input
+after a mono client takes it on both, and an input the plugin's LV2 bundle marks `lv2:isSideChain` (ZamComp's
+`lv2_sidechain_in`) is left unwired. Wiring side to side alone left the mono members of `tp10` hearing L alone, and
+the one-worker chain read 3 to 7 dB above the same set one process per plugin (Pi 5, 2026-12-02).
 
 | Id | What runs |
 |----|-----------|
@@ -90,7 +94,10 @@ for an instrument, wired through the plugins in series into the playback ports.
 | `pedal7` | a guitar pedalboard, every stomp on: x42 Instrument Tuner, then Hex Chain Input Trim (hum filter, 50 Hz), Drive, Wah, Modulation (Phaser), Delay and Reverb (guitaramp-suite.lv2), the chain of zynthian-sys's `003-Stomp pedalboard` example. LV2 on every host |
 | `grp8`, `grp16` | grouping vs processes: N CLAP plugins cycling omx-comp, omx-drive, omx-delay, omx-drive, omx-comp, where omx-drive is pinned `isolated` |
 
-A plugin of the table may carry `params`, symbol to value: the controls it runs with. jalv takes them at its start
+A plugin of the table may carry `params`, symbol to value: the controls it runs with. Guitarix Flanger runs its LFO
+at 1 Hz (`freq`, 0.2 Hz by default), one whole sweep in the one second the output check captures: at 0.2 Hz the
+second caught a fifth of the sweep at whatever phase the row's add time left it, and the level moved by dB between
+rows of one set. jalv takes them at its start
 (`-c symbol=value`, as Zynthian starts it); the other hosts get `param_set` right after the `add`, inside `add_ms`. A
 control the host refuses fails the row, so a row never measures a plugin left at its defaults by mistake.
 
