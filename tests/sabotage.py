@@ -84,6 +84,10 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
+    # a plugin the rack's chain cannot hold runs own, never lost (omx-clap-core#299)
+    ('a plugin the chain refuses is lost again', 'src/supervisor.c',
+     '    if (resp_code(reply) < 0 && g_chain_refusal)\n        reply = chain_refused_own(uri, id, client, reply, &d);\n', '',
+     'a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why'),
     # core placement (docs/placement.md)
     ('a new worker is not pinned to the audio cores', 'src/supervisor.c',
      '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n', '        ;\n',
