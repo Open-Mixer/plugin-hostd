@@ -164,6 +164,23 @@ the CLAP thread pool or without it, the chain node's duration per block from `pw
 `PLUGIN_HOSTD` choose the row, and one line per run goes to `$OUT/summary.txt`. The figures of 2026-11-30 are in
 [docs/placement.md](../docs/placement.md#measured).
 
+What each worker and plugin costs
+---------------------------------
+
+`bench/worker-profile.sh` is the profile of plugin-hostd#377, outside the matrix too: one scenario under one placement
+(`PLACE`: `own`, `chain`, `pool`, `auto`, each an `add <uri> <id> to <rack> place=<PLACE>`) in a private PipeWire at
+`RATE` and `QUANTUM` (dummy driver). The scenarios are 16 and 96 omx-strip instances in one rack (`strip16`,
+`strip96`), the `grp16` strip of the matrix as 16 racks (`grp16`), a Zynthian set (`zyn`: Pianoteq 9, Surge XT, Dexed,
+Odin2 and sfizz played by `bench/chords.c`, an effect rack of Calf Compressor, LSP Compressor Stereo, Guitarix gx_amp,
+Neural Amp Modeler, AIDA-X and Dragonfly Hall Reverb, and ZynAddSubFX beside them as a native JACK engine), and the pool
+fixture's chain with and without the CLAP thread pool (`tpool`, `POOL_WORD`). Per process it reads `smaps_rollup` and
+the Pss of each mapping (heap, anonymous, each library), per thread the run time and the times scheduled
+(`/proc/<pid>/task/<tid>/schedstat`) and the user instructions (`perf stat --per-thread`), each per audio block, and per
+node the duration per block from `pw-profiler`. A bare omx-clap-host holding nothing, started as the daemon starts a
+worker, is the fixed cost a plugin's figure is taken from. `bench/lib/worker_profile.py` says the fields; one JSON per
+row and one line in `$OUT/summary.txt`. The instruction counts are the figure to compare across runs: the time per block
+moves with the clock a governor picks.
+
 Tests
 -----
 
