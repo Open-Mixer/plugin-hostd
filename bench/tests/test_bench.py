@@ -1203,6 +1203,16 @@ class Variants(unittest.TestCase):
         self.assertNotEqual(bench.cell_key(a), bench.cell_key(b))
 
 
+class RatioVariants(unittest.TestCase):
+    def test_a_pool_row_is_set_against_the_chain_of_its_cores(self):
+        rows = [run_row(id="cvc16", host="H2", mode="chain", audio_cores="1-2", pss_mb_total=10.0),
+                run_row(id="cvc16", host="H2", mode="pool", audio_cores="1-2", pool_max=8, pss_mb_total=20.0)]
+        doc = {"id": "ci-20261203-1", "scenarios": rows}
+        lines = table.ratios(doc)
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("pool (pool 8, cores 1-2) | chain", lines[2])
+
+
 class Resume(unittest.TestCase):
     """--resume: a stopped night continues where it was, appending, never measuring a held cell again"""
 

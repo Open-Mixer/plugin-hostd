@@ -18,9 +18,10 @@ VARIANT_LABELS = (("pool_max", "pool %s"), ("audio_cores", "cores %s"), ("thread
                   ("polyphony", "%s notes"))
 
 
-def variant(row):
-    """the row's axes beside its mode, as words: `pool 8, cores 1-2`; empty for a row with none"""
-    return ", ".join(fmt % row[k] for k, fmt in VARIANT_LABELS if row.get(k) is not None)
+def variant(row, skip=()):
+    """the row's axes beside its mode, as words: `pool 8, cores 1-2`; empty for a row with none. `skip` leaves axes
+    out (a pool size has no meaning for the chain a pool row is set against)"""
+    return ", ".join(fmt % row[k] for k, fmt in VARIANT_LABELS if row.get(k) is not None and k not in skip)
 
 
 def label(row):
@@ -127,7 +128,8 @@ def ratios(doc, bad=frozenset()):
         for (sid, rate, frames, mode, var), a in sorted(rows.items()):
             if mode != top:
                 continue
-            b = rows.get((sid, rate, frames, base, var)) or rows.get((sid, rate, frames, base, ""))
+            b = (rows.get((sid, rate, frames, base, var)) or rows.get((sid, rate, frames, base, variant(a, ("pool_max",))))
+                 or rows.get((sid, rate, frames, base, "")))
             if not b:
                 continue
 

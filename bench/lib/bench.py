@@ -2494,7 +2494,7 @@ class Runner:
             else:
                 daemon, pool_pids, own_pids = None, [], common
             audio_pids = [p for p in pool_pids + own_pids if p in common]
-            r["pss_split"] = pss_split(dict(after, **jackd_after), daemon, [p for p in own_pids if p in common],
+            r["pss_split"] = pss_split({**after, **jackd_after}, daemon, [p for p in own_pids if p in common],
                                        [p for p in pool_pids if p in common], [self.jackd.pid])
             if rt_pids([self.jackd.pid]) and audio_pids:
                 r["sched_fifo"] = rt_pids(audio_pids) == set(audio_pids)
@@ -2881,6 +2881,10 @@ class Runner:
         doc["window_s"] = a.window
         doc["warmup_s"] = getattr(a, "warmup", 1)
         if resumed:
+            # what the run being continued said and this command line does not: its channel and its step
+            for k in ("channel", "matrix_step"):
+                if k not in doc and k in resumed[2]:
+                    doc[k] = resumed[2][k]
             doc["scenarios"] = [r for r in resumed[2].get("scenarios", []) if r.get("status") != "failed"]
             self.held = held_cells(resumed[2])
             log("resume: %s holds %d cells; they are not measured again" % (doc["id"], len(self.held)))
