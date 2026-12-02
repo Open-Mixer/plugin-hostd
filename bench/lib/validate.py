@@ -29,7 +29,7 @@ def type_ok(value, name):
 
 
 KNOWN = {"$schema", "$id", "title", "type", "const", "enum", "required", "properties", "additionalProperties", "items",
-         "minItems", "minimum", "minLength", "pattern", "allOf", "if", "then"}
+         "minItems", "minimum", "minLength", "pattern", "allOf", "if", "then", "oneOf"}
 
 
 def check(value, schema, path, errors):
@@ -76,6 +76,14 @@ def check(value, schema, path, errors):
                 check(item, extra, path + [key], errors)
     for sub in schema.get("allOf", []):
         check(value, sub, path, errors)
+    if "oneOf" in schema:
+        fits = 0
+        for sub in schema["oneOf"]:
+            probe = []
+            check(value, sub, path, probe)
+            fits += not probe
+        if fits != 1:
+            errors.append((path, rule + ":oneOf", "matches %d of the %d forms, not one" % (fits, len(schema["oneOf"]))))
     if "if" in schema:
         probe = []
         check(value, schema["if"], path, probe)
@@ -100,10 +108,12 @@ def cross_rules(doc, errors):
     for n, s in enumerate(doc.get("scenarios", [])):
         if not isinstance(s, dict):
             continue
-        key = (s.get("id"), s.get("host"), s.get("mode"), s.get("rate"), s.get("frames"), s.get("stress", "none"))
+        key = (s.get("id"), s.get("host"), s.get("mode"), s.get("rate"), s.get("frames"), s.get("stress", "none"),
+               s.get("pool_max"), s.get("audio_cores"), s.get("thread_pool"), s.get("polyphony"))
         if key in seen:
             errors.append((["scenarios", n], "rule:unique-row",
-                           "repeats row #%d (same id, host, mode, rate, frames, stress)" % seen[key]))
+                           "repeats row #%d (same id, host, mode, rate, frames, stress, pool_max, audio_cores, "
+                           "thread_pool, polyphony)" % seen[key]))
         seen[key] = n
         avg, mx = s.get("dsp_load_avg"), s.get("dsp_load_max")
         if isinstance(avg, (int, float)) and isinstance(mx, (int, float)) and mx < avg:

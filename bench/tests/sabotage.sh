@@ -84,8 +84,8 @@ PY
 }
 break_unit spread-median lib/validate.py 'elif isinstance(s[field], (int, float)) and not span[0] <= s[field] <= span[1]:' \
     'elif False:' Schema.test_a_spread_that_does_not_hold_the_median_is_red
-break_unit stress-key lib/validate.py 's.get("rate"), s.get("frames"), s.get("stress", "none"))' \
-    's.get("rate"), s.get("frames"))' Schema.test_the_same_row_with_and_without_stress_are_two_rows
+break_unit stress-key lib/validate.py 's.get("rate"), s.get("frames"), s.get("stress", "none"),' \
+    's.get("rate"), s.get("frames"),' Schema.test_the_same_row_with_and_without_stress_are_two_rows
 break_unit stress-xruns lib/validate.py 'and s.get("status") == "ok" and "xruns" not in s:' 'and False:' \
     Schema.test_a_stressed_row_without_xruns_is_red
 break_unit spread-repeats lib/validate.py 'if s.get("repeats", 1) < 2:' 'if False:' Schema.test_a_spread_of_one_run_is_red
@@ -96,16 +96,17 @@ break_unit params-jalv lib/bench.py '[a for k, v in params.items() for a in ("-c
 break_unit params-refused lib/bench.py '            if reply != "resp 0":
                 raise Failed("%s answered '"'"'%s'"'"' to: %s" % (HOST_PROGRAM[self.key], reply, line))
         return client' '        return client' Params.test_a_refused_control_fails_the_row
-break_unit pool-add-holder lib/bench.py 'if ws[0][4] != "pool:g1" or sorted(ws[0][5]) != sorted(insts):' 'if False:' PoolAdd.test_a_pool_of_another_name_fails_the_row
-break_unit pool-add-family scenarios.json '      { "host": "H2", "mode": "pool-add" },
-' '' PoolAdd.test_the_pedalboard_family_runs_every_host_and_the_pool
+break_unit pool-add-holder lib/bench.py 'holders = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]' 'holders = ws' PoolAdd.test_a_pool_of_another_name_fails_the_row
+break_unit pool-add-family scenarios.json '{ "host": "H2", "mode": "pool-add" },
+      { "host": "H2", "mode": "auto" },
+      { "host": "H3"' '{ "host": "H2", "mode": "auto" },
+      { "host": "H3"' PoolAdd.test_the_pedalboard_family_runs_every_host_and_the_pool
 break_unit probe-count lib/bench.py 'self.total += 1' 'self.total += 0' Xruns.test_the_probe_counts_what_jack_reports
 break_unit probe-server lib/bench.py 'self.NO_START | self.SERVER_NAME' 'self.SERVER_NAME' Xruns.test_the_probe_joins_the_private_server_only
-break_unit probe-deaf lib/bench.py 'return max(counted, logged), note' 'return counted, note' Xruns.test_a_deaf_probe_is_not_zero_and_not_a_failure
-break_unit xrun-note lib/bench.py 'if not xrun_sources_agree(counted, logged):' 'if False:' Xruns.test_a_windows_xruns_are_the_larger_of_the_probe_and_the_log
-break_unit xrun-tolerance lib/bench.py 'max(XRUN_TOLERANCE, max(counted, logged) // 10)' 'max(XRUN_TOLERANCE, max(counted, logged) // 5)' Xruns.test_a_windows_xruns_are_the_larger_of_the_probe_and_the_log
+break_unit xrun-note lib/bench.py 'if not xrun_sources_agree(counted, logged):' 'if False:' Xruns.test_a_windows_xruns_are_the_drivers_with_the_other_two_counters_beside
+break_unit xrun-tolerance lib/bench.py 'max(XRUN_TOLERANCE, max(counted, logged) // 10)' 'max(XRUN_TOLERANCE, max(counted, logged) // 5)' Xruns.test_a_windows_xruns_are_the_drivers_with_the_other_two_counters_beside
 break_unit log-burst lib/bench.py 'if named and not in_burst:' 'if named:' Xruns.test_the_servers_log_counts_new_xrun_events_only
-break_unit dsp-warmup lib/bench.py '        return vals[1:]' '        return vals[:seconds]' Xruns.test_the_dsp_load_is_read_from_the_server_by_the_probe_and_the_first_reading_is_dropped
+break_unit dsp-warmup lib/bench.py '        return vals[warmup:]' '        return vals[:seconds]' Xruns.test_the_dsp_load_is_read_from_the_server_by_the_probe_and_the_first_reading_is_dropped
 break_unit dsp-client lib/bench.py '        if not self.client:
             raise Failed("the probe has no JACK client to read the DSP load from")' '        pass' Xruns.test_a_probe_without_a_client_cannot_read_the_dsp_load
 break_unit probe-latency lib/bench.py 'return int(rng.max)' 'return int(rng.min)' Xruns.test_the_latency_is_the_longest_of_the_range
@@ -136,21 +137,23 @@ break_unit probe-timeout lib/bench.py '                self._lost("timed out aft
 break_unit probe-close lib/bench.py '            self.procs.stop(proc)' '            pass' ProbeHardTimeout.test_close_returns_from_a_wedged_server_and_kills_the_process
 break_unit probe-stray lib/bench.py '            jack.add(self.probe.proc.pid)' '            pass' ProbeHardTimeout.test_the_probe_is_not_a_process_left_behind_by_a_row
 break_unit probe-gone lib/bench.py '            raise Failed("the JACK server went away")' '            pass' ProbeHardTimeout.test_a_server_that_went_away_is_an_error_not_an_old_reading
-break_unit plan-one lib/bench.py 'if len(segments) < 2:' 'if False:' Grouping.test_a_plan_of_one_segment_fails_the_row
+break_unit plan-one lib/bench.py 'if len(segments) < 2 and not one_segment:' 'if False:' Grouping.test_a_plan_of_one_segment_fails_the_row
 break_unit plan-reply lib/bench.py 'words[:2] != ["resp", "0"]' 'False' Grouping.test_a_refused_plan_is_failed_with_the_daemons_words
 break_unit pool-alone lib/bench.py 'and seg[0] not in alone]' 'and True]' Grouping.test_the_pool_takes_the_shareable_members_the_plan_left_alone
-break_unit pool-holder lib/bench.py 'if len(holder) != 1 or sorted(holder[0][5]) != sorted(pooled):' 'if False:' Grouping.test_a_pool_under_another_name_is_failed
+break_unit pool-holder lib/bench.py 'if len(holder) != want_pool or sorted(i for w in holder for i in w[5]) != sorted(everyone):' 'if False:' Grouping.test_a_pool_under_another_name_is_failed
 break_unit pool-min lib/bench.py 'if len(pooled) < 2:' 'if False:' Grouping.test_a_pool_of_one_is_not_a_pool
 break_unit pins-replace lib/bench.py '[w for w in words if not w.startswith("verdict=")]' 'list(words)' Pins.test_each_uri_gets_its_verdict_and_the_rest_is_kept
-break_unit pins-missing lib/bench.py 'if missing:' 'if False:' Pins.test_a_uri_the_daemon_never_learned_is_failed
+break_unit pins-missing lib/bench.py '    if missing:
+        raise Failed("the daemon recorded no pin' '    if False:
+        raise Failed("the daemon recorded no pin' Pins.test_a_uri_the_daemon_never_learned_is_failed
 break_unit conf-grouping lib/bench.py '"pins_dir", "grouping on")' '"pins_dir")' Pins.test_the_conf_of_a_plan_row_turns_pins_and_grouping_on_and_package_pins_off
 break_unit conf-verdict lib/bench.py '"isolated" if u in alone else "in-process"' '"in-process" if u in alone else "isolated"' Pins.test_the_conf_of_a_plan_row_turns_pins_and_grouping_on_and_package_pins_off
 break_unit scenario-strip scenarios.json '"count": 8, "unshared": ["drive"]' '"count": 8, "unshared": ["comp", "delay", "drive"]' Scenarios.test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut
-break_unit table-ratio lib/table.py 'ind[key] / grp[key]' 'grp[key] / ind[key]' Table.test_the_ratios_of_individual_over_chain
+break_unit table-ratio lib/table.py '"%.2fx" % (a[key] / b[key])' '"%.2fx" % (b[key] / a[key])' Table.test_the_ratios_of_individual_over_chain
 break_unit table-stress lib/table.py 'key = (label(r), r.get("stress", "none") != "none")' 'key = (label(r), False)' Table.test_xruns_are_summed_per_mode_with_and_without_stress
 break_unit table-spread lib/table.py 'if lo != hi:' 'if False:' Table.test_a_spread_shows_beside_its_median
 break_unit table-failed lib/table.py 'if r["status"] != "ok":' 'if False:' Table.test_a_failed_row_is_shown_with_its_reason
-break_unit table-family lib/table.py '(cvp|cvc|cvl|grp|pedal)[0-9]+$' '.*$' Table.test_a_scenario_that_is_not_a_family_is_left_out
+break_unit table-family lib/table.py '(cvp|cvc|cvl|grp|pedal|strip)[0-9]+$' '.*$' Table.test_a_scenario_that_is_not_a_family_is_left_out
 # --- the soundness gate: each check, broken on purpose, turns the test that feeds it a disturbed sample red
 break_unit gate-spread lib/soundness.py 'if span and avg > 0 and span[1] - span[0] > max(SPREAD_REL * avg, FLOOR):' \
     'if False:' Soundness.test_a_wide_spread_is_flagged_and_a_narrow_one_is_not
@@ -239,8 +242,8 @@ break_unit gate-rerun-once lib/bench.py 'if not plan or (r.get("gate") or {}).ge
 break_unit gate-mark lib/bench.py 'unstable = soundness.annotate(doc)' \
     'unstable = 0' SettleGate.test_a_cell_that_still_breaks_after_the_rerun_is_published_as_unstable
 break_unit interleave lib/bench.py '        for _ in range(self.args.repeats):
-            for i, (s, h, mode, stress) in enumerate(group):' \
-    '        for i, (s, h, mode, stress) in enumerate(group):
+            for i, plan in enumerate(group):' \
+    '        for i, plan in enumerate(group):
             for _ in range(self.args.repeats):' Interleave.test_the_hosts_take_turns_across_the_repeats
 break_unit state-kept lib/bench.py 'row["repeat_state"] = states' \
     'pass' MachineState.test_the_repeats_keep_their_states_and_cycles
@@ -250,8 +253,8 @@ break_unit state-cores lib/bench.py 'cores.add(int(f.read().rsplit(")", 1)[1].sp
     'cores.add(0)' MachineState.test_the_state_reads_frequency_temperature_cores_and_the_usb_interrupt
 break_unit output-level lib/bench.py 'math.sqrt(sum(x * x for x in data) / len(data)) / 32768.0' \
     'math.sqrt(sum(x * x for x in data) / len(data))' MachineState.test_a_wav_is_read_as_its_level
-break_unit table-unstable lib/table.py 'and id(r) not in bad}' \
-    '}' TableSoundness.test_an_unstable_cell_is_shown_as_such_and_makes_no_ratio
+break_unit table-unstable lib/table.py '"ok" and r.get("stress", "none") == "none" and id(r) not in bad}' \
+    '"ok" and r.get("stress", "none") == "none"}' TableSoundness.test_an_unstable_cell_is_shown_as_such_and_makes_no_ratio
 break_unit table-cycles lib/table.py 'cycles = WINDOW_S * row["rate"] / row["frames"]' \
     'cycles = 1' TableSoundness.test_the_table_carries_the_switches_of_a_cycle
 break_unit table-format lib/table.py 'l["dsp_load_avg"] / c["dsp_load_avg"] if c["dsp_load_avg"] else 0' \
@@ -264,6 +267,30 @@ break_unit wire-fan-in lib/bench.py '    pairs += [(out, ins[-1]) for out in out
     '    pairs += []' Fan.test_wire_sums_a_stereo_client_into_a_mono_plugin
 break_unit wire-side-chain lib/bench.py 'if not side_chain_port(p, side_chains)]' \
     'if p]' SideChains.test_wire_leaves_a_side_chain_unwired_and_sums_into_the_main_input
+# the guards of the 2026-12-02 review's harness changes
+break_unit xruns-driver lib/bench.py '    driver = counted - late_lines' '    driver = counted' \
+    Xruns.test_a_windows_xruns_are_the_drivers_with_the_other_two_counters_beside
+break_unit xruns-deaf lib/bench.py '    if counted < late_lines:' '    if False:' Xruns.test_a_deaf_probe_is_not_zero_and_not_a_failure
+break_unit dmi-placeholder lib/bench.py 'return "" if not v or DMI_PLACEHOLDERS.match(v) else v' 'return v' \
+    MachineName.test_a_placeholder_product_falls_back_to_the_board_then_the_hostname
+break_unit no-channel lib/bench.py 'elif key in channels and not from_a_channel(channels[key]):' 'elif False:' \
+    Channels.test_software_from_no_channel_is_named
+break_unit preflight lib/bench.py 'if "not installed" in str(e) or "not on this machine" in str(e):' 'if False:' \
+    Preflight.test_a_missing_plugin_is_named_with_its_package_and_an_unsupported_pairing_is_not
+break_unit resume-skip lib/bench.py 'p[4] if len(p) > 4 else None)) not in self.held]' 'p[4] if len(p) > 4 else None)) not in set()]' \
+    Resume.test_the_held_cells_are_left_out_and_a_failed_one_is_measured_again
+break_unit step-ids lib/bench.py 'dirs += [d for d in glob.glob(os.path.join(parent, "*")) if os.path.isdir(d)]' 'pass' \
+    Resume.test_the_steps_of_one_pass_never_share_an_id
+break_unit placed-reply lib/bench.py 'self.replies.append("%d %s" % (inst, " ".join(words[2:]) or "-"))' 'pass' \
+    Placements.test_auto_sends_the_one_add_and_keeps_the_placed_reply
+break_unit pool-overflow lib/bench.py '        want = -(-len(insts) // pool_max)' '        want = 1' \
+    Placements.test_a_pool_past_its_max_opens_the_second_and_both_are_counted
+break_unit cell-variant lib/bench.py 'row.get("stress", "none")) + tuple(row.get(k) for k in VARIANT_KEYS)' 'row.get("stress", "none"))' \
+    Variants.test_a_cell_key_holds_the_variant
+break_unit matrix-scenario scenarios.json '"id": "strip96"' '"id": "strip-96"' \
+    MatrixPlan.test_every_step_on_every_host_is_a_command_line_the_runner_takes
+break_unit scratch-home lib/bench.py '            self.procs.env["HOME"] = os.path.join(self.work, "home")' '            pass' \
+    ScratchHome.test_a_run_without_home_gives_its_programs_one
 green "unit tests as they are" python3 -I "$here/tests/test_bench.py"
 
 # --- the teardown
