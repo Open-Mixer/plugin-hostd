@@ -7,7 +7,8 @@
     "dpf-3bandeq": { "name": "DISTRHO 3 Band EQ", "lv2": "http://distrho.sf.net/plugins/3BandEQ" },
     "dpf-mverb":   { "name": "DISTRHO MVerb", "lv2": "http://distrho.sf.net/plugins/MVerb" },
     "x42-fil4":    { "name": "x42 fil4 stereo", "lv2": "http://gareus.org/oss/lv2/fil4#stereo" },
-    "gx-flanger":  { "name": "Guitarix Flanger", "lv2": "http://guitarix.sourceforge.net/plugins/gx_flanger#_flanger" },
+    "gx-flanger":  { "name": "Guitarix Flanger", "lv2": "http://guitarix.sourceforge.net/plugins/gx_flanger#_flanger",
+                     "params": { "freq": 1 } },
     "gx-reverb":   { "name": "Guitarix Stereo Reverb", "lv2": "http://guitarix.sourceforge.net/plugins/gx_reverb_stereo#_reverb_stereo" },
     "invada-comp": { "name": "Invada Compressor stereo", "lv2": "http://invadarecords.com/plugins/lv2/compressor/stereo" },
     "invada-er":   { "name": "Invada Early Reflection Reverb sum", "lv2": "http://invadarecords.com/plugins/lv2/erreverb/sum" },
@@ -27,7 +28,8 @@
                      "params": { "time_ms": 380, "feedback": 0.3, "mix": 0.2, "enabled": 1 } },
     "hex-reverb":  { "name": "Hex Chain Reverb", "lv2": "https://rpowell5064.github.io/guitaramp-suite/reverb",
                      "params": { "decay_time": 1.8, "mix": 0.2, "enabled": 1 } },
-    "pianoteq": { "name": "Pianoteq 9", "lv2": "https://www.modartt.com/lv2/Pianoteq9", "instrument": true, "needs": "pianoteq" }
+    "pianoteq": { "name": "Pianoteq 9", "lv2": "https://www.modartt.com/lv2/Pianoteq9", "instrument": true, "needs": "pianoteq" },
+    "surge":    { "name": "Surge XT", "clap": "SurgeXT.clap#org.surge-synth-team.surge-xt", "instrument": true }
   },
   "midi": {
     "chords": ["80000", "0", "60", "70000", "0", "64", "70000", "0", "67", "70000", "0", "72", "70000", "0", "76", "70000"]
@@ -39,6 +41,7 @@
     { "id": "chain3",   "title": "three plugins in a chain, sine in", "plugins": ["comp", "calf", "delay"], "chain": true },
     { "id": "clap16",   "title": "16 instances of one CLAP plugin, sine in", "plugins": ["comp"], "repeat": 16 },
     { "id": "pianoteq", "title": "Pianoteq 9, five-note chords", "plugins": ["pianoteq"] },
+    { "id": "surge",    "title": "Surge XT, five-note chords", "plugins": ["surge"] },
     { "id": "kill1",    "title": "one plugin, its process killed", "plugins": ["comp"], "kill": true },
     { "id": "cvp3",  "title": "chains vs processes, 3 plugins",  "plugins": ["comp", "calf", "delay", "drive"], "count": 3, "stress": true, "family": "chains-vs-processes" },
     { "id": "cvp8",  "title": "chains vs processes, 8 plugins",  "plugins": ["comp", "calf", "delay", "drive"], "count": 8, "stress": true, "family": "chains-vs-processes" },

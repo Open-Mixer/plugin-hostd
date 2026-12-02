@@ -1035,6 +1035,70 @@ def clap_uri(spec):
     return None, None
 
 
+def _names(manifest, uri):
+    """whether a manifest names a plugin, written whole (<uri>) or through one of its @prefix lines (fil4:stereo)"""
+    if "<%s>" % uri in manifest:
+        return True
+    for prefix, base in re.findall(r"@prefix\s+([\w-]*):\s*<([^>]*)>", manifest):
+        if base and uri.startswith(base) and re.search(r"(?m)(^|\s)%s:%s(\s|$)" % (re.escape(prefix), re.escape(uri[len(base):])), manifest):
+            return True
+    return False
+
+
+def _enclosing_block(text, pos):
+    """(start, end) of the innermost [ ... ] of Turtle `text` around index `pos`, brackets inside "strings" and <iris>
+    not counted; None when `pos` is in no block. Pre: 0 <= pos < len(text)"""
+    if not 0 <= pos < len(text):
+        raise ValueError("_enclosing_block: %d is outside a text of %d" % (pos, len(text)))
+    plain = re.sub(r'"(?:[^"\\]|\\.)*"|<[^<>\s]*>', lambda m: " " * len(m.group(0)), text)
+    depth, start = 0, None
+    for i in range(pos, -1, -1):
+        if plain[i] == "]" and i != pos:
+            depth += 1
+        elif plain[i] == "[":
+            if depth == 0:
+                start = i
+                break
+            depth -= 1
+    if start is None:
+        return None
+    depth = 0
+    for j in range(start, len(plain)):
+        if plain[j] == "[":
+            depth += 1
+        elif plain[j] == "]":
+            depth -= 1
+            if depth == 0:
+                assert start < pos <= j, (start, pos, j)
+                return start, j + 1
+    return None
+
+
+def side_chain_symbols(ttl):
+    """the lv2:symbol of every port block of Turtle `ttl` that carries lv2:isSideChain (lv2:portProperty
+    lv2:isSideChain, or the full lv2core#isSideChain iri), in the order they come. Such an input is a side chain:
+    Zynthian leaves it out of a chain's audio routing (zynautoconnect's sidechain ports), and a chain's worker does not
+    sum it into the member's main input. Post: a list of distinct non-empty symbols"""
+    out = []
+    for m in re.finditer(r"lv2:isSideChain\b|lv2core#isSideChain>", ttl):
+        block = _enclosing_block(ttl, m.start())
+        if not block:
+            continue
+        sym = re.search(r'(?:\blv2:symbol|lv2core#symbol>)\s+"([^"]+)"', ttl[block[0]:block[1]])
+        if sym and sym.group(1) not in out:
+            out.append(sym.group(1))
+    assert all(out) and len(set(out)) == len(out), out
+    return out
+
+
+def side_chain_port(port, symbols):
+    """whether JACK port `port` (client:name) is a side-chain input of `symbols`: named by the symbol, as a host of one
+    plugin names its ports (mod-host, jalv: effect_1:lv2_sidechain_in), or effect_<n>_<symbol>, as a chain's worker
+    names a member's port on the chain's one client (effect_0:effect_1_lv2_sidechain_in)"""
+    name = port.split(":", 1)[-1]
+    return any(name == s or re.fullmatch(r"effect_\d+_" + re.escape(s), name) for s in symbols)
+
+
 class Catalog:
     def __init__(self, table, pianoteq_dir):
         self.plugins = table["plugins"]
@@ -1070,16 +1134,34 @@ class Catalog:
         self.lv2_installed(p)
         return p["lv2"], "%s (LV2)" % p["name"], p["name"] if "clap" in p else None
 
-    def lv2_installed(self, p):
-        """a plugin no bundle's manifest names is not on this machine: the row is unsupported, not a failed add"""
+    def naming(self, p):
+        """the manifests of the bundles that name the LV2 plugin `p` (a scenarios.json entry with an "lv2" uri), [] when
+        none on this machine does"""
         uri = "<%s>" % p["lv2"]
         if uri not in self.manifests:
             dirs = ([self.pianoteq_dir] if self.pianoteq_dir else []) + lv2_dirs()
             found = [m for d in dirs for pat in ("manifest.ttl", "*.lv2/manifest.ttl")
                      for m in glob.glob(os.path.join(d, pat))]
-            self.manifests[uri] = any(uri in read(m) for m in found)
-        if not self.manifests[uri]:
+            self.manifests[uri] = [m for m in found if _names(read(m), p["lv2"])]
+        return self.manifests[uri]
+
+    def lv2_installed(self, p):
+        """a plugin no bundle's manifest names is not on this machine: the row is unsupported, not a failed add"""
+        if not self.naming(p):
             raise Refused("%s is not installed (no LV2 bundle names %s)" % (p["name"], p["lv2"]))
+
+    def side_chains(self, key):
+        """the port symbols of plugin `key` that its LV2 bundle marks lv2:isSideChain (ZamComp's lv2_sidechain_in), read
+        from every .ttl of the bundles that name it; empty for a plugin with no LV2 build or none installed. A CLAP
+        plugin's side chain is a port that is not main, which a CLAP host does not put in the chain's flow"""
+        p = self.plugins[key]
+        if "lv2" not in p:
+            return frozenset()
+        out = set()
+        for manifest in self.naming(p):
+            for ttl in glob.glob(os.path.join(os.path.dirname(manifest), "*.ttl")):
+                out.update(side_chain_symbols(read(ttl)))
+        return frozenset(out)
 
     def files(self):
         out = []
@@ -1318,8 +1400,35 @@ def client_ports(graph, client, kind):
     return found
 
 
-def wire(host, env, clients, instrument):
-    """sine (or the chords) into the first client, each client into the next, the last into the playback ports"""
+def fan(outs, ins):
+    """the connections [(output, input)] from the audio outputs `outs` of one client into the audio inputs `ins` of the
+    next, as Zynthian routes a chain and as a chain's worker runs it (omx-clap-host clap_chain.c, run_mono): input k
+    takes output k; a narrower next client takes every surplus output into its last input, which JACK sums (a mono
+    plugin after a stereo one hears L+R), and a wider one takes the last output into every surplus input (a stereo
+    plugin after a mono one hears it on both sides).
+
+    Wiring only output k into input k left a mono plugin after a stereo one hearing L alone, 6 dB under what the same
+    plugins hear in one chain's worker: the ten-plugin chain read 3 to 7 dB off its one-process-per-plugin twin on the
+    Pi 5 (2026-12-02), and the gate called it unstable.
+
+    Pre: `outs` and `ins` are non-empty lists of distinct port names. Post: every output and every input is in a pair,
+    and no pair is there twice."""
+    if not outs or not ins:
+        raise ValueError("fan: no %s port to wire" % ("output" if not outs else "input"))
+    if len(set(outs)) != len(outs) or len(set(ins)) != len(ins):
+        raise ValueError("fan: a port is named twice in %r -> %r" % (outs, ins))
+    pairs = [(outs[min(k, len(outs) - 1)], port) for k, port in enumerate(ins)]
+    pairs += [(out, ins[-1]) for out in outs[len(ins):]]
+    assert {o for o, _ in pairs} == set(outs) and {i for _, i in pairs} == set(ins), pairs
+    assert len(set(pairs)) == len(pairs), pairs
+    return pairs
+
+
+def wire(host, env, clients, instrument, side_chains=frozenset()):
+    """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
+    step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
+    unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
+    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R"""
     graph = ports(env)
     if instrument:
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
@@ -1329,12 +1438,13 @@ def wire(host, env, clients, instrument):
     for c in clients:
         if c not in graph:
             raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
-        for k, port in enumerate(graph[c].get("audio_in", [])):
-            if src:
-                host.connect(src[min(k, len(src) - 1)], port)
+        ins = [p for p in graph[c].get("audio_in", []) if not side_chain_port(p, side_chains)]
+        if src and ins:
+            for a, b in fan(src, ins):
+                host.connect(a, b)
         src = client_ports(graph, c, "audio_out")
-    for k, port in enumerate(client_ports(graph, "system", "audio_in")[:2]):
-        host.connect(src[min(k, len(src) - 1)], port)
+    for a, b in fan(src, client_ports(graph, "system", "audio_in")[:2]):
+        host.connect(a, b)
     return src
 
 
@@ -1733,8 +1843,21 @@ class Runner:
             add_ms = (time.monotonic() - t0) * 1000 if insts else None
             if clients:
                 graph = ports(self.env)
+                if instrument:
+                    # an instrument that loads its patches (Surge XT on a Pi 5) may register its JACK client after
+                    # the add answers: wait for it, and a client that never comes fails the row, never the run
+                    deadline = time.monotonic() + READY_LIMIT_S
+                    while not all(c in graph for c in clients) and time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        graph = ports(self.env)
+                added = clients
                 clients = [c for c in clients if c in graph]
-                last_out = wire(host, self.env, clients, instrument)
+                if not clients:
+                    raise Failed("no JACK client of %s is in the graph after the add" % ", ".join(map(str, added)))
+                # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
+                side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
+                                           if hkey in ("H3", "H4") or u.startswith("lv2:")))
+                last_out = wire(host, self.env, clients, instrument, side)
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:

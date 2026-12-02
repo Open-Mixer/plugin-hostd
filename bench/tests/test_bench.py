@@ -1012,6 +1012,21 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["family"], table["modes"], sc["id"])
             self.assertTrue(set(sc.get("unshared", [])) <= set(sc["plugins"]), sc["id"])
 
+    def test_surge_is_a_clap_instrument_with_no_lv2_build(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            table = json.load(f)
+        sc = next(s for s in table["scenarios"] if s["id"] == "surge")
+        self.assertEqual(sc["plugins"], ["surge"])
+        p = table["plugins"]["surge"]
+        self.assertTrue(p["instrument"])
+        self.assertIn("clap", p)
+        self.assertNotIn("lv2", p)
+        cat = bench.Catalog(table, None)
+        for host in ("H3", "H4"):
+            with self.assertRaises(bench.Refused) as cm:
+                cat.for_host("surge", host)
+            self.assertIn("no LV2 build", str(cm.exception))
+
     def test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut(self):
         with open(os.path.join(BENCH, "scenarios.json")) as f:
             table = json.load(f)
@@ -1840,6 +1855,7 @@ class PartialResults(unittest.TestCase):
         graph = dict(self.GRAPH, **{"fx": {"audio_in": ["fx:in"], "audio_out": ["fx:out"]}})
         self.assertEqual(self.wire_on(graph, ["fx"], False), ["fx:out"])
 
+
     def runner(self, out, cells):
         """a Runner whose cells are `cells` (a list of rows, or an exception to raise), nothing else of the machine"""
         for name, value in (("machine", lambda cls: {"class": cls}), ("software", lambda files: {})):
@@ -2015,6 +2031,113 @@ class HostPids(unittest.TestCase):
             self.host().wait_bookkeeping(0)
         self.assertIn("limit", str(caught.exception))
 
+
+class Fan(unittest.TestCase):
+    """2026-12-02, the Pi 5: the ten-plugin chain in one worker read 3 to 7 dB above the same plugins one process per
+    plugin, and the gate called it unstable. The worker sums L+R into a mono member of a stereo chain, as Zynthian
+    routes one (omx-clap-host clap_chain.c run_mono); wire() gave a mono plugin after a stereo one L alone"""
+
+    def test_a_mono_input_after_a_stereo_client_takes_both_sides(self):
+        self.assertEqual(sorted(bench.fan(["a:L", "a:R"], ["m:in"])), [("a:L", "m:in"), ("a:R", "m:in")])
+
+    def test_a_stereo_input_after_a_mono_client_takes_it_on_both_sides(self):
+        self.assertEqual(bench.fan(["m:out"], ["b:L", "b:R"]), [("m:out", "b:L"), ("m:out", "b:R")])
+
+    def test_same_widths_wire_side_to_side_positive_control(self):
+        self.assertEqual(bench.fan(["a:L", "a:R"], ["b:L", "b:R"]), [("a:L", "b:L"), ("a:R", "b:R")])
+
+    def test_no_port_on_a_side_is_refused(self):
+        for outs, ins in (([], ["b:in"]), (["a:out"], [])):
+            with self.assertRaises(ValueError):
+                bench.fan(outs, ins)
+
+    def test_wire_sums_a_stereo_client_into_a_mono_plugin(self):
+        graph = {"sine": {"audio_out": ["sine:output1", "sine:output2"]},
+                 "st": {"audio_in": ["st:in_l", "st:in_r"], "audio_out": ["st:out_l", "st:out_r"]},
+                 "mono": {"audio_in": ["mono:in"], "audio_out": ["mono:out"]},
+                 "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+        keep = bench.ports
+        bench.ports = lambda env: graph
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        self.assertEqual(bench.wire(host, {}, ["st", "mono"], False), ["mono:out"])
+        self.assertEqual(sorted(a for a, b in host.wired if b == "mono:in"), ["st:out_l", "st:out_r"])
+        self.assertIn(("mono:out", "system:playback_1"), host.wired)
+        self.assertIn(("mono:out", "system:playback_2"), host.wired)
+
+
+class SideChains(unittest.TestCase):
+    """2026-12-02, the same chain: ZamComp's second input is its side chain (lv2:isSideChain). wire() gave it the right
+    side of the stereo reverb before it, so its main input heard L alone, while a chain's worker sums L+R into the main
+    input and keeps the side chain off the flow, as Zynthian routes it: 6 dB more in the chain"""
+
+    ZAMCOMP = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+<urn:zamaudio:ZamComp> a lv2:Plugin ;
+    lv2:port [ a lv2:InputPort, lv2:AudioPort ; lv2:index 0 ; lv2:symbol "lv2_audio_in_1" ; lv2:name "Audio Input 1" ; ] ,
+    [ a lv2:InputPort, lv2:AudioPort ; lv2:index 1 ; lv2:symbol "lv2_sidechain_in" ; lv2:name "Sidechain [in]" ;
+      lv2:portProperty lv2:isSideChain ; ] ,
+    [ a lv2:OutputPort, lv2:AudioPort ; lv2:index 2 ; lv2:symbol "lv2_audio_out_1" ; ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:symbol "att" ; units:unit [ units:symbol "ms" ] ; ] ."""
+
+    def test_the_symbol_of_a_side_chain_port_is_read(self):
+        self.assertEqual(bench.side_chain_symbols(self.ZAMCOMP), ["lv2_sidechain_in"])
+
+    def test_the_full_iri_form_is_read_too(self):
+        ttl = ('[ <http://lv2plug.in/ns/lv2core#symbol> "sc" ; '
+               '<http://lv2plug.in/ns/lv2core#portProperty> <http://lv2plug.in/ns/lv2core#isSideChain> ]')
+        self.assertEqual(bench.side_chain_symbols(ttl), ["sc"])
+
+    def test_a_plugin_without_a_side_chain_has_none_positive_control(self):
+        self.assertEqual(bench.side_chain_symbols(self.ZAMCOMP.replace("lv2:portProperty lv2:isSideChain ;", "")), [])
+
+    def test_a_side_chain_port_is_named_alone_or_by_its_chain_member(self):
+        sc = {"lv2_sidechain_in"}
+        self.assertTrue(bench.side_chain_port("effect_1:lv2_sidechain_in", sc))
+        self.assertTrue(bench.side_chain_port("effect_0:effect_1_lv2_sidechain_in", sc))
+        self.assertFalse(bench.side_chain_port("effect_1:lv2_audio_in_1", sc))
+        self.assertFalse(bench.side_chain_port("effect_1:my_lv2_sidechain_in", sc))
+
+    def test_wire_leaves_a_side_chain_unwired_and_sums_into_the_main_input(self):
+        graph = {"sine": {"audio_out": ["sine:output1", "sine:output2"]},
+                 "effect_0": {"audio_in": ["effect_0:in", "effect_0:in1"], "audio_out": ["effect_0:out", "effect_0:out1"]},
+                 "effect_1": {"audio_in": ["effect_1:lv2_audio_in_1", "effect_1:lv2_sidechain_in"],
+                              "audio_out": ["effect_1:lv2_audio_out_1"]},
+                 "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+        keep = bench.ports
+        bench.ports = lambda env: graph
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        bench.wire(host, {}, ["effect_0", "effect_1"], False, frozenset({"lv2_sidechain_in"}))
+        self.assertEqual([a for a, b in host.wired if b == "effect_1:lv2_sidechain_in"], [])
+        self.assertEqual(sorted(a for a, b in host.wired if b == "effect_1:lv2_audio_in_1"),
+                         ["effect_0:out", "effect_0:out1"])
+
+    def test_the_catalog_reads_the_side_chain_from_the_bundle_that_names_the_plugin(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, "ZamComp.lv2"))
+        with open(os.path.join(d, "ZamComp.lv2", "manifest.ttl"), "w") as f:
+            f.write("<urn:zamaudio:ZamComp> a <http://lv2plug.in/ns/lv2core#Plugin> .\n")
+        with open(os.path.join(d, "ZamComp.lv2", "ZamComp_dsp.ttl"), "w") as f:
+            f.write(self.ZAMCOMP)
+        keep = bench.lv2_dirs
+        bench.lv2_dirs = lambda: [d]
+        self.addCleanup(setattr, bench, "lv2_dirs", keep)
+        cat = bench.Catalog({"plugins": {"zam-comp": {"name": "ZamComp", "lv2": "urn:zamaudio:ZamComp"},
+                                         "omx": {"name": "omx-comp", "clap": "x.clap#y"}}, "midi": {}}, None)
+        self.assertEqual(cat.side_chains("zam-comp"), {"lv2_sidechain_in"})
+        self.assertEqual(cat.side_chains("omx"), frozenset())
+
+
+class ManifestNames(unittest.TestCase):
+    """a bundle names its plugin whole or through a @prefix line; a longer local name is another plugin"""
+
+    def test_prefixed_and_whole(self):
+        m = "@prefix fil4: <http://gareus.org/oss/lv2/fil4#> .\n\nfil4:mono\n\ta lv2:Plugin .\n\nfil4:stereo\n\ta lv2:Plugin .\n"
+        self.assertTrue(bench._names(m, "http://gareus.org/oss/lv2/fil4#stereo"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/fil4#ster"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/tuna#one"))
+        self.assertTrue(bench._names("<urn:x:y> a lv2:Plugin .", "urn:x:y"))
 
 if __name__ == "__main__":
     unittest.main()
