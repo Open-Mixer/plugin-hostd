@@ -70,7 +70,7 @@ red "validator: a field the schema does not declare" "extra.json: scenario .*: s
     "$here/validate.sh" "$work/extra.json"
 
 # --- the rules the unit tests guard: a copy of bench/ with one line changed must turn the named test red
-break_unit() {  # break_unit <label> <file under bench/> <old> <new> <test name>
+break_unit() {  # break_unit <label> <file under bench/> <old> <new> <test name> [<test file>, test_bench.py]
     local copy="$work/unit-$1"
     cp -r "$here" "$copy"
     python3 -I - "$copy/$2" "$3" "$4" <<'PY'
@@ -80,7 +80,7 @@ s = open(p).read()
 assert s.count(old) == 1, "the sabotage did not land: " + old
 open(p, "w").write(s.replace(old, new))
 PY
-    red "unit: $1" "(FAIL|ERROR): ${5##*.}" python3 -I "$copy/tests/test_bench.py" "$5"
+    red "unit: $1" "(FAIL|ERROR): ${5##*.}" python3 -I "$copy/tests/${6:-test_bench.py}" "$5"
 }
 break_unit spread-median lib/validate.py 'elif isinstance(s[field], (int, float)) and not span[0] <= s[field] <= span[1]:' \
     'elif False:' Schema.test_a_spread_that_does_not_hold_the_median_is_red
@@ -265,6 +265,21 @@ break_unit wire-fan-in lib/bench.py '    pairs += [(out, ins[-1]) for out in out
 break_unit wire-side-chain lib/bench.py 'if not side_chain_port(p, side_chains)]' \
     'if p]' SideChains.test_wire_leaves_a_side_chain_unwired_and_sums_into_the_main_input
 green "unit tests as they are" python3 -I "$here/tests/test_bench.py"
+# the Zynthian engines family and the native hosts (lib/native.py, tools/zynthian/engines-list.py)
+export ENGINES_LIST_TOOL="$here/../tools/zynthian/engines-list.py"
+break_unit native-h0-host lib/native.py 'if row.get("host") != "H0":' 'if False:' \
+    StripNative.test_a_row_of_another_host_fails test_native.py
+break_unit native-h0-schema lib/native.py '        check(row, schema, [], errors)' '        pass' \
+    StripNative.test_a_row_that_breaks_the_schema_fails_naming_the_rule test_native.py
+break_unit native-hosts-family lib/bench.py 'if h in HOSTS:  # H0' 'if True:  # H0' \
+    Family.test_the_native_hosts_run_only_the_rows_their_family_names test_native.py
+break_unit native-unresolved lib/bench.py 'if self.plugins[key].get("unresolved"):' 'if False:' \
+    Family.test_an_unresolved_item_is_unsupported_naming_it test_native.py
+break_unit native-oneof lib/validate.py 'if passing != 1:' 'if False:' \
+    Resolve.test_a_hosted_build_without_its_uri_is_red test_native.py
+break_unit native-generated scenarios.zynthian.json '"id": "zy-helm",' '"id": "zy-helmx",' \
+    Page.test_the_checked_in_family_is_what_the_saved_page_generates test_native.py
+green "native unit tests as they are" python3 -I "$here/tests/test_native.py"
 
 # --- the teardown
 if [ "${1:-}" = "--teardown" ]; then

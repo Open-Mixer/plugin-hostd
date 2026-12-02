@@ -29,7 +29,7 @@ def type_ok(value, name):
 
 
 KNOWN = {"$schema", "$id", "title", "type", "const", "enum", "required", "properties", "additionalProperties", "items",
-         "minItems", "minimum", "minLength", "pattern", "allOf", "if", "then"}
+         "minItems", "minimum", "minLength", "pattern", "allOf", "oneOf", "if", "then"}
 
 
 def check(value, schema, path, errors):
@@ -76,6 +76,14 @@ def check(value, schema, path, errors):
                 check(item, extra, path + [key], errors)
     for sub in schema.get("allOf", []):
         check(value, sub, path, errors)
+    if "oneOf" in schema:
+        passing = 0
+        for sub in schema["oneOf"]:
+            probe = []
+            check(value, sub, path, probe)
+            passing += not probe
+        if passing != 1:
+            errors.append((path, rule + ":oneOf", "matches %d of the %d forms, not exactly one" % (passing, len(schema["oneOf"]))))
     if "if" in schema:
         probe = []
         check(value, schema["if"], path, probe)

@@ -10,6 +10,8 @@ Benchmarks
 | H2 | `plugin-hostd -n -p P -c <conf>` | each plugin in a worker of its own, or a chain in one worker; omx-clap-host is the worker; the conf says `require_pins 0` |
 | H3 | `mod-host -n -p P` | every plugin in the one host process; LV2 only |
 | H4 | `jalv -i -n <name> <uri>` | one process per plugin; LV2 only |
+| H0 | openmixer's `strip-native-bench --lanes N --rate R --frames F --seconds S` (`--native-strip-bench PATH`) | the console's native strips (gate, EQ8, compressor, HPF/LPF) on the engine's own walk, no plugin host: the yardstick of the strips family. Its rows come from the program's stdout, one omx-bench/1 row per line, checked against the schema; without the option the row is `unsupported` (`lib/native.py`) |
+| H5 | the engine's own command, as Zynthian starts it | a Zynthian native engine (ZynAddSubFX, FluidSynth, setBfree, LinuxSampler, Aeolus): chords from `jack_midiseq` into its MIDI input, measured as the engine and its descendants. Only the scenarios whose family names H5 run it (`lib/native.py`) |
 
 Run it
 ------
@@ -39,6 +41,8 @@ publish installs `mod-host` and `jalv` explicitly; without them H3 and H4 read `
 | `--jack-priority N` | the real-time priority asked of the private JACK server, 70 by default; after it starts, the priority its threads actually run at is read from `/proc`, and a difference is logged as a warning |
 | `--periods N` | the periods of the alsa driver's buffer (`jackd -d alsa -n N`; 2 when not given, which is what every run had before), for a setting such as Zynthian's 48000/256 with 3 periods; the dummy driver has none, so it is refused without `--alsa`. The document's `jack` object records the driver, the priority asked and, for alsa, the device and the periods |
 | `--stack pipewire` | the same graph on PipeWire instead of jackd: a private `pipewire` (its socket named as the JACK server would be, so `JACK_DEFAULT_SERVER` reaches it; the clock forced to the rate and frames; module-rt at `--jack-priority`) and `wireplumber` on it, every JACK client (hosts, probe, `jack_lsp`) on pipewire-jack's libjack, the default device's ports named `system:…` (`jack.default-as-system`). With `--alsa hw:X` that card alone is enabled, pro-audio profile, `--periods` periods; without it two null nodes on PipeWire's own timer stand for the dummy driver. Needs the packages pipewire, pipewire-jack and wireplumber. The document's `jack` object says `"server": "pipewire"` and `software.jack` names PipeWire's version; the xruns are the probe's alone (PipeWire keeps no per-client xrun log). `jack2` (jackd) is the default |
+| `--native-strip-bench PATH` | the H0 rows of the strips scenarios: openmixer's `strip-native-bench.sh` |
+| `--family NAME` | every scenario whose `set` or `family` is NAME, beside `--scenarios`; `--family zynthian` is the Zynthian engines family |
 | `--alsa hw:X` | run the private JACK server on that ALSA device, paced by the card (`jackd -d alsa -d hw:X`), instead of the dummy driver; the rates and frame counts must be ones the card takes, or JACK does not start and the run says so |
 
 By default the run sets the CPU governor to `performance` and puts the old one back at the end, which needs root or
@@ -93,6 +97,7 @@ the one-worker chain read 3 to 7 dB above the same set one process per plugin (P
 | `cvp24-lv2` | `cvp24` with the LV2 builds on every host, plugin-hostd and omx-clap-host through the LV2 adapter |
 | `tp10` | chains vs processes: ten third-party LV2 effects in series, the set of `tools/zynthian/matrix/plugins.json` |
 | `pedal7` | a guitar pedalboard, every stomp on: x42 Instrument Tuner, then Hex Chain Input Trim (hum filter, 50 Hz), Drive, Wah, Modulation (Phaser), Delay and Reverb (guitaramp-suite.lv2), the chain of zynthian-sys's `003-Stomp pedalboard` example. LV2 on every host |
+| `zy-*` | the Zynthian engines family (`--family zynthian`), generated into `scenarios.zynthian.json` by `tools/zynthian/engines-list.py` from https://zynthian.org/engines: every native engine as Zynthian starts it (`zy-<engine>-native`, H5) and its LV2 build hosted (`zy-<engine>-hosted`, or the build's absence with its evidence), every plugin synth, MIDI item and effect (one row per plugin of a collection), the racks `zy-rack-synth-*` and `zy-rack-nam-*` (a heavy item into three effects) and `zy-native-rack-*` (a native engine feeding three hosted effects, row field `upstream`). `engines-list.py --fetch --resolve` on the bench host reads the page again, diffs it against the list pinned on 2026-12-02 (new items get rows, removed ones stay flagged) and finds each build (`lv2ls`, `dpkg -S`); it prints the run document's `zynthian_engines`. An item it found no build of is `unsupported`, naming it |
 | `grp8`, `grp16` | grouping vs processes: N CLAP plugins cycling omx-comp, omx-drive, omx-delay, omx-drive, omx-comp, where omx-drive is pinned `isolated` |
 
 A plugin of the table may carry `params`, symbol to value: the controls it runs with. Guitarix Flanger runs its LFO

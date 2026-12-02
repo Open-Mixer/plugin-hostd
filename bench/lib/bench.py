@@ -23,10 +23,13 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import soundness  # noqa: E402
+import native  # noqa: E402
 BENCH = os.path.dirname(HERE)
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
 HOSTS = ("H1", "H2", "H3", "H4")
+# the hosts that are no plugin host: the console's native strips (H0) and a Zynthian native engine (H5), lib/native.py
+ALL_HOSTS = native.NATIVE_HOSTS + HOSTS
 HOST_PROGRAM = {"H1": "omx-clap-host", "H2": "plugin-hostd", "H3": "mod-host", "H4": "jalv"}
 MARK = "OMX_BENCH_RUN"
 TAG = "omx-bench-%d" % os.getpid()
@@ -1110,6 +1113,9 @@ class Catalog:
         return self.plugins[key]["name"]
 
     def needs(self, key):
+        if self.plugins[key].get("unresolved"):
+            # an item of the Zynthian family whose build tools/zynthian/engines-list.py --resolve did not find here
+            raise Refused(self.plugins[key]["unresolved"])
         if self.plugins[key].get("needs") == "pianoteq" and not self.pianoteq_dir:
             raise Refused("Pianoteq is not on this machine (no --pianoteq-dir)")
 
@@ -1424,7 +1430,7 @@ def fan(outs, ins):
     return pairs
 
 
-def wire(host, env, clients, instrument, side_chains=frozenset()):
+def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine"):
     """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
     step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
     unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
@@ -1434,7 +1440,7 @@ def wire(host, env, clients, instrument, side_chains=frozenset()):
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
         src = []
     else:
-        src = client_ports(graph, "sine", "audio_out")
+        src = client_ports(graph, source, "audio_out")
     for c in clients:
         if c not in graph:
             raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
@@ -1728,7 +1734,8 @@ class Runner:
             else:
                 for load in loads:
                     for h in hosts:
-                        rows.append((s, h, None, load))
+                        if h in HOSTS:  # H0 and H5 run only the scenarios whose family names them
+                            rows.append((s, h, None, load))
         return rows
 
     def plugin_list(self, s):
@@ -1757,9 +1764,12 @@ class Runner:
         return r
 
     def row(self, s, hkey, mode, rate, frames, stress=False):
+        if hkey in native.ROWS:
+            return native.ROWS[hkey](self, sys.modules[__name__], s, mode, rate, frames, stress)
         cores = stress_cores()
         r = self.blank_row(s, hkey, mode, rate, frames, stress)
         host = None
+        upstream = None
         sources = []
         try:
             keys = self.plugin_list(s)
@@ -1774,7 +1784,7 @@ class Runner:
                 raise Refused("%s is not installed" % HOST_PROGRAM[hkey])
             builds = list(dict.fromkeys(n for _, _, n in picks if n))
             notes = ["LV2 builds of " + ", ".join(builds)] if builds else []
-            instrument = any(self.cat.plugins[k].get("instrument") for k in keys)
+            instrument = any(self.cat.plugins[k].get("instrument") for k in keys) or bool(s.get("midi_only"))
 
             self.port = free_port(self.port + 2)
             wd = tempfile.mkdtemp(dir=self.work)
@@ -1795,7 +1805,14 @@ class Runner:
                 if mode in ("plan", "pool") and "bad setting 'grouping'" in log_since(self.logdir, hkey, log_end):
                     raise Refused("this plugin-hostd has no grouping setting: it predates the planner (plugin-hostd#185)")
                 raise
-            if instrument:
+            if s.get("upstream"):
+                # a Zynthian native engine feeds the hosted effects instead of the sine (lib/native.py)
+                upstream = native.NativeEngine(native.engine_spec(self.table, s["upstream"]), sys.modules[__name__],
+                                               self.procs, self.env, rate, frames, native.polyphony_of(self, s),
+                                               s["upstream"])
+                want = upstream.start()
+                r["upstream"] = s["upstream"]
+            elif instrument:
                 sources.append(self.procs.spawn(["jack_midiseq", "seq"] + self.cat.midi["chords"], "midiseq"))
                 want = "seq"
             else:
@@ -1857,7 +1874,10 @@ class Runner:
                 # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
                 side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
                                            if hkey in ("H3", "H4") or u.startswith("lv2:")))
-                last_out = wire(host, self.env, clients, instrument, side)
+                if s.get("midi_only"):
+                    last_out = native.wire_midi_only(host, self.env, sys.modules[__name__], clients)
+                else:
+                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine")
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:
@@ -1955,6 +1975,8 @@ class Runner:
         finally:
             if host:
                 host.stop()
+            if upstream:
+                upstream.stop()
             for p in sources:
                 self.procs.stop(p)
             self.assert_only_jack("after %s %s %d/%d" % (s["id"], hkey, rate, frames))
@@ -2261,7 +2283,7 @@ def main():
     ap.add_argument("--rates", type=csv_ints, default=[48000, 96000])
     ap.add_argument("--frames", type=csv_ints, default=[128, 256])
     ap.add_argument("--scenarios", type=lambda t: [x for x in t.split(",") if x], default=None)
-    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(HOSTS))
+    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(ALL_HOSTS))
     ap.add_argument("--stress-guard", type=shlex.split, default=[], metavar="CMD",
                     help="run every stress process under this command prefix, for example a load guard "
                          "(`load-guard.sh bench --`) that refuses synthetic load on a machine that runs a live "
@@ -2287,12 +2309,22 @@ def main():
     ap.add_argument("--alsa", metavar="DEVICE", default=None,
                     help="run the private JACK server on this ALSA device (hw:X), paced by the card, instead of the "
                     "dummy driver; the rates and frame counts of the run must be ones the card takes")
+    ap.add_argument("--native-strip-bench", metavar="PATH", default=None,
+                    help="openmixer's strip-native-bench: the H0 rows of the strips scenarios (lib/native.py); without "
+                    "it those rows are unsupported")
+    ap.add_argument("--family", default=None, help="every scenario of this family (its set or family), e.g. zynthian")
     args = ap.parse_args()
     if args.repeats < 1:
         ap.error("--repeats takes 1 or more")
-    if set(args.hosts) - set(HOSTS):
-        ap.error("--hosts takes H1,H2,H3,H4")
-    table = json.load(open(os.path.join(BENCH, "scenarios.json")))
+    if set(args.hosts) - set(ALL_HOSTS):
+        ap.error("--hosts takes " + ",".join(ALL_HOSTS))
+    table = native.merge_table(json.load(open(os.path.join(BENCH, "scenarios.json"))),
+                               os.path.join(BENCH, "scenarios.zynthian.json"))
+    if args.family:
+        fam = [s["id"] for s in table["scenarios"] if native.in_family(s, args.family)]
+        if not fam:
+            ap.error("no scenario of family " + args.family)
+        args.scenarios = list(dict.fromkeys((args.scenarios or []) + fam))
     known = {s["id"] for s in table["scenarios"]}
     if args.scenarios and set(args.scenarios) - known:
         ap.error("unknown scenario: " + ", ".join(sorted(set(args.scenarios) - known)))
