@@ -1140,11 +1140,43 @@ class Host:
         return [self.proc.pid] if self.proc and self.proc.poll() is None else []
 
     def pids(self):
-        """the processes the host runs: its own and every descendant, the workers of plugin-hostd included"""
-        out = []
-        for r in self.roots():
-            out += [r] + descendants(r)
+        """the processes whose audio the row measures, alive now: the host's own and every descendant; under
+        plugin-hostd the daemon and the workers its worker_list names, never its bookkeeping children. After an `add`
+        the daemon forks a descriptor scan (plugin-hostd-probe, omx-clap-scan) and a store sync (plugin-qualify-sync
+        with its helpers) of a plugin new to the run's state directory; each lives seconds (tens on a Pi 5 loading
+        Surge XT) and exits on its own. Counted as the host, their normal exit read as 'a host process exited during
+        the window' and their memory joined the row (plugin-hostd#383). Precondition: under plugin-hostd the
+        controller is connected (start), refused by name"""
+        if self.key == "H2":
+            if self.ctl is None:
+                raise Failed("pids: plugin-hostd's controller is not connected (start the host first)")
+            out = self.roots() + [pid for _, pid, _, _, _, _ in self.workers()]
+        else:
+            out = []
+            for r in self.roots():
+                out += [r] + descendants(r)
         return [p for p in dict.fromkeys(out) if alive(p)]
+
+    def bookkeeping(self):
+        """plugin-hostd's descendants that are not the daemon nor a worker, alive now: its descriptor scan and store
+        sync of a plugin new to the run's state directory (pids). [] for the other hosts, which fork nothing of the
+        kind"""
+        if self.key != "H2":
+            return []
+        own = set(self.pids())
+        return [p for r in self.roots() for p in descendants(r) if p not in own and alive(p)]
+
+    def wait_bookkeeping(self, limit_s):
+        """until bookkeeping is empty, so that the window holds the plugin alone, at most limit_s; what still runs at
+        the limit, [] when all is gone. Precondition: limit_s > 0, refused by name"""
+        if not limit_s > 0:
+            raise ValueError("wait_bookkeeping: the limit must be a positive number of seconds, not %r" % (limit_s,))
+        end = time.monotonic() + limit_s
+        left = self.bookkeeping()
+        while left and time.monotonic() < end:
+            time.sleep(0.05)
+            left = self.bookkeeping()
+        return left
 
     def workers(self):
         """plugin-hostd's worker_list: [(worker, pid, format, state, place, [instances])]"""
@@ -1597,6 +1629,13 @@ class Runner:
             if ended:
                 raise Failed("the stress load ended before the window: %s" % ", ".join(ended))
 
+            # the window holds the plugin alone: the daemon's descriptor scan and store sync of a plugin new to this
+            # run's state directory are waited out first (Host.pids, plugin-hostd#383); one that outlives the wait is
+            # noted, the row stands
+            still = host.wait_bookkeeping(READY_LIMIT_S)
+            if still:
+                notes.append("plugin-hostd's scan or store sync (%d processes) still ran at the window after %.0f s"
+                             % (len(still), READY_LIMIT_S))
             pids = host.pids()
             state_before = machine_state(pids, self.jackd.pid)
             before = samples(pids)
