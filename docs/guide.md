@@ -145,10 +145,10 @@ It prints `plugin-hostd ready!` once both ports accept.
 No worker exists until the first `add`. `quit` or SIGTERM stops every worker and the daemon;
 after a SIGKILL the workers notice the parent gone (`PR_SET_PDEATHSIG`) and exit.
 
-A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, or whose plugin a pin refuses) is
-sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds later. The daemon does not wait
-for it: the other workers are served meanwhile, the stopped one shows as `backoff` while it leaves, and it is respawned
-only once it is gone.
+A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, an add within `add_timeout_ms`, or
+whose plugin a pin refuses) is sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds
+later. The daemon does not wait for it: the other workers are served meanwhile, the stopped one shows as `backoff` while
+it leaves, and it is respawned only once it is gone.
 
 Both ports listen on 127.0.0.1, so only programs on the same machine reach them. To control the daemon from
 another machine, start it with `--bind-address <address>` or set `bind_address` in the settings; `0.0.0.0` is every
@@ -183,6 +183,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `ask_unknown` | `auto` | auto, 1 or 0: whether an add of a plugin no layer of the descriptions store holds asks for its qualification and description (plugin-qualify-sync, then omx-panel describe and the generators, as children at idle priority, once per key while the daemon runs); auto asks when plugin-qualify-sync is on the path and does nothing when it is absent, 1 always asks, 0 never does; the add's last word, ask or no-ask, overrides it for that add |
 | `ready_timeout_ms` | 5000 ms | a worker that does not accept in this long is a failed spawn |
 | `rpc_timeout_ms` | 5000 ms | a silent worker gets SIGTERM after this long, SIGKILL 2 s later |
+| `add_timeout_ms` | 30000 ms | an add, and its replay on a respawn, may take this long to instantiate the plugin before the worker counts as silent (rpc_timeout_ms is every other command's limit); the daemon answers nothing else meanwhile |
 | `backoff_base_ms` | 250 ms | respawn backoff, doubling per death in the window |
 | `backoff_max_ms` | 5000 ms | the most a respawn backoff grows to |
 | `storm_deaths` | 5 deaths | deaths inside the window that end respawning of a placement |
