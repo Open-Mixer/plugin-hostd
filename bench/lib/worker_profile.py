@@ -248,6 +248,9 @@ def main():
     tmp = tempfile.mkdtemp(prefix="worker-profile.")
     adds = scenario(name, clap_dir)
     tpool = name == "tpool"
+    # the pool fixture renders nothing unless told how much: the load of bench/chain-thread-pool.sh (#355)
+    os.environ.setdefault("FAKE_POOL_TASKS", "16")
+    os.environ.setdefault("FAKE_POOL_VOICES", "48")
     label = name + ("-" + env("POOL_WORD", "cores") if tpool else "")
 
     conf = os.path.join(tmp, "ph.conf")

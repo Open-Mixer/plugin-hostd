@@ -178,8 +178,9 @@ the Pss of each mapping (heap, anonymous, each library), per thread the run time
 (`/proc/<pid>/task/<tid>/schedstat`) and the user instructions (`perf stat --per-thread`), each per audio block, and per
 node the duration per block from `pw-profiler`. A bare omx-clap-host holding nothing, started as the daemon starts a
 worker, is the fixed cost a plugin's figure is taken from. `bench/lib/worker_profile.py` says the fields; one JSON per
-row and one line in `$OUT/summary.txt`. The instruction counts are the figure to compare across runs: the time per block
-moves with the clock a governor picks.
+row and one line in `$OUT/summary.txt`. Wake-ups and Pss repeat within a few percent from run to run; the time per block
+moves with the clock a governor picks, and on a hybrid CPU (omx's Pentium Gold 8505) the per-thread instruction count of
+a thread that moves between core types is not reliable, so compare it only where it repeats.
 
 Tests
 -----
