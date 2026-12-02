@@ -1,6 +1,6 @@
 """The bench's two hosts that are not plugin hosts, and the Zynthian engines family (plugin-hostd#387).
 
-H0, the console's native strips: openmixer's strip-native-bench (packages/pipewire-native/bench/strip-native-bench.sh)
+H0, the console's native strips: the console's strip-native-bench (a script given by --native-strip-bench)
 runs N strips (gate, EQ8, compressor, HPF/LPF) on the engine's own walk and prints its rows; this host runs it as
 `<path> --lanes N --rate R --frames F --seconds S` and takes the row of the cell from its stdout, one JSON object per
 line, each an omx-bench/1 scenario row with host H0. A row that breaks the schema fails, naming the rule. Without
