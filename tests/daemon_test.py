@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # plugin-hostd against workers that are not plugin hosts (tests/fake-host). No jack, no plugin: the daemon's own
 # behaviour, over the wire, the way a controller sees it. tests/jack_e2e.sh runs the real workers.
-import errno, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, time
+import errno, json, os, re, resource, shutil, signal, struct, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -613,6 +613,45 @@ def sigkill_of_the_daemon_takes_the_workers_with_it():
         wait_for(lambda: not alive(pid), "the orphaned worker to exit (PR_SET_PDEATHSIG)", 5)
     finally:
         d.close()
+
+
+WAITID_COUNT = os.path.abspath(os.environ.get("WAITID_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "waitid-count.so")))
+
+
+@test
+def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
+    """the tick asks once for every child whether one exited, and asks each worker only when one did (#368): with 24
+    workers up and none dying, two seconds of ticks make no waitid of one pid, where each tick asked each of the 24;
+    and a worker killed then is still found dead and started again"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    counter = harness.scratch_path("plugin-hostd-waitid.")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 16)
+    d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
+    try:
+        for i in range(1, 25):
+            d.expect("add clap:fake#idle%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+
+        def read():
+            with open(counter, "rb") as f:
+                return struct.unpack("@2l", f.read(16))
+        pid0, all0 = read()
+        time.sleep(2.0)
+        pid1, all1 = read()
+        check(pid1 - pid0 < 24, "waitid of one pid in 2 s with 24 workers up and none dying: %d, and of every child %d" %
+              (pid1 - pid0, all1 - all0))
+        check(all1 - all0 > 0, "the tick ran and asked for every child at once: %d" % (all1 - all0))
+        k, w = d.holder(5)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("worker_respawned %s " % k, since=mark)
+        d.wait_event("instance_restored 5 ", since=mark)
+    finally:
+        d.close()
+        if os.path.exists(counter):
+            os.unlink(counter)
 
 
 @test
@@ -3363,10 +3402,14 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
         shutil.copyfile(one, p.clap)
         os.makedirs(os.path.dirname(p.store), exist_ok=True)
         write(p.store, (line(sha(one)) + " verdict=in-process\n").encode())
-        d = p.daemon(conf={"pin_mode": "first-use"})
+        # the store is written after the add's reply (docs/durable-writes.md): a slow disk makes a read that does not
+        # wait for it see the store of before on every run, not on a loaded runner alone
+        mark, env = slow_disk(p, 1000)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
             d.expect("add %s 0" % p.clap_uri, "resp 0")
             check("its pin holds the digest of the whole file (file/1)" in d.log(), "stderr names the migration: %s" % d.log())
+            writes_landed(d)
             held = [w for l in store_lines(p) for w in l if w.startswith("omx-fault.clap=")]
             check(held == ["omx-fault.clap=%s" % pin_one], "the store holds the file's elf-load/1 digest now: %s" % held)
         finally:
@@ -5091,6 +5134,73 @@ def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_cod
         for f in (log, refuse):
             if os.path.exists(f):
                 os.unlink(f)
+
+
+@test
+def a_chain_at_the_top_of_the_table_is_still_watched_by_the_tick():
+    """the tick walks the chains up to the highest number in use, not the whole table (#367): a chain numbered 9999, the
+    last slot, that never forms is said stalled as one numbered 5 is, and once 9999 is gone 5 still is watched"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    refuse = harness.scratch_path("plugin-hostd-refuse-add.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_REFUSE_ADD": refuse}, conf={"chain_form_timeout_ms": "600"})
+    try:
+        for i in (1, 2, 3, 4):
+            d.expect("add clap:fake#top%d %d" % (i, i), "resp %d" % i)
+        open(refuse, "w").close()
+        mark = d.mark()
+        d.expect("chain 9999 1 2", "resp 0")
+        stalled = d.wait_event("chain_stalled 9999 ", since=mark)
+        check(stalled.startswith("chain_stalled 9999 1 add "), "the top slot's chain is watched: %s" % stalled)
+        d.expect("chain_clear 9999", "resp 0")
+        mark = d.mark()
+        d.expect("chain 5 3 4", "resp 0")
+        stalled = d.wait_event("chain_stalled 5 ", since=mark)
+        check(stalled.startswith("chain_stalled 5 3 add "), "a chain below a top that went is watched: %s" % stalled)
+    finally:
+        d.close()
+        for f in (log, refuse):
+            if os.path.exists(f):
+                os.unlink(f)
+
+
+def main_thread_cpu_us_per_s(pid, seconds=1.0, windows=3):
+    """the daemon's main thread, where the tick runs: its time on a CPU (schedstat, nanoseconds) per second, the least
+    of a few windows, so that a window another process disturbed does not count"""
+    def oncpu():
+        with open("/proc/%d/task/%d/schedstat" % (pid, pid)) as f:
+            return int(f.read().split()[0])
+    best = None
+    for _ in range(windows):
+        a = oncpu()
+        time.sleep(seconds)
+        v = (oncpu() - a) / seconds / 1e3
+        best = v if best is None else min(best, v)
+    return best
+
+
+@test
+def a_formed_chain_costs_the_idle_tick_next_to_nothing():
+    """the idle tick runs every idle_ms whatever the controller does: a daemon holding one formed chain spends on its
+    main thread about what it spends holding the same members unchained (#367). The tick walked the 10 000 slots of the
+    chain table three times, about 300 000 instructions a tick and four times the time of a tick with no chain"""
+    if not os.path.exists("/proc/self/task/%d/schedstat" % os.getpid()):
+        print("skipping a_formed_chain_costs_the_idle_tick_next_to_nothing: no schedstat", file=sys.stderr)
+        return
+    d = daemon()
+    try:
+        for i in (1, 2):
+            d.expect("add clap:fake#tick%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+        unchained = main_thread_cpu_us_per_s(d.proc.pid)
+        mark = d.mark()
+        d.expect("chain 1 1 2", "resp 0")
+        d.wait_event("chain_formed 1 ", since=mark)
+        time.sleep(0.5)
+        chained = main_thread_cpu_us_per_s(d.proc.pid)
+        check_timing(chained <= 1.5 * unchained + 200,
+                     "the tick with one chain: %.0f us/s on the main thread, unchained %.0f us/s" % (chained, unchained))
+    finally:
+        d.close()
 
 
 @test

@@ -1,0 +1,31 @@
+{
+  "name": "plugin-hostd.probe-protocol",
+  "version": 1,
+  "doc": "The standard way every latency and cost figure of a plugin is measured. The runner takes it with --protocol and names it in every probe output as run.protocol. A changed number is a new major version; a figure is compared only with a figure of the same version and machine class.",
+  "grid": {
+    "doc": "The points measured: every rate with every quantum. The rates are omx-dsp's ORACLE_FLOOR_RATES and the quanta omx-contract's STANDARD_QUANTA, written in at build from their headers, never typed by hand.",
+    "rates": [44100, 48000, 96000, 192000],
+    "quanta": [32, 64, 128, 256, 512, 1024]
+  },
+  "parameters": "defaults",
+  "stimulus": {
+    "cost": { "signal": "sine", "frequencyHz": 1000, "amplitude": 0.5, "levelDbfs": -6, "inputs": "every-audio-input", "phase": "continuous" },
+    "latency": { "signal": "impulse", "onset": "plugin-qualify" },
+    "sweeps": "plugin-qualify"
+  },
+  "warmupBlocks": 64,
+  "blocks": 512,
+  "minBlocks": 64,
+  "statistic": {
+    "figure": "median",
+    "spread": ["p95", "iqr", "min", "max"],
+    "unit": "ns-per-sample",
+    "percentile": "linear-interpolation"
+  },
+  "profile": {
+    "idleStatesMax": "C1",
+    "governor": "performance",
+    "pinned": true
+  },
+  "limits": "default"
+}

@@ -2023,6 +2023,9 @@ static const char *base_name(const char *path)
 #define PROBE_CONTRACTDIR "/usr/share/omx-contract/contract.d"
 #endif
 #define DESCRIBE_CHILD "omx-clap-scan"
+#ifndef PROBE_PROTOCOL_DOC
+#define PROBE_PROTOCOL_DOC "/usr/share/plugin-hostd/probe-protocol.json"
+#endif
 
 static int read_file(const char *path, sb_t *b)
 {
@@ -2232,6 +2235,82 @@ static int panel_main(int argc, char **argv)
     return fflush(stdout) == 0 ? 0 : 2;
 }
 
+/* --protocol FILE: the measurement protocol document (protocol/probe-protocol.json, probe-output-interface §5.5). Nothing
+ * that shapes a figure stays a flag beside it: the rates and the block count are the document's, so --rates and --blocks
+ * with it are refused, and --quantum names which of its grid's quanta this run measures (one point of the quantum axis
+ * per run; walking every quantum in one run is plugin-hostd#364). A document of another name or version is refused,
+ * never measured under: run.protocol in the output would name a protocol the figures were not taken by. */
+static int protocol_apply(const char *path, options_t *o, int rates_set, int blocks_set, int quantum_set)
+{
+    static char rates[256];
+    sb_t text = { 0 };
+    cJSON *doc;
+    const cJSON *grid, *list, *item, *name, *version, *blocks;
+    size_t used = 0;
+    int found = 0, rc = 2;
+
+    if (rates_set || blocks_set)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol fixes the rates and the blocks; --%s is not taken beside it\n",
+                rates_set ? "rates" : "blocks");
+        return 2;
+    }
+    if (read_file(path, &text) != 0 || (doc = cJSON_ParseWithOpts(text.s, NULL, 1)) == NULL)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol %s: not a JSON document\n", path);
+        free(text.s);
+        return 2;
+    }
+    free(text.s);
+    name = cJSON_GetObjectItemCaseSensitive(doc, "name");
+    version = cJSON_GetObjectItemCaseSensitive(doc, "version");
+    if (!cJSON_IsString(name) || strcmp(name->valuestring, PHD_PROBE_PROTOCOL_NAME) || !cJSON_IsNumber(version) ||
+        version->valueint != PHD_PROBE_PROTOCOL_VERSION)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol %s: this runner measures %s version %d, the document is another\n",
+                path, PHD_PROBE_PROTOCOL_NAME, PHD_PROBE_PROTOCOL_VERSION);
+        goto out;
+    }
+    grid = cJSON_GetObjectItemCaseSensitive(doc, "grid");
+    list = cJSON_GetObjectItemCaseSensitive(grid, "rates");
+    if (!cJSON_IsArray(list) || cJSON_GetArraySize(list) == 0)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol %s: no grid.rates\n", path);
+        goto out;
+    }
+    cJSON_ArrayForEach(item, list)
+    {
+        if (!cJSON_IsNumber(item) || item->valuedouble < 1 || used >= sizeof(rates) - 16)
+        {
+            fprintf(stderr, RUNNER_NAME ": --protocol %s: grid.rates holds a value that is not a rate\n", path);
+            goto out;
+        }
+        used += (size_t)snprintf(rates + used, sizeof(rates) - used, "%s%d", used ? "," : "", item->valueint);
+    }
+    list = cJSON_GetObjectItemCaseSensitive(grid, "quanta");
+    cJSON_ArrayForEach(item, list)
+        if (cJSON_IsNumber(item) && (unsigned)item->valueint == o->quantum)
+            found = 1;
+    if (!found)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol %s: --quantum %u%s is not one of its grid's quanta\n", path,
+                o->quantum, quantum_set ? "" : " (the default)");
+        goto out;
+    }
+    blocks = cJSON_GetObjectItemCaseSensitive(doc, "blocks");
+    if (!cJSON_IsNumber(blocks) || blocks->valueint < 1)
+    {
+        fprintf(stderr, RUNNER_NAME ": --protocol %s: no blocks\n", path);
+        goto out;
+    }
+    o->rates = rates;
+    o->blocks = (unsigned)blocks->valueint;
+    rc = 0;
+out:
+    cJSON_Delete(doc);
+    return rc;
+}
+
 int main(int argc, char **argv)
 {
     options_t o = { .child = "clap-qualify", .rates = floor_rates(), .quantum = 512, .reason = NULL,
@@ -2252,7 +2331,8 @@ int main(int argc, char **argv)
     cJSON *pin_line = NULL, *measure_line = NULL;
     const cJSON *lv2_library = NULL;
     long lv2_rate = 0;
-    int child_set = 0, list_only = 0;
+    int child_set = 0, list_only = 0, rates_set = 0, blocks_set = 0, quantum_set = 0;
+    const char *protocol = NULL;
     int complete = 1, fd;
 
     if (argc >= 2 && !strcmp(argv[1], "describe"))
@@ -2268,6 +2348,7 @@ int main(int argc, char **argv)
                         "  --child PROGRAM      the program that loads the plugin (default clap-qualify; " PROBE_LV2_CHILD " for lv2:)\n"
                         "  --rates R,R,...      sample rates (default %s)\n"
                         "  --quantum N          block size in frames (default 512)     --blocks N   blocks per rate\n"
+                        "  --protocol FILE      the measurement protocol (" PROBE_PROTOCOL_DOC "): its rates and blocks, --quantum one of its quanta\n"
                         "  --offer EXT,...      host extensions to offer on top of the child's own\n"
                         "  --probe-notes N      notes a CLAP instrument declaring no voice capacity is timed holding\n"
                         "  --hold N             notes a CLAP instrument is timed holding, whatever it declares\n"
@@ -2304,9 +2385,10 @@ int main(int argc, char **argv)
         }
         a++;
         if (!strcmp(k, "--child")) o.child = v, child_set = 1;
-        else if (!strcmp(k, "--rates")) o.rates = v;
-        else if (!strcmp(k, "--quantum")) o.quantum = (unsigned)atoi(v);
-        else if (!strcmp(k, "--blocks")) o.blocks = (unsigned)atoi(v);
+        else if (!strcmp(k, "--rates")) o.rates = v, rates_set = 1;
+        else if (!strcmp(k, "--quantum")) o.quantum = (unsigned)atoi(v), quantum_set = 1;
+        else if (!strcmp(k, "--blocks")) o.blocks = (unsigned)atoi(v), blocks_set = 1;
+        else if (!strcmp(k, "--protocol")) protocol = v;
         else if (!strcmp(k, "--offer")) o.offer = v;
         else if (!strcmp(k, "--probe-notes") || !strcmp(k, "--hold"))
         {
@@ -2345,6 +2427,8 @@ int main(int argc, char **argv)
             return 2;
         }
     }
+    if (protocol && protocol_apply(protocol, &o, rates_set, blocks_set, quantum_set) != 0)
+        return 2;
     if (list_only && o.quantum && o.wall_s > 0 && o.cpu_s > 0)
         return print_limits(&o, o.cpus);
     if (a >= argc || o.quantum == 0 || o.wall_s <= 0 || o.cpu_s <= 0)

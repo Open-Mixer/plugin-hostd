@@ -321,6 +321,16 @@ int proc_dead(pid_t pid)
     return info.si_pid == pid;
 }
 
+int proc_any_exited(void)
+{
+    siginfo_t info;
+
+    memset(&info, 0, sizeof(info));
+    if (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
+        return 1;
+    return info.si_pid != 0;
+}
+
 int proc_exited(pid_t pid, int *status)
 {
     pid_t r;

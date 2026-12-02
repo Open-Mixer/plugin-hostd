@@ -1791,6 +1791,60 @@ class PartialResults(unittest.TestCase):
             self.assertEqual([r["id"] for r in json.load(f)["scenarios"]], ["a", "b"])
 
 
+class PipewireStack(unittest.TestCase):
+    """--stack pipewire: the private PipeWire stands where jackd would, same name, clock, priority, card and periods"""
+
+    def files(self, **kw):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, "card3"))
+        os.symlink("card3", os.path.join(d, "Babyface"))
+        shipped = os.path.join(d, "pipewire.conf")
+        with open(shipped, "w") as f:
+            f.write("context.modules = [ { name = libpipewire-module-rt args = { rt.prio = 88 } } ]\n")
+        return bench.pipewire_files("bench7", 96000, 128, 70, shipped=shipped, asound=d, **kw)
+
+    def test_the_socket_clock_and_priority_are_the_jack_servers(self):
+        f = self.files()
+        conf = f["pipewire/pipewire.conf.d/omx-bench.conf"]
+        self.assertIn('core.name = "bench7"', conf)
+        for key in ("default.clock.force-rate = 96000", "default.clock.force-quantum = 128",
+                    "default.clock.allowed-rates = [ 96000 ]"):
+            self.assertIn(key, conf)
+        self.assertIn("rt.prio = 70", f["pipewire/pipewire.conf"])
+        self.assertNotIn("rt.prio = 88", f["pipewire/pipewire.conf"])
+        self.assertIn("jack.default-as-system = true", f["pipewire/jack.conf.d/omx-bench.conf"])
+
+    def test_without_a_card_null_nodes_on_pipewires_timer_stand_for_the_dummy_driver(self):
+        f = self.files()
+        self.assertIn("support.null-audio-sink", f["pipewire/pipewire.conf.d/omx-bench.conf"])
+        self.assertNotIn("device.disabled = false", f["wireplumber/wireplumber.conf.d/omx-bench.conf"])
+
+    def test_a_card_by_name_or_number_is_the_only_one_enabled_with_its_periods(self):
+        for dev in ("hw:3", "hw:Babyface"):
+            f = self.files(alsa=dev, periods=3)
+            wp = f["wireplumber/wireplumber.conf.d/omx-bench.conf"]
+            self.assertIn('api.alsa.card = "3"', wp)
+            self.assertIn("api.alsa.period-size = 128, api.alsa.period-num = 3", wp)
+            self.assertNotIn("support.null-audio-sink", f["pipewire/pipewire.conf.d/omx-bench.conf"])
+
+    def test_a_card_that_is_not_there_has_no_index(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.assertIsNone(bench.alsa_card_index("hw:Nope", d))
+        self.assertIsNone(bench.alsa_card_index("default", d))
+        self.assertEqual(bench.alsa_card_index("hw:2,0", d), 2)
+
+    def test_the_clients_reach_it_by_pipewire_remote_since_pipewire_jack_ignores_the_server_name(self):
+        env = bench.pipewire_env("/w", "bench7")
+        self.assertEqual(env["PIPEWIRE_REMOTE"], "bench7")
+        self.assertEqual(env["PIPEWIRE_RUNTIME_DIR"], env["XDG_RUNTIME_DIR"])
+
+    def test_no_server_log_means_the_probes_count_alone(self):
+        self.assertEqual(bench.window_xruns(4, None), (4, ""))
+        self.assertEqual(bench.window_xruns(4, 4)[0], 4)
+
+
 class HostPids(unittest.TestCase):
     """the processes a row measures: under plugin-hostd the daemon and its workers, never the daemon's bookkeeping
     children (its descriptor scan and store sync of a plugin new to the run's state directory), whose normal exit was
