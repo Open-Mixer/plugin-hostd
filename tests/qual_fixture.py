@@ -12,6 +12,10 @@ tables are the correction of plugin-db-qualification 1d8b2e2f2, which a cell nee
   --user-version N   PRAGMA user_version (default: the PQDB_SCHEMA_VERSION of the library's own header, the version its
                      reader reads; 0 is a file that is no store)
   --bad-word         a record whose mc_arch is in no item of the machine domain, with the word check of it recorded
+  --pin F,URI,FILE,SHA256,LAYOUT,RATING
+                     a record that gives a pin (build_pins) instead of cells: format, the CLAP id or LV2 URI, its one
+                     file and that file's digest, its layout (scheme:sha256) and the omx-clap-host verdict's rating
+  --records-at-2     the store as the records package 0.1.4 shipped it, at user_version 2 (as_records_at_2)
   cell               sha256,uri,rate,quantum,median,p95,declared,measured,firstkb,perkb  ("-" is NULL)
 
 A cell is one grid point of one plugin binary (its sha256 is a hex digit or digits repeated to 64 characters) on one host class; its record
@@ -188,19 +192,53 @@ def build_pins(schema, out, records, user_version=None, no_figures=()):
     os.replace(tmp, out)
 
 
+# the domains of a records base the migration of 2 to 4 needs: it adds word_check rows of plugin-db and qualification,
+# which reference their store_domain rows (records-db.py names hosting, machine and probe too; the test build's contract
+# tree holds these two)
+RECORDS_DOMAINS = (("plugin-db", "0.1.0"), ("qualification", "0.1.2"))
+
+
+def as_records_at_2(path):
+    """The store at `path` as the records package 0.1.4 shipped it (plugin-db-qualification#122): its domains named, and
+    the DDL of user_version 2, without what 3 and 4 added (the no_figures tables and their word_check rows,
+    record_file.scheme); every digest the whole file's (file/1), as 2 knew no other"""
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.executemany("INSERT OR IGNORE INTO store_domain VALUES (?, ?)", RECORDS_DOMAINS)
+    db.execute("DROP TABLE IF EXISTS no_figures_file")
+    db.execute("DROP TABLE IF EXISTS no_figures")
+    db.execute("DELETE FROM word_check WHERE tbl = 'no_figures'")
+    db.execute("ALTER TABLE record_file DROP COLUMN scheme")
+    db.commit()
+    db.execute("PRAGMA user_version = 2")
+    db.commit()
+    db.close()
+
+
 def main(argv):
     """Build the fixture the arguments name."""
     schema, out, rest = argv[1], argv[2], argv[3:]
-    version, bad_word, cells = None, False, []
+    version, bad_word, cells, pins, at_2 = None, False, [], [], False
     while rest:
         arg = rest.pop(0)
         if arg == "--user-version":
             version = int(rest.pop(0))
         elif arg == "--bad-word":
             bad_word = True
+        elif arg == "--pin":
+            fmt, uri, path, digest, layout, rating = rest.pop(0).split(",")
+            scheme, _, lsha = layout.partition(":")
+            pins.append({"format": fmt, "uri": uri, "files": [(path, digest)], "layout": (scheme, lsha), "rating": rating})
+        elif arg == "--records-at-2":
+            at_2 = True
         else:
             cells.append(arg.split(","))
-    build(schema, out, cells, version, bad_word)
+    if pins:
+        build_pins(schema, out, pins, version)
+    else:
+        build(schema, out, cells, version, bad_word)
+    if at_2:
+        as_records_at_2(out)
 
 
 if __name__ == "__main__":
