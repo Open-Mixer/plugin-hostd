@@ -1,7 +1,7 @@
 {
   "name": "@PHD_PROBE_PROTOCOL_NAME@",
   "version": @PHD_PROBE_PROTOCOL_VERSION@,
-  "doc": "The standard way every latency and cost figure of a plugin is measured (openmixer docs/design/specs/2026-10-17-probe-output-interface.md section 5.5). The runner takes it with --protocol and names it in every probe output as run.protocol. A changed number is a new major version; a figure is compared only with a figure of the same version and machine class.",
+  "doc": "The standard way every latency and cost figure of a plugin is measured. The runner takes it with --protocol and names it in every probe output as run.protocol. A changed number is a new major version; a figure is compared only with a figure of the same version and machine class.",
   "grid": {
     "doc": "The points measured: every rate with every quantum. The rates are omx-dsp's ORACLE_FLOOR_RATES and the quanta omx-contract's STANDARD_QUANTA, written in at build from their headers, never typed by hand.",
     "rates": [@OMX_ORACLE_FLOOR_RATES@],
