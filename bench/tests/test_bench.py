@@ -1845,5 +1845,70 @@ class PipewireStack(unittest.TestCase):
         self.assertEqual(bench.window_xruns(4, 4)[0], 4)
 
 
+class HostPids(unittest.TestCase):
+    """the processes a row measures: under plugin-hostd the daemon and its workers, never the daemon's bookkeeping
+    children (its descriptor scan and store sync of a plugin new to the run's state directory), whose normal exit was
+    read as a host crash and whose memory joined the row (plugin-hostd#383)"""
+    DAEMON, WORKER, PROBE, SCAN, SYNC, LOCK = 500, 501, 502, 503, 504, 505
+
+    def setUp(self):
+        self.live = {self.DAEMON, self.WORKER, self.PROBE, self.SCAN, self.SYNC, self.LOCK}
+        tree = {self.DAEMON: 1, self.WORKER: self.DAEMON, self.PROBE: self.DAEMON, self.SCAN: self.PROBE,
+                self.SYNC: self.DAEMON, self.LOCK: self.SYNC}
+        for name, fake in (("ppid_map", lambda: {p: pp for p, pp in tree.items() if p in self.live}),
+                           ("alive", lambda p: p in self.live)):
+            keep = getattr(bench, name)
+            setattr(bench, name, fake)
+            self.addCleanup(setattr, bench, name, keep)
+
+    def host(self, key="H2", ctl=True):
+        host = bench.Host.__new__(bench.Host)
+        host.key, host.jalvs = key, {}
+        host.proc = types.SimpleNamespace(pid=self.DAEMON, poll=lambda: None)
+        host.ctl = types.SimpleNamespace(cmd=lambda line: "resp 1 w1:%d:clap:up:-:qualified:own:0" % self.WORKER) \
+            if ctl else None
+        return host
+
+    def test_plugin_hostd_pids_are_the_daemon_and_its_workers(self):
+        self.assertEqual(self.host().pids(), [self.DAEMON, self.WORKER])
+
+    def test_the_other_hosts_count_every_descendant(self):
+        self.assertEqual(sorted(self.host("H1").pids()), sorted(self.live))
+
+    def test_bookkeeping_names_the_daemons_other_children_and_theirs(self):
+        self.assertEqual(sorted(self.host().bookkeeping()), [self.PROBE, self.SCAN, self.SYNC, self.LOCK])
+        self.assertEqual(self.host("H1").bookkeeping(), [])
+
+    def test_pids_without_the_controller_is_refused_by_name(self):
+        with self.assertRaises(bench.Failed) as caught:
+            self.host(ctl=False).pids()
+        self.assertIn("controller", str(caught.exception))
+
+    def test_wait_bookkeeping_returns_once_they_are_gone(self):
+        host = self.host()
+        calls = []
+
+        def tick(_):
+            calls.append(1)
+            self.live -= {self.PROBE, self.SCAN, self.SYNC, self.LOCK}
+
+        keep = bench.time.sleep
+        bench.time.sleep = tick
+        self.addCleanup(setattr, bench.time, "sleep", keep)
+        self.assertEqual(host.wait_bookkeeping(5.0), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_wait_bookkeeping_hands_back_what_outlives_the_limit(self):
+        keep = bench.time.sleep
+        bench.time.sleep = lambda _: None
+        self.addCleanup(setattr, bench.time, "sleep", keep)
+        self.assertEqual(sorted(self.host().wait_bookkeeping(0.05)), [self.PROBE, self.SCAN, self.SYNC, self.LOCK])
+
+    def test_wait_bookkeeping_refuses_a_limit_that_is_no_wait(self):
+        with self.assertRaises(ValueError) as caught:
+            self.host().wait_bookkeeping(0)
+        self.assertIn("limit", str(caught.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

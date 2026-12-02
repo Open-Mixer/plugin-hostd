@@ -133,7 +133,7 @@ Reading the numbers
 | `repeats`, `spread` | a row run `repeats` times holds the median of each measure, a count taking the higher middle run so it is never understated, and `spread`: `{measure: [min, max]}`. A repeat that fails fails the row and its note says which; a row that is `unsupported` is not repeated |
 | `rss_mb`, `rss_mb_total` | resident memory summed over the host's processes at the end of the window |
 | `pss_mb_total` | proportional memory (`Pss` of `smaps_rollup`) summed the same way: shared libraries counted once across the processes |
-| `processes` | the host's processes: itself and every descendant, the workers of plugin-hostd included |
+| `processes` | the host's processes: itself and every descendant; under plugin-hostd the daemon and its workers, never its bookkeeping children (the descriptor scan and store sync it forks for a plugin new to the run's state directory, waited out before the window) |
 | `process_set` | those processes one by one at the end of the window: `name` (its comm), `pid`, `rss_mb` and `pss_mb` (null where `smaps_rollup` is not readable), sorted by name then pid. Under plugin-hostd it is what each worker holds: one entry per plugin in `individual`, one per chain in `chain`. Over repeats it is the set of the run whose `rss_mb_total` the row carries; `validate.sh` holds its length to `processes` |
 | `cpu_pct` | utime plus stime of those processes over the window, in percent of one core |
 | `cycles` | audio cycles in the window (window seconds x rate / frames). `table.sh` prints ctx, involuntary and jackd switches per cycle beside the DSP load, the figure that scales with the host's design and not with the frame count |
