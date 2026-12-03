@@ -3510,9 +3510,27 @@ char *sup_worker_list(void)
     return buf;
 }
 
+/* the state of an instance held bypassed (R-112), a name of PHD_INSTANCE_STATES: no-verdict while the check of its
+ * plugin runs, the pin's refused once the check refused it and the person has not accepted it; NULL for an instance no
+ * worker holds for another reason */
+static const char *held_state(const instance_t *i)
+{
+    const char *verdict;
+
+    if (!i->bypassed)
+        return NULL;
+    if (unqualified(i->uri))
+        return PHD_INSTANCE_STATE_NO_VERDICT;
+    verdict = pins_verdict(i->uri);
+    if (verdict && !strcmp(verdict, PHD_PIN_VERDICT_REFUSED) && !pins_accepted(i->uri))
+        return PHD_PIN_VERDICT_REFUSED;
+    return NULL;
+}
+
 char *sup_instance_info(int id)
 {
     instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    const char *held;
     meta_t *m;
     char buffer[160];
 
@@ -3520,7 +3538,13 @@ char *sup_instance_info(int id)
         return sup_resp(ERR_INSTANCE_NON_EXISTS);
     m = meta_of(id);
     if (!i->w)
-        return refuse_worker(NULL);
+    {
+        /* held bypassed: no worker by design, so the true state, never the -503 of a worker that failed to start */
+        if (!(held = held_state(i)))
+            return refuse_worker(NULL);
+        snprintf(buffer, sizeof(buffer), "resp 0 " PHD_WORD_NONE " 0 %s %d %d", held, m->crashes, m->quarantined);
+        return strdup(buffer);
+    }
     snprintf(buffer, sizeof(buffer), "resp 0 w%d %d %s %d %d", i->w->k, (int)i->w->pid, g_state_states[i->w->state],
              m->crashes, m->quarantined);
     return strdup(buffer);
