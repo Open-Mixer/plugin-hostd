@@ -4247,9 +4247,10 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
 
 
 @test
-def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
-    """the service writes a pin with verdict=isolated; the daemon reloads it, the request is answered, and the insert is
-    in a worker of its own with no restart and no verb about the instance"""
+def a_verdict_that_passes_makes_the_bypassed_insert_live_on_the_services_notice_R_112():
+    """the service writes a pin with verdict=isolated and says pin_changed; the daemon reloads it, the request is
+    answered, and the insert is in a worker of its own with no restart and no verb about the instance. The idle tick
+    reads no pins (the owner's ruling of 2026-12-03): with no notice it stays bypassed"""
     p = Plugins()
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
@@ -4257,6 +4258,9 @@ def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
         check(d.workers() == {}, "bypassed first")
         d.wait_event("qualify_requested %s" % p.clap_uri)
         pins_d(p, {"90-qualify.pins": [pin_line(p, "isolated")]})
+        time.sleep(1.0)
+        check(d.workers() == {}, "no idle tick reads the pins: %s" % d.workers())
+        d.expect("pin_changed", "resp 0")
         wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the passed insert")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["state"] == "up", "it is live in a worker of its own: %s" % w)
