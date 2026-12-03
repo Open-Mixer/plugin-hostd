@@ -1899,6 +1899,12 @@ SABOTAGE = [
     ("the handler of a declared verb is deleted: plan", "src/verbs.c",
      "    if (!strcmp(verb, OMX_VERB_PLAN))\n    {\n        deprecated(ALIAS_PLAN);\n        return plan_words(tok, ntok);\n    }\n", "",
      "verbs_declared", "verbs"),
+    ("a held instance answers instance_info with a dead worker's -503 (plugin-hostd-protocol#221)", "src/supervisor.c",
+     "        if (!(held = held_state(i)))\n", "        if (1)\n",
+     "a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112"),
+    ("a held instance whose check refused it reads as waiting for its check", "src/supervisor.c",
+     "        return PHD_PIN_VERDICT_REFUSED;\n", "        return PHD_INSTANCE_STATE_NO_VERDICT;\n",
+     "a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112"),
 ]
 
 
