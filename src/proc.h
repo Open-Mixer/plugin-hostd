@@ -266,7 +266,7 @@ extern unsigned long proc_manifest_reads;
 int proc_have_binary(const char *bin);
 
 /**
- * @brief One number a worker program declares in its --capabilities, word=<number> on a line of its own.
+ * @brief One number a worker program declares in its --capabilities, word=\<number\> on a line of its own.
  *
  * Runs `bin --capabilities` (stdin /dev/null, stderr dropped), reads at most 4 KB of what it prints for at most
  * timeout_ms, and ends it if it has not ended by then. A program that does not know the option, or prints no such line,
@@ -276,7 +276,7 @@ int proc_have_binary(const char *bin);
  * @param word the word before the '=', such as "chain_members"
  * @param timeout_ms how long the program may take
  * @param[out] value the number, untouched unless 1 is returned
- * @return 1 when a line word=<n> with n > 0 was printed, 0 when none was, -1 when the program could not be run
+ * @return 1 when a line word=\<n\> with n > 0 was printed, 0 when none was, -1 when the program could not be run
  * @pre bin, word and value are not NULL; word holds no '=' and no newline.
  * @post the child is reaped before the return, on every path.
  */
