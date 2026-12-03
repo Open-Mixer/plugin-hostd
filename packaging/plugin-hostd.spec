@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.9
+Version: 0.23.11
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,6 +211,16 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Thu Dec 03 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.11-1
+- bench/worker-profile.sh: what each worker and plugin costs per audio
+  block, under each placement (#377).
+- lv2: the pin holds the lv2:binary a Turtle file the manifest names states,
+  as the host loads it (#397).
+- add to <rack>: a rack longer than its worker's chain goes on in a next
+  segment, the capacity read from the host's --capabilities (#390).
+- instance_info answers the state of an instance held bypassed, no-verdict
+  or refused (plugin-hostd-protocol#221, R-112).
+
 * Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.9-1
 - bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
   (#372)
