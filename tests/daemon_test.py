@@ -5163,6 +5163,55 @@ def an_add_the_chain_worker_refuses_to_run_in_the_chain_is_refused_and_left_out(
                 os.unlink(log)
 
 
+def rack_workers(d, rack):
+    """{place: members} of the workers up of a rack's chain and its segments, chain:<rack> and chain:<rack>.<k>"""
+    return {w["place"]: sorted(w["inst"]) for w in d.workers().values()
+            if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack))}
+
+
+@test
+def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
+    """the worker's host says how many members a chain holds (--capabilities, chain_members=2 here; omx-clap-host says
+    64): a member placed chain, by auto or by the person, whose rack's last chain is full opens the rack's next segment,
+    chain:<rack>.<k>, and later members join the last one. None is refused (#390: the 65th to 96th strip of a 96-strip
+    rack answered -501 and did not run). A removed segment's members leave no segment behind; a member placed chain into
+    a rack that runs in segments is refused before anything moves. A host that says no number keeps one chain"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        d.expect("add clap:fake#m4 4 to 4 place=chain", "resp 4 chain person-choice,pins-off,cost-unknown")
+        d.expect("add clap:fake#m5 5 to 4", "resp 5 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.1": [3, 4], "chain:4.2": [5]} or None,
+                 "rack 4 in three segments of at most 2: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain,4/chain/chain,5/auto/chain")
+        got = sent_to(log, [w["pid"] for w in d.workers().values() if w["place"] == "chain:4.1"][0])
+        check("chain 4 3 4" in got, "the segment's worker runs its members in order: %s" % got)
+        # the middle segment emptied is forgotten, and the next member joins the last one, which has room
+        d.expect("remove 3", "resp 0")
+        d.expect("remove 4", "resp 0")
+        d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.2": [5, 6]} or None,
+                 "6 joined the last segment: %s" % d.workers())
+        d.expect("add clap:fake#m7 7 to 4 place=own", "resp 7 own person-choice,pins-off,cost-unknown")
+        d.wait_up(7)
+        d.expect("place 7 chain", resp("PLACEMENT_INVALID"))
+        check(d.holder(7)[1]["place"] == "own", "a refused place moves nothing: %s" % d.workers())
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+    # a host that says no number: the rack is one chain, as before
+    d = daemon()
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2, 3]} or None, "one chain: %s" % d.workers())
+    finally:
+        d.close()
+
+
 @test
 def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_code_that_held_it():
     """a chain whose worker will not take its members (every replayed add refused) never forms: after
