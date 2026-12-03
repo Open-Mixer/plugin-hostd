@@ -236,6 +236,29 @@ it, two plugin ids of one `.clap` too. The reply names `pool:bin<key>` and the r
   and the daemon restarts them together. Each instance is still a JACK client of its own (a wake-up of its data loop per
   block, PipeWire's client memory), as in any pool.
 
+Measured on omx (Pentium Gold 8505, Fedora 45, governor powersave), `bench/worker-profile.sh` at 48 kHz and 128
+frames, omx-clap-host 0.38.0 running sfizz 1.2.3 (LV2) and setBfree 0.8.13 (LV2 `b_synth`), each played by one chord
+every 2 s, no rack, the .sfz files from the Pi's zynthian-data. `before` is the daemon without the rule (auto ran each
+own), `after` with it. Worker Pss is all workers together; wake-ups are the workers' threads per audio block; CPU moves
+with the governor from run to run, so it is not compared.
+
+| scenario | before: workers, Pss MB, wake-ups/block | after: workers, Pss MB, wake-ups/block |
+|---|---|---|
+| `zsnap`: 7 sfizz, 7 .sfz (Pan Flute, SCC Expressive Strings, Steel Drums, Harp, Accordion, Choir, Violins), and 3 setBfree | 10, 143.9, 36.68 | 4, 105.7, 35.86 |
+| the 7 sfizz of it | 7, 128.2, 25.58 | 1, 87.9, 24.79 |
+| `sb3`: 3 setBfree, one worker (`place=pool`) against own | 3, 18.5, 11.12 | 1, 13.5, 10.70 |
+| `sfz2same`: 2 sfizz, the same .sfz | 2, 90.9, 7.36 | 1, 83.2, 7.22 |
+| `sfz1`: 1 sfizz | 1, 48.4, 3.66 | 1, 48.5, 3.66 |
+
+- **sfizz does not share sample memory between its instances in one process.** The second instance of the same .sfz
+  costs 34.8 MB in the same worker (83.2 - 48.5) and 42.6 MB in a worker of its own: the placement saves the 7.8 MB of a
+  worker, its load of sfizz and its JACK client memory, and each instance loads its samples again.
+- **The wake-ups hardly move**: one control tick per worker less (#377 names it), since every instance stays a JACK
+  client and every sfizz its LV2 worker thread.
+- **setBfree is not grouped under auto yet.** Fedora installs its bundle as `/usr/lib64/lv2/b_synth/`, and the daemon's
+  bundle search (`proc_find_lv2_bundle`) reads only directories named `*.lv2`, so `b_synth`'s binary is not resolved and
+  auto keeps it own (`no-rack`). `sb3` above measures what auto gives once it is found.
+
 The comparison
 --------------
 
