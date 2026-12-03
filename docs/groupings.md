@@ -184,6 +184,13 @@ zynthian-ui#187 (the plugin card).
   overridden, never quietly placed somewhere else.
 - **Persistence.** An explicit placement persists in the rack. `auto` is decided again at every load, so a new verdict
   or a new cost moves it. A rack has a default `placement=`, and a plugin may override it.
+- **A rack longer than one chain** (plugin-hostd#390). A chain's worker holds as many members as its host says in
+  `--capabilities` (`chain_members=64` for omx-clap-host, its `OMX_CLAP_CHAIN_MEMBERS_MAX`); plugin-hostd reads the
+  number from the host it runs and keeps no copy of it. A member placed `chain` (by `auto` or by the person) whose
+  rack's last chain is full opens the rack's next segment, a chain of its own worker that goes on in signal order, as a
+  plan's segments do: segment `k` is the worker `chain:<rack>.<k>`, `k` from 1, its first member the head whose client
+  the controller wires after the segment before it. The reply still says `chain`; `worker_list` shows the segment. A
+  host that says no number is never asked for one: its refusal is the bound, as before.
 - **Moving a running plugin:** `place <instance> <mode>`. It restarts that plugin, a short audio gap; the reply says so,
   and a UI warns before it sends the move.
 - **The old verbs.** `own`, `chain`, `plan` and `pool` stay ONE release as aliases of add and place, then are removed
