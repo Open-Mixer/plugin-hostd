@@ -26,6 +26,7 @@
 #define FSUTIL_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /** @brief makes the parent directories of a path, each mode 0700 when missing
  *
@@ -61,5 +62,19 @@ int fs_write_atomic(const char *path, const char *bytes, size_t len);
  * @return 0, or the errno of the step that failed.
  */
 int fs_into_place(const char *tmp, const char *final);
+
+/** @brief the FNV-1a 64 of a text, from the basis given: the hash a name made from a path carries
+ *
+ * The one hash of a name this tree derives from a path or a uri (a qualification request's file, a binary's pool).
+ *
+ * @param basis the value it starts from: FS_FNV1A64_BASIS, or the basis a name already written was made with.
+ * @param text the text, NUL-terminated.
+ * @return the hash.
+ * @pre text is not NULL.
+ */
+uint64_t fs_fnv1a64(uint64_t basis, const char *text);
+
+/** @brief the offset basis of FNV-1a 64 */
+#define FS_FNV1A64_BASIS 14695981039346656037ULL
 
 #endif

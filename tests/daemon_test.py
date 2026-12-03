@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
 import scan_fixture
-from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, resp, run_tests, wait_for
+from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
@@ -627,7 +627,7 @@ def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
         raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
     counter = harness.scratch_path("plugin-hostd-waitid.")
     with open(counter, "wb") as f:
-        f.write(b"\0" * 16)
+        f.write(b"\0" * 24)
     d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
     try:
         for i in range(1, 25):
@@ -3716,29 +3716,151 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
         p.close()
 
 
+DEXED_URI = "urn:test:dexed"
+DEXED_MANIFEST = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<%s> a lv2:Plugin ; rdfs:seeAlso <Dexed.ttl> ; rdfs:seeAlso <modgui.ttl> .
+""" % DEXED_URI
+
+
 @test
-def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
-    """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
-    the check writes into the store while the daemon runs is noticed at the next idle tick, with no restart and no
-    pin_reload, and the insert goes live"""
+def a_binary_named_only_in_a_seealso_file_is_pinned_and_its_qualified_record_makes_the_add_live():
+    """plugin-hostd#397, Dexed on the Zynthian Pi: its manifest names Dexed.ttl and modgui.ttl, and only Dexed.ttl names
+    dexed.so. The daemon collected the manifest's files alone, so the store's record (which lists dexed.so, as the host
+    loads it) matched nothing; a pin it had learned of the three Turtle files, with no verdict, held the plugin bypassed
+    (resp and no worker) until pin_accept. The binary a seeAlso file names is the pin's, so the record matches and the add
+    is live; a new dexed.so under the stale learned pin is refused by name with pin_changed, and once the store holds a
+    record of the new bytes the add is live again, the stale pin no hold"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
     try:
+        bundle = os.path.join(p.lv2_dir, "dexed.lv2")
+        os.makedirs(bundle)
+        write(os.path.join(bundle, "manifest.ttl"), DEXED_MANIFEST.encode())
+        write(os.path.join(bundle, "Dexed.ttl"), ("@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<%s> a lv2:Plugin ; "
+                                                  "lv2:binary <dexed.so> ; lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .\n"
+                                                  % DEXED_URI).encode())
+        write(os.path.join(bundle, "modgui.ttl"), ("<%s> <urn:x> <urn:y> .\n" % DEXED_URI).encode())
+        write(os.path.join(bundle, "dexed.so"), b"dexed prebuilt")
+        names = ("Dexed.ttl", "dexed.so", "manifest.ttl", "modgui.ttl")
+        scheme, _, hexd = fake_layout().partition(":")
+
+        def record():
+            return {"format": "lv2", "uri": DEXED_URI, "files": [(f, sha(os.path.join(bundle, f))) for f in names],
+                    "layout": (scheme, hexd), "rating": "suitable", "steps": [("isolated", "isolated")]}
+
+        put_store(store, [record()])
+        # the pin an older daemon learned of the files it collected then: the three Turtle files, no verdict
+        os.makedirs(os.path.dirname(p.store), exist_ok=True)
+        write(p.store, ("pin_set %s %s %s\n" % (DEXED_URI, ",".join("%s=%s" % (f, sha(os.path.join(bundle, f)))
+                                                                  for f in ("manifest.ttl", "Dexed.ttl", "modgui.ttl")),
+                                                fake_layout())).encode())
         d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
-            d.expect("add %s 0" % p.clap_uri, "resp 0")
-            check(d.workers() == {}, "bypassed first: %s" % d.workers())
-            d.wait_event("qualify_requested %s" % p.clap_uri)
-            put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
-            wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
-            w = d.holder(0)[1]
-            check(w["place"] == "own" and w["state"] == "up", "it is live, by the store's verdict: %s" % w)
-            check(spool_requests(p) == {}, "its request is answered: %s" % spool_requests(p))
+            d.expect("add %s 0" % DEXED_URI, "resp 0")
+            check(d.workers() != {} and d.holder(0)[1]["state"] == "up",
+                  "the store's record of all four files admits it, live: %s" % d.workers())
+            check(spool_requests(p) == {}, "a plugin with a verdict asks for no check: %s" % spool_requests(p))
+            d.expect("remove 0", "resp 0")
+            write(os.path.join(bundle, "dexed.so"), b"dexed built from source")
+            mark = d.mark()
+            d.expect("add %s 1" % DEXED_URI, resp("PIN_BINARY_MISMATCH"))
+            d.wait_event("pin_changed %s files" % DEXED_URI, since=mark)
+            check(not [w for w in d.workers().values() if 1 in w["inst"]], "the new binary reached no worker: %s" % d.workers())
+            put_store(store, [record()])
+            wait_for(lambda: d.send("add %s 1" % DEXED_URI) == "resp 1", "the add of the qualified new binary")
+            check(d.holder(1)[1]["state"] == "up", "a qualified new binary is live, the stale learned pin no hold: %s" % d.workers())
         finally:
             d.close()
     finally:
         p.close()
+
+
+@test
+def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
+    """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
+    the check writes into the store while the daemon runs is read when the service says so (pin_reload, or the sync's
+    pin_changed notice) or at the next load (an add), with no restart, and the insert goes live. The idle tick reads no
+    store (the owner's ruling of 2026-12-03): with no notice and no load it stays bypassed"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        for notice in ("pin_reload", "pin_changed", "add %s 1" % p.clap_uri):
+            if os.path.exists(store):
+                os.unlink(store)
+            for name in spool_requests(p):
+                os.unlink(os.path.join(os.path.dirname(p.store), "qualify", name))
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(d.workers() == {}, "bypassed first: %s" % d.workers())
+                d.wait_event("qualify_requested %s" % p.clap_uri)
+                put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+                time.sleep(1.0)
+                check(d.workers() == {}, "%s: no idle tick reads the store: %s" % (notice, d.workers()))
+                check(d.send(notice).startswith("resp "), "%s: answered" % notice)
+                wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
+                w = d.holder(0)[1]
+                check(w["place"] == "own" and w["state"] == "up", "%s: it is live, by the store's verdict: %s" % (notice, w))
+                check(spool_requests(p) == {}, "%s: its request is answered: %s" % (notice, spool_requests(p)))
+            finally:
+                d.close()
+    finally:
+        p.close()
+
+
+def store_opens(counter):
+    """the daemon's opens of the qualification store so far, as the shim counted them (its third long)"""
+    with open(counter, "rb") as f:
+        return struct.unpack("@3l", f.read(24))[2]
+
+
+@test
+def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
+    """the owner's ruling of 2026-12-03: the pins and the store are read only when loading (the start, an add, a plan,
+    pin_reload or the sync's notice), never by the idle tick. On the test console plugin-hostd 0.23.9 with no worker burned 75% of a
+    core: every tick reopened the store (pins_changed read the handle pins_reload had closed as a store that now opens)
+    and read it whole. Over two seconds of idle ticks the daemon opens neither a store that opens, after a reload, nor
+    one that fails to open; pin_reload opens it, once; and an add after the reload opens it no more than once"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the count shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    for case in ("a store that opens", "a store that fails to open"):
+        p = Plugins()
+        store = os.path.join(p.dir, "qualification.sqlite")
+        counter = harness.scratch_path("plugin-hostd-opens.")
+        with open(counter, "wb") as f:
+            f.write(b"\0" * 24)
+        if case == "a store that opens":
+            put_store(store, [store_pin(p, "suitable")])
+        else:
+            write(store, b"not a qualification store\n" * 64)
+        d = p.daemon(env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": WAITID_COUNT,
+                          "WAITID_COUNT": counter})
+        try:
+            started = store_opens(counter)
+            check(started >= 1, "%s: the start opened it: %d" % (case, started))
+            before = store_opens(counter)
+            d.expect("pin_reload", "resp 0")
+            reloaded = store_opens(counter) - before
+            check(1 <= reloaded <= 2, "%s: pin_reload opened it, once: %d opens" % (case, reloaded))
+            before = store_opens(counter)
+            time.sleep(2.0)
+            idle = store_opens(counter) - before
+            check(idle == 0, "%s: two seconds of idle ticks opened it %d times" % (case, idle))
+            if case == "a store that opens":
+                before = store_opens(counter)
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(store_opens(counter) - before <= 1, "%s: an add opened it %d times" % (case, store_opens(counter) - before))
+                before = store_opens(counter)
+                time.sleep(1.0)
+                check(store_opens(counter) == before, "%s: idle after the add: %d opens" % (case, store_opens(counter) - before))
+        finally:
+            d.close()
+            p.close()
+            if os.path.exists(counter):
+                os.unlink(counter)
 
 
 @test
@@ -4111,7 +4233,8 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
               "the request names the uri and the file it hashed: %s" % lines)
         check(not [n for n in os.listdir(os.path.join(os.path.dirname(p.store), "qualify")) if not n.endswith(".request")],
               "no temporary file is left in the spool")
-        d.expect("instance_info 0", resp("WORKER_SPAWN"))
+        # a controller that connects late asks and reads the true state, not a dead worker's -503 (protocol#221)
+        d.expect("instance_info 0", held_info("no-verdict"))
         d.expect("remove 0", "resp 0")
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         d.expect("add %s 1" % p.clap_uri, "resp 1")
@@ -4124,9 +4247,10 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
 
 
 @test
-def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
-    """the service writes a pin with verdict=isolated; the daemon reloads it, the request is answered, and the insert is
-    in a worker of its own with no restart and no verb about the instance"""
+def a_verdict_that_passes_makes_the_bypassed_insert_live_on_the_services_notice_R_112():
+    """the service writes a pin with verdict=isolated and says pin_changed; the daemon reloads it, the request is
+    answered, and the insert is in a worker of its own with no restart and no verb about the instance. The idle tick
+    reads no pins (the owner's ruling of 2026-12-03): with no notice it stays bypassed"""
     p = Plugins()
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
@@ -4134,6 +4258,9 @@ def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
         check(d.workers() == {}, "bypassed first")
         d.wait_event("qualify_requested %s" % p.clap_uri)
         pins_d(p, {"90-qualify.pins": [pin_line(p, "isolated")]})
+        time.sleep(1.0)
+        check(d.workers() == {}, "no idle tick reads the pins: %s" % d.workers())
+        d.expect("pin_changed", "resp 0")
         wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the passed insert")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["state"] == "up", "it is live in a worker of its own: %s" % w)
@@ -4157,10 +4284,13 @@ def a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112():
         d.expect("pin_reload", "resp 0")
         d.expect("add %s 1" % p.clap_uri, refused)
         check(d.workers() == {} and p.received() == [], "still no worker: %s %s" % (d.workers(), p.received()))
+        d.expect("instance_info 0", held_info("refused"))
         check(spool_requests(p) == {}, "a verdict, a refusal too, answers the request: %s" % spool_requests(p))
         d.expect("pin_accept %s" % p.clap_uri, "resp 0")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["inst"] == [0], "after pin_accept it is live, alone: %s" % w)
+        info = d.send("instance_info 0").split()
+        check(info[2] == d.holder(0)[0] and info[4] == "up", "once live, instance_info names its worker: %s" % info)
         d.expect("add %s 1" % p.clap_uri, "resp 1")
         d.expect("pin_clear %s" % p.clap_uri, "resp 0")
         d.expect("add %s 2" % p.clap_uri, refused)
@@ -5102,6 +5232,55 @@ def an_add_the_chain_worker_refuses_to_run_in_the_chain_is_refused_and_left_out(
                 os.unlink(log)
 
 
+def rack_workers(d, rack):
+    """{place: members} of the workers up of a rack's chain and its segments, chain:<rack> and chain:<rack>.<k>"""
+    return {w["place"]: sorted(w["inst"]) for w in d.workers().values()
+            if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack))}
+
+
+@test
+def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
+    """the worker's host says how many members a chain holds (--capabilities, chain_members=2 here; omx-clap-host says
+    64): a member placed chain, by auto or by the person, whose rack's last chain is full opens the rack's next segment,
+    chain:<rack>.<k>, and later members join the last one. None is refused (#390: the 65th to 96th strip of a 96-strip
+    rack answered -501 and did not run). A removed segment's members leave no segment behind; a member placed chain into
+    a rack that runs in segments is refused before anything moves. A host that says no number keeps one chain"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        d.expect("add clap:fake#m4 4 to 4 place=chain", "resp 4 chain person-choice,pins-off,cost-unknown")
+        d.expect("add clap:fake#m5 5 to 4", "resp 5 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.1": [3, 4], "chain:4.2": [5]} or None,
+                 "rack 4 in three segments of at most 2: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain,4/chain/chain,5/auto/chain")
+        got = sent_to(log, [w["pid"] for w in d.workers().values() if w["place"] == "chain:4.1"][0])
+        check("chain 4 3 4" in got, "the segment's worker runs its members in order: %s" % got)
+        # the middle segment emptied is forgotten, and the next member joins the last one, which has room
+        d.expect("remove 3", "resp 0")
+        d.expect("remove 4", "resp 0")
+        d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.2": [5, 6]} or None,
+                 "6 joined the last segment: %s" % d.workers())
+        d.expect("add clap:fake#m7 7 to 4 place=own", "resp 7 own person-choice,pins-off,cost-unknown")
+        d.wait_up(7)
+        d.expect("place 7 chain", resp("PLACEMENT_INVALID"))
+        check(d.holder(7)[1]["place"] == "own", "a refused place moves nothing: %s" % d.workers())
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+    # a host that says no number: the rack is one chain, as before
+    d = daemon()
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2, 3]} or None, "one chain: %s" % d.workers())
+    finally:
+        d.close()
+
+
 @test
 def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_code_that_held_it():
     """a chain whose worker will not take its members (every replayed add refused) never forms: after
@@ -5761,7 +5940,7 @@ def runs_in(d, inst, place):
 def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
     """add <uri> <instance> to <rack>, no place=: auto. An in-process plugin joins the rack's chain and says why, its
     measured cost too; an isolated one runs own, pinned and needing isolation; one whose measured cost is over
-    group_cost_max runs own and says so; one with no rack runs own (no-rack)"""
+    group_cost_max runs own and says so; one with no rack runs in its binary's shared worker (shared-binary, #400)"""
     p, d = place_daemon()
     try:
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
@@ -5774,11 +5953,65 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
         i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
         check(where == "own" and "cost-over" in why and "measured-cost:0.600" in why, "3: %s %s" % (where, why))
         i, where, why = placed(d.send("add %s 4 place=auto" % clap_n(p, 4)))
-        check(where == "own" and "no-rack" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
+        check(where.startswith("pool:bin") and "shared-binary" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
         d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/own")
     finally:
         d.close()
         p.close()
+
+
+@test
+def auto_with_no_rack_runs_the_instances_of_one_binary_in_one_worker():
+    """#400: place=auto with no rack, as Zynthian adds an engine per MIDI channel. The in-process plugins of one .clap
+    file, two plugin ids of it among them, run in one worker, the pool bin<key> of that file, and say shared-binary; a
+    plugin whose verdict needs isolation, one with no verdict and one whose cost is over group_cost_max stay own, and so
+    does a person's own"""
+    p, d = place_daemon()
+    try:
+        pools = set()
+        for inst, n in ((21, 1), (22, 4), (23, 5), (24, 1), (25, 4)):
+            i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
+            check(where.startswith("pool:bin") and "shared-binary" in why and "no-rack" not in why,
+                  "%d shares its binary's worker: %s %s" % (inst, where, why))
+            pools.add(where)
+        check(len(pools) == 1, "one pool for one file: %s" % pools)
+        place = pools.pop()
+        w = runs_in(d, 21, place)
+        check(sorted(w["inst"]) == [21, 22, 23, 24, 25], "one worker holds the five instances: %s" % d.workers())
+        check(len(d.workers()) == 1, "and no other worker runs: %s" % d.workers())
+        for inst, n, word in ((26, 2, "needs-isolation"), (27, 3, "cost-over"), (28, 6, "not-qualified-shared")):
+            i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
+            check(where == "own" and word in why and "shared-binary" not in why, "%d stays alone: %s %s" % (inst, where, why))
+        i, where, why = placed(d.send("add %s 29 place=own" % clap_n(p, 1)))
+        check(where == "own" and why[0] == "person-choice", "a person's own stands: %s %s" % (where, why))
+        check(sorted(d.holder(21)[1]["inst"]) == [21, 22, 23, 24, 25], "the shared worker took none of them: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def auto_with_no_rack_keys_the_shared_worker_by_the_file_and_pool_max_opens_its_sibling():
+    """#400, pins off: two names of one file (a symlink) are one binary and one worker; another file opens a pool of its
+    own; past pool_max the binary's pool opens its sibling bin<key>#2"""
+    tmp = tempfile.mkdtemp(prefix="plugin-hostd-binary.")
+    write(os.path.join(tmp, "a.clap"), b"one file")
+    write(os.path.join(tmp, "b.clap"), b"another file")
+    os.symlink(os.path.join(tmp, "a.clap"), os.path.join(tmp, "link.clap"))
+    d = daemon(conf={"pool_max": 3})
+    try:
+        where = {}
+        for inst, uri in ((0, "a.clap#one"), (1, "link.clap#two"), (2, "b.clap#one"), (3, "a.clap#one"), (4, "a.clap#two")):
+            i, where[inst], why = placed(d.send("add clap:%s/%s %d place=auto" % (tmp, uri, inst)))
+            check(why == ["pins-off", "shared-binary", "cost-unknown"], "%d: %s %s" % (inst, where[inst], why))
+        check(where[0] == where[1] == where[3] == where[4] != where[2] and where[2].startswith("pool:bin"),
+              "a.clap and its link are one pool, b.clap another: %s" % where)
+        held = {w["place"]: sorted(w["inst"]) for w in d.workers().values()}
+        check(held == {where[0]: [0, 1, 3], where[0] + "#2": [4], where[2]: [2]},
+              "three in the binary's pool, the fourth in its sibling, b.clap alone: %s" % held)
+    finally:
+        d.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @test

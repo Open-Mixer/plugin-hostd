@@ -172,7 +172,10 @@ typedef struct CHAIN_T {
     /** a segment of a plan, not a chain the controller declared: id is the plan's number, seg the segment's place in
      * the plan, and no row of the table of chains holds it */
     int planned;
-    int seg;                    /**< the segment's place in the plan when planned */
+    int seg;                    /**< the segment's place in the plan when planned, in the rack when racked */
+    /** a rack's segment past its first (docs/groupings.md, "A rack longer than one chain"): id is the rack's number,
+     * seg its place from 1, and no row of the table of chains holds it; the rack's first is the chain of its number */
+    int racked;
     int64_t forming_ms;         /**< when its forming began, on the clock of proc_now_ms; 0 once formed */
     int stall_said;             /**< 1 once the chain_stalled event was said for this attempt */
     int stall_member;           /**< the member that last held its forming; -1 for no one member */
@@ -500,10 +503,11 @@ char *sup_policy_set(const char *format, const char *place);
  */
 char *sup_pin_reload(void);
 /**
- * @brief Reads the pins again, as sup_pin_reload, when the pin file or a pins_dir file changed since they were read.
+ * @brief Reads the pins again, as sup_pin_reload, when the qualification store or a pins_dir file changed since they
+ * were read.
  *
- * Nothing is done when pins are not required, and nothing is read while a write of the writer waits; the next call
- * looks again.
+ * Called when a plugin loads (an add, a plan), never by the idle tick (the owner's ruling of 2026-12-03). Nothing is
+ * done when pins are not required, and nothing is read while a write of the writer waits; the next load looks again.
  *
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
