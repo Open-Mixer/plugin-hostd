@@ -3744,24 +3744,33 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
 @test
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
-    the check writes into the store while the daemon runs is noticed at the next idle tick, with no restart and no
-    pin_reload, and the insert goes live"""
+    the check writes into the store while the daemon runs is read when the service says so (pin_reload, or the sync's
+    pin_changed notice) or at the next load (an add), with no restart, and the insert goes live. The idle tick reads no
+    store (the owner's ruling of 2026-12-03): with no notice and no load it stays bypassed"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
     try:
-        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
-        try:
-            d.expect("add %s 0" % p.clap_uri, "resp 0")
-            check(d.workers() == {}, "bypassed first: %s" % d.workers())
-            d.wait_event("qualify_requested %s" % p.clap_uri)
-            put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
-            wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
-            w = d.holder(0)[1]
-            check(w["place"] == "own" and w["state"] == "up", "it is live, by the store's verdict: %s" % w)
-            check(spool_requests(p) == {}, "its request is answered: %s" % spool_requests(p))
-        finally:
-            d.close()
+        for notice in ("pin_reload", "pin_changed", "add %s 1" % p.clap_uri):
+            if os.path.exists(store):
+                os.unlink(store)
+            for name in spool_requests(p):
+                os.unlink(os.path.join(os.path.dirname(p.store), "qualify", name))
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(d.workers() == {}, "bypassed first: %s" % d.workers())
+                d.wait_event("qualify_requested %s" % p.clap_uri)
+                put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+                time.sleep(1.0)
+                check(d.workers() == {}, "%s: no idle tick reads the store: %s" % (notice, d.workers()))
+                check(d.send(notice).startswith("resp "), "%s: answered" % notice)
+                wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
+                w = d.holder(0)[1]
+                check(w["place"] == "own" and w["state"] == "up", "%s: it is live, by the store's verdict: %s" % (notice, w))
+                check(spool_requests(p) == {}, "%s: its request is answered: %s" % (notice, spool_requests(p)))
+            finally:
+                d.close()
     finally:
         p.close()
 
