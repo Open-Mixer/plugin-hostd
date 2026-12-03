@@ -5940,7 +5940,7 @@ def runs_in(d, inst, place):
 def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
     """add <uri> <instance> to <rack>, no place=: auto. An in-process plugin joins the rack's chain and says why, its
     measured cost too; an isolated one runs own, pinned and needing isolation; one whose measured cost is over
-    group_cost_max runs own and says so; one with no rack runs own (no-rack)"""
+    group_cost_max runs own and says so; one with no rack runs in its binary's shared worker (shared-binary, #400)"""
     p, d = place_daemon()
     try:
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
@@ -5953,11 +5953,65 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
         i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
         check(where == "own" and "cost-over" in why and "measured-cost:0.600" in why, "3: %s %s" % (where, why))
         i, where, why = placed(d.send("add %s 4 place=auto" % clap_n(p, 4)))
-        check(where == "own" and "no-rack" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
+        check(where.startswith("pool:bin") and "shared-binary" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
         d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/own")
     finally:
         d.close()
         p.close()
+
+
+@test
+def auto_with_no_rack_runs_the_instances_of_one_binary_in_one_worker():
+    """#400: place=auto with no rack, as Zynthian adds an engine per MIDI channel. The in-process plugins of one .clap
+    file, two plugin ids of it among them, run in one worker, the pool bin<key> of that file, and say shared-binary; a
+    plugin whose verdict needs isolation, one with no verdict and one whose cost is over group_cost_max stay own, and so
+    does a person's own"""
+    p, d = place_daemon()
+    try:
+        pools = set()
+        for inst, n in ((21, 1), (22, 4), (23, 5), (24, 1), (25, 4)):
+            i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
+            check(where.startswith("pool:bin") and "shared-binary" in why and "no-rack" not in why,
+                  "%d shares its binary's worker: %s %s" % (inst, where, why))
+            pools.add(where)
+        check(len(pools) == 1, "one pool for one file: %s" % pools)
+        place = pools.pop()
+        w = runs_in(d, 21, place)
+        check(sorted(w["inst"]) == [21, 22, 23, 24, 25], "one worker holds the five instances: %s" % d.workers())
+        check(len(d.workers()) == 1, "and no other worker runs: %s" % d.workers())
+        for inst, n, word in ((26, 2, "needs-isolation"), (27, 3, "cost-over"), (28, 6, "not-qualified-shared")):
+            i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
+            check(where == "own" and word in why and "shared-binary" not in why, "%d stays alone: %s %s" % (inst, where, why))
+        i, where, why = placed(d.send("add %s 29 place=own" % clap_n(p, 1)))
+        check(where == "own" and why[0] == "person-choice", "a person's own stands: %s %s" % (where, why))
+        check(sorted(d.holder(21)[1]["inst"]) == [21, 22, 23, 24, 25], "the shared worker took none of them: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def auto_with_no_rack_keys_the_shared_worker_by_the_file_and_pool_max_opens_its_sibling():
+    """#400, pins off: two names of one file (a symlink) are one binary and one worker; another file opens a pool of its
+    own; past pool_max the binary's pool opens its sibling bin<key>#2"""
+    tmp = tempfile.mkdtemp(prefix="plugin-hostd-binary.")
+    write(os.path.join(tmp, "a.clap"), b"one file")
+    write(os.path.join(tmp, "b.clap"), b"another file")
+    os.symlink(os.path.join(tmp, "a.clap"), os.path.join(tmp, "link.clap"))
+    d = daemon(conf={"pool_max": 3})
+    try:
+        where = {}
+        for inst, uri in ((0, "a.clap#one"), (1, "link.clap#two"), (2, "b.clap#one"), (3, "a.clap#one"), (4, "a.clap#two")):
+            i, where[inst], why = placed(d.send("add clap:%s/%s %d place=auto" % (tmp, uri, inst)))
+            check(why == ["pins-off", "shared-binary", "cost-unknown"], "%d: %s %s" % (inst, where[inst], why))
+        check(where[0] == where[1] == where[3] == where[4] != where[2] and where[2].startswith("pool:bin"),
+              "a.clap and its link are one pool, b.clap another: %s" % where)
+        held = {w["place"]: sorted(w["inst"]) for w in d.workers().values()}
+        check(held == {where[0]: [0, 1, 3], where[0] + "#2": [4], where[2]: [2]},
+              "three in the binary's pool, the fourth in its sibling, b.clap alone: %s" % held)
+    finally:
+        d.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 @test
