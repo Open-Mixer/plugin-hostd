@@ -627,7 +627,7 @@ def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
         raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
     counter = harness.scratch_path("plugin-hostd-waitid.")
     with open(counter, "wb") as f:
-        f.write(b"\0" * 16)
+        f.write(b"\0" * 24)
     d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
     try:
         for i in range(1, 25):
@@ -3764,6 +3764,58 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
             d.close()
     finally:
         p.close()
+
+
+def store_opens(counter):
+    """the daemon's opens of the qualification store so far, as the shim counted them (its third long)"""
+    with open(counter, "rb") as f:
+        return struct.unpack("@3l", f.read(24))[2]
+
+
+@test
+def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
+    """the owner's ruling of 2026-12-03: the pins and the store are read only when loading (the start, an add, a plan,
+    pin_reload or the sync's notice), never by the idle tick. On the test console plugin-hostd 0.23.9 with no worker burned 75% of a
+    core: every tick reopened the store (pins_changed read the handle pins_reload had closed as a store that now opens)
+    and read it whole. Over two seconds of idle ticks the daemon opens neither a store that opens, after a reload, nor
+    one that fails to open; pin_reload opens it, once; and an add after the reload opens it no more than once"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the count shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    for case in ("a store that opens", "a store that fails to open"):
+        p = Plugins()
+        store = os.path.join(p.dir, "qualification.sqlite")
+        counter = harness.scratch_path("plugin-hostd-opens.")
+        with open(counter, "wb") as f:
+            f.write(b"\0" * 24)
+        if case == "a store that opens":
+            put_store(store, [store_pin(p, "suitable")])
+        else:
+            write(store, b"not a qualification store\n" * 64)
+        d = p.daemon(env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": WAITID_COUNT,
+                          "WAITID_COUNT": counter})
+        try:
+            started = store_opens(counter)
+            check(started >= 1, "%s: the start opened it: %d" % (case, started))
+            before = store_opens(counter)
+            d.expect("pin_reload", "resp 0")
+            reloaded = store_opens(counter) - before
+            check(1 <= reloaded <= 2, "%s: pin_reload opened it, once: %d opens" % (case, reloaded))
+            before = store_opens(counter)
+            time.sleep(2.0)
+            idle = store_opens(counter) - before
+            check(idle == 0, "%s: two seconds of idle ticks opened it %d times" % (case, idle))
+            if case == "a store that opens":
+                before = store_opens(counter)
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(store_opens(counter) - before <= 1, "%s: an add opened it %d times" % (case, store_opens(counter) - before))
+                before = store_opens(counter)
+                time.sleep(1.0)
+                check(store_opens(counter) == before, "%s: idle after the add: %d opens" % (case, store_opens(counter) - before))
+        finally:
+            d.close()
+            p.close()
+            if os.path.exists(counter):
+                os.unlink(counter)
 
 
 @test
