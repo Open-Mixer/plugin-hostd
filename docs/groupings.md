@@ -208,6 +208,34 @@ mean process time from 2086 µs to 537 µs; a chain costs 62 MB and 167 k contex
 cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). With the pool a rack keeps the cheap chain
 and still uses the Pi's cores.
 
+**Instances of one binary share a worker (owner direction 2026-12-03, plugin-hostd#400).** omx-clap-host loads a plugin
+file once per worker and makes every instance from that one load (omx-clap-core's `struct omx_clap_binary`: one
+`dlopen`, one `entry.init`, one factory, the code and its relocations mapped once). Instances in separate workers share
+only the kernel's read-only pages; each worker pays its own load, globals and init. So `auto` places a plugin that would
+otherwise start a worker of its own, one added with no rack (Zynthian adds each engine `place=auto` with no rack, one
+per MIDI channel), in the shared worker of its binary: the pool `bin<key>`, the key 16 hexadecimal digits of the FNV-1a
+64 of the binary's resolved path (`PHD_BINARY_POOL_PREFIX`, `PHD_BINARY_POOL_KEY_DIGITS` in plugin-hostd-protocol). The
+binary is the file the format resolves: the `.clap` file, an LV2 plugin's `lv2:binary`. Every plugin of one file shares
+it, two plugin ids of one `.clap` too. The reply names `pool:bin<key>` and the reason `shared-binary`; `rack_get` and
+`worker_list` show the pool. Beside the other rules:
+
+- **The chain rule wins.** A member of a rack goes into the rack's chain in signal order, as before; only a plugin with
+  no rack is placed by its binary. Rack heads of one binary in different racks stay in their racks' chains: sharing a
+  worker between them needs one omx-clap-host running several racks' chains, each its own client (an open question for
+  the owner).
+- **Isolation.** Never across a safety reason: `needs-isolation` and `not-qualified-shared` (no verdict under pins, or
+  a format pinned only in a world of its own) keep the plugin own, and so do the performance reasons, `history` (it
+  crashed or raised xruns here) and `cost-over`. A member that crashes its binary's worker is quarantined `own`, as in
+  any pool. A plugin whose pin grants the CLAP thread pool (`pool=cores`) runs own: a pool's worker never has it.
+- **`pool_max`.** A binary's pool is a pool: past `pool_max` instances (8 by default) it opens its sibling
+  `bin<key>#2`, which loads the file once more.
+- **Only under `auto`.** `place=own`, `place=pool:<name>` and a rack's `placement=` stand as asked.
+- **What it does not share.** Data a plugin keeps per instance is not shared by placement. Two sfizz instances in one
+  worker share the code, and a sample file only if sfizz shares it inside its process; measured, not assumed.
+- **The cost.** One worker is one failure domain and one scheduling unit: a crash stops every instance of that binary,
+  and the daemon restarts them together. Each instance is still a JACK client of its own (a wake-up of its data loop per
+  block, PipeWire's client memory), as in any pool.
+
 The comparison
 --------------
 
