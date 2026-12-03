@@ -266,7 +266,7 @@ install_protocol:
 # the domain machine (contract.d/machine: its document and its catalogs), installed to <contractdir>/machine/ by the
 # domain mode of omx-contract's installer and by nothing else, no copy of ours: plugin-hostd-contract ships it.
 # INSTALL_CONTRACT_DIR (below) names the installer: omx-contract's own when installed, a checkout's otherwise
-.PHONY: install_machine_domain
+.PHONY: test-omx-plugins-round-trip install_machine_domain
 install_machine_domain:
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_machine_domain: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(DESTDIR)$(CONTRACTDIR) $(PROG)
@@ -626,6 +626,13 @@ test-verbs-declared: $(PROG_TEST) $(PROBE) $(FAKE)
 # publishes a panel (omx-plugins-clap's omx-delay) and one that publishes none (omx-clap-host-tests' fake compressor)
 test-panel-wire: $(PROG_TEST) $(PROBE) $(FAKE)
 	PLUGIN_HOSTD=./$(PROG_TEST) PROBE=./$(PROBE) FAKE_HOST=./$(FAKE) python3 tests/panel_wire.py
+
+# the round trip of the PUBLISHED omx-plugins through this probe (owner 2026-12-03: omx-plugins no longer builds against
+# plugin-hostd, so its round trip is ours): every installed descriptor against describe of both installed faces,
+# red on a word read otherwise, a describe that fails, or nothing installed; its self-test arms first
+test-omx-plugins-round-trip: $(PROBE)
+	python3 tests/omx_plugins_round_trip.py --self-test
+	PROBE=./$(PROBE) python3 tests/omx_plugins_round_trip.py
 
 $(FAKE): tests/fake_host.c src/verbs.h $(PROTOCOL_LIB)
 	$(CC) $(INCS) $(CFLAGS) -Werror -o $@ $< $(PROTOCOL_LIBS) $(PIN_LIBS) -lm
