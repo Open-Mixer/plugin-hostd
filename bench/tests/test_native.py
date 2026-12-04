@@ -347,7 +347,7 @@ class EnginesListCli(unittest.TestCase):
         self.assertEqual(len(obj["items"]), 42)
         self.assertIn("listed 42, new 0, removed 0", p.stderr)
         with open(out) as f:
-            self.assertEqual(len(json.load(f)["scenarios"]), 60)
+            self.assertEqual(len(json.load(f)["scenarios"]), 62)  # 60 + Sfizz on 8 channels, Pianoteq on 4
 
     def test_an_unreadable_page_exits_2(self):
         p = subprocess.run([sys.executable, "-I", TOOL,

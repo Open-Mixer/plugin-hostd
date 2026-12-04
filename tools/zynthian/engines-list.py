@@ -125,6 +125,9 @@ NATIVE = {
 RACK_EFFECTS = ["x42-fil4", "x42-darc", "mverb"]
 RACK_SYNTHS = ["pianoteq", "surge", "odin2", "helm", "monique"]
 RACK_AMPS = ["nam", "aidax", "ratatouille"]
+# the same instrument on many channels, each its own channel and rack, the chords into every one (Zynthian runs one
+# sfizz per channel, and Pianoteq per channel; plugin-hostd#400 groups instances of one binary)
+MANY_CHANNELS = {"sfizz": 8, "pianoteq": 4}
 
 MODES = {
     # the engine as Zynthian starts it
@@ -141,6 +144,10 @@ MODES = {
     "zynthian-rack": [{"host": "H2", "mode": m} for m in ("chain-add", "pool", "auto")]
     + [{"host": "H3", "mode": "shared-process"}, {"host": "H4", "mode": "individual"}],
     "zynthian-native-rack": [{"host": "H2", "mode": m} for m in ("chain", "pool", "auto")],
+    # one instrument on many channels: a worker each, one pool, auto (the binary grouping), mod-host's one process,
+    # jalv's one process each
+    "zynthian-synth-many": [{"host": "H2", "mode": m} for m in ("individual", "pool-add", "auto")]
+    + [{"host": "H3", "mode": "shared-process"}, {"host": "H4", "mode": "individual"}],
 }
 
 ARTICLE = re.compile(r'<article class="product-card" data-cat="([^"]*)" data-tag="([^"]*)">(.*?)</article>', re.S)
@@ -362,6 +369,11 @@ def scenarios(items, pinned=PINNED, native=NATIVE):
         if s in keys_of:
             rows.append({"id": "zy-rack-nam-" + s, "title": "rack: %s into three effects" % pinned[s]["name"],
                          "plugins": [keys_of[s][0]] + fx, "set": "zynthian", "family": "zynthian-rack"})
+    for s, n in MANY_CHANNELS.items():
+        if s in keys_of:
+            rows.append({"id": "zy-many-%s" % s, "title": "%s on %d channels, chords into every one"
+                         % (pinned[s]["name"], n), "plugins": [keys_of[s][0]], "repeat": n, "strips": n,
+                         "parallel": True, "polyphony": [4], "set": "zynthian", "family": "zynthian-synth-many"})
     for s in native:
         if s in keys_of:
             rows.append({"id": "zy-native-rack-" + s, "title": "rack: %s natively into three hosted effects"
