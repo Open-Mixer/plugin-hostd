@@ -793,10 +793,13 @@ store, never as a pin file. A verdict other than `refused`, read at the next tic
 and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
-verdict later turns `refused` keeps playing. While it is held, `instance_info` answers its true state, `resp 0 - 0
-no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's
-`instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads
-it. A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
+verdict later turns `refused` keeps playing.
+
+<!-- BEGIN GENERATED protocol:held-instance -->
+While an instance is held, `instance_info` answers its true state, `resp 0 - 0 no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads it.
+<!-- END GENERATED protocol:held-instance -->
+
+A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
 daemon's alone). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
 taken by its text and the file's own links not followed, is inside a directory of the declared search path: `clap_path`
 for CLAP, `lv2_path` (with `lv2_extra`) for LV2. A bundle in the search path whose binary is a link out of it (Debian's
