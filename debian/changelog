@@ -1,3 +1,20 @@
+plugin-hostd (0.23.11) unstable; urgency=medium
+
+  * bench: what each worker and plugin costs, per audio block, under each
+    placement (#377)
+  * lv2: the pin holds the lv2:binary a Turtle file the manifest names
+    (#397)
+  * add to <rack>: a rack longer than its worker's chain goes on in a next
+    segment (#390)
+  * supervisor: instance_info answers the true state of a held instance
+    (plugin-hostd-protocol#221)
+  * pins: read only when loading, never by the idle tick (#405)
+  * tick: workers are asked for reports only when one waits (#377, #413)
+  * tools/zynthian: a sampler's round trip, LSP Sampler x1 on the Zynthian
+    Pi's JACK2 (#396, #417)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Fri, 04 Dec 2026 23:31:26 +0100
+
 plugin-hostd (0.23.10) unstable; urgency=medium
 
   * add_timeout_ms: an add and its replay wait for the plugin to
