@@ -5,7 +5,7 @@
 played and measured, its state saved, the daemon stopped, the state folder moved, a new daemon, the state loaded, and
 the SAME file named and the SAME sound played.
 
-    sampler-round-trip.py --out <dir> --sampler sfizz|fluida --place own|chain
+    sampler-round-trip.py --out <dir> --sampler sfizz|fluida|lspx1 --place own|chain
                           [--hostd plugin-hostd] [--clap-host omx-clap-host] [--probe jack-instrument-probe] [--port 5593]
     sampler-round-trip.py --self-test
 
@@ -54,15 +54,22 @@ SAMPLERS = {
               "file": "tone.sfz"},
     "fluida": {"uri": "https://github.com/brummer10/Fluida.lv2", "prop": "https://github.com/brummer10/Fluida.lv2#soundfont",
                "file": "tone.sf2"},
+    # LSP Sampler x1 Stereo: its first sample's file, a path port of the plugin's own that its TTL does not list
+    # (plugin-hostd#417; omx-clap-core's supplement bundle lists it). Its instrument plays one note, A3 (57) by default,
+    # the sample at its own pitch
+    "lspx1": {"uri": "http://lsp-plug.in/plugins/lv2/sampler_stereo",
+              "prop": "http://lsp-plug.in/plugins/lv2/sampler_stereo/ports#sf_0", "file": "tone440.wav", "note": 57},
 }
+
+NOTE_DEFAULT = 69           # A4: the note a sampler plays its sample at its own pitch on, unless it names another
 
 SCENARIO = """wait 300
 mark before
 wait 400
-midi 90 45 64
+midi 90 {note:02x} 64
 mark note
 wait 1000
-midi 80 45 00
+midi 80 {note:02x} 00
 mark release
 wait 400
 end
@@ -181,7 +188,9 @@ class Hostd:
         conf = os.path.join(out, "plugin-hostd-%s.conf" % tag)
         settings = {"clap_host": a.clap_host, "lv2_worker": "omx-clap-host", "require_pins": 0,
                     "state_root": os.path.join(out, "hostd-state"), "descriptor_dir": os.path.join(out, "descriptors"),
-                    "add_timeout_ms": 60000}
+                    "add_timeout_ms": os.environ.get("SRT_ADD_TIMEOUT_MS", "60000")}
+        # SRT_ADD_TIMEOUT_MS empty: no add_timeout_ms line, for a plugin-hostd older than the setting (0.23.10)
+        settings = {k: v for k, v in settings.items() if v != ""}
         with open(conf, "w") as f:
             for k, v in settings.items():
                 f.write("%s %s\n" % (k, v))
@@ -231,9 +240,30 @@ class Hostd:
         self.proc.wait()
 
 
+# SRT_GRAPH=jack: the graph is a JACK2 server's (the Zynthian Pi has no PipeWire): ports listed by jack_lsp, linked
+# by jack_connect, the rate read by jack_samplerate; else PipeWire's (pw-link, pw-metadata)
+JACK = os.environ.get("SRT_GRAPH") == "jack"
+
+
 def graph_ports(prefix, side):
+    if JACK:
+        lines = subprocess.run(["jack_lsp", "-p"], capture_output=True, text=True, timeout=10).stdout.split("\n")
+        want = "output" if side == "-o" else "input"
+        return [lines[i].strip() for i in range(len(lines) - 1)
+                if lines[i].strip().startswith(prefix + ":") and want in lines[i + 1].split("properties:")[-1]]
     out = subprocess.run(["pw-link", side], capture_output=True, text=True, timeout=10).stdout.split("\n")
     return [p.strip() for p in out if p.strip().startswith(prefix + ":")]
+
+
+def link(a, b):
+    subprocess.run(["jack_connect" if JACK else "pw-link", a, b], check=True, timeout=10)
+
+
+def graph_rate():
+    if JACK:
+        return int(subprocess.run(["jack_samplerate"], capture_output=True, text=True, timeout=10).stdout.strip() or 48000)
+    return int(subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.rate"], capture_output=True,
+                              text=True).stdout.split("value:'")[-1].split("'")[0] or 48000)
 
 
 def audio_outputs(client):
@@ -244,7 +274,7 @@ def take(a, out, client, note_port, tag):
     """the scenario played into note_port and client's first two audio outputs recorded: the analysis of the take"""
     scen = os.path.join(out, "scenario.txt")
     with open(scen, "w") as f:
-        f.write(SCENARIO)
+        f.write(SCENARIO.format(note=SAMPLERS[a.sampler].get("note", NOTE_DEFAULT)))
     rec = os.path.join(out, "take-%s.f32" % tag)
     name = "srt_probe"
     p = subprocess.Popen([a.probe, scen, name, rec], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
@@ -258,9 +288,9 @@ def take(a, out, client, note_port, tag):
     if not outs:
         p.kill()
         raise SystemExit("%s has no audio output" % client)
-    subprocess.run(["pw-link", "%s:midi_out" % name, note_port], check=True, timeout=10)
+    link("%s:midi_out" % name, note_port)
     for i, port in enumerate((outs + outs)[:2]):
-        subprocess.run(["pw-link", port, "%s:in_%d" % (name, i + 1)], check=True, timeout=10)
+        link(port, "%s:in_%d" % (name, i + 1))
     time.sleep(0.2)
     p.stdin.write("go\n")
     p.stdin.flush()
@@ -268,18 +298,22 @@ def take(a, out, client, note_port, tag):
     p.wait(30)
     with open(os.path.join(out, "take-%s.log" % tag), "w") as f:
         f.write(lines)
-    rate = int(subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.rate"], capture_output=True,
-                              text=True).stdout.split("value:'")[-1].split("'")[0] or 48000)
+    rate = graph_rate()
     m = analyse(np.fromfile(rec, dtype="<f4"), rate)
     m["outs"] = outs
+    # the probe's count of the server's xruns in the note's window: a take that lost cycles is not the sound
+    m["xruns"] = sum(int(ln.split("xruns")[-1].split()[0]) for ln in lines.splitlines()
+                     if ln.startswith("window note") and "xruns" in ln)
     return m
 
 
 def sounding(a, out, client, note, tag, tries=8):
-    """takes until the note sounds (a plugin may load its file after it names it: Fluida does), at most `tries`: the last"""
+    """takes until the note sounds (a plugin may load its file after it names it: Fluida does) in a take with no xrun
+    (a server that lost cycles in the note shifts and breaks it: no level or correlation is read from such a take), at
+    most `tries`: the last"""
     for k in range(tries):
         m = take(a, out, client, note, tag)
-        if m["note_db"] > -60:
+        if m["note_db"] > -60 and m["xruns"] == 0:
             break
     m["takes"] = k + 1
     return m
@@ -333,8 +367,8 @@ def round_trip(a):
         named1, ms1 = wait_named(h, inst, s["prop"], file1, 30)
         m1 = sounding(a, out, client, note, "saved")
         row("loaded", "PASS" if is_sample(m1) else "FAIL", "set %s" % set_reply,
-            "before %.1f dBFS note %.1f dBFS partial %.1f dB (want %.1f), take %d" % (
-                m1["before_db"], m1["note_db"], m1["partial_db"], PARTIAL_DB, m1["takes"]))
+            "before %.1f dBFS note %.1f dBFS partial %.1f dB (want %.1f), take %d, xruns %d" % (
+                m1["before_db"], m1["note_db"], m1["partial_db"], PARTIAL_DB, m1["takes"], m1["xruns"]))
         row("named", "PASS" if ms1 is not None else "FAIL", "after set %s (%s ms)" % (named1, ms1))
         save = h.cmd("state_save %s" % os.path.join(snap1, "state"))
     finally:

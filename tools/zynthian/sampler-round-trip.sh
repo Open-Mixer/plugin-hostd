@@ -8,6 +8,11 @@
 #
 #   sampler-round-trip.sh <out dir> [<sampler>:<place> ...]      default sfizz:own sfizz:chain fluida:own fluida:chain
 #
+# SRT_GRAPH=jack: the graph is a JACK2 dummy server of the run's own (jackd -d dummy, SRT_RATE, default 48000, period
+# SRT_PERIOD, default 256) instead of a PipeWire: the Zynthian Pi has JACK2 and no PipeWire. Stop the Pi's own jackd
+# first: a JACK2 server in another PID namespace cannot see the outer server's processes and would take its shared
+# memory for a dead server's.
+#
 # SRT_HOSTD, SRT_CLAP_HOST, SRT_PROBE: the plugin-hostd, omx-clap-host and jack-instrument-probe to run (default: on
 # PATH, and the probe built from jack-instrument-probe.c beside this script into <out>). Exit 1 when any row is FAIL;
 # every row is in <out>/rows.tsv. Needs python3 with numpy, pipewire, pw-link, and the samplers' LV2 bundles installed
@@ -28,9 +33,16 @@ unset DBUS_SESSION_BUS_ADDRESS
 cleanup() { kill -TERM -- -1 2>/dev/null; wait 2>/dev/null; rm -rf "${runtime:?}"; }
 trap cleanup EXIT
 ip link set lo up
-pipewire >"$out/pipewire.log" 2>&1 &
-for _ in $(seq 50); do [ -S "$runtime/pipewire-0" ] && break; sleep 0.1; done
-[ -S "$runtime/pipewire-0" ] || { echo "pipewire did not come up" >&2; exit 2; }
+if [ "${SRT_GRAPH:-}" = jack ]; then
+    export JACK_DEFAULT_SERVER=srt JACK_NO_AUDIO_RESERVATION=1
+    jackd --no-realtime -n srt -d dummy -r "${SRT_RATE:-48000}" -p "${SRT_PERIOD:-256}" >"$out/jackd.log" 2>&1 &
+    for _ in $(seq 50); do jack_lsp >/dev/null 2>&1 && break; sleep 0.1; done
+    jack_lsp >/dev/null 2>&1 || { echo "jackd did not come up" >&2; exit 2; }
+else
+    pipewire >"$out/pipewire.log" 2>&1 &
+    for _ in $(seq 50); do [ -S "$runtime/pipewire-0" ] && break; sleep 0.1; done
+    [ -S "$runtime/pipewire-0" ] || { echo "pipewire did not come up" >&2; exit 2; }
+fi
 probe=${SRT_PROBE:-$out/jack-instrument-probe}
 if [ ! -x "$probe" ]; then
     # shellcheck disable=SC2046 # pkg-config's words are the compiler's arguments
