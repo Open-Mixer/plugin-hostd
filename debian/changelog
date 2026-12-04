@@ -1,14 +1,3 @@
-plugin-hostd (0.23.10) unstable; urgency=medium
-
-  * docs: Open-Mixer and OpenMixer throughout, and tonight's changes
-    documented (#332)
-  * guide: grouped against one process per plugin measured again on plugin-
-    hostd 0.22.5 (#351)
-  * docs: what the daemon itself costs, measured at 48, 96 and 192 kHz
-    (#371)
-
- -- Pau Aliagas <linuxnow@gmail.com>  Tue, 01 Dec 2026 22:53:35 +0100
-
 plugin-hostd (0.23.9) unstable; urgency=medium
 
   * bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber

@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.10
+Version: 0.23.9
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,13 +211,6 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
-* Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.10-1
-- docs: Open-Mixer and OpenMixer throughout, and tonight's changes
-  documented (#332)
-- guide: grouped against one process per plugin measured again on plugin-
-  hostd 0.22.5 (#351)
-- docs: what the daemon itself costs, measured at 48, 96 and 192 kHz (#371)
-
 * Tue Dec 01 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.9-1
 - bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
   (#372)
