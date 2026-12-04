@@ -2491,6 +2491,19 @@ class InstalledStorePins(unittest.TestCase):
         self.assertIn("pin_store /w/row/pins", c)
 
 
+class ChainAddSupported(unittest.TestCase):
+    """plugin-hostd 0.23.9 answers chain_get 1 with -522 until a chain 1 exists; the bench read that as a daemon before
+    #348 and refused every chain-add row of the Pi 5 run of 4 December"""
+
+    def test_a_chain_not_declared_yet_is_a_daemon_that_adds_into_chains(self):
+        self.assertTrue(bench.chain_add_supported("resp -522"))
+        self.assertTrue(bench.chain_add_supported("resp 0 w3 0,1,2 0,2"))
+
+    def test_a_daemon_without_chain_get_is_refused_positive_control(self):
+        self.assertFalse(bench.chain_add_supported("not found"))
+        self.assertFalse(bench.chain_add_supported("resp -1"))
+
+
 class KeptCaptures(unittest.TestCase):
     """Sound identity across hosts needs the captures themselves, not only their level: with OMX_BENCH_KEEP_CAPTURES
     set the capture of a row is kept there under the row's cell name; without it the file goes, as before"""

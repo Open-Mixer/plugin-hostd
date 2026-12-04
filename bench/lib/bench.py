@@ -1795,6 +1795,14 @@ def fan(outs, ins):
     return pairs
 
 
+def chain_add_supported(reply):
+    """whether the daemon's answer to `chain_get 1` says it adds into a chain (plugin-hostd#348): resp 0 (the chain
+    the adds formed) or -522 (no chain 1 declared yet: plugin-hostd 0.23.9 answers so before the first add says
+    place=chain). A daemon before #348 has no chain_get, or reads chain:1 as a client name"""
+    w = reply.split()
+    return w[:1] == ["resp"] and w[1:2] in (["0"], ["-522"])
+
+
 def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine", parallel=False):
     """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
     step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
@@ -2359,7 +2367,7 @@ class Runner:
             pm = var.get("pool_max") or POOL_MAX
             if mode == "chain-add" and insts:
                 # a daemon before plugin-hostd#348 reads chain:1 as a client name and gives each add a worker of its own
-                if host.ctl.cmd("chain_get 1").split()[1:2] != ["0"]:
+                if not chain_add_supported(host.ctl.cmd("chain_get 1")):
                     raise Refused("this plugin-hostd has no add into a chain (plugin-hostd#348)")
                 members = [i for i in insts if i not in host.own_fallback]
                 if members:
