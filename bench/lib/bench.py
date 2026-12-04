@@ -1795,12 +1795,28 @@ def fan(outs, ins):
     return pairs
 
 
-def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine"):
+def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine", parallel=False):
     """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
     step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
     unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
-    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R"""
+    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R.
+
+    parallel (instruments only): every client is a channel of its own, as Zynthian runs the same instrument on many
+    channels: the chords into each one's MIDI input, each one's outputs into the playback ports (JACK sums them).
+    Pre: parallel implies instrument. Post: returns the last client's audio outputs (the capture's source)"""
     graph = ports(env)
+    if parallel:
+        if not instrument:
+            raise ValueError("wire: parallel channels are instruments")
+        src = []
+        for c in clients:
+            if c not in graph:
+                raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
+            host.connect("seq:out", client_ports(graph, c, "midi_in")[0])
+            src = client_ports(graph, c, "audio_out")
+            for a, b in fan(src, client_ports(graph, "system", "audio_in")[:2]):
+                host.connect(a, b)
+        return src
     if instrument:
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
         src = []
@@ -2404,7 +2420,8 @@ class Runner:
                 if s.get("midi_only"):
                     last_out = native.wire_midi_only(host, self.env, sys.modules[__name__], clients)
                 else:
-                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine")
+                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine",
+                                    parallel=bool(s.get("parallel")))
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:
@@ -2513,6 +2530,10 @@ class Runner:
             # the source and the bench's cycle probe excepted
             r["jack_clients"] = len(set(ports(self.env)) - graph_before - {want, CycleProbe.CLIENT})
             if insts and clients and not s.get("kill"):
+                self.capture_seq = getattr(self, "capture_seq", 0) + 1
+                self.capture_tag = "%s-%s-%s-%d-%d-p%s-pm%s-n%d" % (
+                    s["id"], hkey, mode or "none", rate, frames, var.get("polyphony") or 0, var.get("pool_max") or 0,
+                    self.capture_seq)
                 level = self.capture_output(last_out, notes)
                 if level:
                     r["output"] = level
@@ -2619,8 +2640,14 @@ class Runner:
                    timeout=CAPTURE_S + 10)
         if not os.path.exists(path):
             raise Failed("the output capture left no file: " + said.strip()[:200])
+        keep = os.environ.get("OMX_BENCH_KEEP_CAPTURES")
         try:
-            return wav_level(path)
+            level = wav_level(path)
+            if keep and getattr(self, "capture_tag", None):
+                name = self.capture_tag + ".wav"
+                shutil.copyfile(path, os.path.join(keep, name))
+                level["capture"] = name
+            return level
         finally:
             os.unlink(path)
 

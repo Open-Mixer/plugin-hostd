@@ -2435,6 +2435,83 @@ class Fan(unittest.TestCase):
         self.assertIn(("mono:out", "system:playback_2"), host.wired)
 
 
+class ParallelInstruments(unittest.TestCase):
+    """The same instrument on many channels (Zynthian: one sfizz per channel; plugin-hostd#400): each instance is a
+    channel of its own, the chords reach every one and every one is heard. wire() chained them in series, an
+    instrument into the next instrument (which has no audio input), so seven of eight heard no MIDI and the row
+    measured one instrument and seven idle ones"""
+
+    GRAPH = {"seq": {"midi_out": ["seq:out"]},
+             "sfz1": {"midi_in": ["sfz1:midi"], "audio_out": ["sfz1:L", "sfz1:R"]},
+             "sfz2": {"midi_in": ["sfz2:midi"], "audio_out": ["sfz2:L", "sfz2:R"]},
+             "sfz3": {"midi_in": ["sfz3:midi"], "audio_out": ["sfz3:L", "sfz3:R"]},
+             "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+
+    def wired(self, parallel):
+        keep = bench.ports
+        bench.ports = lambda env: self.GRAPH
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        out = bench.wire(host, {}, ["sfz1", "sfz2", "sfz3"], True, parallel=parallel)
+        return host.wired, out
+
+    def test_every_parallel_instrument_hears_the_chords_and_is_heard(self):
+        wired, out = self.wired(True)
+        for c in ("sfz1", "sfz2", "sfz3"):
+            self.assertIn(("seq:out", c + ":midi"), wired)
+            self.assertIn((c + ":L", "system:playback_1"), wired)
+            self.assertIn((c + ":R", "system:playback_2"), wired)
+        self.assertEqual(out, ["sfz3:L", "sfz3:R"])
+
+    def test_in_series_only_the_first_hears_the_chords_positive_control(self):
+        wired, _ = self.wired(False)
+        self.assertEqual([b for a, b in wired if a == "seq:out"], ["sfz1:midi"])
+
+
+class KeptCaptures(unittest.TestCase):
+    """Sound identity across hosts needs the captures themselves, not only their level: with OMX_BENCH_KEEP_CAPTURES
+    set the capture of a row is kept there under the row's cell name; without it the file goes, as before"""
+
+    def run_capture(self, keep_dir):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        runner = types.SimpleNamespace(work=work, env={}, capture_tag="pedal7-H2-auto-48000-p0-r1")
+
+        def fake_run(argv, env, timeout=None):
+            path = argv[argv.index("-f") + 1]
+            import wave
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+                w.writeframes(b"\x00\x10" * 480)
+            return ""
+        keep_run, keep_which = bench.run, bench.shutil.which
+        bench.run, bench.shutil.which = fake_run, (lambda n: "/usr/bin/" + n)
+        self.addCleanup(setattr, bench, "run", keep_run)
+        self.addCleanup(setattr, bench.shutil, "which", keep_which)
+        env_keep = os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+        if keep_dir:
+            os.environ["OMX_BENCH_KEEP_CAPTURES"] = keep_dir
+        try:
+            level = bench.Runner.capture_output(runner, ["x:out"], [])
+        finally:
+            os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+            if env_keep is not None:
+                os.environ["OMX_BENCH_KEEP_CAPTURES"] = env_keep
+        return level, work
+
+    def test_the_capture_is_kept_under_the_cell_name(self):
+        keep = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, keep, True)
+        level, _ = self.run_capture(keep)
+        self.assertEqual(os.listdir(keep), ["pedal7-H2-auto-48000-p0-r1.wav"])
+        self.assertEqual(level["capture"], "pedal7-H2-auto-48000-p0-r1.wav")
+
+    def test_without_the_setting_no_file_stays_positive_control(self):
+        level, work = self.run_capture(None)
+        self.assertEqual([f for f in os.listdir(work) if f.endswith(".wav")], [])
+        self.assertNotIn("capture", level)
+
+
 class SideChains(unittest.TestCase):
     """2026-12-02, the same chain: ZamComp's second input is its side chain (lv2:isSideChain). wire() gave it the right
     side of the stereo reverb before it, so its main input heard L alone, while a chain's worker sums L+R into the main
