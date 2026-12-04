@@ -2468,6 +2468,29 @@ class ParallelInstruments(unittest.TestCase):
         self.assertEqual([b for a, b in wired if a == "seq:out"], ["sfz1:midi"])
 
 
+class InstalledStorePins(unittest.TestCase):
+    """--thread-pool pin runs the planner rows on the installed qualification store's verdicts (plugin-hostd 0.23.9 reads
+    pins from the store and writes no pin_store file for a qualified plugin, so the learned-pins path of plan_conf finds
+    no file). A plugin with no record is learned first-use into a pin store of the row's own work directory: the Pi's
+    own pin store is never written by a bench row"""
+
+    def conf(self, mode):
+        runner = types.SimpleNamespace(plan_conf=lambda *a, **k: self.fail("plan_conf is the fabricated store"))
+        return bench.Runner.host_conf(runner, "/w/row", ["lv2:urn:x"], set(), mode,
+                                      dict.fromkeys(bench.VARIANT_KEYS) | {"thread_pool": "pin"}, False)
+
+    def test_auto_reads_the_installed_store_and_learns_into_the_rows_own_pin_store(self):
+        c = self.conf("auto")
+        self.assertIn("require_pins 1", c)
+        self.assertIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+    def test_own_rows_learn_into_the_rows_own_pin_store_too_positive_control(self):
+        c = self.conf("individual")
+        self.assertNotIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+
 class KeptCaptures(unittest.TestCase):
     """Sound identity across hosts needs the captures themselves, not only their level: with OMX_BENCH_KEEP_CAPTURES
     set the capture of a row is kept there under the row's cell name; without it the file goes, as before"""

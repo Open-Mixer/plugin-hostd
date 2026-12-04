@@ -2584,7 +2584,10 @@ class Runner:
         tp = var.get("thread_pool")
         planner = mode in ("plan", "auto") or (grouping and mode == "pool")
         if tp == "pin":
-            conf = ["require_pins 1", "pin_mode first-use"] + (["grouping on"] if planner else [])
+            # the installed qualification store's verdicts; a plugin with no record is learned first-use into the
+            # row's own pin store, never into the machine's
+            conf = ["require_pins 1", "pin_mode first-use", "pin_store " + os.path.join(wd, "pins")] \
+                + (["grouping on"] if planner else [])
         elif planner or tp in ("on", "off"):
             conf = list(self.plan_conf(wd, uris, alone, {"on": "pool=cores", "off": "pool=off"}.get(tp)))
             if not planner:
