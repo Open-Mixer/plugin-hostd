@@ -25,9 +25,14 @@
  */
 pqdb_scope qualcost_scope(void);
 
+/** The line the daemon prints on stderr, flushed, before its first open of the store: the open migrates a store of an
+ * older schema, which takes tens of seconds on a Pi, before the readiness line. A start helper that sees it as the log's last
+ * line knows the daemon is working. The words are the contract (doc/plugin-hostd.1 names them). */
+#define QUALCOST_OPENING_LINE "plugin-hostd: opening the qualification store (a first start after an upgrade migrates it, which can take a minute)"
+
 /** The store of that scope, opened for one verb's reads (closed with qualcost_close).
  * @return the open store, or NULL when it cannot be opened, which is no figure for any plugin; the refusal is said once on
- *         stderr, by its qualification-db.* name
+ *         stderr, by its qualification-db.* name. The first call of the process says QUALCOST_OPENING_LINE before it opens.
  */
 pqdb *qualcost_open(void);
 

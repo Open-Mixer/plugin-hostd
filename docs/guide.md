@@ -142,6 +142,14 @@ Running
 It prints `plugin-hostd ready!` once both ports accept.
 <!-- END GENERATED protocol:readiness -->
 
+Before that line, while the daemon opens the qualification store, it prints one line on stderr (the log of a daemon
+started in the background), flushed: `plugin-hostd: opening the qualification store (a first start after an upgrade
+migrates it, which can take a minute)`. The first start after an upgrade of the store's schema migrates the store inside
+that open, which took 20 to 40 s on a Raspberry Pi 5 with about a thousand records, and the readiness line comes after it.
+A caller that waits for the readiness line with a bound can tell a daemon that is working (that is the log's last line)
+from one that is silent or dead, and give the first the longer bound. The store is never read after the readiness line:
+a ready daemon answers `add` from a store it has read.
+
 No worker exists until the first `add`. `quit` or SIGTERM stops every worker and the daemon;
 after a SIGKILL the workers notice the parent gone (`PR_SET_PDEATHSIG`) and exit.
 

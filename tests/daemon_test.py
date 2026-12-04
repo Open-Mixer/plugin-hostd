@@ -3653,6 +3653,31 @@ def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_p
 
 
 @test
+def the_daemon_says_it_opens_the_qualification_store_before_it_is_ready():
+    """plugin-hostd#378: the store is opened (and a store of the schema before is migrated, 20 to 40 s on a Pi) before the
+    readiness line, so the log says so first: a caller that waits for readiness can tell a slow start from a dead one.
+    The store is at the schema before the library's own; whether the library migrates or refuses it, the line comes first"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    line = "plugin-hostd: opening the qualification store"
+    try:
+        for label, version in (("at the schema before", qual_fixture.schema_version() - 1), ("at the current schema", None)):
+            qual_fixture.build_pins(qual_fixture.schema_path(), store, [store_pin(p, "suitable")], user_version=version)
+            d = p.daemon(env=env)
+            try:
+                lines = d.log().splitlines()
+                said = [i for i, l in enumerate(lines) if l.startswith(line)]
+                check(len(said) == 1, "a store %s: the opening line is said once: %s" % (label, lines))
+                check(harness.READY_LINE in lines and said and said[0] < lines.index(harness.READY_LINE),
+                      "a store %s: the opening line is before the readiness line: %s" % (label, lines))
+            finally:
+                d.close()
+    finally:
+        p.close()
+
+
+@test
 def under_first_use_the_store_places_a_plugin_by_its_verdict():
     """first-use: a record that says in-process (suitable) lets the plugin share a worker; one whose isolated step ran
     it alone says isolated, and it gets a worker of its own; a learned pin is not needed for either"""
