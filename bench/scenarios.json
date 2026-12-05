@@ -90,7 +90,11 @@
       "family": "grouping-vs-processes" },
     { "id": "grp32", "title": "grouping vs processes, two strips of 16 plugins, some pinned isolated, one pool for both",
       "plugins": ["comp", "drive", "delay", "drive", "comp"], "count": 32, "strips": 2, "unshared": ["drive"],
-      "family": "grouping-vs-processes" }
+      "family": "grouping-vs-processes" },
+    { "id": "same8-eq", "title": "the same EQ eight times in series (x42 fil4, LV2 on every host), sine in",
+      "plugins": ["x42-fil4"], "repeat": 8, "format": "lv2", "family": "chains-vs-processes" },
+    { "id": "same8-comp", "title": "the same compressor eight times in series (omx-comp, LV2 on every host), sine in",
+      "plugins": ["comp"], "repeat": 8, "format": "lv2", "family": "chains-vs-processes" }
   ],
   "modes": {
     "chains-vs-processes": [
