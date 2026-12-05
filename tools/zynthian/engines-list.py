@@ -104,10 +104,11 @@ PINNED = {
 # per cell, {var} from `vars` (the Pi's own paths: the playbook overrides them). `lscp`: lines sent to LinuxSampler's
 # control port once it listens, to load the same SFZ the hosted row loads.
 NATIVE = {
+    # the default instrument, as the hosted row's LV2 build starts: the same patch on both rows (a preset of the
+    # page's 0033-Soft Pad name is not in Debian's banks, and zynaddsubfx exits 1 on a missing -L file)
     "zynaddsubfx": {"command": ["zynaddsubfx", "-U", "-A=0", "-o", "{frames}", "-r", "{rate}", "-I", "jack",
-                                "-O", "jack", "-L", "{zyn_preset}"],
-                    "vars": {"zyn_preset": "/usr/share/zynaddsubfx/banks/Pads/0033-Soft Pad.xiz"},
-                    "package": "zynaddsubfx"},
+                                "-O", "jack"],
+                    "vars": {}, "package": "zynaddsubfx"},
     "fluidsynth": {"command": ["fluidsynth", "-a", "jack", "-m", "jack", "-g", "1", "-i", "-s", "{sf2}"],
                    "vars": {"sf2": "/usr/share/sounds/sf2/FluidR3_GM.sf2"}, "package": "fluidsynth"},
     "setbfree": {"command": ["setBfree", "-p", "{setbfree_pgm}", "midi.driver=jack"],

@@ -212,13 +212,9 @@
      "-I",
      "jack",
      "-O",
-     "jack",
-     "-L",
-     "{zyn_preset}"
+     "jack"
     ],
-    "vars": {
-     "zyn_preset": "/usr/share/zynaddsubfx/banks/Pads/0033-Soft Pad.xiz"
-    },
+    "vars": {},
     "midi": true
    },
    "set": "zynthian",
