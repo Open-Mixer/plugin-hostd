@@ -186,7 +186,6 @@ int proc_confine(const int *keep, int nkeep)
      * process that cannot have it is not run */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return -1;
-    close_inherited(keep, nkeep);
     /* a plugin may need a HOME (Surge XT dies without one, #414): the one proc_child_home_prepare kept, if any */
     if (g_child_home[0])
     {
@@ -195,6 +194,7 @@ int proc_confine(const int *keep, int nkeep)
         if (!home || !*home)
             (void)putenv(g_child_home);
     }
+    close_inherited(keep, nkeep);
     confine_syscalls();
     return 0;
 }
