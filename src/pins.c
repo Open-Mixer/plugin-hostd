@@ -942,6 +942,9 @@ void pins_reload(void)
 
     /* the store's pins are read again at the next lookup, from the store as it is now */
     qual_reset();
+    /* the store as it is now, held open: pins_changed asks this handle, and a closed one would read as a store that
+     * could not be opened and now can, a reload at every ask (the idle-tick storm of 0.23.9) */
+    g_qdb = qualcost_open();
     g_signature = signature();
     g_pins = g_pkg = NULL;
     g_npins = g_npkg = 0;
@@ -966,7 +969,8 @@ void pins_reload(void)
 
 int pins_changed(void)
 {
-    /* the store: another file than the one the handle opened, or a store that could not be opened and now can */
+    /* the store: another file than the one the handle opened, or a store that could not be opened and now can; asked when
+     * a plugin loads, never on the idle tick, so a store that fails to open is tried again at the next load only */
     if (g_qdb ? pqdb_changed(g_qdb) : (g_qdb = qualcost_open()) != NULL)
         return 1;
     return *g_cfg_dir && signature() != g_signature;

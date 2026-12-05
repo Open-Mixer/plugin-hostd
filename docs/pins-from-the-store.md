@@ -42,10 +42,10 @@ So the reader library gains two functions (section 5), and the store's schema do
 | --- | --- | --- |
 | `pin_mode strict` | admits a plugin pinned by `pin_set`, a `pin_file` (the default `/var/lib/omx/qualified.pins`) or `pins_dir` | `pin_set`, **the store**, `pins_dir` (ruling 1: no `pin_file`) |
 | `pin_mode first-use`: the verdict of a learned pin | the learned pin (pin store) has none; it comes from a `pin_file` line or a `pins_dir` pin with a verdict | **the store's record of the files the daemon hashed**, or a `pins_dir` pin with a verdict |
-| R-112: a bypassed insert going live | the tick reads a changed `pin_file`/`pins_dir` and promotes the inserts whose pin now carries a verdict | the same, and a changed store is a change (section 6) |
+| R-112: a bypassed insert going live | the tick reads a changed `pin_file`/`pins_dir` and promotes the inserts whose pin now carries a verdict | a changed store or `pins_dir` is read at the next load (`add`, plan), `pin_reload` or `pin_changed`, never by the idle tick (section 6, the owner's ruling of 2026-12-03) |
 | the spool's verdict pins (`<pins_dir>/90-qualify-spool.pins`, plugin-qualify-spool) | read as a `pins_dir` file | none: the spool's verdict is a record in the store (ruling 2) |
 | `pin_accept` and `<pin_store>.accepted` | the user's choice over a refusal of `pins_dir` or the `pin_file` | the user's choice over a refusal of `pins_dir` **or the store**, kept the same way |
-| `pin_reload` and the tick's re-read | stat of the `pin_file` and the `pins_dir` files | stat of the `pins_dir` files and of a named `pin_file`, and `pqdb_changed` of the store (section 6) |
+| `pin_reload` and the re-read at a load | stat of the `pin_file` and the `pins_dir` files | stat of the `pins_dir` files, and `pqdb_changed` of the store, before an `add` or a plan (section 6) |
 
 ## 4. The store layer: which record is a uri's pin
 
@@ -90,19 +90,20 @@ said once on stderr by its `qualification-db.*` name and gives no pin, never a s
   3. the record's `pool` step: `cores` or `off` is the pool word, none for a `refused` verdict (`pinAfterPool`).
 - `int pqdb_changed(const pqdb *db)`: 1 when a layer the handle opened is no longer the file it opened (device, inode,
   size or modification time of the file or of its `-wal`), or a layer that was absent at the open now exists; 0
-  otherwise. It opens nothing and reads no row, so a daemon may call it at every idle tick.
+  otherwise. It opens nothing and reads no row, so a daemon may call it before every load.
 
 Both are exported in the library's map and its Debian symbols, a minor raise of the library.
 
 ## 6. Noticing a store change without a restart
 
-Today the daemon stats the `pin_file` and the `pins_dir` files at every idle tick and before every `add`, and reads
-them again when one changed. After: the daemon keeps one store handle for its pins, opened at the first lookup. At every
-idle tick and before every `add` it asks `pqdb_changed`; a change closes the handle and forgets every pin the store
-layer gave, then does what a changed `pins_dir` does now: the running instances are checked against the pins as they
+The pins and the store are read only when loading (the owner's ruling of 2026-12-03): at the start, before an `add` or
+a plan, on `pin_reload` and on the `pin_changed` notice, never by the idle tick. The daemon keeps one store handle for
+its pins, opened at the start and again by every reload. Before an `add` or a plan it asks `pqdb_changed` of that
+handle and stats the `pins_dir` files; a change closes the handle, forgets every pin the store layer gave and opens the
+store again, then: the running instances are checked against the pins as they
 are (one the new pins refuse keeps running and is marked `!` in `worker_list`), and the bypassed inserts whose pin now
-carries a verdict go live (R-112). `pin_reload` does the same at once. The sync's `pin_changed` notice and its
-`pin_set` of every changed pin are no longer needed (section 7).
+carries a verdict go live (R-112). `pin_reload` and `pin_changed` do the same at once: the service that writes a verdict says one of them, and the
+held insert goes live with no load. A store that cannot be opened is tried again at the next load, never per tick.
 
 ## 7. What is removed
 
@@ -140,7 +141,7 @@ remove it on upgrade.
 2. **The quick-check spool writes its verdict into the store**, through the store's writer, never as a pin file in
    `pins_dir`; `pins_dir` holds the packages' pins alone. plugin-qualify-spool qualifies a request with
    `plugin-qualify-sync --plugin <uri>`, the one-plugin qualification that puts the record; the daemon reads it at its
-   next tick (section 6). A check that crashes, hits the memory limit or times out is recorded too (point 7).
+   next load, `pin_reload` or `pin_changed` (section 6). A check that crashes, hits the memory limit or times out is recorded too (point 7).
 3. **The verdicts are read under the fixed host profile `omx-clap-host`**, with no setting, for now.
 4. **`cores` is a word of `QUALIFICATION_STEP_RESULTS`** (the qualification domain, plugin-hostd's `contract.d`, its
    `info.version` 0.1.1 to 0.1.2: its own word change). The writer stores a pool step that ended `cores`, the reader

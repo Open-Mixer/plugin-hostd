@@ -18,9 +18,10 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-/* LD_PRELOAD into the daemon: every waitid is counted by its idtype, P_PID and P_ALL, into the file WAITID_COUNT names
- * (two native longs at its start, the file made and sized by the test), so a test can tell how often the daemon asks
- * one child whether it died. With WAITID_COUNT unset it changes nothing. */
+/* LD_PRELOAD into the daemon: every waitid is counted by its idtype, P_PID and P_ALL, and every open of the qualification
+ * store (pqdb_open, pqdb_open_at), into the file WAITID_COUNT names (three native longs at its start, the file made and
+ * sized by the test), so a test can tell how often the daemon asks one child whether it died and how often it opens the
+ * store. With WAITID_COUNT unset it changes nothing. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -44,7 +45,7 @@ static long *counts(void)
     path = getenv("WAITID_COUNT");
     if (!path || !*path || (fd = open(path, O_RDWR | O_CLOEXEC)) < 0)
         return NULL;
-    map = mmap(NULL, 2 * sizeof(long), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    map = mmap(NULL, 3 * sizeof(long), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     close(fd);
     if (map == MAP_FAILED)
         map = NULL;
@@ -64,4 +65,31 @@ __attribute__((visibility("default"))) int waitid(idtype_t idtype, id_t id, sigi
     else if (c && idtype == P_ALL)
         __atomic_fetch_add(&c[1], 1, __ATOMIC_RELAXED);
     return real(idtype, id, info, options);
+}
+
+/* the store's opens, by their signatures in libplugin-qualification-db's pqdb.h (opaque pointers here: the shim is built
+ * with no header of the library, and is loaded into processes that do not link it, which never call these) */
+__attribute__((visibility("default"))) int pqdb_open(int scope, void **out, void *err)
+{
+    static int (*real)(int, void **, void *);
+    long *c = counts();
+
+    if (!real)
+        real = (int (*)(int, void **, void *))dlsym(RTLD_NEXT, "pqdb_open");
+    if (c)
+        __atomic_fetch_add(&c[2], 1, __ATOMIC_RELAXED);
+    return real(scope, out, err);
+}
+
+__attribute__((visibility("default"))) int pqdb_open_at(const char *base, const char *user, const char *contract_dir,
+                                                        void **out, void *err)
+{
+    static int (*real)(const char *, const char *, const char *, void **, void *);
+    long *c = counts();
+
+    if (!real)
+        real = (int (*)(const char *, const char *, const char *, void **, void *))dlsym(RTLD_NEXT, "pqdb_open_at");
+    if (c)
+        __atomic_fetch_add(&c[2], 1, __ATOMIC_RELAXED);
+    return real(base, user, contract_dir, out, err);
 }

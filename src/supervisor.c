@@ -104,6 +104,10 @@ static plan_t *g_plan[MAX_INSTANCE];
 static int g_nplans;
 /* one past the highest plan number in use, as g_chain_top is for the chains */
 static int g_plan_top;
+/* the rack segments past each rack's first (chain_t.racked), in no order: a rack longer than its worker's chain goes on
+ * in these (docs/groupings.md, "A rack longer than one chain"); the tick walks them as it walks a plan's segments */
+static chain_t **g_rsegs;
+static int g_nrsegs, g_caprsegs;
 
 /* a chain's or a plan's slot set or cleared, and the top of its table kept: the slots at and past the top are empty */
 static void chain_slot(int id, chain_t *c)
@@ -136,7 +140,7 @@ static const char *record_id(const char *uri);
 /* a chain as the controller names it: the number chain declared, or <plan>.<k> for segment k of a plan */
 static void chain_word(const chain_t *c, char *word, size_t size)
 {
-    if (c->planned)
+    if (c->planned || c->racked)
         snprintf(word, size, "%d" PHD_PLACE_PLAN_SEPARATOR "%d", c->id, c->seg);
     else
         snprintf(word, size, "%d", c->id);
@@ -1910,7 +1914,8 @@ void sup_tick(void)
     worker_t *list[1024];
     int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
 
-    sup_pins_poll();
+    /* no pins and no store here (the owner's ruling of 2026-12-03): they are read when a plugin loads (an add, a plan),
+     * on pin_reload and on the sync's notice, never by the idle tick, which reopened the store at every turn */
     proc_term_poll();
     moved_dirty();
     /* one waitid for every child: a worker is asked whether it died only when some child did (#368) */
@@ -1962,6 +1967,13 @@ void sup_tick(void)
             if (!chain_whole(g_chain[n]))
                 chain_form(g_chain[n]);
         }
+    for (n = 0; n < g_nrsegs; n++)
+        if (g_rsegs[n]->rejoin)
+        {
+            g_rsegs[n]->rejoin = 0;
+            if (!chain_whole(g_rsegs[n]))
+                chain_form(g_rsegs[n]);
+        }
     for (n = 0; n < g_plan_top; n++)
     {
         int k;
@@ -1978,6 +1990,8 @@ void sup_tick(void)
     /* a chain still forming past chain_form_timeout_ms is said once, with what held it */
     for (n = 0; n < g_chain_top; n++)
         chain_stall_check(g_chain[n], now);
+    for (n = 0; n < g_nrsegs; n++)
+        chain_stall_check(g_rsegs[n], now);
     for (n = 0; n < g_plan_top; n++)
     {
         int k;
@@ -1989,6 +2003,10 @@ void sup_tick(void)
     for (n = 0; n < g_chain_top; n++)
         if (g_chain[n] && g_chain[n]->refused)
             chain_refused(g_chain[n]);
+    /* from the end: a refused segment leaves the list by the last one taken into its place, already walked */
+    for (n = g_nrsegs - 1; n >= 0; n--)
+        if (n < g_nrsegs && g_rsegs[n]->refused)
+            chain_refused(g_rsegs[n]);
     for (n = 0; n < g_plan_top; n++)
         if (g_plan[n])
             plan_worker_refused(g_plan[n]);
@@ -2139,8 +2157,10 @@ static void learn_layout(worker_t *w, int id, const char *uri)
 }
 
 static char *add(const char *uri, int id, const char *placement, const char *client, int row);
+static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, chain_t *seg);
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
+static void chain_free(chain_t *c);
 
 /* the chain an add names, chain:<number> (#348): its number, -2 when the placement names a chain that is no number, -1
  * when it names none */
@@ -2171,9 +2191,9 @@ static char *adapter_refused(const char *uri, const char *why)
 /* the member an add put in a chain's worker joins the chain, at its end, and the worker is told the order. A worker that
  * refuses the order (a member not as wide as the head's output) has the member taken out again and the order without it
  * sent again; the add is then refused. 0, or -1 when the member was refused */
-static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
+static int add_to_chain(int chain_id, chain_t *seg, worker_t *w, instance_t *i)
 {
-    chain_t *c = g_chain[chain_id];
+    chain_t *c = seg ? seg : g_chain[chain_id];
     int *ids, rc;
     char line[64], *gone = NULL;
 
@@ -2230,11 +2250,8 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     }
     else
     {
-        w->chain = NULL;
-        chain_slot(chain_id, NULL);
-        g_nchains--;
-        free(c->ids);
-        free(c);
+        /* nothing joined it: the chain is forgotten, a rack's segment out of its list too */
+        chain_free(c);
         if (w->ninst == 0)
             worker_retire(w);
     }
@@ -2367,6 +2384,13 @@ char *sup_add(const char *uri, int id, const char *placement, const char *client
 /* the add on the row `row`, or on the row the uri is routed to when it is -1 */
 static char *add(const char *uri, int id, const char *placement, const char *client, int row)
 {
+    return add_in(uri, id, placement, client, row, NULL);
+}
+
+/* add, into the rack's segment seg (chain_t.racked) when it is not NULL: placement is then chain:<rack>, which names the
+ * rack, and seg the chain of it the member joins; a controller names no segment, so only sup_add_placed passes one */
+static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, chain_t *seg)
+{
     const char *fwd;
     int fmt = format_of_uri(uri, &fwd);
     const format_t *format;
@@ -2378,7 +2402,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     int rc, is_new = 0, full, unavailable, code = ERR_HOST_INSTANTIATION, expected = 0;
     instance_t *i;
     int chain_id = add_chain_id(placement);
-    chain_t *c = chain_id >= 0 ? g_chain[chain_id] : NULL;
+    chain_t *c = seg ? seg : chain_id >= 0 ? g_chain[chain_id] : NULL;
 
     /* the format may hand the uri to another row: which worker runs an LV2 plugin is a setting, not the uri's */
     fmt = row >= 0 ? row : format_route(&g_conf, fmt, fwd);
@@ -2463,9 +2487,16 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
         w = c->w;
     else if (chain_id >= 0)
     {
+        char word[24];
+
         /* the chain's first member starts its worker: a pool's, so its world is the whole search path until it has
-         * members (narrow_world), and the next members are found in it without a start */
-        snprintf(place, sizeof(place), PHD_PLACE_CHAIN_PREFIX "%d", chain_id);
+         * members (narrow_world), and the next members are found in it without a start. A rack's segment is named as
+         * a plan's is, chain:<rack>.<k> */
+        if (seg)
+            chain_word(seg, word, sizeof(word));
+        else
+            snprintf(word, sizeof(word), "%d", chain_id);
+        snprintf(place, sizeof(place), PHD_PLACE_CHAIN_PREFIX "%s", word);
         w = worker_new(fmt, place);
         if (!w)
             return sup_resp(ERR_MEMORY_ALLOCATION);
@@ -2653,16 +2684,16 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     }
     g_inst[id] = i;
     worker_attach(w, i);
-    if (chain_id >= 0 && add_to_chain(chain_id, w, i) != 0)
+    if (chain_id >= 0 && add_to_chain(chain_id, seg, w, i) != 0)
     {
         free(reply);
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
     /* a member that changes the chain's CLAP thread pool (a grant joins a worker started without it, or a pool=off
      * joins one started with it) forms the chain again, in a worker started as its members now say (#355) */
-    if (chain_id >= 0 && g_chain[chain_id] && w->chain == g_chain[chain_id] && w->state == W_UP &&
-        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)
-        chain_form(g_chain[chain_id]);
+    c = seg ? seg : chain_id >= 0 ? g_chain[chain_id] : NULL;
+    if (c && w->chain == c && w->state == W_UP && chain_wants_pool(c) != w->thread_pool)
+        chain_form(c);
     return reply;
 }
 
@@ -2683,6 +2714,18 @@ static void chain_free(chain_t *c)
         for (k = 0; p && k < p->nseg; k++)
             if (p->seg[k] == c)
                 p->seg[k] = p->seg[--p->nseg];
+    }
+    else if (c->racked)
+    {
+        int k;
+
+        /* out of the list by the last one taken into its place: a walk from the end of the list stays whole */
+        for (k = 0; k < g_nrsegs; k++)
+            if (g_rsegs[k] == c)
+            {
+                g_rsegs[k] = g_rsegs[--g_nrsegs];
+                break;
+            }
     }
     else
     {
@@ -3625,6 +3668,8 @@ char *sup_quarantine_clear(const char *which)
             for (k = 0; g_plan[id] && k < g_plan[id]->nseg; k++)
                 g_plan[id]->seg[k]->rejoin = 1;
         }
+        for (id = 0; id < g_nrsegs; id++)
+            g_rsegs[id]->rejoin = 1;
         return sup_resp(SUCCESS);
     }
     {
@@ -5171,11 +5216,124 @@ static void reason(decision_t *d, const char *word, const char *value)
              value ? PHD_PLACE_REASON_VALUE_SEPARATOR : "", value ? value : "");
 }
 
-/* the cost of the members the rack's chain holds now, known costs only: what a member that joins it is added to, as the
- * planner adds a segment's (group_cost_max) */
-static double rack_chain_cost(int rack)
+/* how many members a chain's worker of the row fmt holds: the number its program says in --capabilities
+ * (chain_members=<n>, omx-clap-host's OMX_CLAP_CHAIN_MEMBERS_MAX), read once for each program as installed (its size and
+ * time), so an upgrade is read again; 0 when it says none, or the row runs no chain in one client, and then the worker's
+ * own refusal is the bound. Pre: fmt is a row. Post: >= 0; no copy of the number is kept in this tree */
+#define CHAIN_CAPABILITY_TIMEOUT_MS 2000
+/* omx-clap-host's word for it, in its --capabilities (omx-clap-core src/main.c); the number is the host's */
+#define CHAIN_CAPABILITY_WORD "chain_members"
+static int chain_capacity(int fmt)
 {
-    chain_t *c = rack >= 0 && rack < MAX_INSTANCE ? g_chain[rack] : NULL;
+    static struct { char bin[PATH_MAX]; time_t mtime; off_t size; long cap; int read; } cache[FORMATS_MAX];
+    const char *bin;
+    char path[PATH_MAX];
+    struct stat st;
+    long cap = 0;
+
+    if (fmt < 0 || fmt >= FORMATS_MAX || !format_at(fmt)->native_chain)
+        return 0;
+    bin = bin_of(fmt);
+    if (!bin || !proc_have_binary(bin))
+        return 0;
+    /* a name on the PATH is read where it is found, so its upgrade is seen */
+    snprintf(path, sizeof(path), "%s", bin);
+    if (!strchr(bin, '/'))
+    {
+        char *found = NULL, *dirs = getenv("PATH") ? strdup(getenv("PATH")) : NULL, *dir, *save = NULL;
+
+        for (dir = dirs ? strtok_r(dirs, ":", &save) : NULL; dir && !found; dir = strtok_r(NULL, ":", &save))
+        {
+            snprintf(path, sizeof(path), "%s/%s", dir, bin);
+            if (access(path, X_OK) == 0)
+                found = path;
+        }
+        free(dirs);
+        if (!found)
+            return 0;
+    }
+    if (stat(path, &st) != 0)
+        return 0;
+    if (cache[fmt].read && !strcmp(cache[fmt].bin, path) && cache[fmt].mtime == st.st_mtime && cache[fmt].size == st.st_size)
+        return (int)cache[fmt].cap;
+    if (proc_capability(path, CHAIN_CAPABILITY_WORD, CHAIN_CAPABILITY_TIMEOUT_MS, &cap) != 1 || cap > INT_MAX)
+        cap = 0;
+    snprintf(cache[fmt].bin, sizeof(cache[fmt].bin), "%s", path);
+    cache[fmt].mtime = st.st_mtime;
+    cache[fmt].size = st.st_size;
+    cache[fmt].cap = cap;
+    cache[fmt].read = 1;
+    if (cap)
+        fprintf(stderr, "plugin-hostd: %s holds %ld members a chain (its --capabilities)\n", path, cap);
+    return (int)cap;
+}
+
+/* the chain of the rack a member placed chain joins at its end: its last segment, else the chain of its number; NULL for
+ * none yet. Pre: rack is a rack's number. Post: a racked segment of that rack, g_chain[rack], or NULL */
+static chain_t *rack_tail(int rack)
+{
+    chain_t *tail = g_chain[rack];
+    int k;
+
+    for (k = 0; k < g_nrsegs; k++)
+        if (g_rsegs[k]->id == rack && (!tail || !tail->racked || g_rsegs[k]->seg > tail->seg))
+            tail = g_rsegs[k];
+    return tail;
+}
+
+/* whether the rack's last chain holds as many members as a worker of the row fmt takes: the next member opens a
+ * segment */
+static int rack_tail_full(int rack, int fmt)
+{
+    chain_t *tail = rack_tail(rack);
+    int cap = tail ? chain_capacity(fmt) : 0;
+
+    return cap > 0 && tail->n >= cap;
+}
+
+/* a new segment of the rack, after its last, with no member: added by add_in, and freed by the caller when no member
+ * joined it. NULL when memory runs out. Post: in g_rsegs, racked, seg one past the tail's (1 after the chain of its
+ * number) */
+static chain_t *rack_segment_new(int rack)
+{
+    chain_t *tail = rack_tail(rack), *c;
+
+    if (g_nrsegs == g_caprsegs)
+    {
+        int cap = g_caprsegs ? 2 * g_caprsegs : 8;
+        chain_t **grown = realloc(g_rsegs, cap * sizeof(chain_t *));
+
+        if (!grown)
+            return NULL;
+        g_rsegs = grown;
+        g_caprsegs = cap;
+    }
+    c = calloc(1, sizeof(chain_t));
+    if (!c)
+        return NULL;
+    c->id = rack;
+    c->racked = 1;
+    c->seg = tail && tail->racked ? tail->seg + 1 : 1;
+    g_rsegs[g_nrsegs++] = c;
+    return c;
+}
+
+/* whether c is still a rack's segment in the list: one whose last member was refused is freed with it */
+static int rack_segment_listed(const chain_t *c)
+{
+    int k;
+
+    for (k = 0; k < g_nrsegs; k++)
+        if (g_rsegs[k] == c)
+            return 1;
+    return 0;
+}
+
+/* the cost of the members the rack's chain a member joins holds now, known costs only: what that member is added to, as
+ * the planner adds a segment's (group_cost_max); 0 when it opens a segment of its own */
+static double rack_chain_cost(int rack, int fmt)
+{
+    chain_t *c = rack >= 0 && rack < MAX_INSTANCE && !rack_tail_full(rack, fmt) ? rack_tail(rack) : NULL;
     double sum = 0, cost;
     int k;
 
@@ -5207,8 +5365,8 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     g_qual = qualcost_open();
     m.cost = plan_cost(fwd);
     m.history = plan_history(fwd, 0, &h);
-    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && g_chain[rack])
-        cost = rack_chain_cost(rack) + m.cost;
+    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && rack < MAX_INSTANCE && rack_tail(rack))
+        cost = rack_chain_cost(rack, fmt) + m.cost;
     else
         cost = m.cost;
     qualcost_close(g_qual);
@@ -5346,6 +5504,7 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     const char *fwd, *request = mode ? mode : NULL;
     int fmt = format_of_uri(uri, &fwd), by = RACK_BY_PERSON;
     rack_t *r = rack_at(rack, 0);
+    chain_t *seg = NULL;
     decision_t d;
     char place[64], *reply, *out;
     size_t size;
@@ -5372,7 +5531,23 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     if (d.why[0])
         return refusal(request, &d);
     add_place(&d, rack, place, sizeof(place));
-    reply = add(uri, id, place, client, -1);
+    /* a member placed chain goes on in the rack's last segment, or opens the next one where that is full: never a
+     * member its worker's chain cannot hold (#390) */
+    if (rack >= 0 && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    {
+        chain_t *tail = rack_tail(rack);
+
+        if (rack_tail_full(rack, fmt))
+            seg = rack_segment_new(rack);
+        else if (tail && tail->racked)
+            seg = tail;
+        if (rack_tail_full(rack, fmt) && !seg)
+            return sup_resp(ERR_MEMORY_ALLOCATION);
+    }
+    reply = add_in(uri, id, place, client, -1, seg);
+    /* a segment opened for it that it did not join is forgotten, unless the refusal forgot it already */
+    if (seg && rack_segment_listed(seg) && !seg->n)
+        chain_free(seg);
     if (resp_code(reply) < 0)
         return reply;
     /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */
@@ -5405,7 +5580,7 @@ static int rack_chain_ids(int rack, int id, int in, int *ids)
 
         if (!i)
             continue;
-        if (r->m[k].id == id ? in : (i->chain && i->chain->id == rack))
+        if (r->m[k].id == id ? in : (i->chain && i->chain == g_chain[rack]))
             ids[n++] = r->m[k].id;
     }
     return n;
@@ -5479,6 +5654,21 @@ char *sup_place(int id, const char *mode)
         return refusal(mode, &d);
     placed_of(i, now, sizeof(now));
     before = i->w ? i->w->pid : 0;
+    /* a rack gone on past its first chain takes no member moved into it: where it would sit in the signal is a
+     * segment's, which place does not choose (#390); nor one more than the first chain's worker holds. Refused before
+     * anything moves */
+    if (strcmp(now, d.placed) && rack >= 0 && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    {
+        int cap = chain_capacity(i->fmt);
+        chain_t *tail = rack_tail(rack);
+
+        if ((tail && tail->racked) || (cap > 0 && rack_chain_ids(rack, id, 1, ids) > cap))
+        {
+            fprintf(stderr, "plugin-hostd: place %d chain: rack %d runs in more than one chain, or its chain is full "
+                    "(%d members a chain)\n", id, rack, cap);
+            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+        }
+    }
     if (strcmp(now, d.placed))
     {
         size_t pn = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR);
