@@ -84,6 +84,15 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
+    # an add waits add_timeout_ms, never every other command's rpc_timeout_ms (#392)
+    ('an add waits rpc_timeout_ms again, as every other command does', 'src/supervisor.c',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);\n',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, g_conf.rpc_timeout_ms, &reply);\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
+    ('the replay of an add waits rpc_timeout_ms again', 'src/supervisor.c',
+     '    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)\n',
+     '    if (replay_line_code_within(w, i->add_line, g_conf.rpc_timeout_ms, &code) != RPC_OK)\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
     # core placement (docs/placement.md)
     ('a new worker is not pinned to the audio cores', 'src/supervisor.c',
      '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n', '        ;\n',
@@ -1890,6 +1899,19 @@ SABOTAGE = [
     ("the handler of a declared verb is deleted: plan", "src/verbs.c",
      "    if (!strcmp(verb, OMX_VERB_PLAN))\n    {\n        deprecated(ALIAS_PLAN);\n        return plan_words(tok, ntok);\n    }\n", "",
      "verbs_declared", "verbs"),
+    ("a held instance answers instance_info with a dead worker's -503 (plugin-hostd-protocol#221)", "src/supervisor.c",
+     "        if (!(held = held_state(i)))\n", "        if (1)\n",
+     "a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112"),
+    ("a held instance whose check refused it reads as waiting for its check", "src/supervisor.c",
+     "        return PHD_PIN_VERDICT_REFUSED;\n", "        return PHD_INSTANCE_STATE_NO_VERDICT;\n",
+     "a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112"),
+    # plugin-hostd#424: under first-use a plugin whose code no store record holds is held, with a record of other code too
+    ("first-use loads a plugin with no verdict straight into a worker (plugin-hostd#424)", "src/supervisor.c",
+     "        if (first_use && unqualified(fwd))\n", "        if (0 && first_use && unqualified(fwd))\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
+    ("under first-use a store record of other code is the plugin's verdict (plugin-hostd#424)", "src/qualcost.c",
+     "        f->same = 0;\n", "        f->same = 1;\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
 ]
 
 

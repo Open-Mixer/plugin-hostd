@@ -318,6 +318,16 @@ static void region_readiness(void)
     printf("It prints `%s` once both ports accept.\n", PHD_READY_LINE);
 }
 
+/* what instance_info answers for an instance held bypassed (R-112): every word and code from the declaration */
+static void region_held_instance(void)
+{
+    printf("While an instance is held, `%s` answers its true state, `resp 0 %s 0 %s 0 0` while its check runs and "
+           "`resp 0 %s 0 %s 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's "
+           "`%d`: a controller that connects after `%s` asks and reads it.\n",
+           OMX_VERB_INSTANCE_INFO, PHD_WORD_NONE, PHD_INSTANCE_STATE_NO_VERDICT, PHD_WORD_NONE, PHD_PIN_VERDICT_REFUSED,
+           OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP, PHD_EVENT_QUALIFY_REQUESTED);
+}
+
 static void region_worker_ready(void)
 {
     printf("- print a line ending `%s` on stdout once its socket accepts;\n", PHD_WORKER_READY_MARKER);
@@ -408,7 +418,7 @@ static const struct {
     { "config", region_config }, { "constants", region_constants }, { "placement", region_placement },
     { "verbs", region_verbs }, { "instance-verbs", region_instance_verbs }, { "host-verbs", region_host_verbs }, { "errors", region_errors }, { "events", region_events },
     { "pin-limits", region_pin_limits }, { "man-pin-limits", region_man_pin_limits },
-    { "readiness", region_readiness }, { "worker-ready", region_worker_ready },
+    { "readiness", region_readiness }, { "held-instance", region_held_instance }, { "worker-ready", region_worker_ready },
     { "man-keys", region_man_keys }, { "man-dirs", region_man_dirs }, { "man-ready", region_man_ready }, { "man-port", region_man_port },
     { "relay", region_relay }, { "man-relay", region_man_relay }, { "host-settings", region_host_settings },
     { "man-host-settings", region_man_host_settings },
