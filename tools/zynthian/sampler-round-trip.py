@@ -5,7 +5,7 @@
 played and measured, its state saved, the daemon stopped, the state folder moved, a new daemon, the state loaded, and
 the SAME file named and the SAME sound played.
 
-    sampler-round-trip.py --out <dir> --sampler sfizz|fluida|lspx1 --place own|chain
+    sampler-round-trip.py --out <dir> --sampler sfizz|fluida|lspx1|samplv1 --place own|chain
                           [--hostd plugin-hostd] [--clap-host omx-clap-host] [--probe jack-instrument-probe] [--port 5593]
     sampler-round-trip.py --self-test
 
@@ -59,6 +59,10 @@ SAMPLERS = {
     # the sample at its own pitch
     "lspx1": {"uri": "http://lsp-plug.in/plugins/lv2/sampler_stereo",
               "prop": "http://lsp-plug.in/plugins/lv2/sampler_stereo/ports#sf_0", "file": "tone440.wav", "note": 57},
+    # samplv1 (rncbc), Zynthian's flagship sampler: its sample file is its patch:writable P101_SAMPLE_FILE, kept in its
+    # state through the host's mapPath; it plays the sample at its own pitch on GEN1_SAMPLE's key, C4 (60) by default
+    "samplv1": {"uri": "http://samplv1.sourceforge.net/lv2", "prop": "http://samplv1.sourceforge.net/lv2#P101_SAMPLE_FILE",
+                "file": "tone440.wav", "note": 60},
 }
 
 NOTE_DEFAULT = 69           # A4: the note a sampler plays its sample at its own pitch on, unless it names another
