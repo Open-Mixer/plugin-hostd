@@ -126,3 +126,17 @@ int fs_into_place(const char *tmp, const char *final)
     fs_sync_dir(final);
     return 0;
 }
+
+const char *fs_state_path(const char *name, char *out, size_t size)
+{
+    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
+    int n = -1;
+
+    if (state && *state)
+        n = snprintf(out, size, "%s/%s", state, name);
+    else if (home && *home)
+        n = snprintf(out, size, "%s/.local/state/%s", home, name);
+    if (n < 0 || (size_t)n >= size)
+        out[0] = '\0';
+    return out;
+}

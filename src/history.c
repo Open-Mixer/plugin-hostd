@@ -279,16 +279,10 @@ int history_available(void)
 
 static const char *path_of(const char *configured)
 {
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-
     if (*configured)
         snprintf(g_path, sizeof(g_path), "%s", configured);
-    else if (state && *state)
-        snprintf(g_path, sizeof(g_path), "%s/" PHD_HISTORY_NAME, state);
-    else if (home && *home)
-        snprintf(g_path, sizeof(g_path), "%s/.local/state/" PHD_HISTORY_NAME, home);
     else
-        g_path[0] = '\0';
+        fs_state_path(PHD_HISTORY_NAME, g_path, sizeof(g_path));
     return g_path;
 }
 

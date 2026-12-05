@@ -32,14 +32,13 @@
 #include "pins.h"
 #include "qualify.h"
 
+/* the spool: <state>/plugin-hostd/qualify, where the old pin store's directory was, so plugin-qualify-spool finds it
+ * where it always did (the pins themselves are in the qualification store now) */
 const char *qualify_dir(void)
 {
     static char dir[PATH_MAX];
-    char base[PATH_MAX];
 
-    if (!pins_store_dir_of(base, sizeof(base)) || snprintf(dir, sizeof(dir), "%s/" PHD_QUALIFY_SPOOL_DIR, base) >= (int)sizeof(dir))
-        return "";
-    return dir;
+    return fs_state_path("plugin-hostd/" PHD_QUALIFY_SPOOL_DIR, dir, sizeof(dir));
 }
 
 /* the name of a request: the uri's characters that are safe, and the FNV-1a of the whole uri so two uris never share one */

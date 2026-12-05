@@ -62,4 +62,16 @@ int fs_write_atomic(const char *path, const char *bytes, size_t len);
  */
 int fs_into_place(const char *tmp, const char *final);
 
+/** @brief a path below the daemon's state directory, by the XDG rule: $XDG_STATE_HOME/<name>, else
+ * $HOME/.local/state/<name>
+ *
+ * @param name the path below the state directory, as "plugin-hostd/history".
+ * @param[out] out where the path is written.
+ * @param size the room in out.
+ * @pre name and out are not NULL.
+ * @post out holds the path, or "" when neither variable is set or the path does not fit.
+ * @return out.
+ */
+const char *fs_state_path(const char *name, char *out, size_t size);
+
 #endif
