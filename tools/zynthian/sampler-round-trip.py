@@ -5,7 +5,7 @@
 played and measured, its state saved, the daemon stopped, the state folder moved, a new daemon, the state loaded, and
 the SAME file named and the SAME sound played.
 
-    sampler-round-trip.py --out <dir> --sampler sfizz|fluida|lspx1 --place own|chain
+    sampler-round-trip.py --out <dir> --sampler sfizz|fluida|lspx1|lspms|pianoteq|zynaddsubfx --place own|chain
                           [--hostd plugin-hostd] [--clap-host omx-clap-host] [--probe jack-instrument-probe] [--port 5593]
     sampler-round-trip.py --self-test
 
@@ -25,6 +25,17 @@ The verdict, one row each, in <out>/rows.tsv and on stdout:
   portable  no saved state file names the old folder (a file under the state's folder is stored relative to it), and
             the folder moved whole, the state loaded from its new place names the file there and plays the same note
 
+An instrument (pianoteq, zynaddsubfx) loads no file: its round trip is its sound and its state. A note is taken at its
+default, then its state is changed where the instrument has a control for it (Pianoteq's volume property, 0.4 for
+0.727), and the rows are:
+  plays     a silent window before the note and the note above -60 dBFS
+  changed   (an instrument with a change) the note moved at least 2 dB from its default: the state saved is not the default
+  restored  the daemon restarted and the state loaded: the note within 0.5 dB of the one saved, and its magnitude
+            spectrum correlating at least 0.99 with it (a synth's phases are free, its spectrum is not)
+  portable  as for a sampler: no saved state file names the old folder, and the moved folder restores the same note
+  state-read  (ZynAddSubFX, which has no control for its state) the saved state edited, the master volume 20 dB lower
+            in the XML the plugin stored, and loaded: the note 20 dB lower (within 1.5 dB), so the restore reads the state
+
 The daemon runs with no pins, its own state root and descriptors under <out>. It must run where a JACK server is: the
 caller makes a private PipeWire (tests/jack_e2e.sh's way, or `unshare` as tools/zynthian/sampler-round-trip.sh does).
 """
@@ -34,9 +45,11 @@ import os
 import shutil
 import signal
 import socket
+import re
 import struct
 import subprocess
 import sys
+import tempfile
 import time
 import wave
 
@@ -59,7 +72,18 @@ SAMPLERS = {
     # the sample at its own pitch
     "lspx1": {"uri": "http://lsp-plug.in/plugins/lv2/sampler_stereo",
               "prop": "http://lsp-plug.in/plugins/lv2/sampler_stereo/ports#sf_0", "file": "tone440.wav", "note": 57},
+    # LSP Multi-Sampler x12 Stereo: instrument 0's first sample (sf_0_0), listed by the same supplement bundle; its
+    # instruments play A3 (57) by default, as Sampler x1's does
+    "lspms": {"uri": "http://lsp-plug.in/plugins/lv2/multisampler_x12",
+              "prop": "http://lsp-plug.in/plugins/lv2/multisampler_x12/ports#sf_0_0", "file": "tone440.wav", "note": 57},
+    # instruments: no file; their state is what the round trip carries
+    "pianoteq": {"uri": "https://www.modartt.com/lv2/Pianoteq9", "kind": "instrument", "note": 60,
+                 "change": "patch_set %d https://www.modartt.com/lv2/Pianoteq9:volume 0.4"},
+    "zynaddsubfx": {"uri": "http://zynaddsubfx.sourceforge.net", "kind": "instrument", "note": 60, "edit_db": -20.0},
 }
+
+CHANGE_MIN_DB = 2.0         # an instrument's change moves its note at least this far from the default
+EDIT_TOL_DB = 1.5           # the edited state's note within this of the edit
 
 NOTE_DEFAULT = 69           # A4: the note a sampler plays its sample at its own pitch on, unless it names another
 
@@ -174,6 +198,18 @@ def correlation(a, b):
     a, b = a[:n], b[:n]
     den = math.sqrt(float(np.dot(a, a)) * float(np.dot(b, b)))
     return float(np.dot(a, b)) / den if den > 0 else 0.0
+
+
+def spectrum_correlation(a, b):
+    """the correlation of two takes' magnitude spectra: 1.0 for the same sound at any level and any phases"""
+    n = min(len(a), len(b))
+    if n == 0:
+        return 0.0
+    return correlation(np.abs(np.fft.rfft(a[:n])), np.abs(np.fft.rfft(b[:n])))
+
+
+def plays(m):
+    return m["before_db"] < SILENCE_DB and m["note_db"] > -60
 
 
 def is_sample(m):
@@ -407,6 +443,101 @@ def round_trip(a):
     return 0 if all(r.split("\t")[1] == "PASS" for r in rows) else 1
 
 
+def state_files(folder):
+    out = []
+    for root, _dirs, files in os.walk(folder):
+        out += [os.path.join(root, f) for f in files if f.endswith(".clapstate")]
+    return out
+
+
+ZYN_VOLUME = re.compile(rb'(name=\\?"volume\\?" value=\\?")(-?[0-9.]+)(\\?" exact_value=\\?")0x([0-9A-Fa-f]{8})')
+
+
+def edit_zyn_volume(path, delta_db):
+    """the master volume (dB, the first par_real named volume: MASTER's) of a ZynAddSubFX state moved by delta_db, its
+    value and its exact_value (the float's bits, which the plugin reads first): the new dB, or None for no such field"""
+    text = open(path, "rb").read()
+    m = ZYN_VOLUME.search(text)
+    if not m:
+        return None
+    new = struct.unpack(">f", bytes.fromhex(m.group(4).decode()))[0] + delta_db
+    rep_ = m.group(1) + ("%.5f" % new).encode() + m.group(3) + b"0x" + struct.pack(">f", new).hex().upper().encode()
+    with open(path, "wb") as f:
+        f.write(text[:m.start()] + rep_ + text[m.end():])
+    return new
+
+
+def instrument_round_trip(a):
+    s = SAMPLERS[a.sampler]
+    out = os.path.abspath(a.out)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(out)
+    snap1, snap2, snap3 = (os.path.join(out, k) for k in ("snap1", "snap2", "snap3"))
+    os.makedirs(snap1)
+    inst = 1 if a.place == "own" else 2
+    rows = []
+
+    def row(*cols):
+        rows.append("\t".join(str(c) for c in cols))
+        print(rows[-1], flush=True)
+
+    h = Hostd(a, out, "1")
+    try:
+        client, note = add(h, a, inst)
+        m0 = sounding(a, out, client, note, "default")
+        if "change" in s:
+            change = h.cmd(s["change"] % inst)
+            m1 = sounding(a, out, client, note, "saved")
+        else:
+            m1 = m0
+        row("plays", "PASS" if plays(m1) else "FAIL", "before %.1f dBFS note %.1f dBFS, take %d, xruns %d" % (
+            m1["before_db"], m1["note_db"], m1["takes"], m1["xruns"]))
+        if "change" in s:
+            moved = m1["note_db"] - m0["note_db"]
+            row("changed", "PASS" if abs(moved) >= CHANGE_MIN_DB else "FAIL",
+                "%s: note %.1f -> %.1f dBFS (%.2f dB)" % (change, m0["note_db"], m1["note_db"], moved))
+        save = h.cmd("state_save %s" % os.path.join(snap1, "state"))
+    finally:
+        h.close()
+
+    def restore(tag, folder):
+        h = Hostd(a, out, tag)
+        try:
+            client, note = add(h, a, inst)
+            load = h.cmd("state_load %s" % os.path.join(folder, "state"))
+            m = sounding(a, out, client, note, tag)
+        finally:
+            h.close()
+        return m, load
+
+    def same(tag, folder):
+        m, load = restore(tag, folder)
+        corr = spectrum_correlation(m1["note"], m["note"])
+        ok = plays(m) and abs(m["note_db"] - m1["note_db"]) <= LEVEL_TOL_DB and corr >= CORR_MIN
+        return ok, "save %s load %s; note %.1f -> %.1f dBFS (%.2f dB) spectrum correlation %.4f" % (
+            save, load, m1["note_db"], m["note_db"], m["note_db"] - m1["note_db"], corr)
+
+    ok, figures = same("restored", snap1)
+    row("restored", "PASS" if ok else "FAIL", figures)
+    os.rename(snap1, snap2)
+    stored = [os.path.basename(f) for f in state_files(snap2) if snap1.encode() in open(f, "rb").read()]
+    ok, figures = same("moved", snap2)
+    row("portable", "PASS" if ok and not stored else "FAIL",
+        "state files naming the old folder: %s; %s" % (", ".join(stored) or "none", figures))
+    if "edit_db" in s:
+        shutil.copytree(snap2, snap3)
+        edited = [f for f in state_files(snap3) if edit_zyn_volume(f, s["edit_db"]) is not None]
+        m, load = restore("edited", snap3)
+        moved = m["note_db"] - m1["note_db"]
+        row("state-read", "PASS" if edited and plays(m) and abs(moved - s["edit_db"]) <= EDIT_TOL_DB else "FAIL",
+            "master volume %+.1f dB in %s; load %s; note %.1f -> %.1f dBFS (%.2f dB, want %+.1f)" % (
+                s["edit_db"], ", ".join(os.path.basename(f) for f in edited) or "no state naming it", load,
+                m1["note_db"], m["note_db"], moved, s["edit_db"]))
+    with open(os.path.join(out, "rows.tsv"), "w") as f:
+        f.write("\n".join("%s\t%s\t%s" % (a.sampler, a.place, r) for r in rows) + "\n")
+    return 0 if all(r.split("\t")[1] == "PASS" for r in rows) else 1
+
+
 def self_test():
     """the oracle reports absence: silence is no sample, a sine is not the sample, another take does not correlate"""
     rate = 48000
@@ -434,6 +565,22 @@ def self_test():
     check(correlation(m["note"], ms["note"]) < CORR_MIN, "the sample does not correlate with the sine: %.3f" %
           correlation(m["note"], ms["note"]))
     check(abs(analyse(rec * 0.5, rate)["note_db"] - m["note_db"] + 6.02) < 0.05, "half the level reads 6.02 dB lower")
+    # an instrument's oracle: its sound at another level and phases is the same spectrum, another sound is not
+    shifted = np.repeat(np.where(t >= 0.7, 0.15 * np.sin(2 * np.pi * 440 * t + 1.0), 0.0), 2).astype("<f4")
+    check(spectrum_correlation(ms["note"], analyse(shifted, rate)["note"]) >= CORR_MIN,
+          "the same sine at half the level and another phase has the same spectrum: %.4f" %
+          spectrum_correlation(ms["note"], analyse(shifted, rate)["note"]))
+    check(spectrum_correlation(m["note"], ms["note"]) < CORR_MIN, "the sample's spectrum is not the sine's: %.4f" %
+          spectrum_correlation(m["note"], ms["note"]))
+    check(plays(m) and not plays(analyse(np.zeros_like(rec), rate)), "the tone plays, silence does not")
+    zs = '<par_real name="volume" value="-6.66667" exact_value="0xC0D55556" />'.encode()
+    with tempfile.NamedTemporaryFile(suffix=".clapstate", delete=False) as f:
+        f.write(b"x " + zs + b" y")
+    new = edit_zyn_volume(f.name, -20.0)
+    text = open(f.name, "rb").read()
+    os.unlink(f.name)
+    check(new is not None and abs(new + 26.6667) < 1e-3 and b'value="-26.66667"' in text and
+          struct.pack(">f", new).hex().upper().encode() in text, "the master volume edit moves the value and its bits: %s" % text)
     return 1 if fails else 0
 
 
@@ -452,6 +599,8 @@ def main():
         return self_test()
     if not (a.out and a.sampler and a.place):
         ap.error("--out, --sampler and --place are required")
+    if SAMPLERS[a.sampler].get("kind") == "instrument":
+        return instrument_round_trip(a)
     return round_trip(a)
 
 

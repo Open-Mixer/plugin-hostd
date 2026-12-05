@@ -11,7 +11,10 @@
 # SRT_GRAPH=jack: the graph is a JACK2 dummy server of the run's own (jackd -d dummy, SRT_RATE, default 48000, period
 # SRT_PERIOD, default 256) instead of a PipeWire: the Zynthian Pi has JACK2 and no PipeWire. Stop the Pi's own jackd
 # first: a JACK2 server in another PID namespace cannot see the outer server's processes and would take its shared
-# memory for a dead server's.
+# memory for a dead server's. SRT_JACK_DRIVER=alsa:<device> (hw:CODEC on the Pi) runs that server on the sound card's
+# clock instead of the dummy's (periods SRT_PERIODS, default 3); the takes are still read digitally, inside the graph.
+#
+# Instruments (pianoteq, zynaddsubfx) load no file: their round trip is their sound and their state (sampler-round-trip.py).
 #
 # SRT_HOSTD, SRT_CLAP_HOST, SRT_PROBE: the plugin-hostd, omx-clap-host and jack-instrument-probe to run (default: on
 # PATH, and the probe built from jack-instrument-probe.c beside this script into <out>). Exit 1 when any row is FAIL;
@@ -35,7 +38,13 @@ trap cleanup EXIT
 ip link set lo up
 if [ "${SRT_GRAPH:-}" = jack ]; then
     export JACK_DEFAULT_SERVER=srt JACK_NO_AUDIO_RESERVATION=1
-    jackd --no-realtime -n srt -d dummy -r "${SRT_RATE:-48000}" -p "${SRT_PERIOD:-256}" >"$out/jackd.log" 2>&1 &
+    driver=${SRT_JACK_DRIVER:-dummy}
+    case $driver in
+    dummy) drv=(-d dummy) ;;
+    alsa:?*) drv=(-d alsa -d "${driver#alsa:}" -n "${SRT_PERIODS:-3}") ;;
+    *) echo "SRT_JACK_DRIVER: dummy or alsa:<device>, not $driver" >&2; exit 2 ;;
+    esac
+    jackd --no-realtime -n srt "${drv[@]}" -r "${SRT_RATE:-48000}" -p "${SRT_PERIOD:-256}" >"$out/jackd.log" 2>&1 &
     for _ in $(seq 50); do jack_lsp >/dev/null 2>&1 && break; sleep 0.1; done
     jack_lsp >/dev/null 2>&1 || { echo "jackd did not come up" >&2; exit 2; }
 else
