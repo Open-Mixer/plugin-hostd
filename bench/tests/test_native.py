@@ -204,6 +204,15 @@ class Family(unittest.TestCase):
             native.fill(["fluidsynth", "{sf2}"], {"rate": 48000})
         self.assertEqual(native.fill(["x", "-r", "{rate}"], {"rate": 96000}), ["x", "-r", "96000"])
 
+    def test_zynaddsubfx_takes_the_cell_s_block_as_zynthian_does_and_keeps_its_oscillator(self):
+        # zynthian_engine_zynaddsubfx.py: `zynaddsubfx -r <rate> -b <blocksize> ...`. zynaddsubfx's -o is the
+        # ADsynth oscillator size, not the block: -o {frames} shrank it from 1024 to the block (256 at 48 kHz) and made
+        # the native row cheaper than the engine Zynthian runs and than the hosted LV2 row (default 1024)
+        argv = native.fill(el.NATIVE["zynaddsubfx"]["command"], {"rate": 48000, "frames": 256})
+        self.assertEqual(argv[argv.index("-b") + 1], "256")
+        self.assertEqual(argv[argv.index("-r") + 1], "48000")
+        self.assertNotIn("-o", argv)
+
 
 H0_ROW = {"id": "strip16", "title": "16 native strips", "host": "H0", "rate": 48000, "frames": 128,
           "plugins": ["native-strip"], "instances": 16, "status": "ok", "note": "", "dsp_load_avg": 4.2,

@@ -205,7 +205,7 @@
      "zynaddsubfx",
      "-U",
      "-A=0",
-     "-o",
+     "-b",
      "{frames}",
      "-r",
      "{rate}",
