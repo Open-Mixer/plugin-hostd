@@ -567,13 +567,15 @@ test-verbs-contract:
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
 
 # TEST_SHARD=<k>/<n>: every n-th target of TEST_TARGETS from the (k-1)-th (tests/sabotage_pool.py select), so ci.yml runs
-# `make test` on n runners at once; TEST_MANIFEST names the manifest the job after them holds to covering the list once
+# `make test` on n runners at once; TEST_MANIFEST names the manifest the job after them holds to covering the list once.
+# The make below gets the caller's OMX_CONTRACT_PATH, not the one this make exports (with this checkout's contract.d,
+# which check-rendered refuses as a package with no manifest), so each target runs as under `make test`
 TEST_MANIFEST ?= test-shard.json
 .PHONY: test-shard
 test-shard:
 	@test -n "$(TEST_SHARD)" || { echo "test-shard: set TEST_SHARD=<k>/<n>" >&2; exit 1; }
 	@set -e; targets=$$(python3 tests/sabotage_pool.py select '$(TEST_SHARD)' '$(TEST_MANIFEST)' $(TEST_TARGETS)); \
-	  echo "test shard $(TEST_SHARD):" $$targets; $(MAKE) $$targets
+	  echo "test shard $(TEST_SHARD):" $$targets; OMX_CONTRACT_PATH='$(CALLER_CONTRACT_PATH)' $(MAKE) $$targets
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
 # every package manager step in CI bounded: a hung mirror is a fast red naming it, never a hang to the job's timeout
@@ -815,7 +817,10 @@ tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
-sabotage: $(PROG_TEST) $(FAKE) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
+# every file the tests its arms run read from the checkout (test-daemon's shims, test-probe's runner and stand-ins, test-jack's
+# programs): a shard of the table runs on a runner where no `make test` built them first
+sabotage: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap \
+	  tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so $(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
