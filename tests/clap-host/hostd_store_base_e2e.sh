@@ -103,8 +103,6 @@ state_root $runtime
 descriptor_dir $runtime/descriptors
 require_pins 1
 pin_mode $PHD_PIN_MODE_FIRST_USE
-pins_dir
-pin_store $runtime/pins
 probe $runtime/no-probe
 EOF
 

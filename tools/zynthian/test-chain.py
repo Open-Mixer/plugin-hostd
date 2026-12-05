@@ -98,7 +98,7 @@ class daemon:
         conf = os.path.join(self.tmp, "plugin-hostd.conf")
         host = os.environ.get("CLAP_HOST", "omx-clap-host") if E2E else FAKE
         settings = {"mod_host": host, "clap_host": host, "lv2_worker": "omx-clap-host", "state_root": self.tmp,
-                    "require_pins": 0, "pins_dir": "", "backoff_base_ms": 20, "backoff_max_ms": 80,
+                    "require_pins": 0, "backoff_base_ms": 20, "backoff_max_ms": 80,
                     "ready_timeout_ms": 8000 if E2E else 4000, "rpc_timeout_ms": 3000 if E2E else 1500,
                     "idle_ms": 10, "checkpoint_ms": 600000}
         if E2E:

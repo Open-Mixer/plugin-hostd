@@ -104,7 +104,7 @@ def one_run(site=None, nth=1, every_after=False):
         with open(conf, "w") as f:
             for k, v in (("mod_host", os.path.basename(FAKE)), ("clap_host", os.path.basename(FAKE)), ("state_root", tmp), ("require_pins", 1),
                          ("pin_mode", "first-use"), ("clap_path", tmp), ("grouping", "on"), ("lv2_worker", "mod-host"),
-                         ("lv2_path", tmp + "/lv2"), ("pin_store", tmp + "/pins"), ("pins_dir", tmp + "/pins.d"),
+                         ("lv2_path", tmp + "/lv2"),
                          ("history_file", tmp + "/history"), ("descriptor_dir", tmp + "/descriptors"),
                          ("probe", shutil.which("true")),
                          ("backoff_base_ms", 10), ("backoff_max_ms", 20), ("ready_timeout_ms", 2000),

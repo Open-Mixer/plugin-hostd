@@ -45,6 +45,65 @@ def held_info(state):
 
 DAEMONS = []
 
+# The qualification store's writer and reader commands, as a test runs them: the installed ones, or a checkout's
+# (HOSTD_TEST_PQDB_WRITE="python3 <checkout>/tools/plugin-qualification-db-write", HOSTD_TEST_PQDB_READ=<checkout>/build/
+# plugin-qualification-db). Every pin a test's daemon keeps is in its own layer, <tmp>/layer/qualification.sqlite
+# (plugin-hostd#429): the test build of the daemon reads it, and hands it what it learns, through these.
+PQDB_WRITE = os.environ.get("HOSTD_TEST_PQDB_WRITE", "plugin-qualification-db-write")
+PQDB_READ = os.environ.get("HOSTD_TEST_PQDB_READ", "plugin-qualification-db")
+TEST_CONTRACT_TREE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "contract-tree")
+
+
+def layer_root(tmp):
+    """the directory of a test's store layer (the writer's --root)"""
+    return os.path.join(tmp, "layer")
+
+
+def _write(verb, root, args=(), text=""):
+    """one run of the store's writer over a test's layer; its refusal fails the test"""
+    cmd = PQDB_WRITE.split() + [verb, "--scope", "system" if verb == "package-pins" else "user", "--root", root,
+                                "--contract-dir", TEST_CONTRACT_TREE] + list(args)
+    r = subprocess.run(cmd, input=text, capture_output=True, text=True)
+    check(r.returncode == 0, "%s: %s" % (" ".join(cmd), r.stderr.strip()))
+
+
+def store_learned(root, lines):
+    """the learned pins of a test's layer are exactly these pin lines (the old pin store's lines, the verb or not)"""
+    _write("learned-pins", root, text="".join(l + "\n" for l in lines))
+
+
+def store_package(root, package, lines):
+    """the pins of one package in a test's layer are exactly these pin lines; none removes them (its uninstall)"""
+    f = None
+    if lines:
+        f = os.path.join(root, ".%s.pins" % package)
+        os.makedirs(root, exist_ok=True)
+        with open(f, "w") as fh:
+            fh.write("".join(l + "\n" for l in lines))
+    _write("package-pins", root, ["--package", package] + ([f] if f else []))
+
+
+def store_accepted(root, uris):
+    """the user's choices in a test's layer are exactly these uris"""
+    _write("accepted", root, text="".join(u + "\n" for u in uris))
+
+
+def store_pins(root):
+    """what a test's layer holds, through the store's reader: [(kind, words)] with kind learned, package or accepted, and
+    words the rest of the line (a package's name first)"""
+    layer = os.path.join(root, "qualification.sqlite")
+    if not os.path.exists(layer):
+        return []
+    r = subprocess.run([PQDB_READ, "pins", "--base", os.path.join(root, "no-base.sqlite"), "--user", layer, "--packages",
+                        layer, "--contract-dir", TEST_CONTRACT_TREE], capture_output=True, text=True)
+    check(r.returncode == 0, "plugin-qualification-db pins: %s" % r.stderr.strip())
+    return [tuple(l.split(" ", 1)) for l in r.stdout.splitlines() if l]
+
+
+def store_learned_lines(root):
+    """the learned pins of a test's layer as pin lines (no verb), in the reader's order"""
+    return [w for k, w in store_pins(root) if k == "learned"]
+
 
 class Fail(Exception):
     pass
@@ -163,8 +222,6 @@ class Daemon:
             # the daemon's own default is plugin-hostd-protocol's (the adapter's row); the tests of the mod-host row name
             # that row, and the tests of the default pass None to leave the setting out of the file
             "lv2_worker": "mod-host",
-            # no package's pins: the system's pins_dir is not the test's
-            "pins_dir": "",
             # what an add gathers goes to the test's own directories, never the user's state; no scanner runs unless
             # a test names one
             "descriptor_dir": os.path.join(self.tmp, "descriptors"),
@@ -181,6 +238,11 @@ class Daemon:
         e = dict(os.environ)
         # the test build of the daemon reads the qualification store from this file (src/main.c, OMX_QUALIFICATION_TEST_STORE)
         e["PLUGIN_HOSTD_TEST_QUALIFICATION_STORE"] = os.path.join(self.tmp, "qualification.sqlite")
+        # and its pins (learned, the packages', the user's choices) from the test's own layer, written by the store's
+        # writer (HOSTD_TEST_PQDB_WRITE names a checkout's); the old pin files it imports are the test's state's only
+        e["PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT"] = layer_root(self.tmp)
+        e["PLUGIN_HOSTD_TEST_QUALIFICATION_WRITER"] = PQDB_WRITE
+        e["PLUGIN_HOSTD_TEST_STATE_DIR"] = os.path.join(self.tmp, "state")
         # a name given None is not in the daemon's environment at all
         for k, v in (env or {}).items():
             if v is None:
@@ -364,7 +426,8 @@ def run_tests(tests):
     failed = 0
     warned = []
     for name, fn in tests:
-        if only and only != name:
+        # ONLY names one test, or several as a regular expression matched whole
+        if only and only != name and not re.fullmatch(only, name):
             continue
         del DAEMONS[:]
         try:

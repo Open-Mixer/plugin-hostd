@@ -18,7 +18,7 @@ def start_and_connect():
         cmd, fb = harness.port_pair()
         conf = os.path.join(tmp, "plugin-hostd.conf")
         with open(conf, "w") as f:
-            for k, v in (("mod_host", FAKE), ("clap_host", FAKE), ("state_root", tmp), ("require_pins", 0), ("pins_dir", ""),
+            for k, v in (("mod_host", FAKE), ("clap_host", FAKE), ("state_root", tmp), ("require_pins", 0),
                          ("history_file", tmp + "/history"), ("descriptor_dir", tmp + "/descriptors"),
                          ("probe", tmp + "/no-probe")):
                 f.write("%s %s\n" % (k, v))

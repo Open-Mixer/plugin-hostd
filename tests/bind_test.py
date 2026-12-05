@@ -54,7 +54,7 @@ def start(tmp, args=(), conf=(), ports=None):
     cmd, fb = ports or harness.port_pair()
     path = os.path.join(tmp, "plugin-hostd.conf")
     with open(path, "w") as f:
-        for k, v in (("mod_host", FAKE), ("clap_host", FAKE), ("state_root", tmp), ("require_pins", 0), ("pins_dir", ""),
+        for k, v in (("mod_host", FAKE), ("clap_host", FAKE), ("state_root", tmp), ("require_pins", 0),
                      ("history_file", tmp + "/history"), ("descriptor_dir", tmp + "/descriptors"),
                      ("probe", tmp + "/no-probe")) + tuple(conf):
             f.write("%s %s\n" % (k, v))

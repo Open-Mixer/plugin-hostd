@@ -8,6 +8,7 @@ import harness
 import qual_fixture
 import scan_fixture
 from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
+from harness import store_accepted, store_learned, store_learned_lines, store_package, store_pins
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
@@ -627,7 +628,7 @@ def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
         raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
     counter = harness.scratch_path("plugin-hostd-waitid.")
     with open(counter, "wb") as f:
-        f.write(b"\0" * 24)
+        f.write(b"\0" * 32)
     d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
     try:
         for i in range(1, 25):
@@ -2754,8 +2755,13 @@ class Plugins:
         write(os.path.join(self.bundle, "pinned.so"), b"lv2 binary")
         write(os.path.join(self.bundle, "pinned.ttl"), b"lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .")
         self.log = os.path.join(self.dir, "commands.log")
-        self.store = os.path.join(self.dir, "state", "plugin-hostd", "pins")
-        self.pins_dir = os.path.join(self.dir, "pins.d")
+        # every pin the daemon keeps is in the qualification store (plugin-hostd#429): the test's own layer, written by
+        # the store's writer; self.store is where plugin-hostd 0.23 kept its learned pins, which the daemon imports at
+        # start (below the test's own state directory, never the user's)
+        self.layer = os.path.join(self.dir, "layer")
+        self.state = os.path.join(self.dir, "state")
+        self.store = os.path.join(self.state, "plugin-hostd", "pins")
+        self.packages = set()
 
     def clap_pin(self, layout=None):
         return "pin_set %s omx-fault.clap=%s %s" % (self.clap_uri, sha(self.clap), layout or fake_layout())
@@ -2765,13 +2771,13 @@ class Plugins:
                                      fake_layout())
 
     def daemon(self, conf=None, env=None, cpus=None):
-        # strict unless a test asks for first-use; the store and the pins_dir are the test's own, never the user's or
-        # the system's
+        # strict unless a test asks for first-use; the store's layer and the state are the test's own, never the user's
+        # or the system's
         # the CLAP search path is the fixture's own directory: first use learns only inside the declared search path
-        c = {"require_pins": 1, "pin_mode": "strict", "lv2_path": self.lv2_dir, "clap_path": self.dir,
-             "pin_store": self.store, "pins_dir": self.pins_dir}
+        c = {"require_pins": 1, "pin_mode": "strict", "lv2_path": self.lv2_dir, "clap_path": self.dir}
         c.update(conf or {})
-        e = {"FAKE_LOG": self.log}
+        e = {"FAKE_LOG": self.log, "PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT": self.layer,
+             "PLUGIN_HOSTD_TEST_STATE_DIR": self.state, "XDG_STATE_HOME": self.state}
         e.update(env or {})
         return daemon(conf=c, env=e, cpus=cpus)
 
@@ -2864,8 +2870,7 @@ def a_manifest_with_a_leading_bom_still_pins_its_binary():
         d.expect("add lv2:%s 0" % uri, "resp 0")
     finally:
         d.close()
-    with open(p.store) as f:
-        saved = f.read()
+    saved = store_text(p)
     check("Noisy.so=%s" % sha(binary) in saved, "the learned pin holds the plugin's own binary, past the BOM: %r" % saved)
     write(binary, b"SWAPPED")
     d = p.daemon(conf={"pin_mode": "strict"})
@@ -3237,14 +3242,13 @@ def an_lv2_binary_named_by_a_percent_encoded_iri_is_pinned_and_checked_by_the_fi
     finally:
         d.close()
     # first use learns it, in one word, as the manifest writes it, and a strict daemon over that store admits it
-    os.unlink(p.store) if os.path.exists(p.store) else None
+    store_learned(p.layer, [])
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
         d.expect("add %s 2" % LV2_URI, "resp 2")
     finally:
         d.close()
-    with open(p.store) as f:
-        saved = f.read()
+    saved = store_text(p)
     check("%s=%s" % (word, sha(binary)) in saved, "the store holds the encoded name and the digest of the decoded file: %r" % saved)
     d = p.daemon()
     try:
@@ -3425,8 +3429,7 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
         # a learned pin of the whole file (a store written before the schemes): it holds for that file, and the store
         # keeps the file's own digest from then on
         shutil.copyfile(one, p.clap)
-        os.makedirs(os.path.dirname(p.store), exist_ok=True)
-        write(p.store, (line(sha(one)) + " verdict=in-process\n").encode())
+        store_learned(p.layer, [line(sha(one), verb="") + " verdict=in-process"])
         # the store is written after the add's reply (docs/durable-writes.md): a slow disk makes a read that does not
         # wait for it see the store of before on every run, not on a loaded runner alone
         mark, env = slow_disk(p, 1000)
@@ -3439,11 +3442,10 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
             check(held == ["omx-fault.clap=%s" % pin_one], "the store holds the file's elf-load/1 digest now: %s" % held)
         finally:
             d.close()
-        # an old pin of the whole file of ONE build, in a package's pins_dir file (read only; no pin_file since the
-        # pins come from the store), does not hold for another build, debug-only or not
-        os.remove(p.store)
+        # an old pin of the whole file of ONE build, a package's pin (read only), does not hold for another build,
+        # debug-only or not
+        store_learned(p.layer, [])
         pins_d(p, {"10-old.pins": [line(sha(one), verb="") + " verdict=in-process"]})
-        pins = os.path.join(p.pins_dir, "10-old.pins")
         shutil.copyfile(two, p.clap)
         d = p.daemon()
         try:
@@ -3452,13 +3454,15 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
             d.expect("add %s 1" % p.clap_uri, "resp 1")
         finally:
             d.close()
-        check(open(pins).read() == line(sha(one), verb="") + " verdict=in-process\n", "a pins_dir file is never written")
+        packages = [w for k, w in store_pins(p.layer) if k == "package"]
+        check(packages == ["10-old " + line(sha(one), verb="") + " verdict=in-process"],
+              "a package's pin is never written by the daemon: %s" % packages)
     finally:
         p.close()
 
 
 def pin_line(p, verdict=None, good=True, uri=None, clap=None):
-    """a pin line as a pins.d file holds it, no verb: the CLAP's real digest, or one that is not its own"""
+    """a pin line as a package's file holds it, no verb: the CLAP's real digest, or one that is not its own"""
     clap = clap or p.clap
     digest = sha(clap) if good else "0" * 64
     line = "%s %s=%s %s" % (uri or p.clap_uri, os.path.basename(clap), digest, fake_layout())
@@ -3466,12 +3470,16 @@ def pin_line(p, verdict=None, good=True, uri=None, clap=None):
 
 
 def pins_d(p, files):
-    """the test's pins_dir holding exactly these files, written in reverse name order so the directory's own order is
-    not the order of their names"""
-    shutil.rmtree(p.pins_dir, ignore_errors=True)
-    os.makedirs(p.pins_dir)
-    for name in sorted(files, reverse=True):
-        write(os.path.join(p.pins_dir, name), "".join(l + "\n" for l in files[name]).encode())
+    """the packages' pins of the test's store exactly these: {"<package>.pins": [line]}, each imported as that package's
+    install imports it (plugin-qualification-db-write package-pins), in reverse name order so the order they were
+    imported in is not the order of their names; a name that is no <package>.pins (an editor's or a package manager's
+    leftover of the old pins.d) is no package and holds no pin"""
+    names = {n[:-len(".pins")]: files[n] for n in files if n.endswith(".pins") and not n.startswith(".")}
+    for gone in p.packages - set(names):
+        store_package(p.layer, gone, [])
+    for name in sorted(names, reverse=True):
+        store_package(p.layer, name, names[name])
+    p.packages = set(names)
 
 
 def other_clap(p):
@@ -3482,7 +3490,7 @@ def other_clap(p):
 
 
 def add_answer(p, conf, inst=0, uri=None):
-    """the reply to one add of a fresh daemon over the test's pins_dir"""
+    """the reply to one add of a fresh daemon over the test's package pins"""
     d = p.daemon(conf=conf)
     try:
         return d.send("add %s %d" % (uri or p.clap_uri, inst))
@@ -3492,8 +3500,9 @@ def add_answer(p, conf, inst=0, uri=None):
 
 @test
 def a_pins_d_pin_admits_its_plugin_and_of_two_files_the_last_by_name_wins():
-    """issue 42: the *.pins files of pins_dir are read at start in name order; a pin there admits its plugin under
-    strict, and of two pins of one uri that are not refusals the file last by name, or the later line, holds"""
+    """issue 42, with the pins in the store (plugin-hostd#429): the packages' pins, imported at their install, are read in
+    the order of the packages' names; a pin there admits its plugin under strict, and of two pins of one uri that are not
+    refusals the package last by name, or the later line of one package, holds"""
     p = Plugins()
     try:
         pins_d(p, {"10-a.pins": [pin_line(p, good=False)], "20-b.pins": [pin_line(p)]})
@@ -3575,7 +3584,7 @@ def a_store_written_under_a_running_daemon_is_read_again_and_no_restart_is_neede
 @test
 def a_settings_line_naming_pin_file_is_refused_by_name():
     """pin_file is removed entirely (the owner's ruling of 2026-11-28): the pins come only from the qualification store, a
-    controller's pin_set and the packages' pins_dir. A settings file that names pin_file, with a value or none, stops
+    controller's pin_set and the packages' pins in it. A settings file that names pin_file, with a value or none, stops
     the daemon and names the setting; settings that do not name it start"""
     p = Plugins()
     pins = os.path.join(p.dir, "qualified.pins")
@@ -3726,8 +3735,8 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
             w = d.holder(0)[1]
             check(w["state"] == "up" and w["place"] == "own", "under first-use it is live, isolated by the store: %s" % w)
             check(spool_requests(p) == {}, "a plugin with a verdict asks for no check: %s" % spool_requests(p))
-            check(not os.path.exists(p.store) or LV2_URI not in open(p.store).read(),
-                  "and nothing was learned for it: %s" % (open(p.store).read() if os.path.exists(p.store) else ""))
+            writes_landed(d)
+            check(LV2_URI not in store_text(p), "and nothing was learned for it: %s" % store_text(p))
         finally:
             d.close()
         # positive control: a record of other bytes still pins nothing
@@ -3778,7 +3787,13 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
 def store_opens(counter):
     """the daemon's opens of the qualification store so far, as the shim counted them (its third long)"""
     with open(counter, "rb") as f:
-        return struct.unpack("@3l", f.read(24))[2]
+        return struct.unpack("@4l", f.read(32))[2]
+
+
+def store_calls(counter):
+    """the daemon's calls into the store's reader so far, opens and reads, as the shim counted them (its fourth long)"""
+    with open(counter, "rb") as f:
+        return struct.unpack("@4l", f.read(32))[3]
 
 
 @test
@@ -3795,7 +3810,7 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
         store = os.path.join(p.dir, "qualification.sqlite")
         counter = harness.scratch_path("plugin-hostd-opens.")
         with open(counter, "wb") as f:
-            f.write(b"\0" * 24)
+            f.write(b"\0" * 32)
         if case == "a store that opens":
             put_store(store, [store_pin(p, "suitable")])
         else:
@@ -3809,10 +3824,13 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
             d.expect("pin_reload", "resp 0")
             reloaded = store_opens(counter) - before
             check(1 <= reloaded <= 2, "%s: pin_reload opened it, once: %d opens" % (case, reloaded))
-            before = store_opens(counter)
+            before, calls = store_opens(counter), store_calls(counter)
             time.sleep(2.0)
             idle = store_opens(counter) - before
             check(idle == 0, "%s: two seconds of idle ticks opened it %d times" % (case, idle))
+            # plugin-hostd#429: no read of the store at all, not even pqdb_changed's stat, on an idle tick
+            idle = store_calls(counter) - calls
+            check(idle == 0, "%s: two seconds of idle ticks called the store's reader %d times" % (case, idle))
             if case == "a store that opens":
                 before = store_opens(counter)
                 d.expect("add %s 0" % p.clap_uri, "resp 0")
@@ -3915,7 +3933,7 @@ def pin_accept_loads_a_plugin_the_store_refused_alone():
 
 @test
 def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
-    """issue 42, decisions of 2026-10-18: a pins.d pin of verdict=refused wins over another pins.d pin of its uri in
+    """issue 42, decisions of 2026-10-18: a package pin of verdict=refused wins over another package pin of its uri in
     either name order, and nothing of the host overrides it: not the pin store, not the qualification store, not pin_set, not
     pin_clear. Only the user's pin_accept does (a_user_can_load_a_plugin_its_package_refused)"""
     p = Plugins()
@@ -3929,9 +3947,8 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
             r = add_answer(p, {})
             check(r == refused, "a refusal wins whichever file or line comes last (%s): %r" % (sorted(files), r))
         pins_d(p, {"10-a.pins": [pin_line(p, "refused"), pin_line(p, "isolated", uri=other_uri, clap=other)]})
-        # the pin store and the qualification store both hold the same files as isolated
-        os.makedirs(os.path.dirname(p.store), exist_ok=True)
-        write(p.store, ("pin_set %s\n" % pin_line(p, "isolated")).encode())
+        # the learned pins and the qualification store's records both hold the same files as isolated
+        store_learned(p.layer, [pin_line(p, "isolated")])
         qual = os.path.join(p.dir, "qualification.sqlite")
         put_store(qual, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
         d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": qual})
@@ -3939,7 +3956,7 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
             r = d.send("add %s 0" % p.clap_uri)
             check(r == refused, "the pin store and the qualification store do not override a pins.d refusal: %r" % r)
             r = d.send("pin_set %s" % pin_line(p, "isolated"))
-            check(r == refused, "pin_set of a uri a pins.d pin refuses answers PIN_REFUSED: %r" % r)
+            check(r == refused, "pin_set of a uri a package pin refuses answers PIN_REFUSED: %r" % r)
             d.expect("pin_clear %s" % p.clap_uri, "resp 0")
             d.expect("pin_clear all", "resp 0")
             r = d.send("add %s 0" % p.clap_uri)
@@ -3949,13 +3966,13 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
             d.expect("add %s 1" % other_uri, "resp 1")
         finally:
             d.close()
-        # the store alone: its line has no effect and is not dropped from the store either
-        write(p.store, ("pin_set %s\n" % pin_line(p, "isolated")).encode())
+        # the learned pin alone: it has no effect and is not dropped from the store either
+        store_learned(p.layer, [pin_line(p, "isolated")])
         d = p.daemon(conf={"pin_mode": "first-use"})
         try:
             r = d.send("add %s 0" % p.clap_uri)
             check(r == refused, "the store does not override a pins.d refusal: %r" % r)
-            check("which the pin of the pin store does not override" in d.log(), "stderr names the store line")
+            check("which the learned pin does not override" in d.log(), "stderr names the learned pin")
             d.expect("add %s 1" % other_uri, "resp 1")
             check([l[1] for l in store_lines(p)] == [p.clap_uri], "the store line is kept: %s" % store_lines(p))
         finally:
@@ -3966,7 +3983,7 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
 
 @test
 def a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own():
-    """a refused qualification is our advice, not a wall: under first-use, pin_accept of a plugin whose pins.d pin
+    """a refused qualification is our advice, not a wall: under first-use, pin_accept of a plugin whose package pin
     carries verdict=refused records the user's choice. The plugin then runs, alone in a worker of its own, its pin in
     the store with no verdict (the user's choice, not a pass); the choice holds across a restart, pin_clear takes it
     back, and under strict it counts for nothing"""
@@ -3985,6 +4002,9 @@ def a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own():
             w = d.holder(0)[1]
             check(w["place"] == "own" and w["inst"] == [0], "it runs in a worker of its own: %s" % w)
             d.expect("add %s 1 pool:fx" % p.clap_uri, resp("PLACEMENT_INVALID"))
+            writes_landed(d)
+            check([w for k, w in store_pins(p.layer) if k == "accepted"] == [p.clap_uri],
+                  "the user's choice is in the store: %s" % store_pins(p.layer))
             line = [l for l in store_lines(p) if l[1] == p.clap_uri]
             check(len(line) == 1 and not [x for x in line[0] if x.startswith("verdict=")],
                   "the store holds the user's choice with no verdict: %s" % store_lines(p))
@@ -4062,7 +4082,7 @@ def a_user_can_load_a_plugin_the_store_refused_and_the_choice_outlives_a_reload(
 
 @test
 def the_host_holds_over_a_pins_d_pin_that_is_not_a_refusal():
-    """issue 42: a pins.d pin that is not a refusal is under the host's layer: pin_set holds over it, a change of the
+    """issue 42: a package pin that is not a refusal is under the host's layer: pin_set holds over it, a change of the
     files is announced by pin_changed until pin_accept records the new files in the store, which then hold across a
     restart, and pin_clear lets the package pin hold again"""
     p = Plugins()
@@ -4073,9 +4093,11 @@ def the_host_holds_over_a_pins_d_pin_that_is_not_a_refusal():
             mark = d.mark()
             d.expect("add %s 0" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
             d.wait_event("pin_changed %s files" % p.clap_uri, since=mark)
+            writes_landed(d)
             check(store_lines(p) == [], "a plugin with a package pin is not learned: %s" % store_lines(p))
             d.expect("pin_accept %s" % p.clap_uri, "resp 0")
             d.expect("add %s 0" % p.clap_uri, "resp 0")
+            writes_landed(d)
             check([l for l in store_lines(p) if l[1] == p.clap_uri][0][2] == "omx-fault.clap=%s" % sha(p.clap),
                   "the accepted files are in the store: %s" % store_lines(p))
         finally:
@@ -4100,43 +4122,25 @@ def the_host_holds_over_a_pins_d_pin_that_is_not_a_refusal():
 
 
 @test
-def a_bad_pins_d_line_or_file_is_skipped_and_the_rest_is_read():
-    """issue 42: a line outside the grammar, a line longer than a pin line can be and a file that cannot be read are
-    named on stderr and skipped; the daemon starts and the good lines hold"""
+def a_package_whose_pins_are_no_pins_is_refused_at_install_and_no_package_pins_hold_no_pin():
+    """issue 42 with the pins in the store (plugin-hostd#429): a package's file with a line outside the grammar is refused
+    whole by its install's import, by name, and nothing of it is written; no package pins at all is no error, and
+    first-use learns as before"""
     p = Plugins()
     try:
-        long_refusal = pin_line(p, "refused") + " " * 9000
-        pins_d(p, {"10-a.pins": ["this is not a pin", long_refusal, pin_line(p)]})
-        os.makedirs(os.path.join(p.pins_dir, "20-dir.pins"))
+        bad = os.path.join(p.dir, "bad.pins")
+        write(bad, ("this is not a pin\n%s\n" % pin_line(p)).encode())
+        r = subprocess.run(harness.PQDB_WRITE.split() + ["package-pins", "--scope", "system", "--package", "bad", "--root",
+                                                          p.layer, "--contract-dir", harness.TEST_CONTRACT_TREE, bad],
+                           capture_output=True, text=True)
+        check(r.returncode == 1 and "refused: pin-line: %s:1:" % bad in r.stderr, "the bad line is refused by name: %s" % r.stderr)
+        check(store_pins(p.layer) == [], "nothing of the refused package is written: %s" % store_pins(p.layer))
         d = p.daemon()
         try:
-            d.expect("add %s 0" % p.clap_uri, "resp 0")
-            log = d.log()
-            path = os.path.join(p.pins_dir, "10-a.pins")
-            check("%s:1: not a pin; the line is skipped" % path in log, "the bad line is named: %s" % log)
-            check("%s:2: not a pin (the line is too long); the line is skipped" % path in log, "the long line is named")
-            check("can't read the pins.d file %s" % os.path.join(p.pins_dir, "20-dir.pins") in log,
-                  "the file that cannot be read is named: %s" % log)
+            d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+            check("package pin" not in d.log(), "no package pins is no error: %s" % d.log())
         finally:
             d.close()
-    finally:
-        p.close()
-
-
-@test
-def an_empty_or_missing_pins_dir_holds_no_pins():
-    """issue 42: a pins_dir that is missing, empty or not set holds no pins and is no error"""
-    p = Plugins()
-    try:
-        for what, conf in (("missing", {}), ("empty", {}), ("not set", {"pins_dir": ""})):
-            if what == "empty":
-                os.makedirs(p.pins_dir)
-            d = p.daemon(conf=conf)
-            try:
-                d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
-                check("pins directory" not in d.log(), "a %s pins_dir is no error: %s" % (what, d.log()))
-            finally:
-                d.close()
         d = p.daemon(conf={"pin_mode": "first-use"})
         try:
             d.expect("add %s 0" % p.clap_uri, "resp 0")
@@ -4160,10 +4164,13 @@ def writes_landed(d):
 
 
 def store_lines(p):
-    if not os.path.exists(p.store):
-        return []
-    with open(p.store) as f:
-        return [l.split() for l in f if l.strip()]
+    """the learned pins of the test's store as the old pin store's lines, split into words: pin_set, the uri, ..."""
+    return [("pin_set " + l).split() for l in store_learned_lines(p.layer)]
+
+
+def store_text(p):
+    """the learned pins of the test's store as the old pin store's text: one pin_set line each"""
+    return "".join("pin_set %s\n" % l for l in store_learned_lines(p.layer))
 
 
 def spool_requests(p):
@@ -4211,9 +4218,10 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
 
 
 @test
-def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
-    """the service writes a pin with verdict=isolated; the daemon reloads it, the request is answered, and the insert is
-    in a worker of its own with no restart and no verb about the instance"""
+def a_verdict_that_passes_makes_the_bypassed_insert_live_on_the_services_notice_R_112():
+    """the service writes a pin with verdict=isolated and says pin_changed; the daemon reloads it, the request is
+    answered, and the insert is in a worker of its own with no restart and no verb about the instance. The idle tick
+    reads no pins (the owner's ruling of 2026-12-03): with no notice it stays bypassed"""
     p = Plugins()
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
@@ -4221,6 +4229,9 @@ def a_verdict_that_passes_makes_the_bypassed_insert_live_by_itself_R_112():
         check(d.workers() == {}, "bypassed first")
         d.wait_event("qualify_requested %s" % p.clap_uri)
         pins_d(p, {"90-qualify.pins": [pin_line(p, "isolated")]})
+        time.sleep(1.0)
+        check(d.workers() == {}, "no idle tick reads the pins: %s" % d.workers())
+        d.expect("pin_changed", "resp 0")
         wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the passed insert")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["state"] == "up", "it is live in a worker of its own: %s" % w)
@@ -4445,54 +4456,70 @@ def a_layout_that_changed_after_first_use_is_refused_with_an_event():
 
 
 @test
-def a_corrupt_store_line_is_kept_announced_and_its_plugin_is_not_learned_again():
+def after_the_migration_the_old_pin_files_answer_the_same_pins_from_the_store():
+    """plugin-hostd#429: the learned pins and the user's choices that plugin-hostd 0.23 kept in its pin store and its
+    .accepted are imported into the qualification store at the daemon's start, the same pins from the same lines: a
+    strict daemon admits the learned plugin by its pin, refuses another build of it, and the accepted plugin's choice
+    holds over its package's refusal. The old files are renamed .imported, so the next start imports nothing again; the
+    learned pin answers from the store then too"""
+    p = Plugins()
+    refused = resp("PIN_REFUSED")
+    try:
+        other, other_uri = other_clap(p)
+        pins_d(p, {"10-a.pins": [pin_line(p, "refused", uri=other_uri, clap=other)]})
+        os.makedirs(os.path.dirname(p.store))
+        write(p.store, ("pin_set %s\n" % pin_line(p, "in-process")).encode())
+        write(p.store + ".accepted", ("# plugins the user chose to load although their qualification refused them\n%s\n"
+                                      % other_uri).encode())
+        good = open(p.clap, "rb").read()
+        for start in ("the start that imports", "a start after it"):
+            d = p.daemon()
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                write(p.clap, b"another build")
+                d.expect("add %s 1" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
+                write(p.clap, good)
+            finally:
+                d.close()
+            d = p.daemon(conf={"pin_mode": "first-use"})
+            try:
+                d.expect("add %s 2" % other_uri, "resp 2")
+                check(d.holder(2)[1]["place"] == "own", "the accepted plugin runs alone over its package's refusal (%s): %s"
+                      % (start, d.workers()))
+            finally:
+                d.close()
+            check(not os.path.exists(p.store) and os.path.exists(p.store + ".imported") and
+                  os.path.exists(p.store + ".accepted.imported"), "the old files are renamed .imported (%s)" % start)
+        check(store_learned_lines(p.layer) == [pin_line(p, "in-process")], "the store answers the old line: %s"
+              % store_learned_lines(p.layer))
+        check([w for k, w in store_pins(p.layer) if k == "accepted"] == [other_uri], "and the old choice")
+        # control: with the choice gone the package's refusal holds again
+        store_accepted(p.layer, [])
+        d = p.daemon(conf={"pin_mode": "first-use"})
+        try:
+            d.expect("add %s 0" % other_uri, refused)
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def an_old_pin_store_with_a_line_that_is_no_pin_is_not_imported_and_is_announced():
+    """plugin-hostd#429: a line of the old pin store that is no pin refuses its whole import by name; nothing is written,
+    the old file stays where it is for the operator to repair, it is tried again at the next start, and the daemon learns
+    into the store as on a first run"""
     p = Plugins()
     bad = "pin_set %s not-a-pin-word\n" % p.clap_uri
     os.makedirs(os.path.dirname(p.store))
     write(p.store, bad.encode())
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
-        check("not a pin" in d.log() and "kept as it is" in d.log(), "the corrupt line is announced: %s" % d.log())
-        d.expect("add %s 0" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
-        check(p.verbs("pin_layout") == [] and "its line in the pin store is corrupt" in d.log(),
-              "the plugin of the corrupt line is refused, and says why: %s" % d.log())
-        d.expect("add %s 1" % LV2_URI, "resp 1")   # another plugin is learned; that save keeps the corrupt line
-        writes_landed(d)
-        with open(p.store) as f:
-            text = f.read()
-        check(text.splitlines()[0] == bad.strip(), "the corrupt line survives the save verbatim: %r" % text)
-        check(LV2_URI in text, "the new pin is saved beside it: %r" % text)
-    finally:
-        d.close()
-    d = p.daemon(conf={"pin_mode": "first-use"})
-    try:
-        d.expect("add %s 0" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
-    finally:
-        d.close()
-        p.close()
-
-
-@test
-def an_overlong_store_line_is_one_held_line_and_its_tail_is_not_a_pin():
-    p = Plugins()
-    os.makedirs(os.path.dirname(p.store))
-    # a line longer than the daemon's read buffer whose tail, cut off where a buffer would end, is a good pin
-    long_line = "pin_set junk " + "x" * 9000 + " " + p.clap_pin().split(" ", 1)[1]
-    write(p.store, (long_line + "\n").encode())
-    d = p.daemon()
-    try:
-        check("too long" in d.log(), "the overlong line is announced: %s" % d.log()[:300])
-        d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
-    finally:
-        d.close()
-    d = p.daemon(conf={"pin_mode": "first-use"})
-    try:
+        check("refused: pin-line" in d.log() and "were not imported" in d.log(), "the refusal is announced: %s" % d.log())
+        check(open(p.store).read() == bad, "the old file is left as it was")
         d.expect("add %s 1" % LV2_URI, "resp 1")
         writes_landed(d)
-        with open(p.store) as f:
-            lines = f.read().split("\n")
-        check(lines[0] == long_line and len([l for l in lines if l]) == 2,
-              "the overlong line survives the save as one line: %d lines" % len(lines))
+        check([l[1] for l in store_lines(p)] == [LV2_URI], "the daemon learns into the store: %s" % store_lines(p))
     finally:
         d.close()
         p.close()
@@ -4519,7 +4546,7 @@ def a_pin_line_too_long_for_pin_set_is_refused_when_learned():
 @test
 def a_missing_store_is_a_first_run_and_says_nothing():
     p = Plugins()
-    check(not os.path.exists(p.store), "no store yet")
+    check(not os.path.exists(p.store) and store_pins(p.layer) == [], "no store yet")
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
         # the condition is the daemon's first-run answer: it waits for the worker to come up (ready_timeout_ms) and
@@ -4561,24 +4588,28 @@ def a_first_run_whose_worker_is_slow_to_come_up_is_answered_not_timed_out():
 
 @test
 def a_store_that_cannot_be_written_is_announced_and_a_store_that_cannot_be_read_blocks_learning():
+    """plugin-hostd#429: the learned pins go to the qualification store's writer, after the reply; a writer that refuses
+    says the pin is not persisted. A layer that is no store cannot be opened: the daemon says so, learns nothing, and
+    leaves the file as it was"""
     p = Plugins()
     blocker = os.path.join(p.dir, "blocker")
     write(blocker, b"a file where the store's directory should be\n")
-    d = p.daemon(conf={"pin_mode": "first-use", "pin_store": os.path.join(blocker, "pins")})
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT": os.path.join(blocker, "layer")})
     try:
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         # the store is written by the writer, after the reply: its failure is said when the write ends
         writes_landed(d)
-        check("can't write the pin store" in d.log() and "NOT persisted" in d.log(),
+        check("the learned pins into the qualification store" in d.log() and "NOT persisted" in d.log(),
               "a failed save says the pin is not persisted: %s" % d.log())
     finally:
         d.close()
-    os.makedirs(p.store)   # a store that exists and is not a readable file is not a first run
+    os.makedirs(p.layer)
+    write(os.path.join(p.layer, "qualification.sqlite"), b"not a store")
     d = p.daemon(conf={"pin_mode": "first-use"})
     try:
-        check("can't read the pin store" in d.log(), "the unreadable store is announced: %s" % d.log())
+        check("the qualification store could not be opened" in d.log(), "the unreadable store is announced: %s" % d.log())
         d.expect("add %s 0" % p.clap_uri, resp("PIN_BINARY_MISMATCH"))
-        check(os.path.isdir(p.store), "the store was not replaced")
+        check(open(os.path.join(p.layer, "qualification.sqlite"), "rb").read() == b"not a store", "the store was not replaced")
     finally:
         d.close()
         p.close()
@@ -6959,10 +6990,9 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
     s.clap = path
     uri = "clap:%s#%s" % (path.replace(" ", "%20"), CLAP_ID)
     pin = "pin_set %s Surge%%20XT.clap=%s %s" % (uri, sha(path), fake_layout())
-    store = os.path.join(s.dir, "pins")
-    pins_dir = os.path.join(s.dir, "pins.d")
-    conf = {"require_pins": 1, "pin_mode": "strict", "pin_store": store, "pins_dir": pins_dir, "clap_path": s.dir}
-    env = {"FAKE_LOG": os.path.join(s.dir, "commands.log")}
+    layer = os.path.join(s.dir, "layer")
+    conf = {"require_pins": 1, "pin_mode": "strict", "clap_path": s.dir}
+    env = {"FAKE_LOG": os.path.join(s.dir, "commands.log"), "PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT": layer}
     d = s.daemon(conf=conf, env=env)
     try:
         d.expect("add %s 0" % uri, resp("PIN_ABSENT"))
@@ -6976,17 +7006,15 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         d.expect("add %s 1" % uri, resp("PIN_BINARY_MISMATCH"))
     finally:
         d.close()
-    # a pins.d file holds the pin as one line, and a daemon that reads it admits the unchanged file
+    # a package's pin holds the pin as one line, and a daemon that reads it admits the unchanged file
     write(path, b"a clap build")
-    os.makedirs(pins_dir, exist_ok=True)
-    write(os.path.join(pins_dir, "plugin.pins"), (pin[len("pin_set "):] + "\n").encode())
-    strict = dict(conf, pin_store=os.path.join(s.dir, "empty-store"))
-    d = s.daemon(conf=strict, env=env)
+    packages = os.path.join(s.dir, "packages-layer")
+    store_package(packages, "plugin", [pin[len("pin_set "):]])
+    d = s.daemon(conf=conf, env=dict(env, PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT=packages))
     try:
         d.expect("add %s 2" % uri, "resp 2")
     finally:
         d.close()
-    shutil.rmtree(pins_dir)
     # first use learns the file into the store, in one word, and a strict daemon over that store admits it
     learn = dict(conf, pin_mode="first-use")
     d = s.daemon(conf=learn, env=env)
@@ -6994,8 +7022,7 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         d.expect("add %s 3" % uri, "resp 3")
     finally:
         d.close()
-    with open(store) as f:
-        saved = f.read()
+    saved = "".join("pin_set %s\n" % l for l in store_learned_lines(layer))
     # the key is the path decoded, one quoted word, whichever spelling the add used
     check(saved.startswith('pin_set "clap:%s#%s" Surge%%20XT.clap=%s ' % (path, CLAP_ID, sha(path))),
           "the store holds the pin: %r" % saved)
@@ -7020,9 +7047,9 @@ def a_clap_file_whose_name_holds_a_space_is_added_bare_quoted_or_encoded_and_pin
     os.rename(s.clap, path)
     s.clap = path
     raw = "clap:%s#%s" % (path, CLAP_ID)
-    store = os.path.join(s.dir, "pins")
-    env = {"FAKE_LOG": os.path.join(s.dir, "commands.log")}
-    learn = {"require_pins": 1, "pin_mode": "first-use", "pin_store": store, "clap_path": s.dir}
+    layer = os.path.join(s.dir, "layer")
+    env = {"FAKE_LOG": os.path.join(s.dir, "commands.log"), "PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT": layer}
+    learn = {"require_pins": 1, "pin_mode": "first-use", "clap_path": s.dir}
     d = s.daemon(conf=learn, env=env)
     try:
         d.expect("add %s 0" % raw, "resp 0")
@@ -7034,13 +7061,12 @@ def a_clap_file_whose_name_holds_a_space_is_added_bare_quoted_or_encoded_and_pin
               "the placement and the client name are read after the uri: %s" % adds)
     finally:
         d.close()
-    with open(store) as f:
-        saved = f.read()
+    saved = "".join("pin_set %s\n" % l for l in store_learned_lines(layer))
     check(saved.startswith('pin_set "%s" Surge%%20XT.clap=%s ' % (raw, sha(path))),
           "the store holds the file as one encoded word: %r" % saved)
     # the pin plugin-qualify writes: the uri quoted, the file encoded; a strict daemon admits the bare and the quoted add
-    strict = {"require_pins": 1, "pin_mode": "strict", "pin_store": os.path.join(s.dir, "strict-store")}
-    d = s.daemon(conf=strict, env=env)
+    strict = {"require_pins": 1, "pin_mode": "strict"}
+    d = s.daemon(conf=strict, env=dict(env, PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT=os.path.join(s.dir, "strict-layer")))
     try:
         d.expect('pin_set "%s" Surge%%20XT.clap=%s %s' % (raw, sha(path), fake_layout()), "resp 0")
         d.expect("add %s 2" % raw, "resp 2")
@@ -7062,8 +7088,9 @@ def a_pin_and_an_add_that_spell_a_clap_path_differently_are_one_pin():
     raw = "clap:%s#%s" % (path, CLAP_ID)
     encoded = "clap:%s#%s" % (path.replace(" ", "%20"), CLAP_ID)
     files = "Surge%%20XT.clap=%s %s" % (sha(path), fake_layout())
-    conf = {"require_pins": 1, "pin_mode": "strict", "pin_store": os.path.join(s.dir, "pins")}
-    d = s.daemon(conf=conf, env={"FAKE_LOG": os.path.join(s.dir, "commands.log")})
+    conf = {"require_pins": 1, "pin_mode": "strict"}
+    d = s.daemon(conf=conf, env={"FAKE_LOG": os.path.join(s.dir, "commands.log"),
+                                 "PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT": os.path.join(s.dir, "layer")})
     try:
         d.expect('pin_set "%s" %s' % (raw, files), "resp 0")
         d.expect("add %s 0" % encoded, "resp 0")
@@ -7276,7 +7303,7 @@ def start_refused(conf, env=None):
     """the daemon run with a settings file that must stop it before it is ready: (exit status, output)"""
     tmp = tempfile.mkdtemp(prefix="plugin-hostd-refused.")
     path = os.path.join(tmp, "plugin-hostd.conf")
-    settings = {"state_root": tmp, "require_pins": 0, "pins_dir": "", "mod_host": FAKE, "clap_host": FAKE}
+    settings = {"state_root": tmp, "require_pins": 0, "mod_host": FAKE, "clap_host": FAKE}
     settings.update(conf)
     with open(path, "w") as f:
         for k, v in settings.items():
@@ -7878,8 +7905,7 @@ def a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pi
             d.expect("add %s 2" % quoted, "resp 2")
         finally:
             d.close()
-        with open(p.store) as f:
-            lines = [l for l in f.read().splitlines() if l.strip()]
+        lines = store_text(p).splitlines()
         check(len(lines) == 1 and lines[0].startswith("pin_set %s " % quoted),
               "the store holds the uri as one quoted word: %s" % lines)
         d = p.daemon(conf={"pin_mode": "strict"})
@@ -7887,9 +7913,9 @@ def a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pi
             d.expect("add %s 3" % quoted, "resp 3")
         finally:
             d.close()
-        # a pins.d line, without the verb, reads the same
+        # a package's line, without the verb, reads the same
         pins_d(p, {"10-p.pins": ['%s omx-fault.clap=%s %s' % (quoted, sha(p.clap), fake_layout())]})
-        os.unlink(p.store)
+        store_learned(p.layer, [])
         d = p.daemon(conf={"pin_mode": "strict"})
         try:
             d.expect("add %s 4" % quoted, "resp 4")
@@ -7996,12 +8022,14 @@ def a_reload_after_a_learned_pin_reads_the_store_that_holds_it():
     older store and the learned pin is not lost"""
     p = Plugins()
     other, other_uri = other_clap(p)
-    mark, env = slow_disk(p, 2000)
+    # the store's writer is a child that fsyncs several times a transaction (plugin-hostd#429): half a second each keeps
+    # the reload's wait within the reply's bound
+    mark, env = slow_disk(p, 500)
     d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
     try:
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         # the add no longer starts a worker (R-112), so it returns before the writer's thread has begun the fsync: the
-        # control waits for it to begin, which it does as the 2 s fsync the reload must outwait
+        # control waits for it to begin, which it does as the fsync the reload must outwait
         wait_for(lambda: in_flight(mark), "positive control: the store's write is in flight when the reload comes")
         d.expect("pin_reload", "resp 0")
         # the next learned pin's write holds what the reload left in memory
@@ -8021,12 +8049,13 @@ def quit_with_three_writes_waiting_leaves_all_three_on_disk():
     p = Plugins()
     other, other_uri = other_clap(p)
     third, third_uri = third_clap(p)
-    mark, env = slow_disk(p, 1000)
+    mark, env = slow_disk(p, 500)
     d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
     try:
         for n, uri in enumerate((p.clap_uri, other_uri, third_uri)):
             d.expect("add %s %d" % (uri, n), "resp %d" % n)
-        check(in_flight(mark), "positive control: writes wait when the quit comes")
+        # the store's writer is a child: its first fsync comes a moment after the reply (plugin-hostd#429)
+        wait_for(lambda: in_flight(mark), "positive control: writes wait when the quit comes")
         d.expect("quit", "resp 0")
         wait_for(lambda: d.proc.poll() is not None, "the daemon to exit", timeout=30.0, timing=True)
     finally:
