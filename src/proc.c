@@ -887,13 +887,16 @@ static void candidate_offer(struct candidate *c, const char *bundle, const char 
     c->micro = micro;
 }
 
+static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+                             int ndirs);
+
 char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_version_fn version)
 {
     struct bundle_memo *m = bundle_memo_find(lv2_path, uri);
     struct candidate real = { NULL, 0, 0, 0 }, named = { NULL, 0, 0, 0 };
     struct timespec *now = NULL;
-    int ndirs = path_dir_times(lv2_path, &now);
-    char *copy, *dir, *save = NULL;
+    int ndirs = path_dir_times(lv2_path, &now), ndata = 0, data_whole = 1;
+    char *copy, *dir, *save = NULL, **data = NULL;
 
     if (m && bundle_memo_current(m, now, ndirs) && manifest_names(m->bundle, uri) == MANIFEST_REALISES)
     {
@@ -926,15 +929,37 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
                 candidate_offer(&real, bundle, uri, version);
                 break;
             case MANIFEST_NAMES:
+            {
+                char **grown = data_whole ? realloc(data, (ndata + 1) * sizeof(char *)) : NULL;
+
                 /* a manifest may leave the binary to a file it links: those that name the plugin, when none holds one */
                 candidate_offer(&named, bundle, uri, version);
+                /* and every one of them is a data bundle of the plugin, which its worker's world links (#422) */
+                if (grown)
+                    data = grown;
+                if (grown && (data[ndata] = strdup(bundle)) != NULL)
+                    ndata++;
+                else
+                    data_whole = 0;
                 break;
+            }
             }
         }
         if (n >= 0)
             free(list);
     }
     free(copy);
+    /* the walk read every manifest the walk for the data bundles reads, and classed each as it does: what it found of
+     * them is kept as that walk keeps it, so a new plugin's add walks the path once, not twice (#422). A list short of
+     * one for want of memory is kept by no one */
+    if (data_whole)
+        preset_memo_keep(lv2_path, uri, data, ndata, now, ndirs);
+    else
+    {
+        while (ndata > 0)
+            free(data[--ndata]);
+        free(data);
+    }
     if (real.bundle)
     {
         free(named.bundle);
@@ -1092,7 +1117,28 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
         /* no memory for the list: the walk again, handing each bundle on as it is found */
         return preset_bundles_walk(lv2_path, uri, fn, ctx);
     }
-    if (!m && g_preset_memos < PRESET_MEMO_MAX && ndirs >= 0)
+    for (k = 0; k < w.n && fn(ctx, w.bundles[k]) == 0; k++)
+        ;
+    same = k < w.n ? -1 : w.n;
+    /* kept with the times the walk began with: a bundle added during it changes them, and the next call walks */
+    preset_memo_keep(lv2_path, uri, w.bundles, w.n, now, ndirs);
+    free(now);
+    return same;
+}
+
+/* keeps the data bundles a walk found for the plugin (bundles, n: taken over, freed when they cannot be kept) with the
+ * path's directory times the walk began with (dirs, ndirs: copied), as proc_lv2_preset_bundles answers them back */
+static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+                             int ndirs)
+{
+    struct preset_memo *m = NULL;
+    struct timespec *copy = ndirs > 0 ? malloc((size_t)ndirs * sizeof(*copy)) : NULL;
+    int k;
+
+    for (k = 0; k < g_preset_memos && !m; k++)
+        if (!strcmp(g_preset_memo[k].uri, uri) && !strcmp(g_preset_memo[k].path, lv2_path))
+            m = &g_preset_memo[k];
+    if (!m && g_preset_memos < PRESET_MEMO_MAX && ndirs > 0 && copy)
     {
         m = &g_preset_memo[g_preset_memos];
         memset(m, 0, sizeof(*m));
@@ -1104,26 +1150,23 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
             m = NULL;
         }
     }
-    if (m)
+    if (!m || !copy)
     {
-        preset_memo_clear(m);
-        m->bundles = w.bundles;
-        m->n = w.n;
-        m->dirs = ndirs >= 0 ? now : NULL;
-        m->ndirs = ndirs >= 0 ? ndirs : 0;
-        now = NULL;
+        /* no times to hold it by: a memo that is kept is one that would answer a walk's question, or none at all */
+        if (m)
+            preset_memo_clear(m);
+        for (k = 0; k < n; k++)
+            free(bundles[k]);
+        free(bundles);
+        free(copy);
+        return;
     }
-    for (k = 0; k < w.n && fn(ctx, w.bundles[k]) == 0; k++)
-        ;
-    same = k < w.n ? -1 : w.n;
-    if (!m)
-    {
-        for (k = 0; k < w.n; k++)
-            free(w.bundles[k]);
-        free(w.bundles);
-    }
-    free(now);
-    return same;
+    memcpy(copy, dirs, (size_t)ndirs * sizeof(*copy));
+    preset_memo_clear(m);
+    m->bundles = bundles;
+    m->n = n;
+    m->dirs = copy;
+    m->ndirs = ndirs;
 }
 
 int proc_parse_stat(const char *text, long long *utime, long long *stime)
