@@ -1490,10 +1490,27 @@ static const char *pin_expect_line(int id, const char *layout)
     return line;
 }
 
-static int replay_line_code(worker_t *w, const char *line, int *code)
+/**
+ * @brief How long a worker may take to answer an add: add_timeout_ms, never less than rpc_timeout_ms.
+ *
+ * An add instantiates the plugin, which no other command does: Guitarix GxDetune takes 16.4 s on a Pi 5 and LSP
+ * Multi-Sampler x48 10.7 s, and at the 5 s every other command waits they were stopped and refused (plugin-hostd#392).
+ *
+ * @return the limit in ms
+ * @post the result is >= g_conf.rpc_timeout_ms and >= g_conf.add_timeout_ms
+ */
+static int add_limit_ms(void)
+{
+    const int limit = g_conf.add_timeout_ms > g_conf.rpc_timeout_ms ? g_conf.add_timeout_ms : g_conf.rpc_timeout_ms;
+
+    return limit;
+}
+
+/* a replayed line and its code, waiting `limit_ms` for the answer */
+static int replay_line_code_within(worker_t *w, const char *line, int limit_ms, int *code)
 {
     char *reply = NULL;
-    int rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+    int rc = proc_rpc_within(w->pid, w->fd, line, limit_ms, &reply);
 
     *code = 0;
     if (rc == RPC_OK)
@@ -1504,6 +1521,11 @@ static int replay_line_code(worker_t *w, const char *line, int *code)
         free(reply);
     }
     return rc;
+}
+
+static int replay_line_code(worker_t *w, const char *line, int *code)
+{
+    return replay_line_code_within(w, line, g_conf.rpc_timeout_ms, code);
 }
 
 static int replay_line(worker_t *w, const char *line)
@@ -1639,7 +1661,7 @@ static int replay_add(worker_t *w, instance_t *i)
         on_death(w, i->id);
         return -1;
     }
-    if (replay_line_code(w, i->add_line, &code) != RPC_OK)
+    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)
     {
         on_death(w, i->id);
         return -1;
@@ -2559,8 +2581,9 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         }
     }
     add_line_of(format, fwd, id, client, line, sizeof(line));
+    /* the add instantiates the plugin: it waits add_timeout_ms, not every other command's rpc_timeout_ms (#392) */
     if (rc == RPC_OK && !reply)
-        rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);
     if (rc != RPC_OK)
     {
         /* the worker went with `add` or its pin_expect on the wire: the instance is the suspect, and the event names

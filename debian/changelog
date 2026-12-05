@@ -1,3 +1,14 @@
+plugin-hostd (0.23.10) unstable; urgency=medium
+
+  * add_timeout_ms: an add and its replay wait for the plugin to
+    instantiate (#392, #394)
+  * instance_info answers the true state of an instance held bypassed
+    (plugin-hostd-protocol#221, #402)
+  * the guide's generated tables match plugin-hostd-protocol 0.22.4, which
+    the 0.23.9 %check failed on
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Fri, 04 Dec 2026 09:30:00 +0100
+
 plugin-hostd (0.23.9) unstable; urgency=medium
 
   * bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
