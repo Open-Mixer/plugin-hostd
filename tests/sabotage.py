@@ -1911,6 +1911,13 @@ SABOTAGE = [
     ("a held instance whose check refused it reads as waiting for its check", "src/supervisor.c",
      "        return PHD_PIN_VERDICT_REFUSED;\n", "        return PHD_INSTANCE_STATE_NO_VERDICT;\n",
      "a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112"),
+    # plugin-hostd#424: under first-use a plugin whose code no store record holds is held, with a record of other code too
+    ("first-use loads a plugin with no verdict straight into a worker (plugin-hostd#424)", "src/supervisor.c",
+     "        if (first_use && unqualified(fwd))\n", "        if (0 && first_use && unqualified(fwd))\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
+    ("under first-use a store record of other code is the plugin's verdict (plugin-hostd#424)", "src/qualcost.c",
+     "        f->same = 0;\n", "        f->same = 1;\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
 ]
 
 
