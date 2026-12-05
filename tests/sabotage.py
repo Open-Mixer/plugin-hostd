@@ -1322,6 +1322,15 @@ SABOTAGE = [
      '*seconds = (double)(u + s) / (double)hz;',
      '*seconds = (double)(u + s);',
      "proc_test", "proc"),
+    # one walk of the LV2 path finds a new plugin's bundle and its data bundles (#422)
+    ("the walk for a plugin's bundle keeps none of its data bundles", 'src/proc.c',
+     '    if (data_whole)\n        preset_memo_keep(',
+     '    if (0)\n        preset_memo_keep(',
+     "proc_test", "proc"),
+    ("a new plugin's add walks the LV2 path twice", 'src/proc.c',
+     '    if (data_whole)\n        preset_memo_keep(',
+     '    if (0)\n        preset_memo_keep(',
+     'a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once'),
     # the search lists (#212)
     ("the default LV2 list drops Zynthian's /usr/local multiarch folder", 'include/plugin-hostd/search_paths.h',
      '":/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/aarch64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2"',

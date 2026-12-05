@@ -3741,6 +3741,56 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
         p.close()
 
 
+OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "open-count.so")))
+
+
+@test
+def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
+    """plugin-hostd#422: the add of an LV2 plugin the daemon has not loaded before walks the LV2 path for the plugin's
+    bundle and, for its worker's world, for its data bundles. Both are one walk: no other bundle's manifest is read twice
+    by one add (it was 1027 manifests from a path of 507 bundles, each read twice, tests/add_cost.py), and the next
+    add of the same plugin walks none"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    count = os.path.join(p.dir, "opens.log")
+    others = 30
+    try:
+        for k in range(others):
+            bundle = os.path.join(p.lv2_dir, "other%02d.lv2" % k)
+            os.makedirs(bundle)
+            write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % ("urn:test:other:%d" % k)).encode())
+        scheme, _, hexd = fake_layout().partition(":")
+        files = [(f, sha(os.path.join(p.bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+        put_store(store, [{"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable"}])
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT,
+                          "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": p.lv2_dir})
+
+        def manifests_read(since):
+            with open(count) as f:
+                f.seek(since)
+                lines = [l.split(" ", 1) for l in f.read().splitlines()]
+            return [path for pid, path in lines if int(pid) == d.proc.pid and path.endswith("/manifest.ttl")
+                    and "/other" in path]
+        try:
+            since = os.path.getsize(count) if os.path.exists(count) else 0
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            check(d.holder(0)[1]["state"] == "up", "the plugin runs: %s" % d.workers())
+            read = manifests_read(since)
+            twice = sorted(set(m for m in read if read.count(m) > 1))
+            check(len(set(read)) == others, "the walk read every other bundle's manifest: %d of %d" % (len(set(read)), others))
+            check(not twice, "one add read %d manifests %d times: %s read more than once" % (others, len(read), twice[:3]))
+            since = os.path.getsize(count)
+            d.expect("add %s 1" % LV2_URI, "resp 1")
+            check(manifests_read(since) == [], "the plugin's next add walks no path: %s" % manifests_read(since)[:3])
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 @test
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
