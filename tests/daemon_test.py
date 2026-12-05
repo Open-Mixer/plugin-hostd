@@ -3767,6 +3767,73 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
 
 
 @test
+def a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112():
+    """plugin-hostd#424, the Zynthian Pi's first-use proof: a CLAP whose code no record of the qualification store holds
+    is held at its first add under first-use (no worker, one spool request, qualify_requested once, instance_info
+    no-verdict), whether the store holds no record of it or a record of other code. The pin of an ELF file is its
+    elf-load/1 digest, the segments the loader maps: bytes appended past them (the Pi's probe, five bytes on the .clap)
+    are the same code, so the record of the qualified build still holds for it and it is admitted, as the Pi saw"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    one, code = (os.path.join(p.dir, n) for n in ("one.so", "code.so"))
+    build_elf(p, one, "one/build")
+    build_elf(p, code, "one/build", define="43")
+    pin_one, pin_code = pin_digest(one)[0], pin_digest(code)[0]
+    check(pin_one != pin_code, "the injection landed: the code change has another pin (%s, %s)" % (pin_one[:12], pin_code[:12]))
+
+    def held_with_one_request(d, inst, digest):
+        d.expect("add %s %d" % (p.clap_uri, inst), "resp %d" % inst)
+        check(d.workers() == {}, "no worker holds the plugin whose code no record holds: %s" % d.workers())
+        check(p.received() == [], "no worker was asked anything: %s" % p.received())
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        d.expect("instance_info %d" % inst, held_info("no-verdict"))
+        req = spool_requests(p)
+        check(len(req) == 1, "exactly one request is in the spool: %s" % req)
+        check(list(req.values())[0] == ["uri %s" % p.clap_uri, "file omx-fault.clap %s" % digest],
+              "the request names the files as they are now: %s" % req)
+        d.expect("add %s %d" % (p.clap_uri, inst + 1), "resp %d" % (inst + 1))
+        check(d.workers() == {} and len(spool_requests(p)) == 1, "a second add is held too and asks nothing more: %s %s"
+              % (d.workers(), spool_requests(p)))
+        check(len([e for e in d.events if e.startswith("qualify_requested")]) == 1, "said once: %s" % d.events)
+
+    try:
+        # a store that holds no record of the plugin at all
+        put_store(store, [])
+        shutil.copyfile(code, p.clap)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # a store whose record of the plugin is of other code: the qualified build, not these bytes
+        put_store(store, [store_pin(p, "suitable", digest=pin_one, steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # positive control, the Pi's probe: the qualified build with five bytes appended is other bytes and the same
+        # code, so the record holds and the add is live in a worker of its own
+        with open(one, "rb") as f:
+            write(p.clap, f.read() + b"xxxxx")
+        check(sha(p.clap) != sha(one) and pin_digest(p.clap)[0] == pin_one,
+              "appended bytes change the file and not its pin: %s %s" % (sha(p.clap)[:12], pin_digest(p.clap)[0][:12]))
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            w = d.holder(0)[1]
+            check(w["place"] == "own" and w["state"] == "up", "the record of its code admits it: %s" % w)
+            check(spool_requests(p) == {}, "a plugin whose code a record holds asks for no check: %s" % spool_requests(p))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
 def the_store_pin_takes_the_history_adjusted_verdict_of_this_class():
     """the daemon reads the history-adjusted verdict as the store records it (the owner's ruling of 2026-11-28): a record
     measured suitable whose adjust block of this daemon's history class (host_class) says refused refuses the add; the
