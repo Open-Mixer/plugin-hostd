@@ -51,6 +51,8 @@
  *                               FAKE_PIN_EXPECT_HANG: it is never answered)
  *   add (FAKE_REFUSE_ADD=<file>) every add answers -101 while the file exists, as a worker refuses a plugin it cannot
  *                               load: made after the first adds, a chain's worker refuses its replay
+ *   --capabilities              omx-clap-host's words; FAKE_CHAIN_MEMBERS=<n> adds chain_members=<n> and refuses a
+ *                               chain line of more members -902, as the host refuses one past its capacity
  *   add <uri slow_add_<ms>...>  answered only after <ms>, as a plugin that is slow to instantiate
  *   chain_expect <n> <chain>    the next add of <n> joins that chain: it answers -902 when FAKE_REFUSE_CHAIN_MEMBER names
  *                               <n>, as a worker does for a plugin not as wide as the head's output (FAKE_NO_CHAIN_EXPECT:
@@ -659,6 +661,10 @@ static void receive(msg_t *msg)
      * as wide as the head's output, and every other chain line is taken */
     else if (!strcmp(verb, OMX_VERB_CHAIN) && getenv("FAKE_REFUSE_CHAIN_MEMBER") && chain_holds(tok, ntok, atoi(getenv("FAKE_REFUSE_CHAIN_MEMBER"))))
         answer(fd, "resp -902");
+    /* FAKE_CHAIN_MEMBERS=<n>: a chain line of more members is refused, as omx-clap-host refuses one past
+     * OMX_CLAP_CHAIN_MEMBERS_MAX */
+    else if (!strcmp(verb, OMX_VERB_CHAIN) && getenv("FAKE_CHAIN_MEMBERS") && ntok - 2 > atoi(getenv("FAKE_CHAIN_MEMBERS")))
+        answer(fd, "resp -902");
     else if (!strcmp(verb, OMX_VERB_CHAIN))
     {
         int held = ntok >= 3;
@@ -1147,10 +1153,19 @@ int main(int argc, char **argv)
 
     clock_gettime(CLOCK_MONOTONIC, &g_start);
     /* omx-clap-host's --thread-pool=<qualified|off|on>: any other word is refused, as the host refuses it */
-    static const struct option longs[] = {{"thread-pool", required_argument, NULL, 't'}, {NULL, 0, NULL, 0}};
+    static const struct option longs[] = {{"thread-pool", required_argument, NULL, 't'},
+                                          {"capabilities", no_argument, NULL, 'C'}, {NULL, 0, NULL, 0}};
 
     while ((opt = getopt_long(argc, argv, "np:f:LD:", longs, NULL)) != -1)
-        if (opt == 't')
+        if (opt == 'C')
+        {
+            /* omx-clap-host's words, and with FAKE_CHAIN_MEMBERS=<n> the most members of a chain, chain_members=<n> */
+            printf("chain_expect\nmono_in_stereo\nmixed_width\n");
+            if (getenv("FAKE_CHAIN_MEMBERS"))
+                printf("chain_members=%s\n", getenv("FAKE_CHAIN_MEMBERS"));
+            return 0;
+        }
+        else if (opt == 't')
         {
             if (strcmp(optarg, "qualified") && strcmp(optarg, "off") && strcmp(optarg, "on"))
                 return EXIT_FAILURE;

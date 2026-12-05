@@ -127,6 +127,83 @@ void proc_env_report(pid_t pid, const worker_env_t *env)
                 "a worker's nice below its own)\n", (int)pid, have, env->nice);
 }
 
+int proc_capability(const char *bin, const char *word, int timeout_ms, long *value)
+{
+    char out[4096], *line, *save = NULL;
+    size_t used = 0, wlen = strlen(word);
+    int64_t end = proc_now_ms() + timeout_ms;
+    int fds[2], null, found = 0, status, eof = 0;
+    pid_t pid;
+
+    if (pipe2(fds, O_CLOEXEC) != 0)
+        return -1;
+    null = open("/dev/null", O_RDWR | O_CLOEXEC);
+    pid = fork();
+    if (pid == 0)
+    {
+        prctl(PR_SET_PDEATHSIG, SIGKILL);
+        dup2(null >= 0 ? null : fds[1], STDIN_FILENO);
+        dup2(fds[1], STDOUT_FILENO);
+        if (null >= 0)
+            dup2(null, STDERR_FILENO);
+        signal(SIGPIPE, SIG_DFL);
+        execlp(bin, bin, "--capabilities", (char *)NULL);
+        _exit(127);
+    }
+    close(fds[1]);
+    if (null >= 0)
+        close(null);
+    if (pid < 0)
+    {
+        close(fds[0]);
+        return -1;
+    }
+    /* what it prints, until it closes its end, the buffer is full or the time is up */
+    while (used < sizeof(out) - 1)
+    {
+        struct pollfd p = { fds[0], POLLIN, 0 };
+        int64_t left = end - proc_now_ms();
+        ssize_t got;
+
+        if (left <= 0 || poll(&p, 1, (int)left) <= 0)
+            break;
+        got = read(fds[0], out + used, sizeof(out) - 1 - used);
+        if (got < 0 && errno == EINTR)
+            continue;
+        if (got <= 0)
+        {
+            eof = got == 0;
+            break;
+        }
+        used += (size_t)got;
+    }
+    out[used] = '\0';
+    close(fds[0]);
+    /* one that closed its output is ending, and is given what is left of the time to; one still printing, or still
+     * running past the time, is ended */
+    while (eof && waitpid(pid, &status, WNOHANG) == 0 && proc_now_ms() < end)
+        usleep(1000);
+    if (waitpid(pid, &status, WNOHANG) == 0)
+        kill(pid, SIGKILL);
+    while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
+        ;
+    for (line = strtok_r(out, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save))
+        if (!strncmp(line, word, wlen) && line[wlen] == '=')
+        {
+            char *rest;
+            long v;
+
+            errno = 0;
+            v = strtol(line + wlen + 1, &rest, 10);
+            if (!errno && rest != line + wlen + 1 && !*rest && v > 0)
+            {
+                *value = v;
+                found = 1;
+            }
+        }
+    return found;
+}
+
 int proc_have_binary(const char *bin)
 {
     char *path, *copy, *dir, *save = NULL;
