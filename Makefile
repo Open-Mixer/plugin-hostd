@@ -818,9 +818,11 @@ tests/stress.clap: tests/stress_plugin.c
 
 # every guard broken on purpose, one at a time: its test must go red
 # every file the tests its arms run read from the checkout (test-daemon's shims, test-probe's runner and stand-ins, test-jack's
-# programs): a shard of the table runs on a runner where no `make test` built them first
+# programs): a shard of the table runs on a runner where no `make test` built them first. The LV2 fixture is named by
+# its path: LV2_FIXTURE is set further down, and a prerequisite is expanded where its rule is read (it was empty here)
 sabotage: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap \
-	  tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so $(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
+	  tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so \
+	  tests/jack_levels tests/host_scenarios tests/curve_reply
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
