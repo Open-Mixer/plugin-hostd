@@ -9,7 +9,7 @@ Rules-Requires-Root: no
 
 Package: plugin-hostd
 Architecture: any
-Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), ${shlibs:Depends}, ${misc:Depends}
+Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), plugin-qualification-db-write (>= 0.1.12), libplugin-qualification-db0 (>= 0.1.12), ${shlibs:Depends}, ${misc:Depends}
 Recommends: omx-clap-host
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that

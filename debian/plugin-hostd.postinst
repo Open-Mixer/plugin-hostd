@@ -1,0 +1,11 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The pins packages shipped as pins.d files before 0.24 go into the qualification store's system layer, once; a package
+# ships its pins as store records now, its own scriptlet running plugin-qualification-db-write package-pins
+# (docs/guide.md, Pins from packages; plugin-hostd#429).
+set -e
+if [ "$1" = "configure" ] && [ -d /usr/share/plugin-hostd/pins.d ]; then
+    plugin-qualification-db-write import-pins --scope system --pins-dir /usr/share/plugin-hostd/pins.d || true
+fi
+#DEBHELPER#
+exit 0

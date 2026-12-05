@@ -179,6 +179,9 @@ $(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(wildcard contract.d/qu
 	# plugin-db's domain plugin-db as installed: a records base older than the store's reader is migrated on open, and
 	# the migration checks the words it adds against it (test-clap-host-store, #373)
 	mkdir -p $(TEST_CONTRACT_TREE)/plugin-db && cp $(CONTRACTDIR)/plugin-db/plugin-db.json $(TEST_CONTRACT_TREE)/plugin-db/
+	# the probe and hosting domains as installed: the store's writer checks every domain it stores words of when a test's
+	# daemon hands it its pins (plugin-hostd#429)
+	for d in probe hosting; do mkdir -p $(TEST_CONTRACT_TREE)/$$d && cp $(CONTRACTDIR)/$$d/$$d.json $(TEST_CONTRACT_TREE)/$$d/ || exit 1; done
 
 $(TEST_CONTRACT_EMPTY):
 	mkdir -p $@
@@ -249,14 +252,13 @@ install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_mac
 	install -m 644 $(PROBE_LOCK) $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/probe-lock.so
 
 # what this tree declares beside the protocol (the protocol itself is plugin-hostd-protocol's): the schemas of the probe
-# output and of a preset file, the pin header and the vocabulary of data/, their pkg-config file, and the pins_dir other
-# packages drop their pins in
+# output and of a preset file, the pin header and the vocabulary of data/, and their pkg-config file (packages ship their
+# pins as qualification store records now, imported at install: no pins.d)
 install_protocol:
 	install -d $(DESTDIR)$(DATADIR)/plugin-hostd
 	install -m 644 protocol/probe-output.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-output.schema.json
 	install -m 644 protocol/preset.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/preset.schema.json
 	install -m 644 protocol/probe-protocol.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-protocol.json
-	install -d $(DESTDIR)$(DATADIR)/plugin-hostd/pins.d
 	install -d $(DESTDIR)$(INCLUDEDIR)/plugin-hostd
 	install -m 644 $(RENDERED) $(DESTDIR)$(INCLUDEDIR)/plugin-hostd/
 	install -d $(DESTDIR)$(DATADIR)/pkgconfig

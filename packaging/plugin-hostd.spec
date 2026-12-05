@@ -38,6 +38,10 @@ BuildRequires: libplugin-qualification-db-devel
 # the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
 BuildRequires: sqlite-devel >= 3.37.0
 Requires: sqlite-libs >= 3.37.0
+# the store's writer: the daemon hands it the pins it learns and the user's choices, and runs its import-pins at start
+# (plugin-hostd#429; user_version 5, plugin-db-qualification 0.1.12)
+Requires: plugin-qualification-db-write >= 0.1.12
+Requires: libplugin-qualification-db >= 0.1.12
 # the reader of the descriptions store, <omx-panel/omx_panel_store.h> (src/descriptions.c): a plugin's port groups and the
 # key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-store,
 # which writes the stores of make test-description
@@ -167,6 +171,14 @@ sed -i 's,LDFLAGS += -s,LDFLAGS +=,g' Makefile
 make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %endif
 
+# the pins packages shipped as pins.d files before 0.24 go into the qualification store's system layer, once; a package
+# ships its pins as store records now: its own scriptlet runs plugin-qualification-db-write package-pins
+# (docs/guide.md, Pins from packages)
+%post
+if [ -d %{_datadir}/plugin-hostd/pins.d ]; then
+    plugin-qualification-db-write import-pins --scope system --pins-dir %{_datadir}/plugin-hostd/pins.d || :
+fi
+
 %files
 %license COPYING
 %doc README.md
@@ -179,8 +191,6 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_datadir}/plugin-hostd/probe-protocol.json
 %{_mandir}/man1/plugin-hostd.1*
 %{_mandir}/man1/plugin-hostd-probe.1*
-# the read-only pins of packages: a package that ships pins co-owns it with %dir
-%dir %{_datadir}/plugin-hostd/pins.d
 
 %files tests
 %license COPYING
