@@ -6975,7 +6975,9 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         d.expect(pin, "resp 0")
         d.expect("add %s 0" % uri, "resp 0")
         wait_for(lambda: answered(d, uri, s.clap_name()), "descriptor_get answers %s" % s.clap_name())
-        check(s.scans() == ["clap:%s#%s" % (path, CLAP_ID)], "the probe is run for the decoded path: %s" % s.scans())
+        # plugin-hostd#414: the probe is given the uri as it is written and decodes it once itself; a daemon that
+        # decoded it first would decode a file named a%2520b.clap twice
+        check(s.scans() == [uri], "the probe is given the uri as written, %s: %s" % (uri, s.scans()))
         check(['add "clap:%s#%s" 0' % (path, CLAP_ID)] == [c for c in sent_to(env["FAKE_LOG"]) if c.startswith("add ")],
               "the worker is given the decoded path, one quoted word: %s" % sent_to(env["FAKE_LOG"]))
         write(path, b"another build")

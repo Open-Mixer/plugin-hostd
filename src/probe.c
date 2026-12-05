@@ -2043,6 +2043,38 @@ static int read_file(const char *path, sb_t *b)
     return n < 0 ? -1 : 0;
 }
 
+/* plugin-hostd#414: the file of a clap:<path>#<id> uri as the child opens it. The uri writes its file name
+ * percent-encoded ("Surge XT.clap" is Surge%20XT.clap, PHD_PIN_PATH_ESCAPE) and the child opens files, so it is given the
+ * file's own name, decoded once, here where the uri is read, as the daemon's worker word is (formats.c).
+ * Pre: target is a clap target describe_format() accepted (clap:<path>#<id>, both non-empty).
+ * Post: 0 and out holds the decoded path, with the uri's prefix and #<id> around it when as_uri; -1 when the path is not
+ * percent-encoded or out cannot hold it, why then naming it. */
+static int clap_child_target(const char *target, int as_uri, char *out, size_t size, char *why, size_t why_size)
+{
+    const char *hash = strrchr(target, '#');
+    char encoded[PATH_MAX], path[PATH_MAX];
+    size_t n = (size_t)(hash - (target + 5));
+
+    if (n >= sizeof(encoded))
+    {
+        snprintf(why, why_size, "the path of %s is longer than %d bytes", target, PATH_MAX - 1);
+        return -1;
+    }
+    memcpy(encoded, target + 5, n);
+    encoded[n] = '\0';
+    if (phd_pin_path_decode(encoded, path, sizeof(path)) != 0)
+    {
+        snprintf(why, why_size, "the path of %s is not percent-encoded", target);
+        return -1;
+    }
+    if ((as_uri ? snprintf(out, size, "clap:%s%s", path, hash) : snprintf(out, size, "%s", path)) >= (int)size)
+    {
+        snprintf(why, why_size, "the decoded path of %s is too long", target);
+        return -1;
+    }
+    return 0;
+}
+
 /* plugin-hostd-probe describe: the field dump of a plugin, made by omx-clap-scan --fields in a child under the runner's
  * limits or read from a recorded dump, through its format's table (docs/formats.md#the-descriptor-describe-writes) */
 static int describe_main(int argc, char **argv)
@@ -2124,9 +2156,24 @@ static int describe_main(int argc, char **argv)
     }
     else
     {
-        char *child_argv[] = { (char *)o.child, "--fields", (char *)target, NULL };
+        char child_target[PATH_MAX + 512], cwhy[PATH_MAX + 64];
+        char *child_argv[] = { (char *)o.child, "--fields", child_target, NULL };
         cpu_set_t none;
         run_t r;
+
+        if (!strcmp(format, "clap"))
+        {
+            if (clap_child_target(target, 1, child_target, sizeof(child_target), cwhy, sizeof(cwhy)) != 0)
+            {
+                fprintf(stderr, RUNNER_NAME ": describe: %s\n", cwhy);
+                return 2;
+            }
+        }
+        else if (snprintf(child_target, sizeof(child_target), "%s", target) >= (int)sizeof(child_target))
+        {
+            fprintf(stderr, RUNNER_NAME ": describe: the uri %s is too long\n", target);
+            return 2;
+        }
 
         CPU_ZERO(&none);
         memset(&r, 0, sizeof(r));
@@ -2203,10 +2250,16 @@ static int panel_main(int argc, char **argv)
     }
     else if (!strcmp(format, "clap"))
     {
-        char *path = strndup(target + 5, (size_t)(strrchr(target, '#') - (target + 5)));
+        char path[PATH_MAX], cwhy[PATH_MAX + 64];
         char *child_argv[] = { (char *)o.child, "--json", path, NULL };
         cpu_set_t none;
         run_t r;
+
+        if (clap_child_target(target, 0, path, sizeof(path), cwhy, sizeof(cwhy)) != 0)
+        {
+            fprintf(stderr, RUNNER_NAME ": panel: %s\n", cwhy);
+            return 2;
+        }
 
         CPU_ZERO(&none);
         memset(&r, 0, sizeof(r));
@@ -2218,10 +2271,8 @@ static int panel_main(int argc, char **argv)
             fprintf(stderr, RUNNER_NAME ": panel: %s --json %s made no scan (%s)\n", o.child, path,
                     r.killed_by_deadline ? "the wall clock ran out" : r.cancelled ? "cancelled"
                     : WIFSIGNALED(r.status) ? probe_signal_word(&g_probe, WTERMSIG(r.status)) : "it exited non-zero");
-            free(path);
             return 3;
         }
-        free(path);
         scan = r.out;
     }
     if (scan.s == NULL)
@@ -2335,6 +2386,8 @@ int main(int argc, char **argv)
     const char *protocol = NULL;
     int complete = 1, fd;
 
+    /* the scan and the measured child may need a HOME the caller did not give (Surge XT, #414) */
+    (void)proc_child_home_prepare();
     if (argc >= 2 && !strcmp(argv[1], "describe"))
         return describe_main(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "panel"))
