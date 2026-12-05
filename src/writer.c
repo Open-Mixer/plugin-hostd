@@ -19,8 +19,12 @@
  */
 
 #include <errno.h>
+#include <fcntl.h>
 #include <pthread.h>
 #include <signal.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,13 +32,14 @@
 #include "fsutil.h"
 #include "writer.h"
 
-enum { KIND_PUT, KIND_PLACE };
+enum { KIND_PUT, KIND_PLACE, KIND_RUN };
 
 typedef struct job
 {
     struct job *next;
     int kind, flags, group, err;
     char *path, *from, *bytes;
+    char **argv;                /* KIND_RUN: the command, NULL-terminated, the job's own copy */
     size_t len;
     writer_done_fn done;
     void *arg;
@@ -61,6 +66,9 @@ static int g_ngroups, g_next_group, g_verb_group, g_verb_refused;
 
 static void job_free(job_t *j)
 {
+    for (char **a = j->argv; a && *a; a++)
+        free(*a);
+    free(j->argv);
     free(j->path);
     free(j->from);
     free(j->bytes);
@@ -78,9 +86,56 @@ static void said(const job_t *j, const char *why)
     fputc('\n', stderr);
 }
 
+extern char **environ;
+
+/* the command of a KIND_RUN job, the bytes on its standard input: 0 when it exited 0, else an errno (EIO for a command
+ * that refused, its own words on the daemon's stderr, which it shares). Pre: argv[0] is a path or a name on $PATH.
+ * Post: the child is reaped, by its own pid only (the tick's waitid never reaps: it asks with WNOWAIT) */
+static int run_with_input(char *const *argv, const char *bytes, size_t len)
+{
+    posix_spawn_file_actions_t fa;
+    int fd[2], status = 0, err;
+    pid_t pid;
+    size_t off = 0;
+
+    if (pipe2(fd, O_CLOEXEC) != 0)
+        return errno;
+    if ((err = posix_spawn_file_actions_init(&fa)) != 0)
+    {
+        close(fd[0]);
+        close(fd[1]);
+        return err;
+    }
+    posix_spawn_file_actions_adddup2(&fa, fd[0], STDIN_FILENO);
+    err = posix_spawnp(&pid, argv[0], &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(fd[0]);
+    if (err != 0)
+    {
+        close(fd[1]);
+        return err;
+    }
+    while (off < len)
+    {
+        ssize_t w = write(fd[1], bytes + off, len - off);
+
+        if (w < 0 && errno == EINTR)
+            continue;
+        if (w <= 0)
+            break;   /* the command stopped reading: its exit says why */
+        off += (size_t)w;
+    }
+    close(fd[1]);
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            return errno;
+    return WIFEXITED(status) && WEXITSTATUS(status) == 0 ? 0 : EIO;
+}
+
 static void job_run(job_t *j)
 {
-    j->err = j->kind == KIND_PUT ? fs_write_atomic(j->path, j->bytes, j->len) : fs_into_place(j->from, j->path);
+    j->err = j->kind == KIND_PUT ? fs_write_atomic(j->path, j->bytes, j->len)
+           : j->kind == KIND_RUN ? run_with_input(j->argv, j->bytes, j->len) : fs_into_place(j->from, j->path);
 }
 
 static group_t *group_of(int id)
@@ -268,10 +323,10 @@ static int submit(job_t *j)
     }
     pthread_mutex_lock(&g_lock);
     /* a periodic snapshot replaces the one of the same file still waiting, when that is the last write of the file */
-    if (j->kind == KIND_PUT && (j->flags & WRITER_COALESCE))
+    if (j->kind != KIND_PLACE && (j->flags & WRITER_COALESCE))
     {
         for (p = g_head; p; p = p->next)
-            if (p->kind == KIND_PUT && !strcmp(p->path, j->path))
+            if (p->kind == j->kind && !strcmp(p->path, j->path))
                 last = p;
         if (last && (last->flags & WRITER_COALESCE) && g_bytes - last->len + j->len <= WRITER_BYTES_MAX)
         {
@@ -358,6 +413,37 @@ int writer_place(const char *tmp, const char *final, writer_done_fn done, void *
             g_verb_refused = 1;
         return -1;
     }
+    return submit(j);
+}
+
+int writer_run(const char *key, char *const *argv, char *bytes, size_t len, int flags, writer_done_fn done, void *arg,
+               const char *what)
+{
+    job_t *j = job_new(KIND_RUN, key, NULL, done, arg, what);
+    int n = 0;
+
+    while (argv && argv[n])
+        n++;
+    if (j && n > 0 && (j->argv = calloc((size_t)n + 1, sizeof(char *))) != NULL)
+        for (int k = 0; k < n; k++)
+            if (!(j->argv[k] = strdup(argv[k])))
+            {
+                job_free(j);
+                j = NULL;
+                break;
+            }
+    if (!j || !j->argv)
+    {
+        if (j)
+            job_free(j);
+        free(bytes);
+        if (g_verb_group)
+            g_verb_refused = 1;
+        return -1;
+    }
+    j->bytes = bytes;
+    j->len = len;
+    j->flags = flags;
     return submit(j);
 }
 

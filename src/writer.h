@@ -21,7 +21,7 @@
 /** @file writer.h
  * @brief The writer: one thread that writes the daemon's files on disk, first in first out.
  *
- * The files are the history, the pin store and its accepted list, and the descriptors. The command loop hands over a
+ * The files are the history and the descriptors, and the runs of the qualification store's writer that keep the pins. The command loop hands over a
  * copy of the bytes and goes on, so it never waits on the disk; nothing the loop changes afterwards is read by the
  * writer. docs/durable-writes.md has the rules and why. The queue is shared with the thread under a lock; the groups
  * of the verbs are the loop's own, with no lock, so every function but writer_busy is for the loop's thread only.
@@ -110,6 +110,28 @@ int writer_put(const char *path, char *bytes, size_t len, int flags, writer_done
  * @note Not thread-safe: call on the loop's thread.
  */
 int writer_place(const char *tmp, const char *final, writer_done_fn done, void *arg, const char *what);
+
+/**
+ * @brief Hands over a command to be run with bytes on its standard input: how the daemon writes the qualification store
+ * (its writer, plugin-qualification-db-write), off the loop as every write.
+ * The same refusal and the same end as writer_put: the end's err is 0 when the command exited 0, EIO when it exited
+ * otherwise (its own words go to the daemon's stderr), or the errno of a command that could not be started.
+ * @param key names the write for WRITER_COALESCE and in what is said: a later run of the same key replaces the bytes of
+ *        one still waiting; copied
+ * @param argv the command and its words, NULL-terminated; copied
+ * @param bytes its standard input, malloc'd; the writer frees them (NULL with len 0: none)
+ * @param len their length
+ * @param flags 0 or WRITER_COALESCE
+ * @param done told when the run ends, or NULL
+ * @param arg handed to done
+ * @param what the line said when it fails, as for writer_put (the key stands for the path)
+ * @return 0, or -1 as writer_put
+ * @pre key and argv[0] are not NULL; what stays valid until the run ends.
+ * @post the child is reaped by its pid on the writer's thread; the loop's waitid never reaps it.
+ * @note Not thread-safe: call on the loop's thread.
+ */
+int writer_run(const char *key, char *const *argv, char *bytes, size_t len, int flags, writer_done_fn done, void *arg,
+               const char *what);
 
 /**
  * @brief Tells each done the ends the thread has reached since the last call.
