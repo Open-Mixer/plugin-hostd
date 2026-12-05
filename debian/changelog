@@ -1,3 +1,13 @@
+plugin-hostd (0.23.12) unstable; urgency=medium
+
+  * probe: describe and panel give the scan the clap file's own name,
+    decoded once; a confined child's HOME is set before its descriptors
+    close (#414)
+  * qualification domain 0.1.3: the four words plugin-qualify writes are
+    declared (#423)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sat, 05 Dec 2026 15:06:52 +0000
+
 plugin-hostd (0.23.11) unstable; urgency=medium
 
   * bench: what each worker and plugin costs, per audio block, under each
