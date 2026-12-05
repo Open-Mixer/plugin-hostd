@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
 import scan_fixture
-from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, resp, run_tests, wait_for
+from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
@@ -2970,6 +2970,31 @@ def a_worker_the_daemon_stops_on_a_pin_refusal_blames_and_drops_nothing():
 
 
 @test
+def an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms():
+    """a plugin slower to instantiate than rpc_timeout_ms (GxDetune 16.4 s on a Pi 5, plugin-hostd#392) is added, and its
+    replay on a respawn too: an add waits add_timeout_ms. Another command still waits rpc_timeout_ms, and an add slower
+    than add_timeout_ms is stopped as before"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000})
+    try:
+        start = time.monotonic()
+        d.expect("add fake:slow_add_900 0", "resp 0")
+        took = time.monotonic() - start
+        check(took >= 0.9, "the add was answered when the instantiation ended: %.2f s" % took)
+        k, w = d.wait_up(0)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        check(not [l for l in d.log().splitlines() if "did not answer 'add" in l],
+              "neither the add nor its replay was stopped: %s" % d.log()[-400:])
+        r = d.send("param_set 0 wedge 1")
+        check(r == resp("VERB_DROPPED"), "any other command still waits rpc_timeout_ms: " + r)
+        r = d.send("add fake:slow_add_4000 1")
+        check(r == "resp -102", "an add slower than add_timeout_ms is stopped: " + r)
+    finally:
+        d.close()
+
+
+@test
 def a_worker_that_will_not_leave_on_sigterm_does_not_hold_the_daemon_up_while_it_is_stopped():
     """a worker that does not answer (and ignores SIGTERM, stuck in a plugin) is stopped by the daemon: SIGTERM at once,
     SIGKILL once PROC_TERM_GRACE_MS has passed, and the daemon serves the others meanwhile: the verb that timed out is
@@ -4172,7 +4197,8 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
               "the request names the uri and the file it hashed: %s" % lines)
         check(not [n for n in os.listdir(os.path.join(os.path.dirname(p.store), "qualify")) if not n.endswith(".request")],
               "no temporary file is left in the spool")
-        d.expect("instance_info 0", resp("WORKER_SPAWN"))
+        # a controller that connects late asks and reads the true state, not a dead worker's -503 (protocol#221)
+        d.expect("instance_info 0", held_info("no-verdict"))
         d.expect("remove 0", "resp 0")
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         d.expect("add %s 1" % p.clap_uri, "resp 1")
@@ -4218,10 +4244,13 @@ def a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112():
         d.expect("pin_reload", "resp 0")
         d.expect("add %s 1" % p.clap_uri, refused)
         check(d.workers() == {} and p.received() == [], "still no worker: %s %s" % (d.workers(), p.received()))
+        d.expect("instance_info 0", held_info("refused"))
         check(spool_requests(p) == {}, "a verdict, a refusal too, answers the request: %s" % spool_requests(p))
         d.expect("pin_accept %s" % p.clap_uri, "resp 0")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["inst"] == [0], "after pin_accept it is live, alone: %s" % w)
+        info = d.send("instance_info 0").split()
+        check(info[2] == d.holder(0)[0] and info[4] == "up", "once live, instance_info names its worker: %s" % info)
         d.expect("add %s 1" % p.clap_uri, "resp 1")
         d.expect("pin_clear %s" % p.clap_uri, "resp 0")
         d.expect("add %s 2" % p.clap_uri, refused)

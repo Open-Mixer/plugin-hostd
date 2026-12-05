@@ -112,6 +112,21 @@ int proc_connect(const conf_t *conf, pid_t pid, int port, int fb_port, const cha
 int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply);
 
 /**
+ * @brief proc_rpc with a limit of the caller's own: an add instantiates a plugin and may take far longer than any other
+ * command (plugin-hostd#392), so it waits add_timeout_ms where every other command waits rpc_timeout_ms.
+ *
+ * @param pid the worker's process
+ * @param fd its command socket
+ * @param msg the command line
+ * @param timeout_ms how long the worker may take to answer, in ms
+ * @param[out] reply on RPC_OK, the reply, malloc'd; the caller frees it. Not written otherwise
+ * @return RPC_OK, RPC_DIED or RPC_WAS_DEAD
+ * @pre msg and reply are not NULL. A timeout_ms of 0 or below waits for no answer, as rpc_timeout_ms 0 does.
+ * @post on RPC_DIED for want of an answer, the worker was sent SIGTERM once timeout_ms had passed, and no sooner.
+ */
+int proc_rpc_within(pid_t pid, int fd, const char *msg, int timeout_ms, char **reply);
+
+/**
  * @brief Whether `pid` has exited, without reaping it: the status stays for proc_exited.
  *
  * @param pid the process; 0 or below counts as dead

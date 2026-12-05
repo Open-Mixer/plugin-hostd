@@ -145,10 +145,10 @@ It prints `plugin-hostd ready!` once both ports accept.
 No worker exists until the first `add`. `quit` or SIGTERM stops every worker and the daemon;
 after a SIGKILL the workers notice the parent gone (`PR_SET_PDEATHSIG`) and exit.
 
-A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, or whose plugin a pin refuses) is
-sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds later. The daemon does not wait
-for it: the other workers are served meanwhile, the stopped one shows as `backoff` while it leaves, and it is respawned
-only once it is gone.
+A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, an add within `add_timeout_ms`, or
+whose plugin a pin refuses) is sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds
+later. The daemon does not wait for it: the other workers are served meanwhile, the stopped one shows as `backoff` while
+it leaves, and it is respawned only once it is gone.
 
 Both ports listen on 127.0.0.1, so only programs on the same machine reach them. To control the daemon from
 another machine, start it with `--bind-address <address>` or set `bind_address` in the settings; `0.0.0.0` is every
@@ -183,6 +183,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `ask_unknown` | `auto` | auto, 1 or 0: whether an add of a plugin no layer of the descriptions store holds asks for its qualification and description (plugin-qualify-sync, then omx-panel describe and the generators, as children at idle priority, once per key while the daemon runs); auto asks when plugin-qualify-sync is on the path and does nothing when it is absent, 1 always asks, 0 never does; the add's last word, ask or no-ask, overrides it for that add |
 | `ready_timeout_ms` | 5000 ms | a worker that does not accept in this long is a failed spawn |
 | `rpc_timeout_ms` | 5000 ms | a silent worker gets SIGTERM after this long, SIGKILL 2 s later |
+| `add_timeout_ms` | 30000 ms | an add, and its replay on a respawn, may take this long to instantiate the plugin before the worker counts as silent (rpc_timeout_ms is every other command's limit); the daemon answers nothing else meanwhile |
 | `backoff_base_ms` | 250 ms | respawn backoff, doubling per death in the window |
 | `backoff_max_ms` | 5000 ms | the most a respawn backoff grows to |
 | `storm_deaths` | 5 deaths | deaths inside the window that end respawning of a placement |
@@ -282,7 +283,7 @@ Verbs the daemon adds
 |---|---|---|---|
 | `add` | `<uri> <instance> [to <rack>] [place=auto \| own \| chain \| pool[:<name>]] [client_name] [ask \| no-ask]` | `resp <instance> [<placement> <reasons>]` | mod-host's add with a placement (the owner's ruling of 2026-11-30): to <rack> adds the instance at the end of the rack, a number the controller chooses, in signal order; place=<mode> says where it runs: auto (the default, or the rack's placement=) decides from the qualification store, its pin, isolation verdict and cost, at every add, so a new verdict or cost moves it the next time the rack is loaded; own a worker of its own; chain the rack's one chain worker (place chain:<rack>); pool the rack's pool (pool:rack<rack>), pool:<name> a named one. A line that names a rack or a place= is answered with the placement chosen and its reasons, words of PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS joined by ',', a value after ':' (needs-isolation:<date>, measured-cost:<cost>), under auto too. A mode the person names wins over a performance conflict, and the reasons note the measured cost; one the qualification forbids (a safety conflict: the verdict requires isolation, or the plugin is not qualified for a shared worker) is refused with -546, never placed elsewhere; chain with no rack is -501. The placement words own \| pool:<name> \| chain:<chain> \| default in place of place= are aliases for one release (PHD_PLACEMENT_ALIASES), answered resp <instance> alone; a token after the instance that is not a placement is the jack client name; a last word ask or no-ask asks, or does not ask, for that add, for the qualification and the description of a plugin no layer of the descriptions store holds, whatever ask_unknown says |
 | `worker_list` | none | `resp <n> <worker>:<pid>:<format>:<state>:<core>:<pool>:<place>:<i>,<i>,...` | the workers, one record each |
-| `instance_info` | `<instance>` | `resp 0 <worker> <pid> <state> <crashes> <quarantined>` | where an instance lives and what it has cost |
+| `instance_info` | `<instance>` | `resp 0 <worker> <pid> <state> <crashes> <quarantined>` | where an instance lives and what it has cost; an instance no worker holds, held bypassed while the check of its plugin runs or because it refused it (R-112), is answered with the worker -, the pid 0 and a state of PHD_INSTANCE_STATES, never -503 |
 | `supervisor_reset` | `[<worker> \| all]` | `resp 0` | re-arm the storm bound and the backoff of a given-up placement |
 | `quarantine_clear` | `<instance> \| all` | `resp 0` | let a quarantined instance go back where its placement says |
 | `policy_set` | `<format \| *> own \| pool:<name>` | `resp 0` | the placement of an add that says default |
@@ -794,7 +795,13 @@ store, never as a pin file. A verdict other than `refused`, read at the next tic
 and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
-verdict later turns `refused` keeps playing. A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
+verdict later turns `refused` keeps playing.
+
+<!-- BEGIN GENERATED protocol:held-instance -->
+While an instance is held, `instance_info` answers its true state, `resp 0 - 0 no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads it.
+<!-- END GENERATED protocol:held-instance -->
+
+A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
 daemon's alone). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
 taken by its text and the file's own links not followed, is inside a directory of the declared search path: `clap_path`
 for CLAP, `lv2_path` (with `lv2_extra`) for LV2. A bundle in the search path whose binary is a link out of it (Debian's
