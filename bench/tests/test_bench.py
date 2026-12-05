@@ -171,6 +171,44 @@ class Schema(unittest.TestCase):
 bench = load("bench_runner", os.path.join(BENCH, "lib", "bench.py"))
 
 
+class HeldRowNamed(unittest.TestCase):
+    """a row whose plugin-hostd add was held for qualification (R-112: no verdict, or a refused one) names that, never
+    'no JACK client' (Dexed on the Pi 5, 2026-12-04: its record refused by the store, so held at every rate)"""
+
+    class Ctl:
+        def __init__(self, replies):
+            self.replies, self.asked = replies, []
+
+        def cmd(self, line):
+            self.asked.append(line)
+            return self.replies.get(line, "resp -2")
+
+    class H:
+        def __init__(self, key, replies):
+            self.key, self.ctl = key, HeldRowNamed.Ctl(replies)
+
+    def test_a_held_instance_is_named_with_its_state(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 none 0 no-verdict 0 0"})
+        why = bench.missing_clients(h, ["effect_0"])
+        self.assertIn("held for qualification", why)
+        self.assertIn("effect_0 no-verdict", why)
+        self.assertNotIn("no JACK client", why)
+        self.assertEqual(h.ctl.asked, ["instance_info 0"])
+
+    def test_a_refused_verdict_is_named(self):
+        h = self.H("H2", {"instance_info 3": "resp 0 none 0 refused 0 0"})
+        self.assertIn("effect_3 refused", bench.missing_clients(h, ["effect_3"]))
+
+    def test_a_running_worker_with_no_client_is_still_no_jack_client(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 w1 1234 running 0 0"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+
+    def test_other_hosts_are_not_asked(self):
+        h = self.H("H3", {})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+        self.assertEqual(h.ctl.asked, [])
+
+
 class FakeJack:
     """libjack as far as the probe uses it: the calls are Python functions, the xrun callback is kept for the test
     to fire as JACK's notification thread would"""

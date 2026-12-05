@@ -507,6 +507,31 @@ def run(argv, env, timeout=None):
         raise JackUnanswered("JACK did not answer: %s could not run (%s)" % (argv[0], e.strerror))
 
 
+# the states plugin-hostd's instance_info answers for an instance it holds bypassed with no worker (R-112): no verdict
+# yet, or a refused one the person has not accepted (src/supervisor.c held_state)
+HELD_STATES = ("no-verdict", "refused")
+
+
+def missing_clients(host, added):
+    """why the clients `added` (effect_<id>) are not in the graph after the add. Under plugin-hostd an instance held
+    for qualification (R-112) has no worker by design: its row names it held, with the state instance_info answers,
+    so a plugin whose store record is missing or refused reads as that, never as "no JACK client" (Dexed, 2026-12-04).
+    Any other host, or an instance a worker holds: "no JACK client of ... is in the graph after the add".
+    pre: host.key names the host; for H2, host.ctl is connected. post: one sentence, never empty"""
+    held = []
+    if host.key == "H2" and getattr(host, "ctl", None) is not None:
+        for c in added:
+            m = re.match(r"effect_(\d+)$", str(c))
+            if not m:
+                continue
+            words = host.ctl.cmd("instance_info %s" % m.group(1)).split()
+            if words[:3] == ["resp", "0", "none"] and len(words) > 4 and words[4] in HELD_STATES:
+                held.append("%s %s" % (c, words[4]))
+    if held:
+        return "held for qualification (R-112), no worker by design: %s" % ", ".join(held)
+    return "no JACK client of %s is in the graph after the add" % ", ".join(map(str, added))
+
+
 def ports(env):
     """{client: {"audio_in": [...], "audio_out": [...], "midi_in": [...]}} from jack_lsp, in port order"""
     out, port = {}, None
@@ -2421,7 +2446,7 @@ class Runner:
                 added = clients
                 clients = [c for c in clients if c in graph]
                 if not clients:
-                    raise Failed("no JACK client of %s is in the graph after the add" % ", ".join(map(str, added)))
+                    raise Failed(missing_clients(host, added))
                 # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
                 side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
                                            if hkey in ("H3", "H4") or u.startswith("lv2:")))
