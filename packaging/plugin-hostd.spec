@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.11
+Version: 0.23.12
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,6 +211,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Sat Dec 05 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.12-1
+- probe: describe and panel give the scan the clap file's own name, decoded
+  once; a confined child's HOME is set before its descriptors close (#414)
+- qualification domain 0.1.3: the four words plugin-qualify writes are
+  declared (#423)
+
 * Fri Dec 04 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.11-1
 - bench: what each worker and plugin costs, per audio block, under each
   placement (#377)
