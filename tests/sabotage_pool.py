@@ -90,3 +90,96 @@ def run(arms, fn, jobs, emit, exclusive=lambda arm: False, label=str):
 
 def remove(tree):
     shutil.rmtree(tree, ignore_errors=True)
+
+
+# Shards (the CI split): ci.yml splits the long lists (the arms of tests/sabotage.py, the targets of `make test`) across runners,
+# shard k of n taking every n-th item from the (k-1)-th, so the slow kinds that sit together in a list spread over every
+# shard. Each shard writes a manifest of the whole list and of its own items; the job after them (shards_complete) holds
+# the manifests to covering the whole list once, so a shard that ran nothing, ran twice or never ran is red by name.
+def shard_of(spec):
+    """(k, n) of a shard spec 'k/n', 1 <= k <= n; SystemExit naming the spec otherwise"""
+    m = spec.split("/") if isinstance(spec, str) else []
+    if len(m) != 2 or not all(p.isdigit() for p in m) or not 1 <= int(m[0]) <= int(m[1]):
+        raise SystemExit("a shard is k/n with 1 <= k <= n, not '%s'" % spec)
+    return int(m[0]), int(m[1])
+
+
+def in_shard(index, shard):
+    """True when the item at place `index` of a list belongs to shard (k, n): every n-th item from the (k-1)-th"""
+    k, n = shard
+    return index % n == k - 1
+
+
+def write_manifest(path, shard, items, mine):
+    """the manifest of shard (k, n) over the list `items`: the whole list and the items this shard took, in list order"""
+    import json
+    with open(path, "w") as f:
+        json.dump({"shard": "%d/%d" % shard, "all": list(items), "mine": list(mine)}, f, indent=1)
+
+
+def shards_complete(manifests, n):
+    """every finding that keeps `manifests` (decoded manifests of one list) from covering it once with shards 1..n: a
+    shard missing or twice, a shard of another split, a list unlike the others, an item of no shard or of two"""
+    found = []
+    seen = {}
+    for m in manifests:
+        k, of = shard_of(m.get("shard", ""))
+        if of != n:
+            found.append("shard %d/%d is of a split into %d, not %d" % (k, of, of, n))
+        if k in seen:
+            found.append("shard %d/%d is there twice" % (k, n))
+        seen[k] = m
+    for k in range(1, n + 1):
+        if k not in seen:
+            found.append("shard %d/%d wrote no manifest: it did not run" % (k, n))
+    if not manifests:
+        return found or ["no manifest"]
+    whole = manifests[0].get("all", [])
+    if not whole:
+        found.append("the list is empty")
+    for m in manifests[1:]:
+        if m.get("all") != whole:
+            found.append("shard %s holds another list than shard %s" % (m.get("shard"), manifests[0].get("shard")))
+    owner = {}
+    for m in manifests:
+        for item in m.get("mine", []):
+            if item not in whole:
+                found.append("shard %s ran %r, which the list does not hold" % (m.get("shard"), item))
+            elif item in owner:
+                found.append("%r ran in shard %s and in shard %s" % (item, owner[item], m.get("shard")))
+            else:
+                owner[item] = m.get("shard")
+    for item in whole:
+        if item not in owner:
+            found.append("%r ran in no shard" % (item,))
+    return found
+
+
+if __name__ == "__main__":
+    # sabotage_pool.py select <k/n> <manifest> <item>...: the items of shard k/n, one per line, and its manifest written
+    # sabotage_pool.py complete <n> <manifest>...: red unless the manifests cover their list once with shards 1..n
+    import json, sys
+    if len(sys.argv) >= 4 and sys.argv[1] == "select":
+        shard = shard_of(sys.argv[2])
+        items = sys.argv[4:]
+        mine = [it for i, it in enumerate(items) if in_shard(i, shard)]
+        write_manifest(sys.argv[3], shard, items, mine)
+        print("\n".join(mine))
+    elif len(sys.argv) >= 3 and sys.argv[1] == "complete":
+        if not sys.argv[2].isdigit() or int(sys.argv[2]) < 1:
+            sys.exit("the number of shards is a whole number of 1 or more, not '%s'" % sys.argv[2])
+        n = int(sys.argv[2])
+        decoded = []
+        for path in sys.argv[3:]:
+            with open(path) as f:
+                decoded.append(json.load(f))
+        problems = shards_complete(decoded, n)
+        for p in problems:
+            print("FAIL %s" % p)
+        if problems:
+            sys.exit(1)
+        whole = decoded[0]["all"]
+        print("ok   %d shards cover the %d items of the list once each (%s)"
+              % (n, len(whole), ", ".join("%s: %d" % (m["shard"], len(m["mine"])) for m in sorted(decoded, key=lambda m: shard_of(m["shard"])))))
+    else:
+        sys.exit("usage: sabotage_pool.py select <k/n> <manifest> <item>... | complete <n> <manifest>...")

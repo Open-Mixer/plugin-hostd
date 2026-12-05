@@ -558,8 +558,34 @@ test-no-sha256-copy:
 	  echo "FAIL the sabotage arm: a planted SHA-256 is not found"; exit 1; fi
 	@echo "ok   SHA-256 is libcrypto's, and a planted copy is found"
 
-test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path check-no-moved-packages test-no-backcompat
+# every target of `make test`, in its order; test-verbs-contract last, as the recipe of `test` ran it after the rest
+TEST_TARGETS = test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path check-no-moved-packages test-no-backcompat check-declared-domain check-test-targets test-verbs-contract
+test: $(TEST_TARGETS)
+
+# every prerequisite of `test` is in TEST_TARGETS, the list the shards of ci.yml split: a `test: <target>` line elsewhere
+# would run under `make test` and in no shard
+.PHONY: check-test-targets
+check-test-targets:
+	@set -e; have=$$($(MAKE) -s -pq test 2>/dev/null | sed -n 's/^test: //p' | tr ' ' '\n' | sed '/^$$/d' | sort -u); \
+	want=$$(printf '%s\n' $(TEST_TARGETS) | sort -u); \
+	if [ "$$have" != "$$want" ]; then echo "FAIL the prerequisites of test are not TEST_TARGETS (< TEST_TARGETS, > test):"; \
+	  echo "$$want" > $@.want; echo "$$have" > $@.have; diff $@.want $@.have || true; rm -f $@.want $@.have; exit 1; fi; \
+	echo "ok   the $$(echo "$$want" | wc -l) prerequisites of test are TEST_TARGETS, the list the shards split"
+
+.PHONY: test-verbs-contract
+test-verbs-contract:
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
+
+# TEST_SHARD=<k>/<n>: every n-th target of TEST_TARGETS from the (k-1)-th (tests/sabotage_pool.py select), so ci.yml runs
+# `make test` on n runners at once; TEST_MANIFEST names the manifest the job after them holds to covering the list once.
+# The make below gets the caller's OMX_CONTRACT_PATH, not the one this make exports (with this checkout's contract.d,
+# which check-rendered refuses as a package with no manifest), so each target runs as under `make test`
+TEST_MANIFEST ?= test-shard.json
+.PHONY: test-shard
+test-shard:
+	@test -n "$(TEST_SHARD)" || { echo "test-shard: set TEST_SHARD=<k>/<n>" >&2; exit 1; }
+	@set -e; targets=$$(python3 tests/sabotage_pool.py select '$(TEST_SHARD)' '$(TEST_MANIFEST)' $(TEST_TARGETS)); \
+	  echo "test shard $(TEST_SHARD):" $$targets; OMX_CONTRACT_PATH='$(CALLER_CONTRACT_PATH)' $(MAKE) $$targets
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
 # every package manager step in CI bounded: a hung mirror is a fast red naming it, never a hang to the job's timeout
@@ -801,7 +827,12 @@ tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
-sabotage: $(PROG_TEST) $(FAKE) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
+# every file the tests its arms run read from the checkout (test-daemon's shims, test-probe's runner and stand-ins, test-jack's
+# programs): a shard of the table runs on a runner where no `make test` built them first. The LV2 fixture is named by
+# its path: LV2_FIXTURE is set further down, and a prerequisite is expanded where its rule is read (it was empty here)
+sabotage: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap \
+	  tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so \
+	  tests/jack_levels tests/host_scenarios tests/curve_reply
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
@@ -967,8 +998,8 @@ deps-check:
 check-no-moved-packages:
 	python3 tests/no_moved_packages.py
 
-# the words of the protocol are read from the domain plugin-hostd-protocol (tests/declared_domain.py)
-test: check-declared-domain
+# the words of the protocol are read from the domain plugin-hostd-protocol (tests/declared_domain.py); in TEST_TARGETS
+.PHONY: check-declared-domain
 check-declared-domain:
 	python3 tests/declared_domain.py
 

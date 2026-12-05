@@ -182,7 +182,12 @@ beside its clean twin. Without it those tests print `skip`.
 requires the named test to go red. The arms run side by side, `SABOTAGE_JOBS` at a time (default: the cores
 the process may use, at most 8), each in a directory of its own with its own range of test ports, and print in the
 order of the table; `SABOTAGE_JOBS=1` runs them one after the other. `SABOTAGE_KIND=<kind>` and `SABOTAGE_ONLY=<words>`
-run some of them.
+run some of them. `SABOTAGE_SHARD=<k>/<n>` runs every n-th arm of the table from the (k-1)-th, and
+`make test-shard TEST_SHARD=<k>/<n>` the same share of the targets of `make test` (`TEST_TARGETS`); with
+`SABOTAGE_MANIFEST` and `TEST_MANIFEST` each writes a manifest of the whole list and of its share, and
+`python3 tests/sabotage_pool.py complete <n> <manifest>...` is red unless the n manifests cover the list once each.
+ci.yml runs both lists that way, four shards of `make test` and eight of the table, each on a runner of its own, and its
+check `build and test` is that completeness and every shard green.
 
 The last verb is a suspect
 --------------------------
