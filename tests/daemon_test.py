@@ -2970,6 +2970,31 @@ def a_worker_the_daemon_stops_on_a_pin_refusal_blames_and_drops_nothing():
 
 
 @test
+def an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms():
+    """a plugin slower to instantiate than rpc_timeout_ms (GxDetune 16.4 s on a Pi 5, plugin-hostd#392) is added, and its
+    replay on a respawn too: an add waits add_timeout_ms. Another command still waits rpc_timeout_ms, and an add slower
+    than add_timeout_ms is stopped as before"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000})
+    try:
+        start = time.monotonic()
+        d.expect("add fake:slow_add_900 0", "resp 0")
+        took = time.monotonic() - start
+        check(took >= 0.9, "the add was answered when the instantiation ended: %.2f s" % took)
+        k, w = d.wait_up(0)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        check(not [l for l in d.log().splitlines() if "did not answer 'add" in l],
+              "neither the add nor its replay was stopped: %s" % d.log()[-400:])
+        r = d.send("param_set 0 wedge 1")
+        check(r == resp("VERB_DROPPED"), "any other command still waits rpc_timeout_ms: " + r)
+        r = d.send("add fake:slow_add_4000 1")
+        check(r == "resp -102", "an add slower than add_timeout_ms is stopped: " + r)
+    finally:
+        d.close()
+
+
+@test
 def a_worker_that_will_not_leave_on_sigterm_does_not_hold_the_daemon_up_while_it_is_stopped():
     """a worker that does not answer (and ignores SIGTERM, stuck in a plugin) is stopped by the daemon: SIGTERM at once,
     SIGKILL once PROC_TERM_GRACE_MS has passed, and the daemon serves the others meanwhile: the verb that timed out is

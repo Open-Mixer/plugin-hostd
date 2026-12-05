@@ -84,6 +84,15 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
+    # an add waits add_timeout_ms, never every other command's rpc_timeout_ms (#392)
+    ('an add waits rpc_timeout_ms again, as every other command does', 'src/supervisor.c',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);\n',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, g_conf.rpc_timeout_ms, &reply);\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
+    ('the replay of an add waits rpc_timeout_ms again', 'src/supervisor.c',
+     '    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)\n',
+     '    if (replay_line_code_within(w, i->add_line, g_conf.rpc_timeout_ms, &code) != RPC_OK)\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
     # core placement (docs/placement.md)
     ('a new worker is not pinned to the audio cores', 'src/supervisor.c',
      '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n', '        ;\n',
