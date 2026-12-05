@@ -347,7 +347,7 @@ class EnginesListCli(unittest.TestCase):
         self.assertEqual(len(obj["items"]), 42)
         self.assertIn("listed 42, new 0, removed 0", p.stderr)
         with open(out) as f:
-            self.assertEqual(len(json.load(f)["scenarios"]), 60)
+            self.assertEqual(len(json.load(f)["scenarios"]), 62)  # 60 + Sfizz on 8 channels, Pianoteq on 4
 
     def test_an_unreadable_page_exits_2(self):
         p = subprocess.run([sys.executable, "-I", TOOL,
@@ -355,6 +355,25 @@ class EnginesListCli(unittest.TestCase):
                            stderr=subprocess.PIPE, text=True)
         self.assertEqual(p.returncode, 2)
 
+
+
+class NativeWindow(unittest.TestCase):
+    """measure_window reads the xrun counters as the host rows do: window_xruns answers (xruns, counters, note); the
+    native window unpacked two and every H5 row of the Pi 5 run of 4 December failed with "too many values to
+    unpack (expected 2)" (FluidSynth and setBfree started and played)"""
+
+    def test_the_window_of_a_native_engine_reads_three_values(self):
+        bm = types.SimpleNamespace(
+            Failed=bench.Failed, samples=lambda pids: {1: {"rss": 2048, "pss": 1024, "ticks": 5, "vol": 1, "invol": 0}},
+            jack_log_xruns=bench.jack_log_xruns, jack_log_xrun_lines=lambda p, o: (0, 0, o),
+            window_xruns=bench.window_xruns, alive=lambda p: True, process_set=lambda c, a: [], CLK_TCK=100)
+        runner = types.SimpleNamespace(probe=types.SimpleNamespace(count=lambda: 0), jack_log=None, jack_log_end=0,
+                                       dsp_window=lambda w: [1.0, 2.0], args=types.SimpleNamespace(window=2))
+        r, notes = {}, []
+        native.measure_window(runner, bm, lambda: [1], r, 48000, 256, notes)
+        self.assertEqual(r["xruns"], 0)
+        self.assertEqual(r["dsp_load_avg"], 1.5)
+        self.assertIn("xruns_clients", r)
 
 if __name__ == "__main__":
     unittest.main()
