@@ -330,6 +330,13 @@ def main():
         r = panel("clap:/x/Surge%2XT.clap#" + CASES["clap-controls"].split("#")[1], ["--child", spaced])
         check(r.returncode == 2 and "percent" in r.stderr and not r.stdout,
               "panel: a path that is not percent-encoded is refused, exit 2 (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # decoded once, never twice: a file whose own name is a%20b.clap is written a%2520b.clap in the uri
+        literal = scratch(tmp, "scan-json-literal", "#!/bin/sh\n[ \"$1\" = --json ] && [ \"$2\" = '/x/a%%20b.clap' ] || exit 9\n"
+                          "cat '%s'\n" % scan)
+        os.chmod(literal, stat.S_IRWXU)
+        r = panel("clap:/x/a%2520b.clap#" + CASES["clap-controls"].split("#")[1], ["--child", literal])
+        check(r.returncode == 0 and "panel" in json.loads(r.stdout or "{}"),
+              "panel: a%%2520b.clap reaches the child as a%%20b.clap, decoded once (%d: %s)" % (r.returncode, r.stderr.strip()))
 
         # the child path: a stand-in for omx-clap-scan --fields, run under the runner's limits
         child = scratch(tmp, "omx-clap-scan", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\n"
