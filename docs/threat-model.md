@@ -47,8 +47,8 @@ Inputs
 | Settings file (`-c`, `$PLUGIN_HOSTD_CONF`, `~/.config/plugin-hostd.conf`) | local user | trusted: `mod_host`, `clap_host` and `probe` name programs the daemon executes |
 | The descriptions store (`panel.sqlite`: the base, the system layer, the user layer) | omx-panel's writers, a person's edits | read through `libomx-panel-store`, opened read-only; its groups name ports by symbol, and a symbol no port has is ignored |
 | `PATH` | the daemon's environment | trusted: the ask runs `plugin-qualify-sync`, `omx-panel` and the LV2 generators found on it |
-| Pin store, `<pin_store>.accepted`, history file | local user (and the daemon) | trusted |
-| `pins_dir` (`/usr/share/plugin-hostd/pins.d/*.pins`) | packager | trusted as it is |
+| The qualification store's learned pins and choices (the scope's layer), history file | local user (and the daemon) | trusted |
+| The qualification store's package pins (the system layer, imported by a package's install scriptlet) | packager | trusted as it is |
 | Qualification store (read through libplugin-qualification-db, the system store as root, else the user's) | plugin-qualify, local user | trusted; opened read-only by the library, which refuses a store of another schema |
 | Environment: `PATH`, `HOME`, `XDG_*`, `LV2_PATH`, `CLAP_PATH`, `OMX_DESCRIPTOR_DIR`, `DISPLAY`/`WAYLAND_DISPLAY` | local user | trusted; inherited by every worker |
 | Audio and MIDI | any JACK client | never read by the daemon; reach the plugin inside its worker |
@@ -65,7 +65,7 @@ Trust boundary
 The boundary is the command port. Whoever can connect to it can load a plugin from any path, set, accept and clear
 pins (`pin_set`, `pin_accept`, `pin_clear`), and so run code as the daemon's user; there is no authentication, so the
 default loopback bind is the only access control. Plugins, their bundles and what workers write back are on the far
-side of the boundary. The settings file, the pin store and the environment are on the near side: they belong to the
+side of the boundary. The settings file, the qualification store's layers and the environment are on the near side: they belong to the
 user the daemon runs as.
 
 What the code assumes and enforces
@@ -137,7 +137,8 @@ the format code are not driven by it.
 Gaps (no fuzz target):
 
 - LV2 Turtle reading in `src/lv2.c` (the hand-written scanner behind the pin's file list and the world narrowing).
-- Pin file and pin store parsing beyond the `pin_set` grammar (`file_read`, `line_read` in `src/pins.c`).
+- Pin parsing beyond the `pin_set` grammar (`row_read`, `line_read` in `src/pins.c`, over the store's rows; the old
+  files' lines are parsed by the store's writer at import).
 - Descriptor and panel JSON from the probe (`src/descriptors.c`, `src/describe.c`) and qualification records
   (`src/qualcost.c`); these are parsed by cJSON, itself not fuzzed here.
 - Preset files: no reader for them was found under `src/`; the path is passed to the worker, and their checks live

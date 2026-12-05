@@ -762,8 +762,8 @@ file (a `.ttl`) the SHA-256 of all its bytes (`file/1`). So a rebuild that chang
 the `.gnu_debuglink` CRC keeps the pin, and with it the verdict; a byte of code or data does not. A pin line recorded
 before the schemes holds the `file/1` digest of an ELF file: when that is the digest of the very file installed, the pin
 holds (the daemon says so on stderr, naming both digests), and a pin of the store keeps the file's `elf-load/1` digest
-from then on (the store is written again: its migration, never a new measurement); a pins_dir file is
-never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
+from then on (the store is written again: its migration, never a new measurement); a package's pin is
+never written by the daemon, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
 the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin
@@ -780,16 +780,18 @@ which the hash covers, in a world of that one bundle; so a pinned LV2 plugin get
 resolves to a pool is placed `own` and an explicit `pool:<name>` answers `PHD_ERR_PLACEMENT_INVALID`.
 
 Where the pin comes from is `pin_mode`. `strict` takes it from `pin_set`, from the qualification store's record of
-the plugin's files or from a `pins_dir` pin, and a plugin with no pin is refused. `first-use`, the default, records it: the first `add` of a plugin with no pin hashes its
-files and keeps the pin in the pin store (`$XDG_STATE_HOME/plugin-hostd/pins`). A plugin with no verdict is not
+the plugin's files or from a package's pin, and a plugin with no pin is refused. `first-use`, the default, records it: the first `add` of a plugin with no pin hashes its
+files and keeps the pin in the qualification store, its learned pins (the next section). A plugin with no verdict is not
 instantiated in any worker (R-112): the `add` answers, the instance exists and its insert passes dry, no worker holds it
 and none loads its code, until its pin carries a verdict or the user chooses with `pin_accept`. The daemon writes one
-request for its quick check into the qualify spool (`qualify/` in the directory of the pin store: one `*.request` file
+request for its quick check into the qualify spool (`$XDG_STATE_HOME/plugin-hostd/qualify`, else
+`$HOME/.local/state/plugin-hostd/qualify`: one `*.request` file
 per plugin, written whole by a temporary file renamed over its name, the lines `uri <uri>` and `file <path> <sha256>` for
 each file hashed) and says `qualify_requested <uri>` once the file is on disk, at most once for a plugin until a verdict
 lands. The daemon runs no check: the service that watches the spool does (plugin-qualify-spool, which qualifies the
 plugin as plugin-qualify-sync does), and its verdict arrives as a record of the plugin's files in the qualification
-store, never as a pin file. A verdict other than `refused`, read at the next tick or `pin_reload`, answers the request
+store, never as a pin file. A verdict other than `refused`, read at the next `add` or plan, on `pin_reload` or on the
+service's `pin_changed` notice, answers the request
 and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
@@ -799,15 +801,15 @@ verdict later turns `refused` keeps playing.
 While an instance is held, `instance_info` answers its true state, `resp 0 - 0 no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads it.
 <!-- END GENERATED protocol:held-instance -->
 
-A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
-daemon's alone). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
+A verdict never overwrites the user's choice (the qualification store's `pin_accepted`, the
+daemon's alone to write). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
 taken by its text and the file's own links not followed, is inside a directory of the declared search path: `clap_path`
 for CLAP, `lv2_path` (with `lv2_extra`) for LV2. A bundle in the search path whose binary is a link out of it (Debian's
 `calf.lv2/calf.so`) is learned, the pin holds the digest of the file the link resolves to and the log names both paths;
 a link put outside the search path that points into it is not. A plugin anywhere else stays unpinned and its `add` answers `-508` (`PIN_ABSENT`), so a controller cannot have any
 path it names trusted; such a plugin needs a `pin_set`, a store record of its files or a directory added to the search path. A host that pins by itself sets `pin_mode strict`.
-The pin store, a `pins_dir` file and `pin_set` carry one line format, `pin_set <uri> <files> <layout> [verdict=<word>]` with the
-verb optional in a file. In `first-use` only a pin with `verdict=in-process`, which the store gives a plugin
+The learned pins, a package's pins and `pin_set` carry one line format, `pin_set <uri> <files> <layout> [verdict=<word>]` with the
+verb optional in a file (the qualification store keeps them as rows of the same words). In `first-use` only a pin with `verdict=in-process`, which the store gives a plugin
 plugin-qualify judged fit to share, lets a plugin share a worker. A pin with `verdict=refused` names files that failed qualification. Their `add` answers `-516`
 (`PIN_REFUSED`), no worker sees it, and a replay is refused with the same code, until the user chooses to load the
 plugin anyway (`pin_accept`, below). A pin that changes to `refused` while
@@ -822,44 +824,70 @@ exactly those files and digests is its pin: the record's layout, and the verdict
 host profile `omx-clap-host` (its verdict, then its isolated step, then the history adjustment the store records for
 this machine's history class, the `host_class` setting or the class of the machine, then its pool step). Of several
 such records the worst verdict stands. A record of other bytes pins nothing. The store's pin holds over a pin the
-daemon learned; a controller's `pin_set` holds over it, and a `pins_dir` refusal over everything but the user's
+daemon learned; a controller's `pin_set` holds over it, and a package's refusal over everything but the user's
 choice. A store that cannot be opened is said once on stderr by its `qualification-db.*` name and pins nothing; a
 store that is not there pins nothing. There is no pin file: a settings line `pin_file` is refused by name
 (`bad setting 'pin_file'`) and the daemon does not start.
 
-The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255). The daemon asks the
-qualification store whether a layer is another file than the one it opened, and stats the `pins_dir` files, at every
-idle tick and before every `add`, and reads them again when one changed (a rewrite in place or a rename over it);
-`pin_reload` does the same at once. A `pin_set` of a controller is not in any file and is kept. Running instances keep running: one whose files
+### Pins from the qualification store, and from packages
+
+Every pin the daemon keeps is in the qualification store (plugin-db-qualification's store spec, section 3.10; the
+owner's ruling of 2026-12-05, plugin-hostd#429), the same store the verdicts and costs come from. There is no pin file
+and no pin directory: the settings `pin_store` and `pins_dir` are read by nothing.
+
+| what | where in the store | who writes it |
+| --- | --- | --- |
+| the pins the daemon learned on first use | the learned pins of the scope's layer | the daemon, through the store's writer (`plugin-qualification-db-write learned-pins`), after the reply, its whole table each time |
+| the user's choices (`pin_accept` over a refusal) | `pin_accepted` of the scope's layer | the daemon, the same way (`accepted`) |
+| the pins packages ship | the package pins of the system layer, read in either scope | the package's install scriptlet (`package-pins`) |
+
+At start, before it reads the store, the daemon runs the writer's `import-pins` of its scope: the pin store and the
+`.accepted` that plugin-hostd 0.23 kept (`$XDG_STATE_HOME/plugin-hostd/pins`, else `$HOME/.local/state/plugin-hostd/pins`)
+are imported, the same pins from the same lines, never measured again, and renamed `<file>.imported`, so the next start
+imports nothing. A line of them that is no pin refuses the whole import by name: nothing is written, the old file stays
+where it is for the operator to repair, the daemon says so and tries again at its next start, and learns into the store
+meanwhile. The plugin-hostd package's own install imports the `*.pins` files a package left in the old
+`/usr/share/plugin-hostd/pins.d` into the system layer, once. `plugin-qualification-db pins` prints every learned pin,
+package pin and choice of the store.
+
+The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255), but only when a plugin
+loads (the owner's ruling of 2026-12-03): at start, before every `add` or plan, on `pin_reload`, and on the
+`pin_changed` notice the qualification service sends when it writes a verdict. Then the daemon asks the store whether
+a layer is another file than the one it opened (`pqdb_changed`: the scope's layer, the base, or the system layer the
+package pins come from) and reads it again when one changed. An idle tick reads nothing of the store, not even that.
+A `pin_set` of a controller is in no store and is kept. Running instances keep running: one whose files
 the new pins refuse is logged on stderr, and its id in `worker_list` is followed by `!` until a pin holds it again. A plugin that changed since it was pinned is refused (-509, or -510 from the worker), the
 `pin_changed <uri> files|layout` event names what changed, and `pin_accept <uri>` takes the new pin.
 
-Pins that ship with packages live in a read-only layer of their own, under the host's. At start the daemon reads
-every `*.pins` file of `pins_dir` (`/usr/share/plugin-hostd/pins.d` by default; empty is none), in byte order of
-their names, in the same line format. A package drops its own file there, so its plugins and their pins are replaced
-in one transaction and removed together; plugin-hostd owns the directory and another package may co-own it. The
-daemon never writes it. A pin from this layer is trusted as it is, in both pin modes. The rules:
+Pins that ship with packages are a read-only layer of their own, under the host's. A package ships its pin lines as
+data and its install scriptlet imports them:
 
-- A pins.d pin with `verdict=refused` holds until the user chooses otherwise. The pin store, the qualification store
-  and `pin_set` never override it: `pin_set` of its uri answers `-516` (`PIN_REFUSED`), and a line of the pin store for
-  it is kept but has no effect, which stderr says at start.
+    plugin-qualification-db-write package-pins --scope system --package <name> <file>...
+
+which replaces that package's pins in one transaction; its uninstall runs the same with no file, which removes them.
+The daemon never writes them. They are read in byte order of the package names, in the same line format. A pin from
+this layer is trusted as it is, in both pin modes. The rules:
+
+- A package pin with `verdict=refused` holds until the user chooses otherwise. The learned pins, the qualification
+  store's records and `pin_set` never override it: `pin_set` of its uri answers `-516` (`PIN_REFUSED`), and a learned
+  pin of it is kept but has no effect, which stderr says at start.
 - A failed qualification is our advice, not a wall: the user decides. Under `pin_mode first-use`, `pin_accept <uri>` of
-  a plugin whose pin carries `verdict=refused`, from a pins.d file or the qualification store, or none (the plugin is bypassed, R-112), records the user's choice, kept beside the pin store in
-  `<pin_store>.accepted`, one uri per line, and takes the plugin's files as they are now as its pin, in the store with no
+  a plugin whose pin carries `verdict=refused`, from a package or the qualification store's records, or none (the plugin
+  is bypassed, R-112), records the user's choice, kept in the qualification store (`pin_accepted`), and takes the
+  plugin's files as they are now as its pin, in the store with no
   verdict: the user's choice, not a pass. The plugin then runs alone in a worker of its own, as any plugin not qualified
   for a shared one does, and an explicit `pool:<name>` answers `-501`. The choice holds across a restart and over a
   store record that a qualification writes again with the refusal, covers the
   files it was made for (files that change answer `-509` until `pin_accept` again), and `pin_clear` of the uri (or
   `all`) takes it back. Under `pin_mode strict` it counts for nothing: strict admits what passed qualification and
   nothing else, and `pin_accept` answers `-902` there.
-- Any other pins.d pin is under the host's layer. A pin of the same uri in the pin store, the qualification store or
+- Any other package pin is under the host's layer. A pin of the same uri the daemon learned, the qualification store's or
   from `pin_set` holds over it, and `pin_accept` of a plugin whose files differ from its package pin records the new files
   in the store, which then hold. `pin_clear` forgets the host's pin only: the package pin holds again.
-- When two pins.d files hold the same uri, a refusal wins; otherwise the file last in name order wins. Two lines of
-  one file follow the same rule, the later line in place of the later file.
-- A line outside the grammar, or longer than a pin line can be, is skipped and named on stderr; the rest of the file
-  is read. A file that cannot be read is named on stderr and skipped. A directory that is missing or empty holds no
-  pins and is no error.
+- When two packages pin the same uri, a refusal wins; otherwise the package last in name order wins. Two lines of
+  one package's file follow the same rule, the later line in place of the later package.
+- A line outside the grammar refuses the package's import by name (`pin-line`), and nothing of it is written; a pin of
+  the store that this version cannot take is named on stderr and skipped. No package pins is no error.
 
 What cannot be pinned:
 

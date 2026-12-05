@@ -17,6 +17,27 @@ libplugin-qualification-db, as it already reads the costs there. The pin file `/
 default when the settings name no `pin_file`, plugin-hostd#316) and plugin-qualify-sync's step that exports the store's
 verdicts into it are REMOVED. No compatibility path, no fallback to the file.
 
+## 1a. The ruling of 2026-12-05: every pin source in the store, read only when loading
+
+Owner, 2026-12-05 (plugin-hostd#429), completing section 1: the three pin sources section 8 kept as files move into the
+store too, migrated with SQL from the existing files and never measured again (2026-11-27), and the files and their
+settings go:
+
+- the first-use pin store (`pin_store`, `$XDG_STATE_HOME/plugin-hostd/pins`): the store's learned pins, which the daemon
+  hands the store's writer (`plugin-qualification-db-write learned-pins`), its whole table, off the loop;
+- `<pin_store>.accepted`, the user's choices over a refusal: the store's `pin_accepted` (`accepted`);
+- `pins_dir` (`/usr/share/plugin-hostd/pins.d/*.pins`): the store's package pins in the system layer, imported by a
+  package's install scriptlet (`package-pins`), which the daemon reads in either scope.
+
+At start the daemon runs the writer's `import-pins` of its scope, which brings the old pin store and its `.accepted` in
+and renames them `.imported`. The tables, the import and the reader's `pqdb_host_pins` and `pqdb_pins_accepted` are
+plugin-db-qualification's (its store spec, section 3.10, user_version 5). And with the ruling of 2026-12-03 the
+store is read only when loading (start, an `add` or plan, `pin_reload`, a written verdict's `pin_changed`): `sup_tick`
+no longer calls `sup_pins_poll`, and an idle tick makes no call into the store's reader at all. Sections 3, 6, 7 and 8
+below say what stood before this ruling where they name `pins_dir`, the pin store or the tick; this section holds over
+them. The settings `pin_store` and `pins_dir` are still rows of plugin-hostd-protocol's settings table, read by
+nothing; their removal is the protocol's (plugin-hostd-protocol, the follow-up of #429).
+
 ## 2. What the store holds, and what its reader does not give yet
 
 The store (plugin-db-qualification `schema/qualification.sql`, user_version 2; its spec

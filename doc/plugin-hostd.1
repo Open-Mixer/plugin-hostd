@@ -145,40 +145,51 @@ answers its path, with the same codes.
 With require_pins on,
 .B add
 admits only a plugin that has a pin.
+Every pin the daemon keeps is in the qualification store, the store the verdicts and costs come from: there is no pin
+file and no pin directory, and the settings pin_store and pins_dir are read by nothing.
 With pin_mode strict the pin comes from
 .BR pin_set ,
-from the qualification store's record of the plugin's files, or from a
-.B pins_dir
-pin; with pin_mode first\-use, the default, the first
+from the qualification store's record of the plugin's files, or from a package's pin; with pin_mode first\-use, the
+default, the first
 .B add
-of a plugin with no pin records it in the pin store and places the instance own.
+of a plugin with no pin records it in the store's learned pins (through
+.BR plugin\-qualification\-db\-write ,
+after the reply) and places the instance own.
 A change after that is refused and announced by the
 .B pin_changed
 event until
 .B pin_accept
 takes the new pin.
+The pins and the store are read at start, before an
+.B add
+or a plan, on
+.B pin_reload
+and on the
+.B pin_changed
+notice of a written verdict; never by an idle tick.
+At start the daemon imports the pin store and the
+.I .accepted
+file plugin\-hostd 0.23 kept below
+.IR $XDG_STATE_HOME/plugin\-hostd/ ,
+once (they are renamed
+.IR <file>.imported ).
 .PP
-Packages ship pins in a read\-only layer: every
-.I *.pins
-file of
-.B pins_dir
-(by default
-.IR /usr/share/plugin\-hostd/pins.d )
-is read at start, in name order, in the same line format.
-A pin there with verdict=refused holds until the user chooses otherwise: neither the pin store, the qualification store
-nor
+Packages ship pins in a read\-only layer: a package's install scriptlet imports its pin lines with
+.B plugin\-qualification\-db\-write package\-pins
+into the store's system layer, which the daemon reads in either scope, in the order of the packages' names.
+A pin there with verdict=refused holds until the user chooses otherwise: neither the learned pins, the qualification
+store's records nor
 .B pin_set
 overrides it, and
 .B pin_set
 of its uri answers \-516.
 Under pin_mode first\-use,
 .B pin_accept
-of such a plugin, or of one the qualification store refuses, records the user's choice (in the file
-.IR <pin_store>.accepted )
+of such a plugin, or of one the qualification store refuses, records the user's choice (in the store)
 and its files as its pin with no verdict, so it runs alone in a worker of its own;
 .B pin_clear
 takes the choice back, and under pin_mode strict it counts for nothing.
-Any other package pin is under the host's: a pin of the same uri in the pin store, the qualification store or from
+Any other package pin is under the host's: a learned pin of the same uri, the qualification store's or one from
 .B pin_set
 holds over it, and
 .B pin_clear
