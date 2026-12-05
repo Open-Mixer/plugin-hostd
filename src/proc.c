@@ -494,7 +494,7 @@ static void say_threads(char *out, size_t size, const char *task)
         out[used - 1] = '\0';
 }
 
-/* a worker that did not answer in rpc_timeout_ms is said before it is sent SIGTERM (and SIGKILL if it stays): the command, how long it waited, how much
+/* a worker that did not answer in its limit (rpc_timeout_ms, add_timeout_ms for an add) is said before it is sent SIGTERM (and SIGKILL if it stays): the command, how long it waited, how much
  * of the command it had not read, where each of its threads was, and the daemon's own threads, so a slow machine and a
  * worker stuck behind something each say which */
 static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
@@ -512,6 +512,11 @@ static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
 }
 
 int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+{
+    return proc_rpc_within(pid, fd, msg, conf->rpc_timeout_ms, reply);
+}
+
+int proc_rpc_within(pid_t pid, int fd, const char *msg, int timeout_ms, char **reply)
 {
     size_t len = strlen(msg) + 1, used = 0, cap = 256;
     char *buffer;
@@ -531,7 +536,7 @@ int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **repl
     for (;;)
     {
         struct pollfd pfd = { fd, POLLIN, 0 };
-        int left = conf->rpc_timeout_ms - (int)(proc_now_ms() - start), ready = 0;
+        int left = timeout_ms - (int)(proc_now_ms() - start), ready = 0;
         ssize_t n;
 
         /* a handled signal cuts the wait short: it is no timeout, the wait goes on for what is left of it */

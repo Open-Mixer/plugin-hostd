@@ -51,6 +51,7 @@
  *                               FAKE_PIN_EXPECT_HANG: it is never answered)
  *   add (FAKE_REFUSE_ADD=<file>) every add answers -101 while the file exists, as a worker refuses a plugin it cannot
  *                               load: made after the first adds, a chain's worker refuses its replay
+ *   add <uri slow_add_<ms>...>  answered only after <ms>, as a plugin that is slow to instantiate
  *   chain_expect <n> <chain>    the next add of <n> joins that chain: it answers -902 when FAKE_REFUSE_CHAIN_MEMBER names
  *                               <n>, as a worker does for a plugin not as wide as the head's output (FAKE_NO_CHAIN_EXPECT:
  *                               the verb is unknown, -902)
@@ -539,6 +540,10 @@ static void receive(msg_t *msg)
         /* a plugin that aborts in instantiate on mod-host (a Qt body with no display): the adapter refuses it first */
         if (strstr(tok[1], "crash_on_add") || (strncmp(tok[1], "lv2:", 4) && strstr(tok[1], "abort_on_mod_host")))
             crash();
+        /* slow_add_<ms> in the uri: the instantiation takes that long before the add is answered, as GxDetune's 16 s
+         * on a Pi 5 (plugin-hostd#392) */
+        if (strstr(tok[1], "slow_add_"))
+            usleep((useconds_t)atoi(strstr(tok[1], "slow_add_") + strlen("slow_add_")) * 1000u);
         if (!strncmp(tok[1], "lv2:", 4) && adapter_refusal(tok[1]))
         {
             /* what omx-clap-host does for a plugin its LV2 adapter cannot run: the code on stderr and after the error */
