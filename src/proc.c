@@ -628,11 +628,90 @@ static int manifest_prefixed(const char *text, const char *uri)
     return 0;
 }
 
-/* MANIFEST_NAMES when the bundle's manifest names the plugin, and MANIFEST_REALISES when it also holds a binary: a bundle
- * that only adds to a plugin, such as a generated MOD GUI, names it too and cannot run it */
+/* MANIFEST_NAMES when the bundle's manifest names the plugin, and MANIFEST_REALISES when the bundle also holds a plugin
+ * binary: in the manifest, or in a Turtle file the manifest links, as lilv reads both (eq10q's sapistaEQv2.lv2 and
+ * lv2-stereo-mixer name lv2:binary only in their linked file). A bundle that only adds to a plugin, such as a generated
+ * MOD GUI or a GTK UI bridge whose manifest holds a ui:binary, names it too and cannot run it (plugin-qualify#274) */
 enum { MANIFEST_NOT, MANIFEST_NAMES, MANIFEST_REALISES };
 
 unsigned long proc_manifest_reads;
+
+/* whether Turtle `text` holds a plugin binary: a "binary" predicate (a prefixed name ending ":binary" or an IRI ending
+ * "#binary>", never a word that only contains it, such as a uri) that is not the UI extension's (ui:binary, or its full
+ * IRI), which names a UI's library and runs no plugin */
+static int holds_plugin_binary(const char *text)
+{
+    const char *at;
+
+    for (at = text; (at = strstr(at, "binary")) != NULL; at += 6)
+    {
+        size_t before = (size_t)(at - text);
+        int after = (unsigned char)at[6];
+
+        if (before == 0 || (at[-1] != ':' && at[-1] != '#'))
+            continue;
+        if (at[-1] == ':' ? name_char(after) && after != '.' : after != '>')
+            continue;
+        if (before >= 3 && !strncmp(at - 3, "ui:", 3) && (before == 3 || !name_char((unsigned char)at[-4])))
+            continue;
+        if (before >= 14 && !strncmp(at - 14, "extensions/ui#", 14))
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* the text of the file `name` of `bundle`, malloc'd, when it is a regular file of at most MANIFEST_MAX bytes; NULL
+ * otherwise. Counted as a manifest read */
+static char *bundle_text(const char *bundle, const char *name)
+{
+    char path[PATH_MAX];
+    FILE *file;
+    long size;
+    char *text;
+    size_t got;
+
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s", bundle, name) >= sizeof(path))
+        return NULL;
+    proc_manifest_reads++;
+    if (!(file = fopen(path, "rb")))
+        return NULL;
+    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 || size > MANIFEST_MAX || fseek(file, 0, SEEK_SET) != 0 ||
+        !(text = malloc((size_t)size + 1)))
+    {
+        fclose(file);
+        return NULL;
+    }
+    got = fread(text, 1, (size_t)size, file);
+    fclose(file);
+    text[got] = '\0';
+    return text;
+}
+
+/* whether a Turtle file the manifest `text` links by a relative IRI (<name.ttl>, inside the bundle: no scheme, no "..")
+ * holds a plugin binary */
+static int linked_binary(const char *bundle, const char *text)
+{
+    const char *open, *close;
+
+    for (open = strchr(text, '<'); open && (close = strchr(open, '>')) != NULL; open = strchr(close, '<'))
+    {
+        char name[PATH_MAX], *linked;
+        size_t len = (size_t)(close - open - 1);
+        int holds;
+
+        if (len < 5 || len >= sizeof(name) || strncmp(close - 4, ".ttl", 4) || memchr(open + 1, ':', len))
+            continue;
+        snprintf(name, sizeof(name), "%.*s", (int)len, open + 1);
+        if (strstr(name, "..") || !strcmp(name, "manifest.ttl") || !(linked = bundle_text(bundle, name)))
+            continue;
+        holds = holds_plugin_binary(linked);
+        free(linked);
+        if (holds)
+            return 1;
+    }
+    return 0;
+}
 
 static int manifest_names(const char *bundle, const char *uri)
 {
@@ -667,7 +746,7 @@ static int manifest_names(const char *bundle, const char *uri)
     snprintf(needle, sizeof(needle), "<%s>", uri);
     found = MANIFEST_NOT;
     if (strstr(text, needle) != NULL || manifest_prefixed(text, uri))
-        found = strstr(text, "binary") != NULL ? MANIFEST_REALISES : MANIFEST_NAMES;
+        found = holds_plugin_binary(text) || linked_binary(bundle, text) ? MANIFEST_REALISES : MANIFEST_NAMES;
     free(text);
     return found;
 }

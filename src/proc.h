@@ -238,7 +238,8 @@ typedef void (*proc_lv2_version_fn)(const char *bundle, const char *uri, long *m
  * @brief The bundle of LV2_PATH that is the plugin `uri`, by plugin-db's declared rule (PLUGIN_DB_BUNDLE_RULES,
  *        newest-version).
  *
- * Of the bundles whose manifest realises it (or, when none does, that name it), the highest version `version` reads
+ * Of the bundles that realise it (the manifest names it, and it or a Turtle file it links holds a plugin binary, never
+ * only a ui:binary; or, when none does, that name it), the highest version `version` reads
  * (none read, NULL, is all of version 0), and of equal versions the first in the path, each directory's bundles in
  * byte order of their names. A bundle found realising the plugin is remembered by search path and uri, and answered
  * again with only its manifest read while no directory of the path has changed.
