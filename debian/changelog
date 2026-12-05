@@ -1,3 +1,15 @@
+plugin-hostd (0.23.11) unstable; urgency=medium
+
+  * Every pin is the qualification store's: the learned pins, the user's
+    pin_accept choices and the packages' pins, read through
+    libplugin-qualification-db 0.1.12 and written through
+    plugin-qualification-db-write; the old pin store and its .accepted are
+    imported at start; no pins.d (#429)
+  * The pins and the store are read only when loading, never by the idle
+    tick (#404)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sat, 05 Dec 2026 12:00:00 +0100
+
 plugin-hostd (0.23.10) unstable; urgency=medium
 
   * add_timeout_ms: an add and its replay wait for the plugin to

@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.10
+Version: 0.23.11
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -221,6 +221,15 @@ fi
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Sat Dec 05 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.11-1
+- Every pin is the qualification store's: the learned pins, the user's
+  pin_accept choices and the packages' pins, read through
+  libplugin-qualification-db 0.1.12 and written through
+  plugin-qualification-db-write; the old pin store and its .accepted are
+  imported at start; no pins.d (#429)
+- The pins and the store are read only when loading, never by the idle tick
+  (#404)
+
 * Fri Dec 04 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.10-1
 - add_timeout_ms: an add and its replay wait for the plugin to instantiate
   (#392, #394)
