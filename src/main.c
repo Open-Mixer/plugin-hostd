@@ -31,6 +31,7 @@
 #include <utils.h>
 
 #include "conf.h"
+#include "confine.h"
 #include "descriptions.h"
 #include "descriptions_open.h"
 #include "descriptors.h"
@@ -310,6 +311,8 @@ int main(int argc, char **argv)
     /* the workers, the probe and the scanners run with no window: with no display, Qt is given one that needs none, so
      * a Qt-linked plugin does not abort as it is instantiated; every process the daemon starts inherits it */
     phd_headless_qt();
+    /* a plugin may need a HOME, and a unit may start the daemon with none (#414): each child gets its user's */
+    (void)proc_child_home_prepare();
     while ((opt = getopt_long(argc, argv, "np:f:b:c:Vh", long_options, &opt_index)) != -1)
     {
         switch (opt)

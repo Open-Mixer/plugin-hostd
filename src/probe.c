@@ -2386,6 +2386,8 @@ int main(int argc, char **argv)
     const char *protocol = NULL;
     int complete = 1, fd;
 
+    /* the scan and the measured child may need a HOME the caller did not give (Surge XT, #414) */
+    (void)proc_child_home_prepare();
     if (argc >= 2 && !strcmp(argv[1], "describe"))
         return describe_main(argc, argv);
     if (argc >= 2 && !strcmp(argv[1], "panel"))
