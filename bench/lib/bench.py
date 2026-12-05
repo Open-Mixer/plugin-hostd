@@ -5,6 +5,7 @@ import argparse
 import ctypes
 import datetime
 import glob
+import itertools
 import json
 import os
 import re
@@ -23,16 +24,20 @@ import wave
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import soundness  # noqa: E402
+import native  # noqa: E402
 BENCH = os.path.dirname(HERE)
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
 HOSTS = ("H1", "H2", "H3", "H4")
+# the hosts that are no plugin host: the console's native strips (H0) and a Zynthian native engine (H5), lib/native.py
+ALL_HOSTS = native.NATIVE_HOSTS + HOSTS
 HOST_PROGRAM = {"H1": "omx-clap-host", "H2": "plugin-hostd", "H3": "mod-host", "H4": "jalv"}
 MARK = "OMX_BENCH_RUN"
 TAG = "omx-bench-%d" % os.getpid()
 RECOVER_LIMIT_S = 30.0
 READY_LIMIT_S = 20.0
-POOL_MAX = 8  # plugin-hostd's pool_max: a full pool opens a second one, which these rows do not read
+POOL_MAX = 8  # plugin-hostd's pool_max, the default of --pool-max: a full pool opens <name>#2, which a row counts
+POOL_NAME = "fx"  # the pool every pooled row adds into (one pool shared by the strips of the row, --pool shared)
 # the real-time priority asked of the private JACK server (jackd -P): the value Zynthian's jack2.service asks. It is
 # only asked: whether jackd got it is read back from /proc after it starts (server_priority_note), and the run refuses
 # to start when it could see a JACK server of someone else above it or an IRQ thread at or above it (priority_refusal).
@@ -389,8 +394,11 @@ CAPTURE_S = 1
 # ---------------------------------------------------------------- repeats
 
 MEASURED = ("dsp_load_avg", "dsp_load_max", "rss_mb", "add_ms", "recover_ms", "processes", "rss_mb_total",
-            "pss_mb_total", "cpu_pct", "ctx_switches", "ctx_involuntary", "ctx_jackd", "ctx_jackd_involuntary", "xruns", "latency_frames", "jack_clients")
-COUNTS = ("processes", "ctx_switches", "ctx_involuntary", "ctx_jackd", "ctx_jackd_involuntary", "xruns", "latency_frames", "samples", "jack_clients")
+            "pss_mb_total", "cpu_pct", "ctx_switches", "ctx_involuntary", "ctx_jackd", "ctx_jackd_involuntary", "xruns", "latency_frames", "jack_clients",
+            "xruns_driver", "xruns_clients", "xruns_log", "cycle_end_p50", "cycle_end_p99", "cycle_end_p999", "cycle_end_max",
+            "misses_per_hour")
+COUNTS = ("processes", "ctx_switches", "ctx_involuntary", "ctx_jackd", "ctx_jackd_involuntary", "xruns", "latency_frames", "samples", "jack_clients",
+          "xruns_driver", "xruns_clients", "xruns_log")
 
 
 def aggregate(runs, wanted=None):
@@ -756,6 +764,23 @@ class ProbeProcess:
             self._kill()
 
 
+class CycleProcess(ProbeProcess):
+    """the CycleProbe of one row in a process of its own (cycle_probe_child), spoken to as ProbeProcess speaks to the
+    xrun probe: a hung call costs the row, never the run. `port` is its input, wired from the row's last output"""
+
+    def __init__(self, server, procs, argv=None):
+        super().__init__(server, procs, argv or [sys.executable, "-I", os.path.abspath(__file__), "--cycle-probe-child",
+                                                 server])
+        self.proc.name = "omx-bench-cycle"
+        self.port = CycleProbe.CLIENT + ":in"
+
+    def mark(self):
+        return self._ask("mark")
+
+    def read(self):
+        return self._ask("read")
+
+
 def log_size(logdir, name):
     try:
         return os.path.getsize(os.path.join(logdir, name + ".log"))
@@ -776,23 +801,33 @@ def log_since(logdir, name, start):
 def jack_log_xruns(path, offset):
     """the xrun events the JACK server's own log names from offset on, and the new end of the file. The server
     writes one XRun line per client that missed the cycle, all of them together, so a run of consecutive lines that
-    name an xrun is one event, whatever the number of clients late in it"""
+    name an xrun is one event, whatever the number of clients late in it (jack_log_xrun_lines)"""
+    _, events, end = jack_log_xrun_lines(path, offset)
+    return events, end
+
+
+def jack_log_xrun_lines(path, offset):
+    """(late-client lines, events, new end) the JACK server's log names from offset on: jack2 writes one
+    `JackEngine::XRun: client ...` line per client that missed the cycle (jack_log_xruns groups a run of them into one
+    event). Each such line is one xrun notification the probe also hears"""
     try:
         with open(path, "rb") as f:
             f.seek(offset)
             raw = f.read()
     except OSError:
-        return 0, offset
-    events, in_burst = 0, False
+        return 0, 0, offset
+    lines = events = 0
+    in_burst = False
     for line in raw.decode(errors="replace").splitlines():
         named = "xrun" in line.lower()
+        lines += 1 if named else 0
         if named and not in_burst:
             events += 1
         in_burst = named
-    return events, offset + len(raw)
+    return lines, events, offset + len(raw)
 
 
-# the two sources of a window's xruns agree when they differ by no more than this, or a tenth of the larger
+# the counters of a window agree when they differ by no more than this, or a tenth of the larger
 XRUN_TOLERANCE = 2
 
 
@@ -800,18 +835,159 @@ def xrun_sources_agree(counted, logged):
     return abs(counted - logged) <= max(XRUN_TOLERANCE, max(counted, logged) // 10)
 
 
-def window_xruns(counted, logged):
-    """(xruns, note) of one window from its two sources: what the probe's callback counted (the driver's overrun of
-    the period, sent to every client) and the events the server's own log names (a client that missed the cycle,
-    sent to that client alone, which the probe never hears). The row's count is the larger, so a deaf probe or a
-    quiet log never understates; when the two disagree past XRUN_TOLERANCE the note carries both. `logged` None is a
-    server with no such log (PipeWire, --stack pipewire): the probe's count alone"""
+def window_xruns(counted, logged, late_lines=None):
+    """(xruns, counters, note) of one window from three counters (review 2026-12-02, F12):
+
+      xruns_clients  what the probe's xrun callback counted. jack2 notifies every client once for each overrun of the
+                     driver AND once for each client that missed the cycle, so 16 late clients of one cycle are 16
+      xruns_log      the events of the server's own log: a run of consecutive `client ... was not finished` lines is
+                     one event, whatever the number of clients in it
+      xruns_driver   the driver's overruns: the probe's count less the late-client lines of the log (each of those
+                     lines is a notification the probe heard too), never below 0
+
+    The row's xruns is the driver's; the other two stand beside it and no rule takes the larger. `logged` None is a
+    server with no such log (--stack pipewire): the probe's count alone is the row's, and the other two are None.
+    Pre: counted >= 0; logged and late_lines both None or both counts"""
+    if counted < 0:
+        raise ValueError("window_xruns: a negative probe count %r" % (counted,))
     if logged is None:
-        return counted, ""
+        return counted, {"xruns_clients": counted, "xruns_log": None, "xruns_driver": None}, ""
+    if late_lines is None:
+        late_lines = logged
+    if counted < late_lines:
+        # the probe missed notifications the log proves were sent: the driver's count is not known, and the row
+        # counts the log's events rather than read a deaf probe as no xrun
+        counters = {"xruns_clients": counted, "xruns_log": logged, "xruns_driver": None}
+        note = "" if xrun_sources_agree(counted, logged) else (
+            "xruns: the probe heard %d notification(s), jackd logged %d event(s); the driver's count is not known"
+            % (counted, logged))
+        return logged, counters, note
+    driver = counted - late_lines
+    counters = {"xruns_clients": counted, "xruns_log": logged, "xruns_driver": driver}
     note = ""
     if not xrun_sources_agree(counted, logged):
-        note = "xruns: the probe counted %d, jackd logged %d event(s)" % (counted, logged)
-    return max(counted, logged), note
+        note = "xruns: the driver overran %d time(s); the probe heard %d notification(s), jackd logged %d event(s)" % (
+            driver, counted, logged)
+    return driver, counters, note
+
+
+# ---------------------------------------------------------------- cycle end, from a client at the end of the graph
+
+
+def cycle_summary(ends_us, period_us, seconds):
+    """{period_us, cycle_end_p50, cycle_end_p99, cycle_end_p999, cycle_end_max, misses_per_hour} of the cycle-end times
+    one window recorded (µs from the start of each cycle to the moment the probe at the end of the graph ran): the worst
+    case a DSP-load mean hides. A miss is a cycle that ended past its period. Empty input reads None for each figure.
+    Pre: period_us > 0 and seconds > 0"""
+    if not period_us > 0 or not seconds > 0:
+        raise ValueError("cycle_summary: the period and the window must be positive (%r, %r)" % (period_us, seconds))
+    out = {"period_us": round(period_us, 1)}
+    if not ends_us:
+        out.update({k: None for k in ("cycle_end_p50", "cycle_end_p99", "cycle_end_p999", "cycle_end_max",
+                                       "misses_per_hour")})
+        return out
+    v = sorted(ends_us)
+
+    def pct(q):
+        return round(v[min(len(v) - 1, int(q * len(v)))], 1)
+    out.update({"cycle_end_p50": pct(0.50), "cycle_end_p99": pct(0.99), "cycle_end_p999": pct(0.999),
+                "cycle_end_max": round(v[-1], 1),
+                "misses_per_hour": round(sum(1 for x in v if x > period_us) * 3600.0 / seconds, 1)})
+    return out
+
+
+class CycleProbe:
+    """a JACK client whose input is wired from the row's last output, so the graph runs it after every plugin: its
+    process callback stores, each cycle, the time since the cycle began (jack_get_cycle_times) into a preallocated
+    array. Runs in a process of its own (cycle_probe_child) with nothing else to do, so its callback never waits for
+    the interpreter. Its cost is one Python call a cycle (tens of µs on a Pi 5), said in bench/README.md"""
+
+    CLIENT = "omx-bench-cycle"
+    MAX_CYCLES = 1 << 20  # 8 MB of doubles: a 600 s window at 192000/128 is 900 000 cycles
+
+    def __init__(self, server, lib):
+        self.lib = lib
+        vp, ci, u32, u64 = ctypes.c_void_p, ctypes.c_int, ctypes.c_uint32, ctypes.c_uint64
+        for name, res, args in (
+                ("jack_client_open", vp, [ctypes.c_char_p, ci, ctypes.POINTER(ci), ctypes.c_char_p]),
+                ("jack_port_register", vp, [vp, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_ulong]),
+                ("jack_set_process_callback", ci, [vp, vp, vp]),
+                ("jack_activate", ci, [vp]), ("jack_deactivate", ci, [vp]), ("jack_client_close", ci, [vp]),
+                ("jack_get_time", u64, []),
+                ("jack_get_cycle_times", ci, [vp, ctypes.POINTER(u32), ctypes.POINTER(u64), ctypes.POINTER(u64),
+                                              ctypes.POINTER(ctypes.c_float)])):
+            fn = getattr(lib, name)
+            fn.restype, fn.argtypes = res, args
+        status = ctypes.c_int(0)
+        self.client = lib.jack_client_open(self.CLIENT.encode(), JackProbe.NO_START | JackProbe.SERVER_NAME,
+                                           ctypes.byref(status), server.encode())
+        if not self.client:
+            raise SystemExit("bench: the cycle probe cannot open a JACK client (status %d)" % status.value)
+        lib.jack_port_register(self.client, b"in", b"32 bit float mono audio", 0x1, 0)  # JackPortIsInput
+        import array
+        self.ends = array.array("d", bytes(8 * self.MAX_CYCLES))
+        self.n = 0
+        self.period = 0.0
+        self._f, self._cur, self._next, self._per = u32(), u64(), u64(), ctypes.c_float()
+        self._cb = ctypes.CFUNCTYPE(ci, u32, vp)(self._process)
+        lib.jack_set_process_callback(self.client, self._cb, None)
+        if lib.jack_activate(self.client) != 0:
+            raise SystemExit("bench: cannot activate the cycle probe")
+
+    def _process(self, _nframes, _arg):
+        lib = self.lib
+        if lib.jack_get_cycle_times(self.client, ctypes.byref(self._f), ctypes.byref(self._cur),
+                                    ctypes.byref(self._next), ctypes.byref(self._per)) == 0:
+            if self.n < len(self.ends):
+                self.ends[self.n] = float(lib.jack_get_time() - self._cur.value)
+                self.n += 1
+            self.period = self._per.value
+        return 0
+
+    def mark(self):
+        """forget what was recorded: the window starts now"""
+        self.n = 0
+
+    def ends_us(self):
+        return list(self.ends[:self.n])
+
+    def close(self):
+        if self.client:
+            self.lib.jack_deactivate(self.client)
+            self.lib.jack_client_close(self.client)
+            self.client = None
+
+
+def cycle_probe_child(server):
+    """the process the runner starts for the CycleProbe: `mark` starts the window, `read` answers the cycle-end times
+    and the period (one JSON line), `close` ends it"""
+    reply = os.fdopen(os.dup(1), "w")
+    os.dup2(2, 1)
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    ctypes.CDLL(None).prctl(1, int(signal.SIGKILL))  # PR_SET_PDEATHSIG
+    try:
+        lib = ctypes.CDLL("libjack.so.0", use_errno=True)
+        probe = CycleProbe(server, lib)
+    except (OSError, SystemExit) as e:
+        reply.write(json.dumps({"error": str(e)}) + "\n")
+        reply.flush()
+        return
+    reply.write(json.dumps({"ok": CycleProbe.CLIENT + ":in"}) + "\n")
+    reply.flush()
+    for line in sys.stdin:
+        op = json.loads(line)["op"]
+        if op == "mark":
+            probe.mark()
+            answer = {"ok": None}
+        elif op == "read":
+            answer = {"ok": {"ends_us": probe.ends_us(), "period_us": probe.period}}
+        else:
+            probe.close()
+            reply.write(json.dumps({"ok": None}) + "\n")
+            reply.flush()
+            return
+        reply.write(json.dumps(answer) + "\n")
+        reply.flush()
 
 
 # ---------------------------------------------------------------- the protocol
@@ -905,9 +1081,30 @@ def write_sys(path, value):
     return False
 
 
+# what a board maker leaves in a DMI field it did not fill (desk-20261202-1 read "Default string Default string")
+DMI_PLACEHOLDERS = re.compile(r"^(default string|to be filled by o\.?e\.?m\.?|system product name|system manufacturer|"
+                              r"not applicable|none|o\.?e\.?m\.?|unknown|x\.x)$", re.I)
+
+
+def dmi_model(get, hostname):
+    """the machine's model from DMI: sys_vendor product_name, then board_vendor board_name for a field the maker left a
+    placeholder in, then the hostname; never a placeholder (review 2026-12-02, F23). `get(name)` reads
+    /sys/class/dmi/id/<name> ("" when absent). Post: a non-empty string with no placeholder word in it"""
+    def real(name):
+        v = (get(name) or "").strip()
+        return "" if not v or DMI_PLACEHOLDERS.match(v) else v
+    for pair in (("sys_vendor", "product_name"), ("board_vendor", "board_name")):
+        vendor, name = real(pair[0]), real(pair[1])
+        if name:
+            return ("%s %s" % (vendor, name)).strip()
+    out = hostname or "unknown"
+    assert out and not DMI_PLACEHOLDERS.match(out), out
+    return out
+
+
 def machine(cls):
-    model = read("/proc/device-tree/model") or " ".join(
-        x for x in (read("/sys/class/dmi/id/sys_vendor"), read("/sys/class/dmi/id/product_name")) if x) or "unknown"
+    host = socket.gethostname() or "unknown"
+    model = read("/proc/device-tree/model") or dmi_model(lambda n: read("/sys/class/dmi/id/" + n), host)
     cpu = ""
     for line in read("/proc/cpuinfo").splitlines():
         if line.lower().startswith("model name"):
@@ -929,7 +1126,7 @@ def machine(cls):
             rel[k] = v.strip('"')
     os_name = ("%s %s" % (rel.get("NAME", "Linux").split()[0], rel.get("VERSION_ID", ""))).strip()
     return {"class": cls, "model": model, "cpu": cpu or "unknown", "cores": os.cpu_count() or 1, "ram_mb": mem,
-            "os": os_name, "kernel": os.uname().release, "governor": governor_now()}
+            "os": os_name, "kernel": os.uname().release, "governor": governor_now(), "hostname": host}
 
 
 def package_of(path):
@@ -950,6 +1147,68 @@ def package_of(path):
                 pkg, v = r.stdout.splitlines()[0].split(" ", 1)
                 return pkg, v
     return None, None
+
+
+def apt_origin(policy):
+    """the origin of the installed version in `apt-cache policy <pkg>` output: the first source line under the `***`
+    line, as `<url> <suite/component>`; "local" when the only source is dpkg's status file (installed from a file);
+    None when nothing is installed"""
+    lines = policy.splitlines()
+    for n, line in enumerate(lines):
+        if line.strip().startswith("***"):
+            for src in lines[n + 1:]:
+                words = src.split()
+                if len(words) < 2 or not words[0].lstrip("-").isdigit():
+                    break
+                if words[1] == "/var/lib/dpkg/status":
+                    continue
+                return " ".join(words[1:3])
+            return "local"
+    return None
+
+
+# a dnf origin that is no channel: installed from a file on the command line, or not known
+DNF_NO_CHANNEL = ("@commandline", "<unknown>", "@System", "")
+
+
+def package_channel(pkg):
+    """where the installed package `pkg` came from: the apt origin (apt_origin) or dnf's from_repo; None when it cannot
+    be read. A value of `local` or in DNF_NO_CHANNEL is no channel"""
+    if shutil.which("apt-cache"):
+        r = subprocess.run(["apt-cache", "policy", pkg], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0:
+            return apt_origin(r.stdout)
+    if shutil.which("dnf"):
+        r = subprocess.run(["dnf", "-q", "repoquery", "--installed", "--qf", "%{from_repo}\n", pkg],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.split()[0]
+    return None
+
+
+def from_a_channel(origin):
+    return bool(origin) and origin != "local" and origin not in DNF_NO_CHANNEL
+
+
+def package_version(pkg):
+    """the installed version of the package named `pkg`, from dpkg or rpm; None when it is not installed"""
+    if shutil.which("dpkg-query"):
+        r = subprocess.run(["dpkg-query", "-W", "-f", "${Status} ${Version}", pkg], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0 and "installed" in r.stdout.split(" ", 3)[:3]:
+            return r.stdout.rsplit(" ", 1)[-1] or None
+    if shutil.which("rpm"):
+        r = subprocess.run(["rpm", "-q", "--qf", "%{VERSION}-%{RELEASE}", pkg], stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+# the packages a run records beside the hosts' programs (review 2026-12-02, §3.3 Versions): the libraries the hosts run
+# on and the qualification store the daemon reads; each recorded with the channel it came from
+LIBRARY_PACKAGES = ("omx-clap-core", "libomx-clap1", "omx-dsp", "libomx-dsp1", "plugin-qualify",
+                    "plugin-qualification-db", "plugin-qualification-records", "omx-plugins-clap", "omx-plugins-lv2")
 
 
 def program_version(name):
@@ -976,14 +1235,72 @@ def pipewire_software():
     return {"jack": program_version("pipewire"), "wireplumber": program_version("wireplumber")}
 
 
-def software(plugin_files):
-    sw = {"plugin-hostd": program_version("plugin-hostd"), "omx-clap-host": program_version("omx-clap-host"),
-          "mod-host": program_version("mod-host"), "jalv": program_version("jalv"), "jack": program_version("jackd")}
+PROGRAMS = (("plugin-hostd", "plugin-hostd"), ("omx-clap-host", "omx-clap-host"), ("mod-host", "mod-host"),
+            ("jalv", "jalv"), ("jack", "jackd"))
+
+
+def software(plugin_files, with_channels=False):
+    """{name: version} of the hosts' programs, the plugins' packages, the LIBRARY_PACKAGES installed and the kernel;
+    with_channels, also {package: origin} of each packaged one (package_channel). A program no package owns reads
+    `<version> (not packaged)` or `not packaged`"""
+    sw, owners = {}, {}
+    for key, prog in PROGRAMS:
+        sw[key] = program_version(prog)
+        path = shutil.which(prog)
+        if path:
+            owners[key] = package_of(path)[0]
     for f in plugin_files:
         pkg, v = package_of(f)
         if pkg and pkg not in sw:
             sw[pkg] = v
-    return sw
+            owners[pkg] = pkg
+    for pkg in LIBRARY_PACKAGES:
+        if pkg not in sw:
+            v = package_version(pkg)
+            if v:
+                sw[pkg], owners[pkg] = v, pkg
+    sw["kernel"] = os.uname().release
+    if not with_channels:
+        return sw
+    channels = {}
+    for key, pkg in owners.items():
+        if pkg:
+            channels[key] = package_channel(pkg) or "unknown"
+    return sw, channels
+
+
+def unpackaged(sw, channels):
+    """the entries of a run's software that come from no channel: a program no package owns, or a package installed
+    from a file (review 2026-12-02, F22: hand-installed hosts on the Pi). A program that is not installed at all (None)
+    is not one: its rows are unsupported"""
+    out = []
+    for key, v in sw.items():
+        if key == "kernel" or v is None:
+            continue
+        if "not packaged" in str(v):
+            out.append("%s %s" % (key, v))
+        elif key in channels and not from_a_channel(channels[key]):
+            out.append("%s %s (from %s, no channel)" % (key, v, channels[key]))
+    return out
+
+
+def harness_commit(tree=None):
+    """{commit, dirty} of the bench's own checkout, or None when it is no git checkout: which harness wrote the
+    document (review 2026-12-02, F30)"""
+    tree = tree or os.path.dirname(BENCH)
+    given = os.environ.get("OMX_BENCH_HARNESS_COMMIT", "")
+    if re.match(r"^[0-9a-f]{7,40}$", given):
+        # a harness shipped as an archive (the ops playbook's): the commit it was cut from, said by who cut it
+        return {"commit": given, "dirty": False}
+    if not shutil.which("git"):
+        return None
+    r = subprocess.run(["git", "-C", tree, "rev-parse", "HEAD"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                       text=True)
+    if r.returncode != 0:
+        return None
+    st = subprocess.run(["git", "-C", tree, "status", "--porcelain", "--untracked-files=no"], stdout=subprocess.PIPE,
+                        stderr=subprocess.DEVNULL, text=True)
+    return {"commit": r.stdout.strip(), "dirty": bool(st.stdout.strip())}
 
 
 # ---------------------------------------------------------------- plugins
@@ -1035,6 +1352,70 @@ def clap_uri(spec):
     return None, None
 
 
+def _names(manifest, uri):
+    """whether a manifest names a plugin, written whole (<uri>) or through one of its @prefix lines (fil4:stereo)"""
+    if "<%s>" % uri in manifest:
+        return True
+    for prefix, base in re.findall(r"@prefix\s+([\w-]*):\s*<([^>]*)>", manifest):
+        if base and uri.startswith(base) and re.search(r"(?m)(^|\s)%s:%s(\s|$)" % (re.escape(prefix), re.escape(uri[len(base):])), manifest):
+            return True
+    return False
+
+
+def _enclosing_block(text, pos):
+    """(start, end) of the innermost [ ... ] of Turtle `text` around index `pos`, brackets inside "strings" and <iris>
+    not counted; None when `pos` is in no block. Pre: 0 <= pos < len(text)"""
+    if not 0 <= pos < len(text):
+        raise ValueError("_enclosing_block: %d is outside a text of %d" % (pos, len(text)))
+    plain = re.sub(r'"(?:[^"\\]|\\.)*"|<[^<>\s]*>', lambda m: " " * len(m.group(0)), text)
+    depth, start = 0, None
+    for i in range(pos, -1, -1):
+        if plain[i] == "]" and i != pos:
+            depth += 1
+        elif plain[i] == "[":
+            if depth == 0:
+                start = i
+                break
+            depth -= 1
+    if start is None:
+        return None
+    depth = 0
+    for j in range(start, len(plain)):
+        if plain[j] == "[":
+            depth += 1
+        elif plain[j] == "]":
+            depth -= 1
+            if depth == 0:
+                assert start < pos <= j, (start, pos, j)
+                return start, j + 1
+    return None
+
+
+def side_chain_symbols(ttl):
+    """the lv2:symbol of every port block of Turtle `ttl` that carries lv2:isSideChain (lv2:portProperty
+    lv2:isSideChain, or the full lv2core#isSideChain iri), in the order they come. Such an input is a side chain:
+    Zynthian leaves it out of a chain's audio routing (zynautoconnect's sidechain ports), and a chain's worker does not
+    sum it into the member's main input. Post: a list of distinct non-empty symbols"""
+    out = []
+    for m in re.finditer(r"lv2:isSideChain\b|lv2core#isSideChain>", ttl):
+        block = _enclosing_block(ttl, m.start())
+        if not block:
+            continue
+        sym = re.search(r'(?:\blv2:symbol|lv2core#symbol>)\s+"([^"]+)"', ttl[block[0]:block[1]])
+        if sym and sym.group(1) not in out:
+            out.append(sym.group(1))
+    assert all(out) and len(set(out)) == len(out), out
+    return out
+
+
+def side_chain_port(port, symbols):
+    """whether JACK port `port` (client:name) is a side-chain input of `symbols`: named by the symbol, as a host of one
+    plugin names its ports (mod-host, jalv: effect_1:lv2_sidechain_in), or effect_<n>_<symbol>, as a chain's worker
+    names a member's port on the chain's one client (effect_0:effect_1_lv2_sidechain_in)"""
+    name = port.split(":", 1)[-1]
+    return any(name == s or re.fullmatch(r"effect_\d+_" + re.escape(s), name) for s in symbols)
+
+
 class Catalog:
     def __init__(self, table, pianoteq_dir):
         self.plugins = table["plugins"]
@@ -1046,6 +1427,9 @@ class Catalog:
         return self.plugins[key]["name"]
 
     def needs(self, key):
+        if self.plugins[key].get("unresolved"):
+            # an item of the Zynthian family whose build tools/zynthian/engines-list.py --resolve did not find here
+            raise Refused(self.plugins[key]["unresolved"])
         if self.plugins[key].get("needs") == "pianoteq" and not self.pianoteq_dir:
             raise Refused("Pianoteq is not on this machine (no --pianoteq-dir)")
 
@@ -1070,16 +1454,34 @@ class Catalog:
         self.lv2_installed(p)
         return p["lv2"], "%s (LV2)" % p["name"], p["name"] if "clap" in p else None
 
-    def lv2_installed(self, p):
-        """a plugin no bundle's manifest names is not on this machine: the row is unsupported, not a failed add"""
+    def naming(self, p):
+        """the manifests of the bundles that name the LV2 plugin `p` (a scenarios.json entry with an "lv2" uri), [] when
+        none on this machine does"""
         uri = "<%s>" % p["lv2"]
         if uri not in self.manifests:
             dirs = ([self.pianoteq_dir] if self.pianoteq_dir else []) + lv2_dirs()
             found = [m for d in dirs for pat in ("manifest.ttl", "*.lv2/manifest.ttl")
                      for m in glob.glob(os.path.join(d, pat))]
-            self.manifests[uri] = any(uri in read(m) for m in found)
-        if not self.manifests[uri]:
+            self.manifests[uri] = [m for m in found if _names(read(m), p["lv2"])]
+        return self.manifests[uri]
+
+    def lv2_installed(self, p):
+        """a plugin no bundle's manifest names is not on this machine: the row is unsupported, not a failed add"""
+        if not self.naming(p):
             raise Refused("%s is not installed (no LV2 bundle names %s)" % (p["name"], p["lv2"]))
+
+    def side_chains(self, key):
+        """the port symbols of plugin `key` that its LV2 bundle marks lv2:isSideChain (ZamComp's lv2_sidechain_in), read
+        from every .ttl of the bundles that name it; empty for a plugin with no LV2 build or none installed. A CLAP
+        plugin's side chain is a port that is not main, which a CLAP host does not put in the chain's flow"""
+        p = self.plugins[key]
+        if "lv2" not in p:
+            return frozenset()
+        out = set()
+        for manifest in self.naming(p):
+            for ttl in glob.glob(os.path.join(os.path.dirname(manifest), "*.ttl")):
+                out.update(side_chain_symbols(read(ttl)))
+        return frozenset(out)
 
     def files(self):
         out = []
@@ -1121,17 +1523,21 @@ def set_verdicts(store, verdicts):
 class Host:
     """one host program started for one scenario row"""
 
-    def __init__(self, key, procs, env, workdir, port, conf=("require_pins 0",)):
+    def __init__(self, key, procs, env, workdir, port, conf=("require_pins 0",), extra_args=()):
         self.own_fallback = set()
         self.key, self.procs, self.env, self.workdir, self.port = key, procs, env, workdir, port
         self.conf = conf
+        self.extra_args = list(extra_args)
         self.proc = None
         self.ctl = None
         self.jalvs = {}
+        self.replies = []  # the daemon's `placed` answer of every add that named a rack or a place= (#354)
+        self.predates_place = False  # the daemon answered place=auto as a line it does not know: added `default`
 
     def start(self):
         if self.key == "H1":
-            self.proc = self.procs.spawn(["omx-clap-host", "-n", "-p", str(self.port)], "H1", self.env)
+            self.proc = self.procs.spawn(["omx-clap-host", "-n", "-p", str(self.port)] + self.extra_args, "H1",
+                                         self.env)
         elif self.key == "H2":
             conf = os.path.join(self.workdir, "plugin-hostd.conf")
             with open(conf, "w") as f:
@@ -1211,46 +1617,89 @@ class Host:
                     what, sum(1 for w in ws if w[3] == "up"), want, READY_LIMIT_S))
             time.sleep(0.01)
 
-    def declare_plan(self, insts):
-        """plan 1 <insts>: the segments the daemon made, [[inst, ...], ...], once their workers are up"""
-        reply = self.ctl.cmd("plan 1 " + " ".join(map(str, insts)))
+    def pooled_all(self, insts, pool_max, name=POOL_NAME, others=0):
+        """every instance in the workers of pool:<name>: ceil(N / pool_max) of them, the first pool:<name>, each
+        overflow pool:<name>#2, #3 (plugin-hostd's pool_config), and `others` workers beside them; or Failed (a daemon
+        before pools reads pool:<name> as a client name and gives each add a worker of its own). Returns the workers.
+        Pre: pool_max >= 1"""
+        if pool_max < 1:
+            raise ValueError("pooled_all: pool_max %r" % (pool_max,))
+        want = -(-len(insts) // pool_max)
+        ws = self.wait_workers(want + others, "pool")
+        holders = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]
+        held = sorted(i for w in holders for i in w[5])
+        if len(holders) != want or held != sorted(insts) or any(len(w[5]) > pool_max for w in holders):
+            raise Failed("pool: the workers are %s holding %s, not %d of pool:%s holding %s at most %d each" % (
+                [w[4] for w in ws], [w[5] for w in ws], want, name, sorted(insts), pool_max))
+        return ws
+
+    def idle_worker(self, uri, name=POOL_NAME):
+        """one empty worker: a plugin added into pool:<name> and removed again, the pool's worker left holding
+        nothing (what a rack costs before its first plugin). Refused when the daemon stops an empty pool's worker"""
+        self.add(uri, 0, "pool:" + name)
+        self.wait_workers(1, "idle-worker")
+        reply = self.ctl.cmd("remove 0")
+        if reply != "resp 0":
+            raise Failed("remove 0 answered '%s'" % reply)
+        end = time.monotonic() + READY_LIMIT_S
+        while time.monotonic() < end:
+            ws = self.workers()
+            if len(ws) == 1 and ws[0][3] == "up" and not ws[0][5]:
+                return ws
+            if not ws:
+                raise Refused("this plugin-hostd stops a pool's worker once it is empty: there is no idle worker to "
+                              "measure")
+            time.sleep(0.05)
+        raise Failed("idle-worker: worker_list shows %s after the remove" % self.workers())
+
+    def declare_plan(self, insts, chain=1, others=0, one_segment=False):
+        """plan <chain> <insts>: the segments the daemon made, [[inst, ...], ...], once their workers (and `others`
+        workers of strips planned before) are up. One segment is a Failed row unless `one_segment` (a strip whose pins
+        isolate nothing: the planner's one chain is its answer)"""
+        reply = self.ctl.cmd("plan %d " % chain + " ".join(map(str, insts)))
         words = reply.split()
         if len(words) < 3 or words[:2] != ["resp", "0"]:
             raise Failed("plan answered '%s'" % reply)
         segments = [[int(i) for i in seg.split(",")] for seg in words[2].split(";")]
         if sorted(i for seg in segments for i in seg) != sorted(insts):
             raise Failed("plan answered segments '%s' for instances %s" % (words[2], insts))
-        if len(segments) < 2:
+        if len(segments) < 2 and not one_segment:
             raise Failed("the plan is one segment: no member of the strip was left alone, so it is the chain row")
-        self.wait_workers(len(segments), "plan")
+        self.wait_workers(len(segments) + others, "plan")
         return segments
 
-    def declare_pool(self, insts, uris, alone, name="g1"):
+    def declare_pool(self, insts, uris, alone, name=POOL_NAME, pool_max=POOL_MAX, chain=1, others=0, pooled_before=()):
         """plan, then the members the plan left alone that the pins would let share (every segment of one that is not
-        an `alone` instance) leave their workers for the pool: remove and add again with the pool's place. Returns
-        (segments, pooled instances)"""
-        segments = self.declare_plan(insts)
+        an `alone` instance) leave their workers for the pool: remove and add again with the pool's place. A strip
+        planned after another (`chain` 2, its `others` workers up, `pooled_before` its pooled members) joins the same
+        pool when `name` is the same (--pool shared). Returns (segments, pooled instances of this strip)"""
+        segments = self.declare_plan(insts, chain, others)
         pooled = [seg[0] for seg in segments if len(seg) == 1 and seg[0] not in alone]
         if len(pooled) < 2:
             raise Failed("the plan left %d shareable member(s) alone: a pool needs two" % len(pooled))
-        if len(pooled) > POOL_MAX:
-            raise Failed("%d members for one pool, which holds %d" % (len(pooled), POOL_MAX))
         for i in pooled:
             reply = self.ctl.cmd("remove %d" % i)
             if reply != "resp 0":
                 raise Failed("remove %d answered '%s'" % (i, reply))
             self.add(uris[i], i, "pool:" + name)
-        ws = self.wait_workers(len(segments) - len(pooled) + 1, "pool")
-        holder = [w for w in ws if w[4] == "pool:" + name]
-        if len(holder) != 1 or sorted(holder[0][5]) != sorted(pooled):
-            raise Failed("pool:%s holds %s, not %s" % (name, [w[5] for w in holder], pooled))
+        everyone = list(pooled_before) + pooled
+        want_pool = -(-len(everyone) // pool_max)
+        prior_pool = -(-len(pooled_before) // pool_max) if pooled_before else 0
+        ws = self.wait_workers(others - prior_pool + len(segments) - len(pooled) + want_pool, "pool")
+        holder = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]
+        if len(holder) != want_pool or sorted(i for w in holder for i in w[5]) != sorted(everyone):
+            raise Failed("pool:%s holds %s, not %s" % (name, [w[5] for w in holder], everyone))
         return segments, pooled
 
-    def add(self, uri, inst, placement=None):
-        """add one plugin; returns the client name"""
+    def add(self, uri, inst, placement=None, params=None, rack=1):
+        """add one plugin with its controls set (`params`, symbol -> value: jalv takes them as -c at start, as Zynthian
+        starts it; the other hosts as param_set right after the add, which add_ms counts); returns the client name.
+        `placement` is a word of the alias line (own, chain:<n>, pool:<name>, default) or `place=<mode>`, the #354 line
+        into `rack`"""
         client = "effect_%d" % inst
+        params = params or {}
         if self.key == "H4":
-            argv = ["jalv", "-i", "-n", client, uri]
+            argv = ["jalv", "-i", "-n", client] + [a for k, v in params.items() for a in ("-c", "%s=%s" % (k, v))] + [uri]
             self.jalvs[inst] = self.procs.spawn(argv, "H4-%d" % inst, self.env)
             end = time.monotonic() + READY_LIMIT_S
             while client not in ports(self.env):
@@ -1260,16 +1709,37 @@ class Host:
                     raise Failed("jalv shows no JACK client for %s after %.0f s" % (uri, READY_LIMIT_S))
                 time.sleep(0.01)
             return client
-        line = "add %s %d" % (uri, inst) + (" " + placement if placement else "")
-        reply = self.ctl.cmd(line)
+        if placement and placement.startswith("place="):
+            # the one add of plugin-hostd#354: `add <uri> <inst> to <rack> place=<mode>`, answered with the placement
+            # chosen and its reasons, kept for the row
+            line = "add %s %d to %d %s" % (uri, inst, rack, placement)
+            reply = self.ctl.cmd(line)
+            words = reply.split()
+            if words[:2] == ["resp", str(inst)]:
+                self.replies.append("%d %s" % (inst, " ".join(words[2:]) or "-"))
+            elif placement == "place=auto" and words[:1] == ["resp"]:
+                # a daemon before #354 takes no `to <rack>`: its own default placement (policy_set) is what a
+                # controller that does not choose gets there
+                self.predates_place = True
+                line = "add %s %d default" % (uri, inst)
+                reply = self.ctl.cmd(line)
+        else:
+            line = "add %s %d" % (uri, inst) + (" " + placement if placement else "")
+            reply = self.ctl.cmd(line)
         if placement and placement.startswith("chain:") and reply == "resp -501":
             # the daemon will not put it in the chain (a width the chain's head does not take): the controller adds it
             # in a worker of its own, as Zynthian does
             self.own_fallback.add(inst)
             line = "add %s %d own" % (uri, inst)
             reply = self.ctl.cmd(line)
-        if reply != "resp %d" % inst:
+        if reply.split()[:2] != ["resp", str(inst)] or (reply != "resp %d" % inst and not line.startswith(
+                "add %s %d to " % (uri, inst))):
             raise Failed("%s answered '%s' to: %s" % (HOST_PROGRAM[self.key], reply, line))
+        for k, v in params.items():
+            line = "param_set %d %s %s" % (inst, k, v)
+            reply = self.ctl.cmd(line)
+            if reply != "resp 0":
+                raise Failed("%s answered '%s' to: %s" % (HOST_PROGRAM[self.key], reply, line))
         return client
 
     def connect(self, a, b):
@@ -1301,24 +1771,142 @@ def client_ports(graph, client, kind):
     return found
 
 
-def wire(host, env, clients, instrument):
-    """sine (or the chords) into the first client, each client into the next, the last into the playback ports"""
+def fan(outs, ins):
+    """the connections [(output, input)] from the audio outputs `outs` of one client into the audio inputs `ins` of the
+    next, as Zynthian routes a chain and as a chain's worker runs it (omx-clap-host clap_chain.c, run_mono): input k
+    takes output k; a narrower next client takes every surplus output into its last input, which JACK sums (a mono
+    plugin after a stereo one hears L+R), and a wider one takes the last output into every surplus input (a stereo
+    plugin after a mono one hears it on both sides).
+
+    Wiring only output k into input k left a mono plugin after a stereo one hearing L alone, 6 dB under what the same
+    plugins hear in one chain's worker: the ten-plugin chain read 3 to 7 dB off its one-process-per-plugin twin on the
+    Pi 5 (2026-12-02), and the gate called it unstable.
+
+    Pre: `outs` and `ins` are non-empty lists of distinct port names. Post: every output and every input is in a pair,
+    and no pair is there twice."""
+    if not outs or not ins:
+        raise ValueError("fan: no %s port to wire" % ("output" if not outs else "input"))
+    if len(set(outs)) != len(outs) or len(set(ins)) != len(ins):
+        raise ValueError("fan: a port is named twice in %r -> %r" % (outs, ins))
+    pairs = [(outs[min(k, len(outs) - 1)], port) for k, port in enumerate(ins)]
+    pairs += [(out, ins[-1]) for out in outs[len(ins):]]
+    assert {o for o, _ in pairs} == set(outs) and {i for _, i in pairs} == set(ins), pairs
+    assert len(set(pairs)) == len(pairs), pairs
+    return pairs
+
+
+def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine"):
+    """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
+    step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
+    unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
+    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R"""
     graph = ports(env)
     if instrument:
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
         src = []
     else:
-        src = client_ports(graph, "sine", "audio_out")
+        src = client_ports(graph, source, "audio_out")
     for c in clients:
         if c not in graph:
             raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
-        for k, port in enumerate(graph[c].get("audio_in", [])):
-            if src:
-                host.connect(src[min(k, len(src) - 1)], port)
+        ins = [p for p in graph[c].get("audio_in", []) if not side_chain_port(p, side_chains)]
+        if src and ins:
+            for a, b in fan(src, ins):
+                host.connect(a, b)
         src = client_ports(graph, c, "audio_out")
-    for k, port in enumerate(client_ports(graph, "system", "audio_in")[:2]):
-        host.connect(src[min(k, len(src) - 1)], port)
+    for a, b in fan(src, client_ports(graph, "system", "audio_in")[:2]):
+        host.connect(a, b)
     return src
+
+
+# ---------------------------------------------------------------- variants of a row
+
+
+VARIANT_KEYS = ("pool_max", "audio_cores", "thread_pool", "polyphony")
+POOLED_MODES = ("pool", "pool-add", "auto")  # the placements whose rows run at each --pool-max
+
+
+def variants(s, hkey, mode, args, instrument):
+    """the variants of one planned row: every combination of the axes that apply to it, as dicts over VARIANT_KEYS
+    (None where an axis does not apply). pool_max applies to a plugin-hostd row of a pooled placement, audio_cores to
+    every plugin-hostd row, thread_pool to plugin-hostd and omx-clap-host rows, polyphony to an instrument scenario
+    (its own `polyphony` list unless --polyphony is given)"""
+    pm = (getattr(args, "pool_max", None) or [POOL_MAX]) if hkey == "H2" and mode in POOLED_MODES else [None]
+    ac = (getattr(args, "audio_cores", None) or [None]) if hkey == "H2" else [None]
+    tp = (getattr(args, "thread_pool", None) or [None]) if hkey in ("H1", "H2") else [None]
+    poly = (getattr(args, "polyphony", None) or s.get("polyphony") or [None]) if instrument else [None]
+    return [dict(zip(VARIANT_KEYS, v)) for v in itertools.product(pm, ac, tp, poly)]
+
+
+def scenario_selected(args, s):
+    """the scenario is asked for: named by --scenarios, or of the --family; every scenario when neither is given"""
+    names, family = getattr(args, "scenarios", None), getattr(args, "family", None)
+    if not names and not family:
+        return True
+    return bool(names and s["id"] in names) or bool(family and native.in_family(s, family))
+
+
+def cell_key(row):
+    """what makes two rows the same cell of a run: the key --resume skips by"""
+    return (row.get("id"), row.get("host"), row.get("mode"), row.get("rate"), row.get("frames"),
+            row.get("stress", "none")) + tuple(row.get(k) for k in VARIANT_KEYS)
+
+
+def held_cells(doc):
+    """the cells a document holds that a resumed run does not measure again: every row but a failed one"""
+    return {cell_key(r) for r in doc.get("scenarios", []) if r.get("status") != "failed"}
+
+
+def latest_document(out, cls):
+    """(path, document) of the newest document of class `cls` in `out`, whole or partial, or (None, None)"""
+    found = glob.glob(os.path.join(out, "%s-*.json" % cls)) + glob.glob(os.path.join(out, "%s-*.json.partial" % cls))
+    for path in sorted(found, key=os.path.getmtime, reverse=True):
+        try:
+            with open(path) as f:
+                doc = json.load(f)
+        except (OSError, ValueError):
+            continue
+        if doc.get("schema") == "omx-bench/1":
+            return path, doc
+    return None, None
+
+
+def rt_pids(pids, proc="/proc"):
+    """the processes among pids that have a SCHED_FIFO or SCHED_RR thread"""
+    out = set()
+    for pid in pids:
+        for stat in glob.glob("%s/%d/task/*/stat" % (proc, pid)):
+            try:
+                with open(stat) as f:
+                    st = f.read()
+                if int(st[st.rindex(")") + 2:].split()[38]) in (1, 2):
+                    out.add(pid)
+                    break
+            except (OSError, IndexError, ValueError):
+                pass
+    return out
+
+
+def pss_split(after, daemon, workers, pool, jack):
+    """{daemon, workers, pool, jack} PSS in MB from one sample (pid -> proc_sample): the daemon's process, the workers
+    that are no pool's, the pool workers, the JACK server. None for a class with no process (or no PSS read)"""
+    def mb(pids):
+        vals = [after[p]["pss"] for p in pids if p in after]
+        if not pids or not vals or any(v is None for v in vals):
+            return None
+        return round(sum(vals) / 1024, 1)
+    return {"daemon": mb([daemon] if daemon else []), "workers": mb(workers), "pool": mb(pool), "jack": mb(jack)}
+
+
+def with_pin_words(store, uris, word):
+    """the pin store with `word` (pool=cores or pool=off) on the line of each uri, replacing any pool= it had"""
+    out = []
+    for line in store.splitlines():
+        words = line.split()
+        if len(words) >= 4 and words[0] == "pin_set" and words[1] in uris:
+            line = " ".join([w for w in words if not w.startswith("pool=")] + [word])
+        out.append(line)
+    return "\n".join(out) + "\n"
 
 
 # ---------------------------------------------------------------- the runner
@@ -1482,6 +2070,11 @@ class Runner:
         if self.stack == "pipewire":
             self.procs.env.update(pipewire_env(self.work, self.server))
             os.makedirs(self.procs.env["XDG_RUNTIME_DIR"], mode=0o700, exist_ok=True)
+        # a host with no HOME (a unit, a container) does not load Surge XT at all, the daemon's scan of it included
+        # (plugin-hostd#383): every program of the run gets a HOME, a scratch one when the bench has none
+        if not os.path.isdir(self.procs.env.get("HOME") or ""):
+            self.procs.env["HOME"] = os.path.join(self.work, "home")
+            os.makedirs(self.procs.env["HOME"], exist_ok=True)
         self.env = dict(self.procs.env)
         self.env["XDG_STATE_HOME"] = os.path.join(self.work, "state")
         self.env["XDG_RUNTIME_DIR"] = self.env.get("XDG_RUNTIME_DIR") or os.path.join(self.work, "run")
@@ -1496,6 +2089,7 @@ class Runner:
         self.jack_log = None
         self.jack_log_end = 0
         self.port = 5700
+        self.held = set()  # the cells a resumed document already holds
 
     # -- governor
 
@@ -1572,36 +2166,45 @@ class Runner:
             self.procs.stop(self.jackd)
             self.jackd = None
 
-    def dsp_window(self, seconds, pace=1.0):
-        """the server's DSP load read by the probe once a second (every `pace` s) for seconds+1 s; the first reading
-        is the warm-up and is dropped. The probe reads the server's shared memory, so a machine every core of which
+    def dsp_window(self, seconds, pace=1.0, warmup=1):
+        """the server's DSP load read by the probe once a second (every `pace` s) for seconds+warmup s; the first
+        `warmup` readings are the warm-up and are dropped (--warmup, 5 s by default: a worker that just loaded 16
+        plugins is not measured from its second second, review 2026-12-02 F19). The probe reads the server's shared memory, so a machine every core of which
         is busy still answers: the jack_cpu_load tool, a process of its own, was starved under that load and its
         buffered lines were lost with it"""
+        if warmup < 0:
+            raise ValueError("dsp_window: a negative warm-up %r" % (warmup,))
         vals = []
-        for _ in range(seconds + 1):
+        for _ in range(seconds + warmup):
             time.sleep(pace)
             vals.append(self.probe.cpu_load())
-        return vals[1:]
+        return vals[warmup:]
 
     # -- rows
 
     def plan(self):
+        """[(scenario, host, mode, stress, variant)] of the run. --modes picks plugin-hostd's placements; the other
+        hosts' rows run as their family declares them. A scenario's `hosts` limits its hosts"""
         hosts = self.args.hosts
+        modes = getattr(self.args, "modes", None)
         rows = []
         for s in self.table["scenarios"]:
-            if self.args.scenarios and s["id"] not in self.args.scenarios:
+            if not scenario_selected(self.args, s):
                 continue
             loads = {"none": [False], "on": [True], "both": [False, True]}[self.args.stress] if s.get("stress") \
                 else [False]
+            instrument = any(self.table["plugins"].get(k, {}).get("instrument") for k in s["plugins"])
+            mine = [h for h in hosts if h in s.get("hosts", hosts)]
             if s.get("family"):
-                for load in loads:
-                    for m in self.table["modes"][s["family"]]:
-                        if m["host"] in hosts:
-                            rows.append((s, m["host"], m["mode"], load))
+                pairs = [(m["host"], m["mode"]) for m in self.table["modes"][s["family"]] if m["host"] in mine]
             else:
-                for load in loads:
-                    for h in hosts:
-                        rows.append((s, h, None, load))
+                # H0 and H5 run only the scenarios whose family names them
+                pairs = [(h, None) for h in mine if h in HOSTS]
+            pairs = [(h, m) for h, m in pairs if not (modes and h == "H2" and m and m not in modes)]
+            for load in loads:
+                for h, m in pairs:
+                    for var in variants(s, h, m, self.args, instrument):
+                        rows.append((s, h, m, load, var))
         return rows
 
     def plugin_list(self, s):
@@ -1612,14 +2215,17 @@ class Runner:
             keys = keys * s["repeat"]
         return keys
 
-    def blank_row(self, s, hkey, mode, rate, frames, stress=False):
-        """a row before it runs: failed, no measure"""
+    def blank_row(self, s, hkey, mode, rate, frames, stress=False, var=None):
+        """a row before it runs: failed, no measure; the variant's axes that apply named"""
         r = {"id": s["id"], "title": s["title"], "host": hkey, "rate": rate, "frames": frames, "plugins": [],
              "dsp_load_avg": None, "dsp_load_max": None, "samples": 0, "rss_mb": None, "add_ms": None,
              "recover_ms": None, "status": "failed", "note": "",
              "stress": stress_profile(stress_cores()) if stress else "none"}
         if mode:
             r["mode"] = mode
+        for k, v in (var or {}).items():
+            if v is not None:
+                r[k] = v
         return r
 
     def row_failed_by(self, e, r):
@@ -1629,16 +2235,35 @@ class Runner:
             self.jack_dirty = True
         return r
 
-    def row(self, s, hkey, mode, rate, frames, stress=False):
+    def strips(self, s, insts):
+        """the instances of each strip of the scenario: `strips` consecutive equal runs (one when it names none)"""
+        n = max(1, int(s.get("strips", 1)))
+        size = -(-len(insts) // n) if insts else 0
+        return [insts[k * size:(k + 1) * size] for k in range(n) if insts[k * size:(k + 1) * size]]
+
+    def pool_name(self, k):
+        """the pool of strip k (0-based): one pool for every strip (--pool shared, the default) or one each"""
+        return POOL_NAME if getattr(self.args, "pool", "shared") == "shared" else "%s%d" % (POOL_NAME, k + 1)
+
+    def row(self, s, hkey, mode, rate, frames, stress=False, var=None):
+        var = dict.fromkeys(VARIANT_KEYS) if var is None else var
+        if hkey in native.ROWS:
+            r = native.ROWS[hkey](self, sys.modules[__name__], s, mode, rate, frames, stress)
+            r.update({k: v for k, v in var.items() if v is not None})
+            return r
         cores = stress_cores()
-        r = self.blank_row(s, hkey, mode, rate, frames, stress)
+        r = self.blank_row(s, hkey, mode, rate, frames, stress, var)
         host = None
+        cycle = None
+        upstream = None
         sources = []
         try:
             keys = self.plugin_list(s)
             last_out = None
             if hkey == "H4" and not keys:
                 raise Refused("jalv runs one plugin per process; it has no host without a plugin")
+            if s.get("idle_worker") and hkey != "H2":
+                raise Refused("only plugin-hostd has workers")
             if s.get("chain") and hkey == "H2":
                 mode = "chain"
             picks = [self.cat.for_host(k, hkey, s.get("format")) for k in keys]
@@ -1647,19 +2272,26 @@ class Runner:
                 raise Refused("%s is not installed" % HOST_PROGRAM[hkey])
             builds = list(dict.fromkeys(n for _, _, n in picks if n))
             notes = ["LV2 builds of " + ", ".join(builds)] if builds else []
-            instrument = any(self.cat.plugins[k].get("instrument") for k in keys)
+            instrument = any(self.cat.plugins[k].get("instrument") for k in keys) or bool(s.get("midi_only"))
+            grouping = s.get("family") == "grouping-vs-processes"
+            if var.get("pool_max") is not None:
+                r["pool_shape"] = getattr(self.args, "pool", "shared")
 
             self.port = free_port(self.port + 2)
             wd = tempfile.mkdtemp(dir=self.work)
-            conf, alone, uris = ("require_pins 0",), set(), [u for u, _, _ in picks]
-            if mode in ("plan", "pool"):
-                if hkey != "H2":
-                    raise Refused("only plugin-hostd plans and pools")
+            alone, uris = set(), [u for u, _, _ in picks]
+            if mode in ("plan", "pool", "auto") and hkey != "H2":
+                raise Refused("only plugin-hostd plans, pools and places")
+            if grouping:
                 alone = {i for i, k in enumerate(keys) if k in s.get("unshared", [])}
-                conf = self.plan_conf(wd, uris, {uris[i] for i in alone})
+            conf = self.host_conf(wd, uris, alone, mode, var, grouping)
+            if grouping and mode in ("plan", "pool", "auto") and alone:
                 notes.append("pins: in-process, isolated for %s" % ", ".join(
                     dict.fromkeys(self.cat.name(keys[i]) for i in sorted(alone))))
-            host = Host(hkey, self.procs, self.env, wd, self.port, conf)
+            extra = []
+            if hkey == "H1" and var.get("thread_pool") in ("on", "off"):
+                extra = ["--thread-pool=" + var["thread_pool"]]
+            host = Host(hkey, self.procs, self.env, wd, self.port, conf, extra)
             graph_before = graph_before_host(self.env)
             log_end = log_size(self.logdir, hkey)
             try:
@@ -1668,8 +2300,21 @@ class Runner:
                 if mode in ("plan", "pool") and "bad setting 'grouping'" in log_since(self.logdir, hkey, log_end):
                     raise Refused("this plugin-hostd has no grouping setting: it predates the planner (plugin-hostd#185)")
                 raise
-            if instrument:
-                sources.append(self.procs.spawn(["jack_midiseq", "seq"] + self.cat.midi["chords"], "midiseq"))
+            if hkey == "H2" and var.get("pool_max") is not None:
+                for k in range(len(self.strips(s, list(range(len(picks))))) or 1):
+                    reply = host.ctl.cmd("pool_config %s %d" % (self.pool_name(k), var["pool_max"]))
+                    if reply != "resp 0":
+                        raise Failed("pool_config %s %d answered '%s'" % (self.pool_name(k), var["pool_max"], reply))
+            if s.get("upstream"):
+                # a Zynthian native engine feeds the hosted effects instead of the sine (lib/native.py)
+                upstream = native.NativeEngine(native.engine_spec(self.table, s["upstream"]), sys.modules[__name__],
+                                               self.procs, self.env, rate, frames, native.polyphony_of(self, s),
+                                               s["upstream"])
+                want = upstream.start()
+                r["upstream"] = s["upstream"]
+            elif instrument:
+                notes_arg = native.chords(var["polyphony"]) if var.get("polyphony") else self.cat.midi["chords"]
+                sources.append(self.procs.spawn(["jack_midiseq", "seq"] + notes_arg, "midiseq"))
                 want = "seq"
             else:
                 sources.append(self.procs.spawn(["jack_simple_client", "sine"], "sine"))
@@ -1683,9 +2328,19 @@ class Runner:
                 run(["jack_disconnect", "sine:output%d" % (k + 1), "system:playback_%d" % (k + 1)], self.env)
 
             insts = list(range(len(picks)))
-            placement = {"individual": "own", "chain-add": "chain:1"}.get(mode) if hkey == "H2" else None
+            strips = self.strips(s, insts)
+            strip_of = {i: k for k, strip in enumerate(strips) for i in strip}
             t0 = time.monotonic()
-            clients = [host.add(uri, i, placement) for (uri, _, _), i in zip(picks, insts)]
+            if s.get("idle_worker"):
+                host.idle_worker(uris[0])
+                clients, insts = [], []
+            else:
+                clients = [host.add(uri, i, self.placement(hkey, mode, grouping, strip_of[i]),
+                                    self.cat.plugins[k].get("params"), rack=strip_of[i] + 1)
+                           for (uri, _, _), i, k in zip(picks, insts, keys)]
+            if host.predates_place:
+                notes.append("this plugin-hostd predates place=auto (plugin-hostd#354): added with its default")
+            pm = var.get("pool_max") or POOL_MAX
             if mode == "chain-add" and insts:
                 # a daemon before plugin-hostd#348 reads chain:1 as a client name and gives each add a worker of its own
                 if host.ctl.cmd("chain_get 1").split()[1:2] != ["0"]:
@@ -1696,36 +2351,79 @@ class Runner:
                 if host.own_fallback:
                     notes.append("%d added own: the chain's head does not take their width" % len(host.own_fallback))
             elif mode == "chain" and insts:
-                reply = host.ctl.cmd("chain 1 " + " ".join(map(str, insts)))
-                if reply != "resp 0":
-                    raise Failed("chain answered '%s'" % reply)
-                self.chain_formed(host, insts)
+                for k, strip in enumerate(strips):
+                    reply = host.ctl.cmd("chain %d " % (k + 1) + " ".join(map(str, strip)))
+                    if reply != "resp 0":
+                        raise Failed("chain answered '%s'" % reply)
+                    self.chain_formed(host, strip, k + 1)
+            elif mode == "pool-add" and insts or (mode == "pool" and not grouping and insts):
+                # every plugin added into a pool: one worker process (two and more past pool_max), each plugin its
+                # own JACK client, as mod-host and omx-clap-host hold a board
+                names = list(dict.fromkeys(self.pool_name(k) for k in range(len(strips))))
+                for name in names:
+                    mine = [i for i in insts if self.pool_name(strip_of[i]) == name]
+                    others = sum(-(-len([i for i in insts if self.pool_name(strip_of[i]) == o]) // pm)
+                                 for o in names if o != name)
+                    host.pooled_all(mine, pm, name, others)
             elif mode == "plan":
-                segments = host.declare_plan(insts)
-                notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segments))
+                segs_all = []
+                for k, strip in enumerate(strips):
+                    # the members of this strip run one worker each until it is planned
+                    segs_all += host.declare_plan(strip, k + 1, len(host.workers()) - len(strip), not grouping)
+                notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segs_all))
             elif mode == "pool":
-                segments, pooled = host.declare_pool(insts, uris, alone)
-                notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segments)
-                             + "; pool:g1 holds " + ",".join(map(str, pooled)))
+                segs_all, pooled_all = [], []
+                for k, strip in enumerate(strips):
+                    name = self.pool_name(k)
+                    before = pooled_all if name == self.pool_name(0) and k else []
+                    others = len(host.workers()) - len(strip)  # this strip's members run one worker each until now
+                    segs, pooled = host.declare_pool(strip, uris, alone, name, pm, k + 1, others, before)
+                    segs_all += segs
+                    pooled_all += pooled
+                notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segs_all)
+                             + "; pool:%s holds " % POOL_NAME + ",".join(map(str, pooled_all)))
             add_ms = (time.monotonic() - t0) * 1000 if insts else None
+            if host.replies:
+                r["placement_reply"] = list(host.replies)
             if clients:
                 graph = ports(self.env)
+                if instrument:
+                    # an instrument that loads its patches (Surge XT on a Pi 5) may register its JACK client after
+                    # the add answers: wait for it, and a client that never comes fails the row, never the run
+                    deadline = time.monotonic() + READY_LIMIT_S
+                    while not all(c in graph for c in clients) and time.monotonic() < deadline:
+                        time.sleep(0.5)
+                        graph = ports(self.env)
+                added = clients
                 clients = [c for c in clients if c in graph]
-                last_out = wire(host, self.env, clients, instrument)
+                if not clients:
+                    raise Failed("no JACK client of %s is in the graph after the add" % ", ".join(map(str, added)))
+                # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
+                side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
+                                           if hkey in ("H3", "H4") or u.startswith("lv2:")))
+                if s.get("midi_only"):
+                    last_out = native.wire_midi_only(host, self.env, sys.modules[__name__], clients)
+                else:
+                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine")
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:
                     mode = "individual" if len(ws) == len(insts) else "shared-process"
                 if mode == "individual" and len(ws) != len(insts):
                     notes.append("worker_list shows %d workers for %d instances" % (len(ws), len(insts)))
-                if mode in ("chain", "chain-add") and len(ws) != 1:
-                    notes.append("worker_list shows %d workers for one chain" % len(ws))
+                if mode in ("chain", "chain-add") and len(ws) != len(strips):
+                    notes.append("worker_list shows %d workers for %d chain(s)" % (len(ws), len(strips)))
                 if mode in ("chain", "chain-add") and len(clients) > 1:
                     notes.append("one worker, %d JACK clients" % len(clients))
+                if mode == "auto":
+                    notes.append("auto placed %d instances in %d workers" % (len(insts), len(ws)))
             elif insts:
                 mode = mode or ("individual" if hkey == "H4" else "shared-process")
             if mode:
                 r["mode"] = mode
+            if last_out and getattr(self.args, "cycle_probe", "on") == "on":
+                cycle = CycleProcess(self.server, self.procs)
+                run(["jack_connect", last_out[0], cycle.port], self.env)
             loads_started = []
             if stress:
                 for name, argv in stress_argvs(cores, guard=self.args.stress_guard):
@@ -1750,15 +2448,24 @@ class Runner:
             t_start = time.monotonic()
             x_before = self.probe.count()
             self.jack_log_end = jack_log_xruns(self.jack_log, self.jack_log_end)[1] if self.jack_log else 0
-            loads = self.dsp_window(self.args.window)
-            logged, self.jack_log_end = (jack_log_xruns(self.jack_log, self.jack_log_end) if self.jack_log
-                                         else (None, 0))
-            r["xruns"], xrun_note = window_xruns(self.probe.count() - x_before, logged)
+            if cycle:
+                cycle.mark()
+            loads = self.dsp_window(self.args.window, warmup=getattr(self.args, "warmup", 1))
+            if self.jack_log:
+                late, logged, self.jack_log_end = jack_log_xrun_lines(self.jack_log, self.jack_log_end)
+            else:
+                late, logged = None, None
+            r["xruns"], counters, xrun_note = window_xruns(self.probe.count() - x_before, logged, late)
+            r.update(counters)
             if xrun_note:
                 notes.append(xrun_note)
             after = samples(pids)
             jackd_after = samples([self.jackd.pid])
             span = time.monotonic() - t_start
+            if cycle:
+                got = cycle.read()
+                period = got["period_us"] or frames * 1e6 / rate
+                r.update(cycle_summary(got["ends_us"], period, span))
             r["state"] = {"before": state_before, "after": machine_state(pids, self.jackd.pid)}
             r["cycles"] = max(1, int(round(span * rate / frames)))
             if not host.pids() or any(not alive(p) for p in pids):
@@ -1779,6 +2486,18 @@ class Runner:
             if all(after[p]["pss"] is not None for p in common):
                 r["pss_mb_total"] = round(sum(after[p]["pss"] for p in common) / 1024, 1)
             r["process_set"] = process_set(common, after)
+            if hkey == "H2":
+                ws = host.workers()
+                daemon = host.proc.pid if host.proc else None
+                pool_pids = [w[1] for w in ws if w[4].startswith("pool:")]
+                own_pids = [w[1] for w in ws if not w[4].startswith("pool:")]
+            else:
+                daemon, pool_pids, own_pids = None, [], common
+            audio_pids = [p for p in pool_pids + own_pids if p in common]
+            r["pss_split"] = pss_split({**after, **jackd_after}, daemon, [p for p in own_pids if p in common],
+                                       [p for p in pool_pids if p in common], [self.jackd.pid])
+            if rt_pids([self.jackd.pid]) and audio_pids:
+                r["sched_fifo"] = rt_pids(audio_pids) == set(audio_pids)
             ticks = sum(after[p]["ticks"] - before[p]["ticks"] for p in common)
             r["cpu_pct"] = round(100.0 * ticks / CLK_TCK / span, 2)
             vol = sum(after[p]["vol"] - before[p]["vol"] for p in common)
@@ -1791,8 +2510,8 @@ class Runner:
                 r["ctx_jackd_involuntary"] = j1["invol"] - j0["invol"]
             r["latency_frames"] = self.probe.latency_frames("system:playback_1")
             # the JACK clients the host put on the graph: every client there now that was not there before it started,
-            # the source excepted
-            r["jack_clients"] = len(set(ports(self.env)) - graph_before - {want})
+            # the source and the bench's cycle probe excepted
+            r["jack_clients"] = len(set(ports(self.env)) - graph_before - {want, CycleProbe.CLIENT})
             if insts and clients and not s.get("kill"):
                 level = self.capture_output(last_out, notes)
                 if level:
@@ -1800,27 +2519,70 @@ class Runner:
             r["status"] = "ok"
 
             if s.get("kill"):
-                self.kill_and_recover(host, r, insts[0], clients[0])
+                graph = ports(self.env)
+                down = client_ports(graph, clients[1], "audio_in")[0] if len(clients) > 1 else "system:playback_1"
+                self.kill_and_recover(host, r, insts[0], clients[0], "sine:output1", down)
             r["note"] = "; ".join(notes + ([r["note"]] if r["note"] else []))
         except Refused as e:
             r["status"], r["note"] = "unsupported", str(e)
         except Failed as e:
             self.row_failed_by(e, r)
         finally:
+            if cycle:
+                cycle.close()
             if host:
                 host.stop()
+            if upstream:
+                upstream.stop()
             for p in sources:
                 self.procs.stop(p)
             self.assert_only_jack("after %s %s %d/%d" % (s["id"], hkey, rate, frames))
         return r
 
-    def plan_conf(self, wd, uris, alone):
+    def placement(self, hkey, mode, grouping, strip):
+        """the placement word of an add on plugin-hostd for the row's mode: own for one worker each, chain:1 into the
+        chain, pool:<name> for pool-add, place=pool:<name> (the #354 line) for a pool outside the grouping family,
+        place=auto for the daemon's own choice; None for the modes whose shape is declared after the adds (chain,
+        plan, the grouping pool) and for the other hosts"""
+        if hkey != "H2":
+            return None
+        if mode == "auto":
+            return "place=auto"
+        if mode == "pool-add":
+            return "pool:" + self.pool_name(strip)
+        if mode == "pool" and not grouping:
+            return "place=pool:" + self.pool_name(strip)
+        return {"individual": "own", "chain-add": "chain:1"}.get(mode)
+
+    def host_conf(self, wd, uris, alone, mode, var, grouping):
+        """the daemon's conf for one row: no pins (the default), or, for the planner's rows (plan, pool and auto of the
+        grouping family) and a thread pool forced on or off, the pins a qualification would write with their verdicts
+        and pool= word (the planner's rows with grouping on); --thread-pool pin leaves the pins to the installed store.
+        Then audio_cores when the row has one"""
+        conf = ["require_pins 0"]
+        tp = var.get("thread_pool")
+        planner = mode in ("plan", "auto") or (grouping and mode == "pool")
+        if tp == "pin":
+            conf = ["require_pins 1", "pin_mode first-use"] + (["grouping on"] if planner else [])
+        elif planner or tp in ("on", "off"):
+            conf = list(self.plan_conf(wd, uris, alone, {"on": "pool=cores", "off": "pool=off"}.get(tp)))
+            if not planner:
+                conf.remove("grouping on")
+        if var.get("audio_cores"):
+            conf.append("audio_cores " + var["audio_cores"])
+        return tuple(conf)
+
+    def plan_conf(self, wd, uris, alone, pool_word=None):
         """the conf of a plan or pool row: pins on, the store holding a verdict for each plugin the strip uses
-        (in-process, and isolated for those in `alone`), grouping on, no package pins to say otherwise"""
+        (in-process, and isolated for those in `alone`) and `pool_word` (pool=cores, pool=off) when given, grouping
+        on, no package pins to say otherwise"""
         store = os.path.join(wd, "pins")
         learned = self.learn_pins(uris)
+        text = set_verdicts(learned, {u: "isolated" if u in alone else "in-process" for u in uris})
+        if pool_word:
+            text = with_pin_words(text, set(uris), pool_word)
         with open(store, "w") as f:
-            f.write(set_verdicts(learned, {u: "isolated" if u in alone else "in-process" for u in uris}))
+            f.write(text)
         return ("require_pins 1", "pin_mode first-use", "pin_store " + store, "pins_dir", "grouping on")
 
     def learn_pins(self, uris):
@@ -1869,7 +2631,9 @@ class Runner:
         leaves the turns; a JACK that does not answer is started again before the next row"""
         runs = [[] for _ in group]
         for _ in range(self.args.repeats):
-            for i, (s, h, mode, stress) in enumerate(group):
+            for i, plan in enumerate(group):
+                s, h, mode, stress = plan[:4]
+                var = plan[4] if len(plan) > 4 else None
                 if runs[i] and runs[i][-1]["status"] != "ok":
                     continue
                 r = None
@@ -1879,28 +2643,31 @@ class Runner:
                         self.jack_dirty = False
                     except JackUnanswered as e:
                         self.jack_stop()
-                        r = self.row_failed_by(e, self.blank_row(s, h, mode, self.cell_rate, self.cell_frames, stress))
+                        r = self.row_failed_by(e, self.blank_row(s, h, mode, self.cell_rate, self.cell_frames, stress,
+                                                                 var))
                 if r is None:
                     try:
-                        r = self.row(s, h, mode, self.cell_rate, self.cell_frames, stress)
+                        r = self.row(s, h, mode, self.cell_rate, self.cell_frames, stress, var)
                     except JackUnanswered as e:
-                        r = self.row_failed_by(e, self.blank_row(s, h, mode, self.cell_rate, self.cell_frames, stress))
+                        r = self.row_failed_by(e, self.blank_row(s, h, mode, self.cell_rate, self.cell_frames, stress,
+                                                                 var))
                 runs[i].append(r)
         return [aggregate(rs, self.args.repeats) for rs in runs]
 
-    def chain_formed(self, host, insts):
+    def chain_formed(self, host, insts, chain=1):
         want = ",".join(map(str, insts))
         end = time.monotonic() + READY_LIMIT_S
         while time.monotonic() < end:
-            f = host.ctl.cmd("chain_get 1").split()
+            f = host.ctl.cmd("chain_get %d" % chain).split()
             if len(f) >= 5 and f[2] != "-" and f[4] == want:
                 return
             time.sleep(0.01)
         raise Failed("the chain did not form within %.0f s; chain_get: %s; worker_list: %s" % (
-            READY_LIMIT_S, host.ctl.cmd("chain_get 1"), host.ctl.cmd("worker_list")))
+            READY_LIMIT_S, host.ctl.cmd("chain_get %d" % chain), host.ctl.cmd("worker_list")))
 
-    def kill_and_recover(self, host, r, inst, client):
-        """kill -9 the process that holds the plugin; time until its client is back and wired as before"""
+    def kill_and_recover(self, host, r, inst, client, upstream="sine:output1", downstream="system:playback_1"):
+        """kill -9 the process that holds the plugin (one worker of its own, the chain's worker, the pool's); time until
+        its client is back and wired as before: its first input from `upstream`, its first output to `downstream`"""
         if host.key == "H2":
             holder = [w for w in host.workers() if inst in w[5]]
             if not holder:
@@ -1913,7 +2680,7 @@ class Runner:
         graph = ports(self.env)
         ins = client_ports(graph, client, "audio_in")[0]
         outs = client_ports(graph, client, "audio_out")[0]
-        wired = lambda: connected(self.env, ins, "sine:output1") and connected(self.env, outs, "system:playback_1")
+        wired = lambda: connected(self.env, ins, upstream) and connected(self.env, outs, downstream)
         t0 = time.monotonic()
         os.kill(pid, signal.SIGKILL)
         gone = False
@@ -1979,6 +2746,9 @@ class Runner:
         self.jack_dirty = True
         self.cell_rate, self.cell_frames = rate, frames
         groups = []
+        if getattr(self, "held", None):
+            rows = [p for p in rows if cell_key(self.blank_row(p[0], p[1], p[2], rate, frames, p[3],
+                                                               p[4] if len(p) > 4 else None)) not in self.held]
         for plan in rows:
             if groups and (groups[-1][0][0]["id"], groups[-1][0][3]) == (plan[0]["id"], plan[3]):
                 groups[-1].append(plan)
@@ -2013,9 +2783,15 @@ class Runner:
         day = datetime.date.today().strftime("%Y%m%d")
         os.makedirs(self.args.out, exist_ok=True)
         seq = 1
-        # a broken run's document so far holds its id too: the next run never writes over the cells it kept
-        while any(os.path.exists(os.path.join(self.args.out, "%s-%s-%d.json%s" % (self.args.cls, day, seq, end)))
-                  for end in ("", ".partial")):
+        # a broken run's document so far holds its id too: the next run never writes over the cells it kept. A step of
+        # the matrix (--matrix-step) writes into <out>/<step>: the ids of its sibling steps are taken too, so every
+        # document of a pass has an id of its own when they are published side by side as <id>.json
+        dirs = [self.args.out]
+        if getattr(self.args, "matrix_step", None):
+            parent = os.path.dirname(os.path.abspath(self.args.out))
+            dirs += [d for d in glob.glob(os.path.join(parent, "*")) if os.path.isdir(d)]
+        while any(os.path.exists(os.path.join(d, "%s-%s-%d.json%s" % (self.args.cls, day, seq, end)))
+                  for d in dirs for end in ("", ".partial")):
             seq += 1
         return "%s-%s-%d" % (self.args.cls, day, seq)
 
@@ -2033,14 +2809,88 @@ class Runner:
             jack["warnings"] = list(a.priority_warnings)
         return jack
 
+    def preflight(self, rows):
+        """every plugin and host program the planned rows need, resolved before anything runs: the missing ones, one
+        line each naming the package that brings it (review 2026-12-02, F25: 96 rows of `not installed` were published
+        as a run). An unsupported pairing (a plugin with no build of the host's format) is no miss"""
+        missing = {}
+        for s, h, _mode, _stress, *_ in rows:
+            prog = HOST_PROGRAM.get(h)
+            if prog and not shutil.which(prog):
+                missing.setdefault(prog, "the host program %s (package %s)" % (prog, prog))
+            for k in self.plugin_list(s):
+                try:
+                    self.cat.for_host(k, h, s.get("format"))
+                except Refused as e:
+                    if "not installed" in str(e) or "not on this machine" in str(e):
+                        p = self.cat.plugins[k]
+                        missing.setdefault(k, "%s (package %s): %s" % (p["name"], p.get("package", "?"), e))
+        return sorted(missing.values())
+
+    def resume_from(self):
+        """(id, path, document) of the document --resume continues, or None: the newest of the class in --out"""
+        path, doc = latest_document(self.args.out, self.args.cls)
+        if not doc:
+            return None
+        did = doc["id"]
+        return did, os.path.join(self.args.out, did + ".json"), doc
+
+    def warm_pass(self, rows):
+        """one unmeasured pass of every planned row at the first rate and frame count, 2 s a row, one repeat: page
+        cache, plugin scans and the daemon's store syncs done before the first measured cell (review 2026-12-02 §3.3)"""
+        keep = (self.args.window, self.args.repeats, getattr(self.args, "warmup", 1))
+        self.args.window, self.args.repeats, self.args.warmup = 2, 1, 1
+        held, self.held = self.held, set()
+        try:
+            log("warm pass: %d rows at %d/%d, not measured" % (len(rows), self.args.rates[0], self.args.frames[0]))
+            self.run_cell(self.args.rates[0], self.args.frames[0], rows)
+        finally:
+            self.args.window, self.args.repeats, self.args.warmup = keep
+            self.held = held
+
     def run(self):
-        self.governor_on()
-        doc = {"schema": "omx-bench/1", "id": self.doc_id(), "machine": machine(self.args.cls),
-               **({"stress_guard": shlex.join(self.args.stress_guard)} if self.args.stress_guard else {}),
-               "software": dict(software(self.cat.files()), **(
-                   pipewire_software() if getattr(self, "stack", "jack2") == "pipewire" else {})), "jack": self.jack_doc(), "scenarios": []}
-        path = os.path.join(self.args.out, doc["id"] + ".json")
+        a = self.args
         rows = self.plan()
+        missing = self.preflight(rows)
+        if missing:
+            if a.cls != "ci":
+                raise SystemExit("bench: refused, not installed: " + "; ".join(missing))
+            for m in missing:
+                log("not installed (class ci goes on, its rows unsupported): " + m)
+        sw, channels = software(self.cat.files(), with_channels=True)
+        if getattr(self, "stack", "jack2") == "pipewire":
+            sw.update(pipewire_software())
+        loose = unpackaged(sw, channels)
+        if loose and a.cls != "ci" and not getattr(a, "allow_unpackaged", False):
+            raise SystemExit("bench: refused, from no channel: %s (install them from a channel, or pass "
+                             "--allow-unpackaged for a local A/B that is not published)" % "; ".join(loose))
+        self.governor_on()
+        resumed = self.resume_from() if getattr(a, "resume", False) else None
+        doc = {"schema": "omx-bench/1", "id": resumed[0] if resumed else self.doc_id(), "machine": machine(a.cls),
+               **({"stress_guard": shlex.join(a.stress_guard)} if a.stress_guard else {}),
+               "software": sw, "jack": self.jack_doc(), "scenarios": []}
+        if channels:
+            doc["software_channel"] = channels
+        harness = harness_commit()
+        if harness:
+            doc["harness"] = harness
+        if getattr(a, "channel", None):
+            doc["channel"] = {"name": a.channel, **({"url": a.channel_url} if getattr(a, "channel_url", None) else {})}
+        if getattr(a, "matrix_step", None):
+            doc["matrix_step"] = a.matrix_step
+        doc["window_s"] = a.window
+        doc["warmup_s"] = getattr(a, "warmup", 1)
+        if resumed:
+            # what the run being continued said and this command line does not: its channel and its step
+            for k in ("channel", "matrix_step"):
+                if k not in doc and k in resumed[2]:
+                    doc[k] = resumed[2][k]
+            doc["scenarios"] = [r for r in resumed[2].get("scenarios", []) if r.get("status") != "failed"]
+            self.held = held_cells(resumed[2])
+            log("resume: %s holds %d cells; they are not measured again" % (doc["id"], len(self.held)))
+        path = os.path.join(a.out, doc["id"] + ".json")
+        if getattr(a, "warmup_pass", False):
+            self.warm_pass(rows)
         for rate in self.args.rates:
             for frames in self.args.frames:
                 doc["scenarios"].extend(self.run_cell(rate, frames, rows))
@@ -2063,7 +2913,8 @@ class Runner:
         for (_, n) in sorted(bad):
             r = doc["scenarios"][n]
             plan = [p for p in rows if p[0]["id"] == r["id"] and p[1] == r["host"]
-                    and (p[3] and True or False) == (r.get("stress", "none") != "none") and p[2] in (None, r.get("mode"))]
+                    and (p[3] and True or False) == (r.get("stress", "none") != "none") and p[2] in (None, r.get("mode"))
+                    and all((p[4] if len(p) > 4 else {}).get(k) == r.get(k) for k in VARIANT_KEYS)]
             if not plan or (r.get("gate") or {}).get("rerun"):
                 continue
             self.cell_rate, self.cell_frames = r["rate"], r["frames"]
@@ -2106,16 +2957,64 @@ def csv_ints(text):
     return [int(x) for x in text.split(",") if x]
 
 
-def main():
-    if sys.argv[1:2] == ["--probe-child"]:
-        return probe_child(sys.argv[2])
-    ap = argparse.ArgumentParser(prog="bench/run.sh", description="compare four plugin hosts; write omx-bench/1")
+def csv_words(text):
+    return [x for x in text.split(",") if x]
+
+
+def load_table(bench=None):
+    """scenarios.json with the generated family file beside it (bench/scenarios.zynthian.json) merged in
+    (native.merge_table, which refuses an id given twice)"""
+    bench = bench or BENCH
+    with open(os.path.join(bench, "scenarios.json")) as f:
+        table = json.load(f)
+    return native.merge_table(table, os.path.join(bench, "scenarios.zynthian.json"))
+
+
+def check_args(args, table):
+    """the error of a command line against the scenario table, or None"""
+    if set(args.hosts) - set(ALL_HOSTS):
+        return "--hosts takes " + ",".join(ALL_HOSTS)
+    known = {s["id"] for s in table["scenarios"]}
+    if args.scenarios and set(args.scenarios) - known:
+        return "unknown scenario: " + ", ".join(sorted(set(args.scenarios) - known))
+    if args.family and not any(native.in_family(s, args.family) for s in table["scenarios"]):
+        return "no scenario of family " + args.family
+    modes = {m["mode"] for ms in table["modes"].values() for m in ms}
+    if args.modes and set(args.modes) - modes:
+        return "unknown mode: " + ", ".join(sorted(set(args.modes) - modes))
+    if any(n < 1 for n in args.pool_max or []):
+        return "--pool-max takes 1 or more"
+    if any(not 1 <= n <= 32 for n in args.polyphony or []):
+        return "--polyphony takes 1 to 32 notes"
+    if args.warmup < 0:
+        return "--warmup takes 0 or more seconds"
+    return None
+
+
+def cpu_lists(text):
+    out = [x.strip() for x in text.split(";") if x.strip()]
+    for x in out:
+        if not re.match(r"^[0-9]+([-,][0-9]+)*$", x):
+            raise argparse.ArgumentTypeError("%r is not a cpu list" % x)
+    return out
+
+
+def thread_pools(text):
+    out = csv_words(text)
+    if set(out) - {"pin", "on", "off"}:
+        raise argparse.ArgumentTypeError("--thread-pool takes pin, on, off")
+    return out
+
+
+def parser():
+    """the command line of bench/run.sh (the ops playbook calls it with the options bench/matrix.json names)"""
+    ap = argparse.ArgumentParser(prog="bench/run.sh", description="compare plugin hosts; write omx-bench/1")
     ap.add_argument("--class", dest="cls", required=True, choices=["rpi5", "desk", "ci"])
     ap.add_argument("--out", required=True, help="directory of the documents")
     ap.add_argument("--rates", type=csv_ints, default=[48000, 96000])
     ap.add_argument("--frames", type=csv_ints, default=[128, 256])
     ap.add_argument("--scenarios", type=lambda t: [x for x in t.split(",") if x], default=None)
-    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(HOSTS))
+    ap.add_argument("--hosts", type=lambda t: [x for x in t.split(",") if x], default=list(ALL_HOSTS))
     ap.add_argument("--stress-guard", type=shlex.split, default=[], metavar="CMD",
                     help="run every stress process under this command prefix, for example a load guard "
                          "(`load-guard.sh bench --`) that refuses synthetic load on a machine that runs a live "
@@ -2141,15 +3040,52 @@ def main():
     ap.add_argument("--alsa", metavar="DEVICE", default=None,
                     help="run the private JACK server on this ALSA device (hw:X), paced by the card, instead of the "
                     "dummy driver; the rates and frame counts of the run must be ones the card takes")
+    ap.add_argument("--modes", type=csv_words, default=None,
+                    help="plugin-hostd's placements to run (individual, chain-add, chain, plan, pool, pool-add, auto); "
+                    "the other hosts' rows run as their family declares them")
+    ap.add_argument("--pool-max", type=csv_ints, default=None,
+                    help="instances a pool holds before <name>#2 opens (pool_config), one row each: 8,16")
+    ap.add_argument("--pool", choices=["shared", "per-strip"], default="shared",
+                    help="the strips of a row add into one pool (shared) or one pool each")
+    ap.add_argument("--audio-cores", type=cpu_lists, default=None,
+                    help="plugin-hostd's audio_cores, one row each, ';' between cpu lists: '1;1-2;1-3'")
+    ap.add_argument("--thread-pool", type=thread_pools, default=None,
+                    help="the CLAP thread pool, one row each: pin (as the pins give it), on, off")
+    ap.add_argument("--polyphony", type=csv_ints, default=None,
+                    help="notes held by an instrument scenario, one row each (its own list by default)")
+    ap.add_argument("--warmup", type=int, default=5, help="seconds dropped at the start of each window (default 5)")
+    ap.add_argument("--warmup-pass", action="store_true",
+                    help="one unmeasured pass of every row at the first rate and frames before the first measured cell")
+    ap.add_argument("--resume", action="store_true",
+                    help="continue the newest document of the class in --out: the cells it holds are not measured "
+                    "again, the new ones are appended")
+    ap.add_argument("--family", default=None, help="every scenario of this family (its set or family), e.g. zynthian")
+    ap.add_argument("--matrix-step", default=None, help="the step of bench/matrix.json this run is, recorded")
+    ap.add_argument("--channel", default=None, help="the package channel the run's software came from, recorded")
+    ap.add_argument("--channel-url", default=None, help="that channel's repository URL, recorded")
+    ap.add_argument("--allow-unpackaged", action="store_true",
+                    help="run with software from no channel (a local A/B); such a document is not published")
+    ap.add_argument("--native-strip-bench", metavar="PATH", default=None,
+                    help="openmixer's strip-native-bench: the H0 rows of the strips scenarios (lib/native.py); without "
+                    "it those rows are unsupported")
+    ap.add_argument("--cycle-probe", choices=["on", "off"], default="on",
+                    help="the client at the end of the graph that records each cycle's end (cycle_end_p99 and the rest)")
+    return ap
+
+
+def main():
+    if sys.argv[1:2] == ["--probe-child"]:
+        return probe_child(sys.argv[2])
+    if sys.argv[1:2] == ["--cycle-probe-child"]:
+        return cycle_probe_child(sys.argv[2])
+    ap = parser()
     args = ap.parse_args()
+    table = load_table()
     if args.repeats < 1:
         ap.error("--repeats takes 1 or more")
-    if set(args.hosts) - set(HOSTS):
-        ap.error("--hosts takes H1,H2,H3,H4")
-    table = json.load(open(os.path.join(BENCH, "scenarios.json")))
-    known = {s["id"] for s in table["scenarios"]}
-    if args.scenarios and set(args.scenarios) - known:
-        ap.error("unknown scenario: " + ", ".join(sorted(set(args.scenarios) - known)))
+    error = check_args(args, table)
+    if error:
+        ap.error(error)
     if args.periods is not None and not args.alsa:
         ap.error("--periods needs --alsa: the dummy driver has no periods")
     if args.periods is not None and args.periods < 2:
