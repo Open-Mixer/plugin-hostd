@@ -1867,6 +1867,17 @@ SABOTAGE = [
      "str(PORT_BASE)", "arms_running_together_draw_their_ports_from_ranges_of_their_own", "pool"),
     ("the jobs are every core", "tests/sabotage_pool.py", "return max(1, min(cpus, 8))", "return max(1, cpus)",
      "the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked", "pool"),
+    # the CI split (tests/sabotage_pool.py in_shard, shards_complete): each arm in one shard, and a shard that ran short is red
+    ("every shard takes every arm", "tests/sabotage_pool.py", "    return index % n == k - 1\n", "    return True\n",
+     "every_item_is_in_exactly_one_shard_and_the_shards_are_even", "pool"),
+    ("the last shard takes nothing", "tests/sabotage_pool.py", "    return index % n == k - 1\n", "    return index % n == k - 1 and k < n\n",
+     "every_item_is_in_exactly_one_shard_and_the_shards_are_even", "pool"),
+    ("a shard that never ran is not missed", "tests/sabotage_pool.py",
+     '            found.append("shard %d/%d wrote no manifest: it did not run" % (k, n))\n', "            pass\n",
+     "the_shards_must_cover_their_list_once", "pool"),
+    ("an arm no shard ran is not missed", "tests/sabotage_pool.py",
+     '            found.append("%r ran in no shard" % (item,))\n', "            pass\n",
+     "the_shards_must_cover_their_list_once", "pool"),
     ("a range of ports is ignored", "tests/harness.py", 'base = os.environ.get("PLUGIN_HOSTD_TEST_PORT_BASE")',
      'base = None', "a_port_pair_inside_a_range_comes_from_that_range", "pool"),
     # a timing proof reads the load (ruling 2026-11-11): tests/timing_load_test.py, with a fake load
@@ -2174,6 +2185,10 @@ def run_test(tree, name, jack=False):
 def selected(entry, index):
     """None when the arm runs, '' when the filters leave it out, else the line that says why it is skipped"""
     what, path, text, repl, name = entry[:5]
+    # SABOTAGE_SHARD=<k>/<n>: every n-th arm of the table from the (k-1)-th (tests/sabotage_pool.py in_shard), so ci.yml
+    # runs the table on n runners at once; the job after them holds their manifests to covering it once
+    if SHARD and not sabotage_pool.in_shard(index, SHARD):
+        return ""
     # SABOTAGE_ONLY=<words>: the arms whose test name holds them, for a change that touches a few guards
     if os.environ.get("SABOTAGE_ONLY") and os.environ["SABOTAGE_ONLY"] not in name:
         return ""
@@ -2365,6 +2380,13 @@ failed = 0
 ROOT_WRITES_READ_ONLY = ("a_read_only_directory_stops_the_daemon_with_its_code_and_names_the_key",
                          "a_directory_that_turns_read_only_makes_the_scan_answer_its_code")
 work = None
+SHARD = sabotage_pool.shard_of(os.environ["SABOTAGE_SHARD"]) if os.environ.get("SABOTAGE_SHARD") else None
+
+
+def arm_item(index, entry):
+    """an arm as a shard manifest names it: its place in the table and what it breaks"""
+    return "%04d %s" % (index, entry[0])
+
 
 if __name__ == "__main__":
     # every arm in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at most 8; 1 is one
@@ -2376,6 +2398,14 @@ if __name__ == "__main__":
             plan.append((index, entry, None))
         elif why:
             plan.append((index, entry, why))
+    # SABOTAGE_MANIFEST=<path>: the whole table and the arms of this run (run, or skipped saying why), for the check
+    # that the shards of ci.yml covered the table once each
+    if os.environ.get("SABOTAGE_MANIFEST"):
+        sabotage_pool.write_manifest(os.environ["SABOTAGE_MANIFEST"], SHARD or (1, 1),
+                                     [arm_item(i, e) for i, e in enumerate(SABOTAGE)],
+                                     [arm_item(i, e) for i, e, _ in plan])
+    if SHARD:
+        print("sabotage shard %d/%d: %d of the table's %d arms" % (SHARD[0], SHARD[1], len(plan), len(SABOTAGE)), flush=True)
     work = tempfile.mkdtemp(prefix="plugin-hostd-sabotage.")
     try:
         sabotage_pool.run(plan, run_arm, sabotage_pool.jobs_from(os.environ), report,

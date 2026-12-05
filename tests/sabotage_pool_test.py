@@ -200,13 +200,72 @@ def a_port_pair_inside_a_range_comes_from_that_range():
     check(a != b and 21000 <= a < 21050 and 21000 <= b < 21050, "ports %d %d" % (a, b))
 
 
+def every_item_is_in_exactly_one_shard_and_the_shards_are_even():
+    items = list(range(582))
+    for n in (1, 2, 3, 8):
+        taken = [[i for i in items if sabotage_pool.in_shard(i, (k, n))] for k in range(1, n + 1)]
+        check(sorted(sum(taken, [])) == items, "%d shards: every item once, %s" % (n, [len(t) for t in taken]))
+        check(max(map(len, taken)) - min(map(len, taken)) <= 1, "%d shards are even: %s" % (n, [len(t) for t in taken]))
+        # a run of neighbours (the jack arms sit together in the table) spreads over the shards
+        check(len({k for k in range(1, n + 1) for i in range(100, 100 + n) if sabotage_pool.in_shard(i, (k, n))}) == n,
+              "%d neighbours land in %d shards" % (n, n))
+    for bad in ("0/8", "9/8", "8", "a/b", "", "1/0", "-1/8"):
+        try:
+            sabotage_pool.shard_of(bad)
+        except SystemExit:
+            continue
+        raise AssertionError("the shard '%s' was taken" % bad)
+    check(sabotage_pool.shard_of("3/8") == (3, 8), "3/8")
+
+
+def the_shards_must_cover_their_list_once():
+    items = ["a", "b", "c", "d", "e"]
+    def manifests(n, drop=None, twice=None):
+        out = []
+        for k in range(1, n + 1):
+            if k == drop:
+                continue
+            out.append({"shard": "%d/%d" % (k, n), "all": items,
+                        "mine": [it for i, it in enumerate(items) if sabotage_pool.in_shard(i, (k, n))]})
+        if twice:
+            out.append(dict(out[0]))
+        return out
+    check(sabotage_pool.shards_complete(manifests(3), 3) == [], "three whole shards cover the list")
+    check(any("2/3 wrote no manifest" in f for f in sabotage_pool.shards_complete(manifests(3, drop=2), 3)), "a missing shard")
+    check(any("ran in no shard" in f for f in sabotage_pool.shards_complete(manifests(3, drop=2), 3)), "its items")
+    check(any("there twice" in f for f in sabotage_pool.shards_complete(manifests(3, twice=True), 3)), "a shard twice")
+    check(any("split into 3, not 4" in f for f in sabotage_pool.shards_complete(manifests(3), 4)), "another split")
+    short = manifests(2)
+    short[1]["mine"] = short[1]["mine"][:-1]
+    check(sabotage_pool.shards_complete(short, 2) == ["%r ran in no shard" % "d"], "an item a shard dropped is named")
+    other = manifests(2)
+    other[1]["all"] = items + ["f"]
+    check(any("another list" in f for f in sabotage_pool.shards_complete(other, 2)), "a shard of another list")
+    with tempfile.TemporaryDirectory() as d:
+        paths = []
+        for k in (1, 2):
+            path = os.path.join(d, "m%d.json" % k)
+            p = subprocess.run([sys.executable, os.path.join(HERE, "sabotage_pool.py"), "select", "%d/2" % k, path] + items,
+                               capture_output=True, text=True, timeout=60)
+            check(p.returncode == 0, p.stderr)
+            check(p.stdout.split() == items[k - 1::2], "shard %d/2 selects %s" % (k, p.stdout.split()))
+            paths.append(path)
+        p = subprocess.run([sys.executable, os.path.join(HERE, "sabotage_pool.py"), "complete", "2"] + paths,
+                           capture_output=True, text=True, timeout=60)
+        check(p.returncode == 0 and p.stdout.startswith("ok   2 shards cover the 5 items"), p.stdout + p.stderr)
+        p = subprocess.run([sys.executable, os.path.join(HERE, "sabotage_pool.py"), "complete", "2", paths[0]],
+                           capture_output=True, text=True, timeout=60)
+        check(p.returncode == 1 and "2/2 wrote no manifest" in p.stdout, p.stdout + p.stderr)
+
+
 TESTS = [a_slow_arm_does_not_reorder_the_output, one_job_runs_one_after_the_other, no_two_arms_share_a_tree,
          the_tree_of_an_arm_is_named_by_its_place_in_the_table,
          arms_running_together_draw_their_ports_from_ranges_of_their_own,
          an_exclusive_arm_never_runs_beside_another_exclusive_arm, an_arm_that_raises_ends_the_run_with_its_error,
          an_arm_whose_command_fails_is_a_named_fail_and_the_pool_goes_on,
          the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked, side_by_side_prints_what_one_after_the_other_prints,
-         a_port_pair_inside_a_range_comes_from_that_range]
+         a_port_pair_inside_a_range_comes_from_that_range, every_item_is_in_exactly_one_shard_and_the_shards_are_even,
+         the_shards_must_cover_their_list_once]
 WORK = None
 
 if __name__ == "__main__":

@@ -5292,7 +5292,16 @@ def a_formed_chain_costs_the_idle_tick_next_to_nothing():
         d.expect("chain 1 1 2", "resp 0")
         d.wait_event("chain_formed 1 ", since=mark)
         time.sleep(0.5)
-        chained = main_thread_cpu_us_per_s(d.proc.pid)
+        # a busy runner (the shards of ci.yml side by side on one host) only adds time to a window: the chained cost is
+        # read again, up to three rounds of three windows, and the least holds. The walk of the whole table costs four
+        # times the unchained tick in every window, so no round meets the bound with it (its sabotage arm stays red);
+        # a miss after every round is a timing miss, warned on a loaded node and red on a quiet one (check_timing)
+        chained = None
+        for _ in range(3):
+            v = main_thread_cpu_us_per_s(d.proc.pid)
+            chained = v if chained is None else min(chained, v)
+            if chained <= 1.5 * unchained + 200:
+                break
         check_timing(chained <= 1.5 * unchained + 200,
                      "the tick with one chain: %.0f us/s on the main thread, unchained %.0f us/s" % (chained, unchained))
     finally:
