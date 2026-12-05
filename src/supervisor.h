@@ -500,11 +500,14 @@ char *sup_policy_set(const char *format, const char *place);
  */
 char *sup_pin_reload(void);
 /**
- * @brief Reads the pins again, as sup_pin_reload, when the qualification store or a pins_dir file changed since they
- * were read.
+ * @brief Reads the pins again, as sup_pin_reload, when the qualification store (which holds every pin since
+ * plugin-hostd#429) changed since they were read.
  *
  * Called when a plugin loads (an add, a plan), never by the idle tick (the owner's ruling of 2026-12-03). Nothing is
  * done when pins are not required, and nothing is read while a write of the writer waits; the next load looks again.
+ *
+ * @pre the pins were read (pins_init) when pins are required.
+ * @post the pins are the store's as it is now, or unchanged when it did not change or a hand-over of them still waits.
  *
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */

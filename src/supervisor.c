@@ -3698,7 +3698,8 @@ char *sup_pin_reload(void)
 
 void sup_pins_poll(void)
 {
-    /* a reload reads the store back: not while a write of it waits, or it would read the older one; the next tick looks */
+    /* a reload reads the store back: not while a hand-over of the pins to it waits, or it would read the older ones; the
+     * next load looks again */
     if (g_conf.require_pins && !writer_busy() && pins_changed())
         free(sup_pin_reload());
 }

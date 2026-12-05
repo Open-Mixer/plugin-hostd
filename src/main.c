@@ -61,22 +61,51 @@ static conf_t g_conf;
 
 #ifdef OMX_QUALIFICATION_TEST_STORE
 /* The test build's seam for the qualification store (the Makefile's PROG_TEST and the other test builds of the daemon, never
- * installed or packaged): the store is the file the test names in PLUGIN_HOSTD_TEST_QUALIFICATION_STORE, opened as the base
- * with no user layer, so each test has a store of its own; no variable names no file, which is an absent store: it opens
- * as an empty base layer and every plugin reads as unqualified. It is no
- * setting of the daemon. The packaged daemon opens the store of its scope
- * with pqdb_open and takes no path and no environment variable for it. */
+ * installed or packaged): the store is the file the test names in PLUGIN_HOSTD_TEST_QUALIFICATION_STORE, opened as the base,
+ * and the layer of PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT (<root>/qualification.sqlite) as both the scope's layer and the one
+ * the package pins are read from, so each test has a store of its own; no variable names no file, which is an absent
+ * store: it opens as an empty base layer and every plugin reads as unqualified. They are no setting of the daemon. The
+ * packaged daemon opens the store of its scope with pqdb_open and takes no path and no environment variable for it. */
+static char g_test_layer[PATH_MAX];
+
 static int open_test_store(pqdb **db, pqdb_error *err)
 {
     const char *path = getenv("PLUGIN_HOSTD_TEST_QUALIFICATION_STORE");
+    const char *layer = *g_test_layer ? g_test_layer : NULL;
 
     if (!path || !*path)
         path = "/nonexistent/qualification.sqlite";
 #ifdef OMX_CONTRACTDIR
-    return pqdb_open_at(path, NULL, OMX_CONTRACTDIR, db, err);
+    return pqdb_open_at_packages(path, layer, layer, OMX_CONTRACTDIR, db, err);
 #else
-    return pqdb_open_at(path, NULL, NULL, db, err);
+    return pqdb_open_at_packages(path, layer, layer, NULL, db, err);
 #endif
+}
+
+/* The test build's seam for the store's writer, beside the store's: the pins a test's daemon learns land in the test's
+ * layer. PLUGIN_HOSTD_TEST_QUALIFICATION_WRITER names the writer command (its words space-separated; none is the installed
+ * one), and the layer's root, the contract directory and the old state directory (PLUGIN_HOSTD_TEST_STATE_DIR, the only
+ * place a test's daemon imports old pin files from) follow the verb. With no root the writer is never run: a test's daemon
+ * never writes the user's store. */
+static void use_test_writer(void)
+{
+    static char args[PATH_MAX * 2], import_args[PATH_MAX + 16];
+    const char *root = getenv("PLUGIN_HOSTD_TEST_QUALIFICATION_ROOT"), *state = getenv("PLUGIN_HOSTD_TEST_STATE_DIR");
+
+    if (!root || !*root)
+    {
+        pins_use_writer("true", "", "");
+        return;
+    }
+    snprintf(g_test_layer, sizeof(g_test_layer), "%s/qualification.sqlite", root);
+#ifdef OMX_CONTRACTDIR
+    snprintf(args, sizeof(args), "--root %s --contract-dir %s", root, OMX_CONTRACTDIR);
+#else
+    snprintf(args, sizeof(args), "--root %s", root);
+#endif
+    /* no state directory: the import is pointed at one that is not there, never the user's */
+    snprintf(import_args, sizeof(import_args), "--state-dir %s", state && *state ? state : "/nonexistent");
+    pins_use_writer(getenv("PLUGIN_HOSTD_TEST_QUALIFICATION_WRITER"), args, import_args);
 }
 
 /* The test build's seam for the descriptions store, beside the qualification store's: the store is the three files of the
@@ -400,6 +429,7 @@ int main(int argc, char **argv)
         return print_pin_files(pin_files);
     /* the directories of what an add gathers are made, or the daemon does not start: never a silent fallback */
 #ifdef OMX_QUALIFICATION_TEST_STORE
+    use_test_writer();
     qualcost_use_opener(open_test_store);
     descriptions_use_opener(open_test_descriptions);
 #endif
@@ -408,7 +438,7 @@ int main(int argc, char **argv)
     descriptions_ask_unknown(g_conf.ask_unknown);
     pins_accepting(conf_pins_first_use(&g_conf));
     pins_history_class(&g_conf);
-    if (g_conf.require_pins && pins_init(g_conf.pin_store, g_conf.pins_dir) != 0)
+    if (g_conf.require_pins && pins_init() != 0)
         return EXIT_FAILURE;
 
     /* the writer before anything is written: the command loop never waits on the disk */

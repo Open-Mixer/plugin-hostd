@@ -18,7 +18,6 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-#include <dirent.h>
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -32,6 +31,8 @@
 #include <sys/sysmacros.h>
 #include <sys/types.h>
 #include <time.h>
+#include <spawn.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include <host-errors.h>
@@ -46,11 +47,17 @@
 #include "writer.h"
 
 #define SCHEME_MAX   32
-#define STORE_NAME   "plugin-hostd/pins"
 #define LINE_MAX_PIN (PHD_LINE_MAX * 2)
 /* what a line grows by when its layout (omx-layout/1:<sha256>) and a verdict are added */
 #define LINE_RESERVE 128
-#define PINS_SUFFIX  ".pins"
+/* the store's writer (plugin-db-qualification's plugin-qualification-db-write) and the verbs the daemon hands it its pins
+ * with: the whole table each time, as the old pin store was rewritten whole */
+#ifndef PQDB_WRITE
+#define PQDB_WRITE   "plugin-qualification-db-write"
+#endif
+#define VERB_LEARNED "learned-pins"
+#define VERB_ACCEPTED "accepted"
+#define VERB_IMPORT  "import-pins"
 
 typedef struct PIN_T {
     char *uri;
@@ -61,16 +68,16 @@ typedef struct PIN_T {
     char *layout;
     char verdict[16];           /* one of PHD_PIN_VERDICTS, or empty */
     char pool[8];               /* one of PHD_PIN_POOLS, or empty */
-    int learned;                /* the daemon recorded it: the store keeps it */
+    int learned;                /* the daemon recorded it: the qualification store keeps it */
     int from_set;               /* a controller's pin_set: a reload keeps it */
 } pin_t;
 
-/* The host's pins: the pin store and pin_set, the one table the daemon writes and saves from */
+/* The host's pins: the learned pins of the qualification store and pin_set, the one table the daemon writes and saves
+ * from */
 static pin_t *g_pins;
 static int g_npins;
-static char g_store[PATH_MAX];
 
-/* The packages' pins: the *.pins files of pins_dir, read at start and never written */
+/* The packages' pins: the qualification store's package pins (imported at install), read when loading, never written */
 static pin_t *g_pkg;
 static int g_npkg;
 
@@ -137,15 +144,14 @@ static int refused(const pin_t *p)
     return !strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED);
 }
 
-/* The plugins the user chose to load although their pin carries verdict=refused, from a pins.d file or the qualification store
- * (pin_accept under first-use). A failed qualification is our advice, not a wall: the user decides. The choice is kept
- * beside the store, one uri per line, and counts only under first-use (g_accepting): strict admits what passed and
- * nothing else. An accepted plugin is admitted with the files its pin holds and is never qualified for a shared
+/* The plugins the user chose to load although their pin carries verdict=refused, from a package pin or the qualification
+ * store (pin_accept under first-use). A failed qualification is our advice, not a wall: the user decides. The choice is
+ * kept in the qualification store (pin_accepted) and counts only under first-use (g_accepting): strict admits what passed
+ * and nothing else. An accepted plugin is admitted with the files its pin holds and is never qualified for a shared
  * worker, so it runs alone. */
 static char **g_accepted;
 static int g_naccepted;
 static int g_accepting;
-static char g_accepted_path[PATH_MAX + 16];
 
 static int accepted(const char *uri)
 {
@@ -329,7 +335,7 @@ static void pkg_put(pin_t *pin, const char *path, int lineno)
     if (old && refused(old) && !refused(pin))
     {
         fprintf(stderr, "plugin-hostd: %s:%d: %s keeps the " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED " of an earlier "
-                        "pins.d line\n", path, lineno, pin->uri);
+                        "package pin\n", path, lineno, pin->uri);
         pin_free(pin);
     }
     else if (old)
@@ -345,21 +351,6 @@ static void pkg_put(pin_t *pin, const char *path, int lineno)
 }
 
 /* ---------------------------------------------------------------- the store and the pin lines */
-
-static const char *store_path(const char *configured)
-{
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-
-    if (*configured)
-        snprintf(g_store, sizeof(g_store), "%s", configured);
-    else if (state && *state)
-        snprintf(g_store, sizeof(g_store), "%s/" STORE_NAME, state);
-    else if (home && *home)
-        snprintf(g_store, sizeof(g_store), "%s/.local/state/" STORE_NAME, home);
-    else
-        g_store[0] = '\0';
-    return g_store;
-}
 
 static void line_write(FILE *file, const pin_t *p)
 {
@@ -394,10 +385,10 @@ static size_t line_size(const pin_t *p)
     return size;
 }
 
-/* Lines of the store this version could not parse. They are kept verbatim and written back by every save, so a corrupt
- * line is never dropped by the next save, and the uri they name (when one can be read) is never learned again: the pin
- * that line held is the operator's to repair or remove by hand. A store that could not be read at all blocks every
- * write and every learning for the same reason. */
+/* Learned pins of the qualification store this version could not take, as pin lines. They are kept verbatim and handed
+ * back by every save, so a pin is never dropped by the next save, and the uri they name is never learned again: the pin
+ * is the operator's to repair or remove. A store that could not be read at all blocks every write and every learning
+ * for the same reason. */
 static char **g_held;
 static int g_nheld;
 static int g_store_unreadable;
@@ -447,9 +438,63 @@ static void held_free(void)
     g_store_unreadable = 0;
 }
 
-/* the pins the daemon learned, to the store, through the writer (writer.h): a temporary file of its own beside it
- * (mkstemp, so two daemons on one store never share a name), written, fsynced and renamed over it, then the directory
- * fsynced. A failure is announced on stderr, with what it costs, and leaves the pins in memory */
+/* the store's writer for one of its verbs, in the daemon's scope: the command (the test build's own, pins_use_writer) and
+ * the words after the verb (the test's layer), NULL-terminated in argv. Pre: argv has room for 16 words. Post: argv[0] is
+ * the writer; the verb, --scope and the scope follow */
+static const char *g_writer = PQDB_WRITE, *g_writer_args = "", *g_import_args = "";
+static char g_writer_words[1024];
+
+void pins_use_writer(const char *command, const char *args, const char *import_args)
+{
+    g_writer = command && *command ? command : PQDB_WRITE;
+    g_writer_args = args ? args : "";
+    g_import_args = import_args ? import_args : "";
+}
+
+static void writer_argv(const char *verb, char *argv[16])
+{
+    int n = 0;
+    char *save = NULL, *w;
+
+    snprintf(g_writer_words, sizeof(g_writer_words), "%s", g_writer);
+    for (w = strtok_r(g_writer_words, " ", &save); w && n < 10; w = strtok_r(NULL, " ", &save))
+        argv[n++] = w;
+    argv[n++] = (char *)verb;
+    argv[n++] = "--scope";
+    argv[n++] = qualcost_scope() == PQDB_SCOPE_SYSTEM ? "system" : "user";
+    argv[n] = NULL;
+}
+
+/* argv with the test's words after it (pins_use_writer's args, and for the import its import_args), in a buffer of the
+ * caller's. Pre: argv is writer_argv's, its verb third from its end. Post: argv holds at most 15 words and its NULL */
+static void writer_argv_args(char *argv[16], char *args, size_t size)
+{
+    int n = 0;
+    char *save = NULL, *w;
+
+    while (argv[n])
+        n++;
+    snprintf(args, size, "%s %s", g_writer_args, strcmp(argv[n - 3], VERB_IMPORT) ? "" : g_import_args);
+    for (w = strtok_r(args, " ", &save); w && n < 15; w = strtok_r(NULL, " ", &save))
+        argv[n++] = w;
+    argv[n] = NULL;
+}
+
+/* bytes handed to the store's writer for `verb`, off the loop (writer_run); a later hand-over of the same verb replaces
+ * one still waiting, since each holds the whole table. A failure is said with `what` and leaves the pins in memory.
+ * Pre: bytes is malloc'd (the writer owns it from here); what is a literal. Post: the run is queued or refused, said */
+static void store_hand_over(const char *verb, char *bytes, size_t len, const char *what)
+{
+    char *argv[16], args[1024];
+
+    writer_argv(verb, argv);
+    writer_argv_args(argv, args, sizeof(args));
+    writer_run(verb, argv, bytes, len, WRITER_COALESCE, NULL, NULL, what);
+}
+
+/* the pins the daemon learned, to the qualification store: every learned pin as a pin line, handed to its writer
+ * (learned-pins), which replaces the layer's learned pins with them in one transaction. A failure is announced on
+ * stderr, with what it costs, and leaves the pins in memory */
 static void store_save(void)
 {
     char *bytes = NULL;
@@ -457,19 +502,17 @@ static void store_save(void)
     FILE *file;
     int n;
 
-    if (!*g_store)
-        return;
     if (g_store_unreadable)
     {
-        fprintf(stderr, "plugin-hostd: the pin store %s could not be read: NOT overwriting it; the pins learned this run "
-                        "are NOT persisted until the operator repairs it\n", g_store);
+        fprintf(stderr, "plugin-hostd: the learned pins of the qualification store could not be read: NOT overwriting "
+                        "them; the pins learned this run are NOT persisted until the operator repairs it\n");
         return;
     }
     /* the bytes of now, handed to the writer: the command loop never waits on the disk */
     if (!(file = open_memstream(&bytes, &len)))
     {
-        fprintf(stderr, "plugin-hostd: can't write the pin store %s: out of memory; the pins learned this run are NOT "
-                        "persisted and the next start learns them again\n", g_store);
+        fprintf(stderr, "plugin-hostd: can't hand the learned pins to the qualification store: out of memory; the pins "
+                        "learned this run are NOT persisted and the next start learns them again\n");
         return;
     }
     for (n = 0; n < g_nheld; n++)
@@ -482,7 +525,8 @@ static void store_save(void)
         free(bytes);
         return;
     }
-    writer_put(g_store, bytes, len, 0, NULL, NULL, "the pin store %s: %s; the pins learned this run are NOT persisted and the next start learns them again");
+    store_hand_over(VERB_LEARNED, bytes, len, "the learned pins into the qualification store (%s): %s; the pins learned "
+                    "this run are NOT persisted and the next start learns them again");
 }
 
 /* ---------------------------------------------------------------- the user's choices */
@@ -531,49 +575,21 @@ static int accepted_drop(const char *uri)
     return dropped;
 }
 
-/* the file of the user's choices, beside the store: none when the store has no path */
-static const char *accepted_file(void)
-{
-    if (!*g_store)
-        return NULL;
-    snprintf(g_accepted_path, sizeof(g_accepted_path), "%s.accepted", g_store);
-    return g_accepted_path;
-}
-
-static void accepted_read(void)
-{
-    const char *path = accepted_file();
-    char line[PHD_LINE_MAX + 2];
-    FILE *file;
-
-    if (!path || !(file = fopen(path, "r")))
-        return;
-    while (fgets(line, sizeof(line), file))
-    {
-        line[strcspn(line, "\r\n")] = '\0';
-        if (*line && *line != '#' && accepted_add(line) != 0)
-            fprintf(stderr, "plugin-hostd: %s: out of memory, the user's choice of %s is not read\n", path, line);
-    }
-    fclose(file);
-}
-
-/* through the writer, as the store is; a failure is said and costs the choice after a restart only */
+/* the user's choices, to the qualification store (accepted), all of them; a failure is said and costs the choice after a
+ * restart only */
 static void accepted_save(void)
 {
-    const char *path = accepted_file();
     char *bytes = NULL;
     size_t len = 0;
     FILE *file;
     int n;
 
-    if (!path)
-        return;
     if (!(file = open_memstream(&bytes, &len)))
     {
-        fprintf(stderr, "plugin-hostd: can't write %s: out of memory; the user's choices are NOT kept past a restart\n", path);
+        fprintf(stderr, "plugin-hostd: can't hand the user's choices to the qualification store: out of memory; they are "
+                        "NOT kept past a restart\n");
         return;
     }
-    fprintf(file, "# plugins the user chose to load although their qualification refused them (pin_accept)\n");
     for (n = 0; n < g_naccepted; n++)
         fprintf(file, "%s\n", g_accepted[n]);
     if (fclose(file) != 0)
@@ -581,7 +597,8 @@ static void accepted_save(void)
         free(bytes);
         return;
     }
-    writer_put(path, bytes, len, 0, NULL, NULL, "%s: %s; the user's choices are NOT kept past a restart");
+    store_hand_over(VERB_ACCEPTED, bytes, len, "the user's choices into the qualification store (%s): %s; they are NOT "
+                    "kept past a restart");
 }
 
 void pins_accepting(int on)
@@ -590,7 +607,7 @@ void pins_accepting(int on)
 }
 
 
-/* where a file of pin lines goes, and what a line outside the grammar costs there */
+/* where a pin line of the store goes, and what a line outside the grammar costs there */
 typedef enum { LAYER_STORE, LAYER_PKG } layer_t;
 
 /* the optional words after the layout, each once and in either order: verdict=<word>, pool=<word>; their values, NULL for
@@ -631,97 +648,69 @@ static int line_read(char *line, layer_t layer, const char *path, int lineno)
     return SUCCESS;
 }
 
-/* the store keeps a bad line verbatim and blocks its uri; a pins.d file skips it. Either names it on stderr */
-static void file_read(const char *path, layer_t layer)
+/* one pin of the store as the pin line plugin-hostd reads (pin_set's words, no verb), in buf. Pre: pin is
+ * pqdb_host_pins'. Post: 0 with the whole line in buf, or -1 when it does not fit (buf then holds no whole line) */
+static int row_line(const pqdb_host_pin *pin, char *buf, size_t size)
 {
-    int learned = layer == LAYER_STORE;
+    size_t used;
+    int n;
 
-    char *line = NULL;
-    size_t cap = 0;
-    ssize_t len;
-    FILE *file = fopen(path, "r");
-    int lineno = 0;
-
-    if (!file)
+    if (words_write(pin->uri, buf, size) >= size)
+        return -1;
+    used = strlen(buf);
+    for (n = 0; n < pin->nfiles; n++)
     {
-        if (layer == LAYER_PKG)
-            fprintf(stderr, "plugin-hostd: can't open the pins.d file %s: %s; its pins are skipped\n", path,
-                    strerror(errno));
-        else if (errno != ENOENT && errno != ENOTDIR)
-        {
-            /* a store that exists and can't be opened is not a first run */
-            fprintf(stderr, "plugin-hostd: can't read the pin store %s: %s; learning and saving are blocked until it "
-                            "is repaired\n", path, strerror(errno));
-            g_store_unreadable = 1;
-        }
-        return;
+        int w = snprintf(buf + used, size - used, "%s%s" PHD_PIN_DIGEST_SEPARATOR "%s", n ? PHD_PIN_FILE_SEPARATOR : " ",
+                         pin->path[n], pin->sha256[n]);
+        if (w < 0 || (size_t)w >= size - used)
+            return -1;
+        used += (size_t)w;
     }
-    while ((len = getline(&line, &cap, file)) >= 0)
-    {
-        char buf[LINE_MAX_PIN];
-        int too_long = (size_t)len >= sizeof(buf);
+    n = snprintf(buf + used, size - used, " %s%s%s%s%s", pin->layout, pin->verdict ? " " PHD_PIN_VERDICT_KEY : "",
+                 pin->verdict ? pin->verdict : "", pin->pool ? " " PHD_PIN_POOL_KEY : "", pin->pool ? pin->pool : "");
+    return n < 0 || (size_t)n >= size - used ? -1 : 0;
+}
 
-        lineno++;
-        /* a line longer than the buffer is one line: never cut into pieces that parse on their own */
-        if (!too_long)
-            memcpy(buf, line, len + 1);
-        if (too_long || line_read(buf, layer, path, lineno) != SUCCESS)
-        {
-            fprintf(stderr, "plugin-hostd: %s:%d: not a pin%s%s\n", path, lineno, too_long ? " (the line is too long)" : "",
-                    layer == LAYER_PKG ? "; the line is skipped"
-                    : "; the line is kept as it is and its plugin is not learned again until the operator repairs or "
-                      "removes it");
-            if (learned)
-                held_add(line);
-        }
-    }
-    free(line);
-    if (ferror(file) && layer == LAYER_PKG)
-        fprintf(stderr, "plugin-hostd: can't read the pins.d file %s: %s; the pins after line %d are skipped\n", path,
-                strerror(errno), lineno);
-    else if (ferror(file))
+/* one pin of the store into its table (pqdb_host_pins' callback; ctx the layer_t): a learned pin that is no pin is held
+ * verbatim and its uri blocked, a package's is skipped. Either is named on stderr. Pre: pin is the store's. Post: 0, the
+ * walk goes on */
+static int row_read(const pqdb_host_pin *pin, void *ctx)
+{
+    layer_t layer = *(const layer_t *)ctx;
+    char line[LINE_MAX_PIN], copy[LINE_MAX_PIN];
+    int ok = row_line(pin, line, sizeof(line)) == 0;
+
+    if (!ok && layer == LAYER_STORE)
     {
-        fprintf(stderr, "plugin-hostd: can't read the pin store %s: %s; learning and saving are blocked until it is "
-                        "repaired\n", path, strerror(errno));
+        /* no whole line to keep: a save would drop it, so none is made until the operator removes it */
+        fprintf(stderr, "plugin-hostd: the qualification store's learned pin of %s is longer than a pin line; learning "
+                        "and saving are blocked until it is repaired\n", pin->uri);
         g_store_unreadable = 1;
+        return 0;
     }
-    fclose(file);
-}
-
-/* a *.pins file, by its name: a hidden one (an editor's or a package manager's temporary) is not one */
-static int pins_name(const struct dirent *entry)
-{
-    size_t n = strlen(entry->d_name), suffix = strlen(PINS_SUFFIX);
-
-    return entry->d_name[0] != '.' && n > suffix && !strcmp(entry->d_name + n - suffix, PINS_SUFFIX);
-}
-
-/* byte order, whatever the locale */
-static int name_order(const struct dirent **a, const struct dirent **b)
-{
-    return strcmp((*a)->d_name, (*b)->d_name);
-}
-
-static void pkg_read(const char *dir)
-{
-    struct dirent **names;
-    char path[PATH_MAX * 2];
-    int n, count = scandir(dir, &names, pins_name, name_order);
-
-    if (count < 0)
+    if (ok)
     {
-        if (errno != ENOENT && errno != ENOTDIR)
-            fprintf(stderr, "plugin-hostd: can't read the pins directory %s: %s; its pins are skipped\n", dir,
-                    strerror(errno));
-        return;
+        memcpy(copy, line, sizeof(copy));
+        ok = line_read(copy, layer, pin->package ? pin->package : "learned", 0) == SUCCESS;
     }
-    for (n = 0; n < count; n++)
-    {
-        snprintf(path, sizeof(path), "%s/%s", dir, names[n]->d_name);
-        file_read(path, LAYER_PKG);
-        free(names[n]);
-    }
-    free(names);
+    if (ok)
+        return 0;
+    fprintf(stderr, "plugin-hostd: the qualification store's %s pin of %s: not a pin%s\n",
+            layer == LAYER_PKG ? "package" : "learned", pin->uri, layer == LAYER_PKG ? "; it is skipped"
+            : "; it is kept as it is and its plugin is not learned again until the operator repairs or removes it");
+    if (layer == LAYER_STORE)
+        held_add(line);
+    return 0;
+}
+
+/* one choice of the store into the table (pqdb_pins_accepted's callback). Pre: uri is the store's. Post: 0, the walk
+ * goes on; a choice there is no memory for is said and not read */
+static int choice_read(const char *uri, void *ctx)
+{
+    (void)ctx;
+    if (accepted_add(uri) != 0)
+        fprintf(stderr, "plugin-hostd: out of memory, the user's choice of %s is not read\n", uri);
+    return 0;
 }
 
 static void pkg_free(void)
@@ -732,68 +721,37 @@ static void pkg_free(void)
     g_pkg = NULL;
 }
 
-/* where the pins came from at start, and what the files of them looked like then: a reload reads the same places */
-static char g_cfg_store[PATH_MAX], g_cfg_dir[PATH_MAX];
-static uint64_t g_signature;
-
-static uint64_t mix(uint64_t h, uint64_t v)
-{
-    return (h ^ v) * 1099511628211ULL;
-}
-
-static uint64_t stat_mix(uint64_t h, const char *path)
-{
-    struct stat st;
-
-    if (stat(path, &st) != 0)
-        return mix(h, 1);
-    h = mix(h, (uint64_t)st.st_ino);
-    h = mix(h, (uint64_t)st.st_size);
-    h = mix(h, (uint64_t)st.st_mtim.tv_sec);
-    return mix(h, (uint64_t)st.st_mtim.tv_nsec);
-}
-
-/* what the pins_dir files are now: inode, size and mtime of each, so a rewrite in place and a rename
- * over it both show. The store is the daemon's own and is not looked at */
-static uint64_t signature(void)
-{
-    uint64_t h = 14695981039346656037ULL;
-    struct dirent **names;
-    char path[PATH_MAX * 2];
-    int n, count;
-
-    if (!*g_cfg_dir)
-        return h;
-    h = stat_mix(h, g_cfg_dir);
-    count = scandir(g_cfg_dir, &names, pins_name, name_order);
-    for (n = 0; n < count; n++)
-    {
-        snprintf(path, sizeof(path), "%s/%s", g_cfg_dir, names[n]->d_name);
-        h = stat_mix(mix(h, (uint64_t)n), path);
-        free(names[n]);
-    }
-    if (count >= 0)
-        free(names);
-    return h;
-}
-
+/* the pins of the qualification store, its handle g_qdb as pins_init or pins_reload opened it: the packages', the learned
+ * ones and the user's choices. Pre: the tables are empty. Post: they hold the store's; a store that could not be opened,
+ * or whose learned pins could not be read, blocks learning and saving (g_store_unreadable), as an unreadable pin store did */
 static void load(void)
 {
+    layer_t pkg = LAYER_PKG, learned = LAYER_STORE;
     int n;
 
-    if (*g_cfg_dir)
-        pkg_read(g_cfg_dir);
     accepted_free();
-    if (*store_path(g_cfg_store))
+    if (!g_qdb)
     {
-        file_read(g_store, LAYER_STORE);
-        accepted_read();
+        fprintf(stderr, "plugin-hostd: the qualification store could not be opened: no learned or package pin is read, "
+                        "and learning and saving are blocked until it opens\n");
+        g_store_unreadable = 1;
+        return;
     }
+    if (pqdb_host_pins(g_qdb, PQDB_PINS_PACKAGE, row_read, &pkg) != 0)
+        fprintf(stderr, "plugin-hostd: the qualification store's package pins could not be read; they are skipped\n");
+    if (pqdb_host_pins(g_qdb, PQDB_PINS_LEARNED, row_read, &learned) != 0)
+    {
+        fprintf(stderr, "plugin-hostd: the qualification store's learned pins could not be read; learning and saving are "
+                        "blocked until it is repaired\n");
+        g_store_unreadable = 1;
+    }
+    if (pqdb_pins_accepted(g_qdb, choice_read, NULL) != 0)
+        fprintf(stderr, "plugin-hostd: the qualification store's choices (pin_accept) could not be read\n");
     for (n = 0; n < g_npins; n++)
         if (pkg_refusal(g_pins[n].uri))
-            fprintf(stderr, "plugin-hostd: %s: its pins.d pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
-                            ", which the pin of the %s does not override\n", g_pins[n].uri,
-                    g_pins[n].learned ? "pin store" : "controller");
+            fprintf(stderr, "plugin-hostd: %s: its package pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
+                            ", which the %s pin does not override\n", g_pins[n].uri,
+                    g_pins[n].learned ? "learned" : "controller's");
 }
 
 /* ---------------------------------------------------------------- the store's pins */
@@ -913,13 +871,37 @@ out:
     return found;
 }
 
-int pins_init(const char *store, const char *dir)
+/* plugin-hostd's old pin files (the pin store and its .accepted, below the XDG state directory) into the qualification
+ * store, by its writer's import-pins, once: the writer renames what it imported. Run at start before the store is read,
+ * and waited for: the pins it brings are the ones the first add is checked against. A failure is said; the old files then
+ * stay where they are and are tried again at the next start */
+static void import_old_files(void)
+{
+    char *argv[16], args[1024];
+    pid_t pid;
+    int status;
+    extern char **environ;
+
+    writer_argv(VERB_IMPORT, argv);
+    writer_argv_args(argv, args, sizeof(args));
+    if (posix_spawnp(&pid, argv[0], NULL, NULL, argv, environ) != 0)
+    {
+        fprintf(stderr, "plugin-hostd: can't run %s to import the old pin files: %s\n", argv[0], strerror(errno));
+        return;
+    }
+    while (waitpid(pid, &status, 0) < 0)
+        if (errno != EINTR)
+            return;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        fprintf(stderr, "plugin-hostd: the old pin files were not imported into the qualification store; they are tried "
+                        "again at the next start\n");
+}
+
+int pins_init(void)
 {
     held_free();
     pkg_free();
-    snprintf(g_cfg_store, sizeof(g_cfg_store), "%s", store);
-    snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", dir);
-    g_signature = signature();
+    import_old_files();
     qual_reset();
     g_qdb = qualcost_open();
     load();
@@ -945,7 +927,6 @@ void pins_reload(void)
     /* the store as it is now, held open: pins_changed asks this handle, and a closed one would read as a store that
      * could not be opened and now can, a reload at every ask (the idle-tick storm of 0.23.9) */
     g_qdb = qualcost_open();
-    g_signature = signature();
     g_pins = g_pkg = NULL;
     g_npins = g_npkg = 0;
     g_held = NULL;
@@ -969,11 +950,10 @@ void pins_reload(void)
 
 int pins_changed(void)
 {
-    /* the store: another file than the one the handle opened, or a store that could not be opened and now can; asked when
-     * a plugin loads, never on the idle tick, so a store that fails to open is tried again at the next load only */
-    if (g_qdb ? pqdb_changed(g_qdb) : (g_qdb = qualcost_open()) != NULL)
-        return 1;
-    return *g_cfg_dir && signature() != g_signature;
+    /* the store, which holds every pin now (learned, the packages', the records'): another file than the one the handle
+     * opened, or a store that could not be opened and now can; asked when a plugin loads, never on the idle tick, so a
+     * store that fails to open is tried again at the next load only */
+    return g_qdb ? pqdb_changed(g_qdb) : (g_qdb = qualcost_open()) != NULL;
 }
 
 int pins_set(const char *uri, const char *files, const char *layout, const char *verdict, const char *pool)
@@ -985,7 +965,7 @@ int pins_set(const char *uri, const char *files, const char *layout, const char 
         return rc;
     if (pkg_refusal(pin.uri))
     {
-        fprintf(stderr, "plugin-hostd: %s: its pins.d pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
+        fprintf(stderr, "plugin-hostd: %s: its package pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
                         ", which pin_set does not override\n", pin.uri);
         pin_free(&pin);
         return OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP;
@@ -1402,7 +1382,7 @@ static int record(const format_t *format, const char *uri, const char *search, c
     if (rc == SUCCESS && (g_store_unreadable || uri_held(uri)))
     {
         fprintf(stderr, "plugin-hostd: %s: %s; not learned\n", uri, g_store_unreadable
-                ? "the pin store could not be read" : "its line in the pin store is corrupt");
+                ? "the qualification store's learned pins could not be read" : "its learned pin in the qualification store is corrupt");
         rc = OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP;
     }
     if (rc != SUCCESS)
@@ -1575,17 +1555,4 @@ int pins_file_at(const char *uri, int n, const char **path, const char **digest)
     *path = p->path[n];
     *digest = p->digest[n];
     return 0;
-}
-
-const char *pins_store_dir_of(char *dir, size_t size)
-{
-    char *slash;
-
-    if (!*g_store || snprintf(dir, size, "%s", g_store) >= (int)size)
-        return NULL;
-    slash = strrchr(dir, '/');
-    if (!slash)
-        return NULL;
-    *slash = '\0';
-    return dir;
 }

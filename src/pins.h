@@ -31,29 +31,44 @@
 
 #include "formats.h"
 
-/* The pins by URI: policy, like placement, and not in the ledger. Three layers. The host's: pin_set, and (pin_mode
- * first-use) the daemon itself, which keeps what it learned in the pin store. The store's:
- * what the qualification store's records of a plugin's files give it (pins_resolve), read only. The packages': the *.pins
- * files of a directory, read at start and never written. A package pin of verdict=refused always holds; then a
+/* The pins by URI: policy, like placement, and not in the ledger. Every pin that is kept is kept in the qualification
+ * store (plugin-db-qualification's spec, section 3.10; plugin-hostd#429). Three layers. The host's: pin_set, and
+ * (pin_mode first-use) the daemon itself, which keeps what it learned in the store's learned pins. The store's records:
+ * what the qualification store's records of a plugin's files give it (pins_resolve), read only. The packages': the
+ * store's package pins, imported by a package's install scriptlet, read when loading and never written. A package pin of verdict=refused always holds; then a
  * controller's pin_set; then the store's pin; then the host's other pins; then the package's
- * (docs/pins-from-the-store.md). One line format for the files: <uri> <path>=<digest>[,...]
- * <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. A file's digest is plugin-db's (pin.h,
+ * (docs/pins-from-the-store.md). One line format, pin_set's words, for what the daemon hands the store's writer:
+ * <uri> <path>=<digest>[,...] <scheme>:<sha256> [verdict=<word>], the verb pin_set in front or not. A file's digest is plugin-db's (pin.h,
  * phd_pin_fd_digest): elf-load/1 of an ELF file, the segments the loader maps, so a debug-only rebuild keeps the pin;
  * file/1, all its bytes, of every other. A digest recorded before the schemes, file/1 of an ELF file, holds for the very
  * file it was taken of, and a learned pin then keeps the file's own (pins_check, docs/guide.md). */
 
-/** @brief reads the pins at start
+/** @brief reads the pins at start, from the qualification store
  *
- * First the *.pins files of dir in byte order of their names, of two pins of one uri a refusal winning, else the
- * later; then the pin store. The qualification store is opened too, and read per plugin (pins_resolve). A bad line of the store is kept verbatim by every
- * save, announced on stderr, and its uri is not learned again; a store that cannot be read blocks learning and
- * saving; a bad line or an unreadable file of dir is announced and skipped, and a missing dir holds no pins.
+ * First the old pin files of the daemon's scope are imported into the store (its writer's import-pins, waited for);
+ * then the store is opened and its package pins read, in byte order of (package, uri), of two pins of one uri a refusal
+ * winning, else the later; then its learned pins and the user's choices. The store's records are read per plugin
+ * (pins_resolve). A learned pin that is no pin is kept verbatim by every save, announced on stderr, and its uri is not
+ * learned again; a store that cannot be opened blocks learning and saving; a package pin that is no pin is announced
+ * and skipped.
  *
- * @param store the pin store; "" is the XDG default.
- * @param dir the package pins' directory; "" is none.
+ * @pre pins_accepting and pins_use_writer were called, if at all, before.
+ * @post the store's handle is open, or none when it could not be opened (said once).
  * @return 0.
  */
-int pins_init(const char *store, const char *dir);
+int pins_init(void);
+
+/** @brief the store's writer the daemon hands its pins to: the test build's seam
+ *
+ * A packaged daemon runs plugin-qualification-db-write of its scope; the test build (OMX_QUALIFICATION_TEST_STORE)
+ * names its own command and the words after the verb (the test's layer), so a test's pins land in the test's store.
+ *
+ * @param command the writer and its leading words, space-separated; NULL or "" is the installed writer.
+ * @param args words after the verb and its scope, space-separated; NULL is none.
+ * @param import_args more words of the start's import-pins alone (the test's old state directory); NULL is none.
+ * @post every later hand-over and the start's import run this command.
+ */
+void pins_use_writer(const char *command, const char *args, const char *import_args);
 
 /** @brief pin_reload: the pins read again from the places pins_init read, put in at once
  *
@@ -61,10 +76,10 @@ int pins_init(const char *store, const char *dir);
  *
  */
 void pins_reload(void);
-/** @brief whether the qualification store or a pins_dir file is not the one the pins were last read from
+/** @brief whether the qualification store is not the one the pins were last read from
  *
- * The store by pqdb_changed (a layer that is another file than the one opened, or a store that could not be opened and
- * now can), the files by inode, size or mtime. The handle pins_init and pins_reload leave open is what is asked: an
+ * By pqdb_changed: a layer that is another file than the one opened (the scope's, the base, or the system layer the
+ * package pins are read from), or a store that could not be opened and now can. The handle pins_init and pins_reload leave open is what is asked: an
  * unchanged store opens nothing. A store that could not be opened is tried again by each call, so it is called when a
  * plugin loads, never per tick.
  *
@@ -150,21 +165,12 @@ int pins_accepted(const char *uri);
  *
  * @param uri the plugin's uri
  * @param n the file's place in the pin, from 0
- * @param path set to the file's path, relative to the bundle; the pin store's, valid until the pins change
- * @param digest set to the file's SHA-256 in hex; the pin store's, valid until the pins change
+ * @param path set to the file's path, relative to the bundle; the pin table's, valid until the pins change
+ * @param digest set to the file's SHA-256 in hex; the pin table's, valid until the pins change
  * @return 0, or -1 past the last file or for no pin
  * @note Not thread-safe: call on the daemon's main thread.
  */
 int pins_file_at(const char *uri, int n, const char **path, const char **digest);
-/**
- * @brief The directory the pin store lives in. The qualify spool is beside it.
- *
- * @param dir where the directory is written
- * @param size the room in dir
- * @return dir, or NULL for a store with no path or a directory that does not fit
- * @note Not thread-safe: call on the daemon's main thread.
- */
-const char *pins_store_dir_of(char *dir, size_t size);
 /** @brief whether the pin of a uri grants it the CLAP thread pool: it carries pool=cores and is not a refusal
  *
  * The pool is the plugin's qualification's to give, never a global switch.
@@ -207,8 +213,8 @@ int pins_learn(const format_t *format, const char *uri, const char *search, cons
 /** @brief pin_accept: the same collection as pins_learn for a uri that has a pin, which it replaces
  *
  * The layout is unknown again and the verdict gone; over a package pin it is the host's that then holds. A pin of
- * verdict=refused is replaced only while pins_accepting is on: the user's choice, kept, and the plugin then runs
- * alone in a worker of its own.
+ * verdict=refused is replaced only while pins_accepting is on: the user's choice, kept in the qualification store, and
+ * the plugin then runs alone in a worker of its own.
  *
  * @param format the plugin's format.
  * @param uri the plugin.
