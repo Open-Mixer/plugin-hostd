@@ -873,6 +873,17 @@ test-clap-host-store: $(PROG_TEST)
 	$(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_store_base_e2e.sh
 
+# MIDI 2.0 input on Zynthian's stack through this daemon (plugin-hostd#363): jackd's dummy driver, the daemon with
+# OMX_CLAP_UMP_INPUT=alsa in its environment, which its omx-clap-host workers inherit, and a virtual UMP device on the
+# machine's ALSA sequencer (tests/clap-host/hostd_ump_e2e.sh). A desk test: it needs /dev/snd/seq on a kernel that
+# takes UMP clients, jackd, and an omx-clap-host and omx-clap-host-tests with the MIDI 2.0 input (omx-clap-core's
+# lane/363-midi2-ump); JACK2_LIBDIR where the default libjack is PipeWire's
+CLAP_HOST_UMP_DECLARED = $(foreach n,PHD_READY_LINE,$(n)='$(call phd_declared,$(n))')
+.PHONY: test-clap-host-ump
+test-clap-host-ump: $(PROG_TEST)
+	$(CLAP_HOST_UMP_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_ump_e2e.sh
+
 # the LV2 adapter of a real omx-clap-host behind the daemon, with the real mod-host (MOD_HOST, default the one on PATH),
 # over jack in a PipeWire of its own: omx-clap-host and its fixture bundles are built in an omx-clap-core checkout
 # (OMX_CLAP_HOST_SRC) against this tree's headers; without OMX_CLAP_HOST_SRC the target says it skipped
