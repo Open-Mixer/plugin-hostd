@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.10
+Version: 0.23.11
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -211,6 +211,19 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/qualification/
 
 %changelog
+* Fri Dec 04 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.11-1
+- bench: what each worker and plugin costs, per audio block, under each
+  placement (#377)
+- lv2: the pin holds the lv2:binary a Turtle file the manifest names (#397)
+- add to <rack>: a rack longer than its worker's chain goes on in a next
+  segment (#390)
+- supervisor: instance_info answers the true state of a held instance
+  (plugin-hostd-protocol#221)
+- pins: read only when loading, never by the idle tick (#405)
+- tick: workers are asked for reports only when one waits (#377, #413)
+- tools/zynthian: a sampler's round trip, LSP Sampler x1 on the Zynthian
+  Pi's JACK2 (#396, #417)
+
 * Fri Dec 04 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.10-1
 - add_timeout_ms: an add and its replay wait for the plugin to instantiate
   (#392, #394)
