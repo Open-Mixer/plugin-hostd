@@ -525,7 +525,8 @@ def missing_clients(host, added):
             if not m:
                 continue
             words = host.ctl.cmd("instance_info %s" % m.group(1)).split()
-            if words[:3] == ["resp", "0", "none"] and len(words) > 4 and words[4] in HELD_STATES:
+            # held: "resp 0 - 0 <state> <crashes> <quarantined>", no worker ("-", PHD_WORD_NONE) and a held state
+            if words[:2] == ["resp", "0"] and len(words) > 4 and not words[2].startswith("w") and words[4] in HELD_STATES:
                 held.append("%s %s" % (c, words[4]))
     if held:
         return "held for qualification (R-112), no worker by design: %s" % ", ".join(held)

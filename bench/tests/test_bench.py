@@ -188,7 +188,7 @@ class HeldRowNamed(unittest.TestCase):
             self.key, self.ctl = key, HeldRowNamed.Ctl(replies)
 
     def test_a_held_instance_is_named_with_its_state(self):
-        h = self.H("H2", {"instance_info 0": "resp 0 none 0 no-verdict 0 0"})
+        h = self.H("H2", {"instance_info 0": "resp 0 - 0 no-verdict 0 0"})
         why = bench.missing_clients(h, ["effect_0"])
         self.assertIn("held for qualification", why)
         self.assertIn("effect_0 no-verdict", why)
@@ -196,8 +196,13 @@ class HeldRowNamed(unittest.TestCase):
         self.assertEqual(h.ctl.asked, ["instance_info 0"])
 
     def test_a_refused_verdict_is_named(self):
-        h = self.H("H2", {"instance_info 3": "resp 0 none 0 refused 0 0"})
+        h = self.H("H2", {"instance_info 3": "resp 0 - 0 refused 0 0"})
         self.assertIn("effect_3 refused", bench.missing_clients(h, ["effect_3"]))
+
+    def test_a_daemon_before_held_states_answers_503_and_reads_as_before(self):
+        """plugin-hostd 0.23.9 (before instance_info named a held instance) answers -503: no claim of a hold"""
+        h = self.H("H2", {"instance_info 0": "resp -503"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
 
     def test_a_running_worker_with_no_client_is_still_no_jack_client(self):
         h = self.H("H2", {"instance_info 0": "resp 0 w1 1234 running 0 0"})
