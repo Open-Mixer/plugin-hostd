@@ -168,6 +168,13 @@ jobs:
           bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-contract
           make test-panel-wire
 
+      # the round trip of the published omx-plugins (owner 2026-12-03): it no longer builds against plugin-hostd, so
+      # this probe scans both of its installed faces back and compares each with its published descriptor
+      - name: Round-trip the published omx-plugins through the probe
+        run: |
+          bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-lv2 omx-plugins-contract
+          make test-omx-plugins-round-trip
+
       # mod-host itself, the LV2 worker, from the OpenMixer channel, with the patches Open-Mixer/.github carries. The
       # floor is the first build whose ports listen on 127.0.0.1 unless told otherwise (11.3).
       - name: Install mod-host from the channel
