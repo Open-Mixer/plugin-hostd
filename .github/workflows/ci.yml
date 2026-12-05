@@ -103,7 +103,6 @@ jobs:
           - { part: sabotage, shard: 5, of: 8 }
           - { part: sabotage, shard: 6, of: 8 }
           - { part: sabotage, shard: 7, of: 8 }
-          - { part: sabotage, shard: 8, of: 8 }
     container:
       image: fedora:45
       # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own

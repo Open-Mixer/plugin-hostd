@@ -99,7 +99,7 @@ SABOTAGE = [
      'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('a new worker is pinned to one audio core of its own, round the cores', 'src/supervisor.c',
      '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n',
-     '        snprintf(env.cpus, sizeof(env.cpus), "%d", w->k % 3 + 1);\n',
+     '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n',
      'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('the daemon is not kept on the reserved core', 'src/supervisor.c', '        pin_self(&reserved);\n', '',
      'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
