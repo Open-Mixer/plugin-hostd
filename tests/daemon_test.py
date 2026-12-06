@@ -3654,8 +3654,10 @@ def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_p
 
 @test
 def under_first_use_the_store_places_a_plugin_by_its_verdict():
-    """first-use: a record that says in-process (suitable) lets the plugin share a worker; one whose isolated step ran
-    it alone says isolated, and it gets a worker of its own; a learned pin is not needed for either"""
+    """first-use: a record that says in-process (suitable) lets the plugin share a worker, even with an isolated step
+    that ran it alone, which never stands over in-process (store spec 3.7, plugin-db-qualification#131); one whose
+    isolated step stands (no verdict word beside it) says isolated, and it gets a worker of its own; a learned pin is
+    not needed for either"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
@@ -3671,6 +3673,14 @@ def under_first_use_the_store_places_a_plugin_by_its_verdict():
         finally:
             d.close()
         put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "pool:shared", "a step's isolated does not stand over in-process: %s" % d.workers())
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "unknown", steps=[("isolated", "isolated")])])
         d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
             d.expect("policy_set * pool:shared", "resp 0")
