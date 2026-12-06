@@ -106,7 +106,7 @@ PINNED = {
 NATIVE = {
     # the default instrument, as the hosted row's LV2 build starts: the same patch on both rows (a preset of the
     # page's 0033-Soft Pad name is not in Debian's banks, and zynaddsubfx exits 1 on a missing -L file)
-    "zynaddsubfx": {"command": ["zynaddsubfx", "-U", "-A=0", "-o", "{frames}", "-r", "{rate}", "-I", "jack",
+    "zynaddsubfx": {"command": ["zynaddsubfx", "-U", "-A=0", "-b", "{frames}", "-r", "{rate}", "-I", "jack",
                                 "-O", "jack"],
                     "vars": {}, "package": "zynaddsubfx"},
     "fluidsynth": {"command": ["fluidsynth", "-a", "jack", "-m", "jack", "-g", "1", "-i", "-s", "{sf2}"],
