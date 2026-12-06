@@ -105,7 +105,8 @@ SABOTAGE = [
      'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     # lending the reserved core while the audio threads outnumber the audio cores (plugin-hostd#447)
     ('the reserved core is never lent', 'src/placement.c',
-     '    return audio > 0 && reserved > 0 && threads > audio;\n', '    return 0;\n',
+     '    return audio > 0 && reserved > 0 && threads > audio;\n',
+     '    return audio > 0 && reserved > 0 && threads > audio + CPU_SETSIZE;\n',
      'the_reserved_core_is_lent_only_while_the_audio_threads_outnumber_the_audio_cores', "placement"),
     ('the running workers are not moved when the reserved core is lent', 'src/supervisor.c',
      '                proc_repin(g_workers[n]->pid, from, to);\n', '                ;\n',
