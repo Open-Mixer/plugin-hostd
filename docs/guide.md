@@ -411,7 +411,13 @@ it in the note dialect it asks for: per-note pitch, per-note controllers and per
 on the right note, 16-bit velocity and 32-bit controllers whole; MIDI 2.0 unchanged to a plugin that reads MIDI 2.0;
 the standard MIDI 1.0 downgrade to one that reads MIDI or MPE. Under PipeWire's JACK, `OMX_CLAP_UMP_INPUT=jack` makes
 `midi_in` a port of PipeWire's raw UMP type instead. omx-clap-core's doc/reference.md has the details;
-`make test-clap-host-ump` runs it through this daemon on a desk.
+`make test-clap-host-ump` runs it through this daemon on a desk. In a chain every instrument after the head hears the
+head's packets, as with JACK MIDI it hears the head's `midi_in`. `tools/zynthian/ump-instrument-proof.sh` plays real
+instruments through the daemon, one scenario as UMP into the sequencer port and as its MIDI 1.0 bytes into `midi_in`,
+at 48, 96 and 192 kHz, and judges what comes out (`ump-instrument-check.py`): a per-note pitch bend moves only its note
+on a plugin that takes CLAP notes and nothing on one that reads MIDI 1.0, and every other window of the UMP take reads
+what the MIDI 1.0 take reads. A take the server xruns in is refused as no measurement (`JACKD_REALTIME=1` on a loaded
+machine).
 
 `preset_list` and `preset_get` list a plugin's presets the way `remote_pages` and `remote_page_get` list its pages; the
 key `preset_get` gives is the one `preset_load` takes. mod-host cannot list presets, so for an LV2 instance on mod-host
