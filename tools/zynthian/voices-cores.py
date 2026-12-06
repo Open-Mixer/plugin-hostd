@@ -6,6 +6,11 @@
     voices-cores.py --out DIR --host hostd|hostd-chain|clap-host|mod-host|jalv|cmd --uri URI --name NAME
         [--instances 1,2,4] [--notes 16] [--total] [--hold 15] [--repeats 3] [--rate 48000] [--frames 256]
         [--param 'SYMBOL VALUE'] [--cmd 'PROGRAM ...' --client CLIENT --midi-client CLIENT]
+        [--place own|chain|pool|auto] [--hostd-conf 'KEY VALUE']
+
+--place, for --host hostd, adds every instance to rack 1 with that placement (add <uri> <n> to 1 place=<mode>), so the
+four placements of plugin-hostd run through the same rows; without it --host hostd adds each instance own, as before.
+--hostd-conf is a line added to the daemon's settings file (placement none, audio_cores 1-3), repeatable.
 
 It starts a private JACK server on the dummy driver at the rate and quantum, so the device's JACK is never touched, then
 the host and its instances, and one jack-instrument-probe per instance, which holds the notes on that instance alone and
@@ -182,6 +187,8 @@ class protocol_host:
             with open(conf, "w") as f:
                 f.write("clap_host omx-clap-host\nlv2_worker omx-clap-host\nrequire_pins 0\nstate_root %s\n"
                         "descriptor_dir %s/descriptors\n" % (state, state))
+                for line in getattr(a, "hostd_conf", []):
+                    f.write(line + "\n")
             argv = ["plugin-hostd", "-n", "-p", str(port), "-c", conf]
         elif a.host == "clap-host":
             argv = ["omx-clap-host", "-n", "-p", str(port)]
@@ -331,6 +338,8 @@ def one_row(a, srv, inst, notes, rep, out, port):
                 if mem_available_mb() < a.mem_floor:
                     raise RuntimeError("under %d MB available at instance %d" % (a.mem_floor, n))
                 tail = " own" if a.host == "hostd" else ""
+                if a.host == "hostd" and a.place:
+                    tail = " to 1 place=%s" % a.place
                 reply = host.cmd("add %s %d%s" % (a.uri, n, tail))
                 if not reply.startswith("resp %d" % n):
                     raise RuntimeError("add %d answered %s" % (n, reply))
@@ -489,6 +498,9 @@ def main():
     ap.add_argument("--dsp-limit", type=float, default=95)
     ap.add_argument("--mem-floor", type=int, default=700)
     ap.add_argument("--port", type=int, default=5720)
+    ap.add_argument("--place", default="", choices=("", "own", "chain", "pool", "auto"),
+                    help="--host hostd: add each instance to rack 1 with place=<mode>")
+    ap.add_argument("--hostd-conf", action="append", default=[], help="a line for the daemon's settings file")
     ap.add_argument("--alsa", default="", help="a card for the private server instead of the dummy driver, e.g. hw:NAME; it must be free")
     a = ap.parse_args()
     os.makedirs(a.out, exist_ok=True)
