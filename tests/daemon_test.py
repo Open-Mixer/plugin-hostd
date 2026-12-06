@@ -5074,11 +5074,15 @@ def the_adapter_row_keeps_the_pin_rules_of_the_lv2_row_and_checks_no_layout():
         d.expect("add %s 0" % LV2_URI, resp("PIN_ABSENT"))
         check(d.workers() == {}, "an unpinned plugin starts no worker on the adapter row either")
         d.expect(p.lv2_pin(), "resp 0")
-        # pin_pool: the world holds one bundle, so a pool is refused and a default that resolves to one is placed own
-        d.expect("add %s 0 pool:fx" % LV2_URI, resp("PLACEMENT_INVALID"))
-        d.expect("policy_set lv2-clap pool:fx", "resp 0")
-        d.expect("add %s 1 default" % LV2_URI, "resp 1")
-        d.expect("add %s 2" % LV2_URI, "resp 2")
+        # pin_pool: the adapter walks its world at every add, so a pool's world is the union of its members' bundles and
+        # a pinned plugin of this row shares one (#421, docs/placement.md); the lv2 row keeps it alone
+        d.expect("add %s 0 pool:fx" % LV2_URI, "resp 0")
+        _, w = d.holder(0)
+        check(w["place"] == "pool:fx" and w["fmt"] == "lv2-clap", "a pool, on the adapter row: %s" % d.workers())
+        check(os.listdir(programs.of(w["pid"])[1]) == ["pinned.lv2"], "its world is its member's bundle")
+        d.expect("remove 0", "resp 0")
+        d.expect("add %s 1 own" % LV2_URI, "resp 1")
+        d.expect("add %s 2 own" % LV2_URI, "resp 2")
         for i in (1, 2):
             _, w = d.holder(i)
             check(w["place"] == "own" and w["inst"] == [i] and w["fmt"] == "lv2-clap", "own, on the adapter row: %s" % d.workers())
