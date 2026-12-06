@@ -221,6 +221,9 @@ endif
 
 # the declared protocol is compiled into every object
 $(OBJ) src/main-test.o src/main-test-empty.o: $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS)
+# and so are the daemon's own headers: a struct that grows a member (format_t) in a header an object was not rebuilt
+# against reads every later member at the wrong offset, and an incremental build ran a daemon that refused every pin
+$(OBJ) src/main-test.o src/main-test-empty.o: $(wildcard src/*.h)
 
 # the host class of the history is the probe's machine class: the machine domain's band words; the JSON string literals of the
 # daemon and the probe are spelled by omx-contract's one writer, <omxcontract/omx_json_write.h> (check-no-json-escape-loop)
