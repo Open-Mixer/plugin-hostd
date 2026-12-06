@@ -40,6 +40,7 @@
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
+#include "descriptors.h"
 #include "history.h"
 #include "pins.h"
 #include "placement.h"
@@ -5321,6 +5322,20 @@ static double rack_chain_cost(int rack)
     return sum;
 }
 
+/* the audio inputs of a plugin before any worker runs it: what its files declare (an LV2 bundle's Turtle), else the
+ * descriptor in place of the binary its pin names; -1 when neither tells */
+static int plan_audio_inputs(int fmt, const char *fwd)
+{
+    const format_t *f = format_at(fmt);
+    char hex[PHD_SHA256_HEX_LEN + 1];
+
+    if (f->audio_inputs)
+        return f->audio_inputs(fwd, search_of(fmt));
+    if (pins_digest(fwd, hex) == 0)
+        return descriptors_audio_inputs(fwd, hex);
+    return -1;
+}
+
 /* the placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
  * auto decides from the qualification store, its pin, isolation verdict, history and cost, as the planner judges one
  * member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one */
@@ -5409,6 +5424,16 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     {
         if (safety || perf || rack < 0)
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+        /* a chain is serial: with no cost known, a member it would not feed (a source, a layer after the head, or one
+         * whose ports cannot be read yet) runs beside it, in the rack's pool, a client each (docs/placement.md, #452) */
+        else if (m.cost == PLANNER_COST_UNKNOWN && g_chain[rack] && g_chain[rack]->n > 0 && plan_audio_inputs(fmt, fwd) <= 0)
+        {
+            if (pool_cores && s.require_pins)
+                snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+            else
+                snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL
+                         PHD_PLACE_MODE_NAME_SEPARATOR PHD_RACK_POOL_PREFIX "%d", rack);
+        }
         else
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
     }

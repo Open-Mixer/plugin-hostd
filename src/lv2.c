@@ -1157,6 +1157,21 @@ static int bundle_graph(const char *uri, const char *search, graph_t *g)
     return 0;
 }
 
+int lv2_audio_inputs(const char *uri, const char *search)
+{
+    graph_t g = { NULL, 0, 0, 0, 0 };
+    int k, n = 0;
+
+    if (bundle_graph(uri, search, &g) != 0)
+        return -1;
+    for (k = 0; k < g.n; k++)
+        if (!strcmp(g.t[k].s, bare(uri)) && !strcmp(g.t[k].p, NS_CORE "port") && !g.t[k].literal &&
+            has_object(&g, g.t[k].o, RDF_TYPE, NS_CORE "AudioPort") && has_object(&g, g.t[k].o, RDF_TYPE, NS_CORE "InputPort"))
+            n++;
+    graph_free(&g);
+    return n;
+}
+
 /* the control ports of a bundle's plugin, by index: NULL when the plugin's files cannot be found or read, or when they
  * name no control port; NULL with *short_of_memory set when memory ran out while they were read */
 static ports_t *ports_load(const char *uri, const char *search, int *short_of_memory)

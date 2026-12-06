@@ -76,6 +76,9 @@ typedef struct FORMAT_T {
      * 0, or -1 when it cannot be told; NULL for a format whose plugins get no descriptor */
     int (*binary)(const char *uri, const char *search, char *path, size_t size);
     int layout_check;               /**< the worker takes pin_expect before the add and pin_layout after it */
+    /** the plugin's audio inputs as its files declare them, read before any worker runs it: the count, or -1 when they
+     * cannot be read; NULL for a format whose ports only its scan tells (descriptors_audio_inputs) */
+    int (*audio_inputs)(const char *uri, const char *search);
     /** a pinned plugin's pin holds only in a world narrowed to the plugins of its worker (narrow_world) */
     int pinned_own_only;
     /** the worker finds each plugin by walking its world at that plugin's add, so a shared worker's narrowed world grows
@@ -346,6 +349,17 @@ char *lv2_property_get(int id, const char *symbol);
  * @note Not thread-safe: it reads and writes the supervisor's state; call on the daemon's main thread only.
  */
 char *lv2_property_set(int id, const char *symbol, const char *value);
+
+/**
+ * @brief The audio inputs a bundle's plugin declares: its ports that are both an lv2:AudioPort and an lv2:InputPort,
+ *        from the statements of its manifest and of the Turtle files that names (no worker runs it).
+ *
+ * @param uri the plugin's URI, with or without lv2:
+ * @param search the LV2 search path its bundle is found in
+ * @return the count (0 for a source: an instrument, a generator); -1 when its bundle cannot be found or read
+ * @pre uri is not NULL.
+ */
+int lv2_audio_inputs(const char *uri, const char *search);
 
 /**
  * @brief Which LV2 row runs a uri: by the lv2_worker_set override of the uri, else by the lv2_worker setting.

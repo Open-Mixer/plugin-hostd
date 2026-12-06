@@ -6046,6 +6046,8 @@ def an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load
     loaded again from it keeps the explicit placement and decides auto again: a plugin whose verdict turned isolated
     since runs own"""
     p, d = place_daemon()
+    # 5's cost is known, so auto chains it (a member of unknown cost whose input nobody knows runs beside the chain, #452)
+    record_for(d, "org.openmixer.fault.5", 2000)
     try:
         d.expect("add %s 1 to 7" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
         placed(d.send("add %s 4 to 7 place=own" % clap_n(p, 4)))
@@ -6121,6 +6123,93 @@ def place_moves_a_running_plugin_and_says_the_restart():
         d.expect("place 99 own", "resp -3")
         for bad in ("place 4 everywhere", "place x own", "place 4"):
             d.expect(bad, "resp -902")
+    finally:
+        d.close()
+        p.close()
+
+
+# ---------------------------------------------------------------- auto keeps a rack's sources side by side (#452)
+
+LV2_SOURCE_TTL = b"""@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+<%s> lv2:port [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 0 ; lv2:symbol "out" ] ,
+    [ a lv2:ControlPort , lv2:InputPort ; lv2:index 1 ; lv2:symbol "gain" ] .
+"""
+LV2_EFFECT_TTL = b"""@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+<%s> lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; lv2:symbol "in" ] ,
+    [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ] ,
+    [ a lv2:ControlPort , lv2:InputPort ; lv2:index 2 ; lv2:symbol "gain" ] .
+"""
+
+
+def lv2_bundle(p, name, ttl):
+    """an LV2 bundle <name>.lv2 of the plugin urn:test:<name>, its ports as ttl declares them; its uri"""
+    uri = "urn:test:%s" % name
+    bundle = os.path.join(p.lv2_dir, "%s.lv2" % name)
+    os.makedirs(bundle)
+    write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+    write(os.path.join(bundle, "pinned.so"), ("lv2 binary %s" % name).encode())
+    write(os.path.join(bundle, "pinned.ttl"), ttl.replace(b"%s", uri.encode()))
+    return uri
+
+
+@test
+def with_no_cost_known_auto_runs_a_racks_sources_side_by_side_and_chains_what_the_chain_feeds():
+    """plugin-hostd#452: four instruments added to one rack under auto, no cost known, ran as one chain, serial. Now the
+    first heads the chain and the others, whose ports say nothing of an audio input (a CLAP never scanned here), share
+    the rack's pool, one worker; an LV2 effect, whose Turtle declares an audio input, joins the chain; an LV2 source
+    joins the pool"""
+    p = Plugins()
+    try:
+        effect = lv2_bundle(p, "effect", LV2_EFFECT_TTL)
+        source = lv2_bundle(p, "source", LV2_SOURCE_TTL)
+        d = p.daemon(conf={"require_pins": 0, "lv2_worker": "omx-clap-host"})
+        try:
+            got = {}
+            for n in (1, 2, 3, 4):
+                got[n] = placed(d.send("add %s %d to 5" % (clap_n(p, n), n)))
+            check(got[1][1] == "chain", "the first heads the chain: %s" % (got[1],))
+            for n in (2, 3, 4):
+                check(got[n][1] == "pool:rack5" and "cost-unknown" in got[n][2], "%d runs beside it: %s" % (n, got[n]))
+            check(sorted(d.holder(2)[1]["inst"]) == [2, 3, 4] and d.holder(2)[1]["place"] == "pool:rack5",
+                  "one pool worker holds them: %s" % d.workers())
+            check(d.holder(1)[1]["inst"] == [1], "the chain holds the head alone: %s" % d.workers())
+            i, where, why = placed(d.send("add %s 6 to 5" % effect))
+            check(where == "chain", "an effect the chain feeds joins it: %s %s" % (where, why))
+            i, where, why = placed(d.send("add %s 7 to 5" % source))
+            check(where == "pool:rack5", "an LV2 source runs beside it: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_cost_known_or_a_descriptor_that_lists_an_audio_input_keeps_a_member_in_the_chain():
+    """the rule is for a member of unknown cost and unknown input only: a member whose cost is known is placed by its cost
+    as before (the chain while the costs fit), and a CLAP whose descriptor in place, named by its pin's digest, lists an
+    audio input joins the chain"""
+    p, d = place_daemon()
+    d.close()
+    try:
+        descriptors = os.path.join(p.dir, "descriptors")
+        os.makedirs(descriptors)
+        d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on", "group_cost_max": 50, "group_rate": 48000,
+                           "group_quantum": 128, "descriptor_dir": descriptors})
+        for n in (1, 4, 5):
+            d.expect(pin_n(p, n, "in-process"), "resp 0")
+        record_for(d, "org.openmixer.fault.1", 5000)
+        record_for(d, "org.openmixer.fault.4", 2000)
+        check(placed(d.send("add %s 1 to 5" % clap_n(p, 1)))[1] == "chain", "1 heads the chain")
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
+        check(where == "chain" and "measured-cost:0.096" in why, "a member of known cost: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 5 to 5" % clap_n(p, 5)))
+        check(where == "pool:rack5", "no cost, no descriptor: beside the chain: %s %s" % (where, why))
+        write(os.path.join(descriptors, "org.openmixer.fault.5@1.0-%s.json" % sha(p.clap)[:12]),
+              json.dumps({"plugin": {"id": "org.openmixer.fault.5"},
+                          "ports": [{"id": 0, "kind": "audio", "direction": "in"},
+                                    {"id": 1, "kind": "audio", "direction": "out"}]}).encode())
+        i, where, why = placed(d.send("add %s 15 to 5" % clap_n(p, 5)))
+        check(where == "chain", "its descriptor lists an audio input: %s %s" % (where, why))
     finally:
         d.close()
         p.close()
