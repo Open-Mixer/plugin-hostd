@@ -121,6 +121,18 @@ that starts with one, and `tests/perturbation.py` renames a verb in a scratch
 copy of that domain's document and of `mod-host.h` and requires the rebuilt daemon to answer the new name and
 not the old.
 
+The values plugin-hostd reads from omx-dsp and omx-contract (the probe's default rates, omx-dsp's
+`ORACLE_FLOOR_RATES`, and the probe protocol's grid, those rates with omx-contract's `STANDARD_QUANTA`) follow a
+moved declaration:
+
+    make perturb-contract OMX_CONTRACT_INC=<dir>
+
+builds the probe and the generator in a scratch copy of the tree with `<dir>` (holding `omxcontract/*.h` and
+`omxdsp/omxdsp_definitions.h`) before the installed headers, and requires what they write to carry that directory's
+values; it says which of the two the directory moved. The console's nightly perturbation run calls it on the unmoved
+and the moved render of its declaration rule table. `make test-perturb-contract`
+(part of `make test`) runs it on this tree's own moved floor (`tests/contract_derived.py`).
+
     make test-jack OMX_CLAP_HOST=<omx-clap-host> [MOD_HOST=<mod-host> LV2_DIR=<lv2 path> LV2_URI=<a stereo effect> LV2_BUNDLE=<its bundle dir> LV2_PARAM=<a control taking 0.25>]
 
 runs `tests/jack_e2e.sh`: the real workers behind the daemon, over jack inside
