@@ -80,7 +80,8 @@ Lending the reserved core
 -------------------------
 
 A worker runs one audio thread for each JACK client it opens: one per instance in a worker of its own or a pool, one
-for a whole chain (a `chain`, a segment of a `plan`). JACK wakes the clients that do not feed each other at once, so
+for a whole chain (a `chain`, a segment of a `plan`) in a worker that runs a chain in one client (omx-clap-host), one per
+member in one that does not (mod-host). JACK wakes the clients that do not feed each other at once, so
 while the audio threads outnumber the audio cores two of them share a core in every period, and the period's critical
 path is two plugins long where a core was left idle for the daemon. On a Pi 5 that is four instruments in workers of
 their own on three audio cores. The Zynthian Pi bench of 2026-12-06 (plugin-hostd 0.23.12, JACK2 dummy driver, 256
@@ -97,7 +98,7 @@ and the same for both at 1 and 2 instances. On a build host held to four cpus (A
 under `spread`, 39.3 % for omx-clap-host and 39.3 % for plugin-hostd under `placement none`.
 
 So the count decides. The audio threads are counted over the workers the policy pins (`worker_env` workers are not, they
-run where their list says): one for a chain's worker, one per instance for any other. While they are more than the audio
+run where their list says): one for a chain's worker that runs it in one client, one per instance for any other. While they are more than the audio
 cores, every such worker is pinned to the audio cores and the reserved ones; as soon as they fit, back to the audio cores
 alone. The count is taken when a worker is started, so it starts with the mask it needs, and at every tick of the daemon,
 so an instance added to a pool or a worker gone moves the others within a tick. A thread whose mask is not the policy's
