@@ -6122,6 +6122,110 @@ def place_moves_a_running_plugin_and_says_the_restart():
         p.close()
 
 
+# ---------------------------------------------------------------- pinned LV2 plugins in a shared worker (#421)
+
+def lv2_rack(p, n, rating="suitable", decoys=2):
+    """n LV2 bundles fx<k>.lv2 of their own (urn:test:fx:<k>, a binary each), and decoy bundles on the same path no add
+    names; a store record of each plugin with the rating given; the uris, and the store's path"""
+    store = os.path.join(p.dir, "qualification.sqlite")
+    scheme, _, hexd = fake_layout().partition(":")
+    uris, records = [], []
+    for k in range(1, n + decoys + 1):
+        uri = "urn:test:fx:%d" % k if k <= n else "urn:test:decoy:%d" % k
+        bundle = os.path.join(p.lv2_dir, ("fx%d.lv2" if k <= n else "decoy%d.lv2") % k)
+        os.makedirs(bundle)
+        write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+        write(os.path.join(bundle, "pinned.so"), ("lv2 binary %d" % k).encode())
+        write(os.path.join(bundle, "pinned.ttl"), b"lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .")
+        if k <= n:
+            uris.append(uri)
+            files = [(f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+            records.append({"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": rating})
+    put_store(store, records)
+    return uris, store
+
+
+def world_of(d, inst):
+    """the bundles the world of the worker holding inst links to: the names of its LV2_PATH directory"""
+    pid = d.holder(inst)[1]["pid"]
+    with open("/proc/%d/environ" % pid, "rb") as f:
+        env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
+    path = env[b"LV2_PATH"].decode()
+    return sorted(os.path.basename(os.path.realpath(os.path.join(path, e))) for e in os.listdir(path))
+
+
+def maps_binary_of(pid, bundle):
+    with open("/proc/%d/maps" % pid) as f:
+        return any(line.rstrip().endswith(os.path.join(bundle, "pinned.so")) for line in f)
+
+
+@test
+def pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member():
+    """plugin-hostd#421: under require_pins and first-use, LV2 plugins the store rates suitable, run by omx-clap-host,
+    share one worker: a rack's chain and a pool each hold all of them, the worker started once, its world the union of
+    their bundles and nothing else on the path; each member's binary is the one the worker loaded. auto no longer runs
+    each one own for want of a shared world"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 3)
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            for k, uri in enumerate(uris, 1):
+                i, where, why = placed(d.send("add %s %d to 5 place=chain" % (uri, k)))
+                check(where == "chain" and "not-qualified-shared" not in why, "%d joins the rack's chain: %s %s" % (k, where, why))
+            key, w = d.holder(1)
+            check(sorted(w["inst"]) == [1, 2, 3] and w["place"] == "chain:5" and w["fmt"] == "lv2-clap",
+                  "one worker holds the chain: %s" % d.workers())
+            check(world_of(d, 1) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "its world is the members' bundles: %s" % world_of(d, 1))
+            for k in (1, 2, 3):
+                check(maps_binary_of(w["pid"], os.path.join(p.lv2_dir, "fx%d.lv2" % k)), "the worker loaded fx%d's binary" % k)
+            for k, uri in enumerate(uris, 11):
+                i, where, why = placed(d.send("add %s %d place=pool:fx" % (uri, k)))
+                check(where == "pool:fx", "%d joins the pool: %s %s" % (k, where, why))
+            check(sorted(d.holder(11)[1]["inst"]) == [11, 12, 13], "one worker holds the pool: %s" % d.workers())
+            check(world_of(d, 11) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "the pool's world: %s" % world_of(d, 11))
+            i, where, why = placed(d.send("add %s 21 to 7" % uris[0]))
+            check(where != "own" and "not-qualified-shared" not in why, "auto shares it: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_pinned_lv2_plugin_whose_worker_loads_its_world_once_still_runs_alone():
+    """mod-host loads its world at its start, so a member added later would not be in it: a pinned LV2 plugin of the
+    mod-host row is refused a chain and a pool by name and auto runs it own, as before #421; one with no in-process
+    verdict is refused a shared worker under the adapter too"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2)
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "mod-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            d.expect("add %s 1 to 5 place=chain" % uris[0], resp("PLACEMENT_REFUSED") + " chain own not-qualified-shared")
+            d.expect("add %s 1 place=pool:fx" % uris[0], resp("PLACEMENT_REFUSED") + " pool:fx own not-qualified-shared")
+            i, where, why = placed(d.send("add %s 1 to 5" % uris[0]))
+            check(where == "own" and "not-qualified-shared" in why, "auto runs it own: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2, rating="unsuitable")
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            d.expect("add %s 1 to 5 place=chain" % uris[0], resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+            check(d.workers() == {}, "nothing runs: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 @test
 def the_old_placement_words_and_verbs_are_aliases_that_log_their_deprecation():
     """own, pool:<name>, chain:<chain> and default of add, and the verbs chain and plan, answer as they did for one
