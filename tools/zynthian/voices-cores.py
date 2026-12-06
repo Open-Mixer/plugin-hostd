@@ -10,6 +10,8 @@
 
 --place, for --host hostd, adds every instance to rack 1 with that placement (add <uri> <n> to 1 place=<mode>), so the
 four placements of plugin-hostd run through the same rows; without it --host hostd adds each instance own, as before.
+When every add is answered chain (place=chain, or auto choosing it), the rack is one client: the head gets one
+instance's notes and every later instrument plays them too, so the chain sounds the same number of voices.
 --hostd-conf is a line added to the daemon's settings file (placement none, audio_cores 1-3), repeatable.
 
 It starts a private JACK server on the dummy driver at the rate and quantum, so the device's JACK is never touched, then
@@ -331,7 +333,7 @@ def one_row(a, srv, inst, notes, rep, out, port):
     host, probes, cpu_load = None, [], None
     try:
         t0 = time.monotonic()
-        clients = []
+        clients, placed = [], []
         if a.host in ("hostd", "hostd-chain", "clap-host", "mod-host"):
             host = protocol_host(a, srv, out, port)
             for n in range(1, inst + 1):
@@ -343,7 +345,12 @@ def one_row(a, srv, inst, notes, rep, out, port):
                 reply = host.cmd("add %s %d%s" % (a.uri, n, tail))
                 if not reply.startswith("resp %d" % n):
                     raise RuntimeError("add %d answered %s" % (n, reply))
+                placed.append(reply.split()[2] if len(reply.split()) > 2 else "")
                 clients.append({"audio": "effect_%d" % n, "midi": "effect_%d" % n})
+            if a.host == "hostd" and placed and all(p.startswith("chain") for p in placed):
+                # a rack's chain is one JACK client, its head's: every instrument after the head plays the head's notes
+                # (omx-clap-core's layers), so the head is given one instance's hand and the chain sounds notes_total voices
+                clients, hands = clients[:1], hands[:1]
             if a.host == "hostd-chain" and inst > 1:
                 reply = host.cmd("chain 1 " + " ".join(str(n) for n in range(1, inst + 1)))
                 if not reply.startswith("resp 0"):
