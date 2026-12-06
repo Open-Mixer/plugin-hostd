@@ -1232,6 +1232,59 @@ int pins_loaded(const char *uri, pid_t worker, const char *binary)
     return SUCCESS;
 }
 
+/* ---------------------------------------------------------------- one digest per file as it is */
+
+/* The digests taken, by the identity of the file each was taken of: device, inode, size, modification and change time.
+ * An add hashed each of its plugin's files up to four times (the store's lookup, the placement's, the check and the
+ * descriptor's name, #422), and every instance of the same plugin as many again; a file is hashed once now while that
+ * identity holds. Any write, truncation, rename over it or chmod moves the change time, which no caller can set, so a
+ * changed file is a miss and is hashed again; it is the identity pins_loaded already trusts (docs/threat-model.md). */
+#define DIGEST_MEMO 256
+
+typedef struct DIGEST_MEMO_T {
+    dev_t dev;
+    ino_t ino;
+    off_t size;
+    struct timespec mtime, ctime;
+    char hex[PHD_SHA256_HEX_LEN + 1];
+} digest_memo_t;
+
+static digest_memo_t g_digest_memo[DIGEST_MEMO];
+static int g_digest_memo_n, g_digest_memo_next;
+
+static int same_file(const digest_memo_t *m, const struct stat *st)
+{
+    return m->dev == st->st_dev && m->ino == st->st_ino && m->size == st->st_size &&
+           m->mtime.tv_sec == st->st_mtim.tv_sec && m->mtime.tv_nsec == st->st_mtim.tv_nsec &&
+           m->ctime.tv_sec == st->st_ctim.tv_sec && m->ctime.tv_nsec == st->st_ctim.tv_nsec;
+}
+
+int pins_fd_digest(int fd, const struct stat *st, char hex[PHD_SHA256_HEX_LEN + 1])
+{
+    digest_memo_t *m;
+    int k;
+
+    for (k = 0; k < g_digest_memo_n; k++)
+        if (same_file(&g_digest_memo[k], st))
+        {
+            memcpy(hex, g_digest_memo[k].hex, PHD_SHA256_HEX_LEN + 1);
+            return 0;
+        }
+    if (phd_pin_fd_digest(fd, hex) != 0)
+        return -1;
+    m = &g_digest_memo[g_digest_memo_next];
+    g_digest_memo_next = (g_digest_memo_next + 1) % DIGEST_MEMO;
+    if (g_digest_memo_n < DIGEST_MEMO)
+        g_digest_memo_n++;
+    m->dev = st->st_dev;
+    m->ino = st->st_ino;
+    m->size = st->st_size;
+    m->mtime = st->st_mtim;
+    m->ctime = st->st_ctim;
+    memcpy(m->hex, hex, PHD_SHA256_HEX_LEN + 1);
+    return 0;
+}
+
 /* the file of a pin hashed over one open descriptor, its identity kept for pins_loaded. A digest recorded before the
  * schemes (plugin-db's README, The digest of a file) is the file/1 digest of the whole file, an ELF file's too: when it is
  * that of this very file, the pin holds, and `*migrated` is set with the file's own digest in `want`, which a learned pin
@@ -1249,7 +1302,7 @@ static int hash_file(const char *root, const char *path, char want[PHD_SHA256_HE
         return pin_refuse(uri, path, "is missing");
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         rc = pin_refuse(uri, path, "is not a file");
-    else if (phd_pin_fd_digest(fd, hex) != 0)
+    else if (pins_fd_digest(fd, &st, hex) != 0)
         rc = pin_refuse(uri, path, "differs from its pin");
     else if (strcmp(hex, want))
     {
@@ -1284,7 +1337,7 @@ static int digest_of(const char *root, const char *path, char hex[PHD_SHA256_HEX
     if (fd < 0)
         return -1;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
-        rc = phd_pin_fd_digest(fd, hex);
+        rc = pins_fd_digest(fd, &st, hex);
     close(fd);
     return rc;
 }

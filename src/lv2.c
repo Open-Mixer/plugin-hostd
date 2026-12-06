@@ -703,18 +703,23 @@ char *lv2_narrow_world(const conf_t *conf, const char *dir, const char *const *u
         closedir(d);
     }
     for (k = 0; k < n; k++)
-    {
-        char *bundle = proc_find_lv2_bundle(conf->lv2_path, uris[k], bundle_version);
-        int ok;
-
-        if (!bundle)
+        if (lv2_world_add(conf, dir, uris[k]) != 0)
             return NULL;
-        ok = world_link(dir, bundle) == 0;
-        free(bundle);
-        if (!ok || proc_lv2_preset_bundles(conf->lv2_path, uris[k], world_link_preset, (void *)dir) < 0)
-            return NULL;
-    }
     return strdup(dir);
+}
+
+int lv2_world_add(const conf_t *conf, const char *dir, const char *uri)
+{
+    char *bundle = proc_find_lv2_bundle(conf->lv2_path, uri, bundle_version);
+    int ok;
+
+    if (!bundle)
+        return -1;
+    ok = world_link(dir, bundle) == 0;
+    free(bundle);
+    if (!ok || proc_lv2_preset_bundles(conf->lv2_path, uri, world_link_preset, (void *)dir) < 0)
+        return -1;
+    return 0;
 }
 
 /* ---------------------------------------------------------------- the ports of a bundle */

@@ -3814,6 +3814,55 @@ OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.p
 
 
 @test
+def a_plugins_files_are_hashed_once_while_they_are_unchanged():
+    """plugin-hostd#422: one add of a rack's member hashed each of its files up to four times (the store's lookup, the
+    placement's, the check, the descriptor's name) and every next instance of the plugin as many again. A file is read
+    through once now while its device, inode, size and times hold; a file touched since is read again"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    reads = os.path.join(p.dir, "reads.log")
+    binary = os.path.join(p.bundle, "pinned.so")
+    write(binary, os.urandom(256 * 1024))
+    try:
+        scheme, _, hexd = fake_layout().partition(":")
+        files = [(f, sha(os.path.join(p.bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+        put_store(store, [{"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable"}])
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT,
+                          "OPEN_COUNT_ROOT": p.lv2_dir, "OPEN_COUNT_READS": reads})
+
+        def read_through(since):
+            """how many times the daemon read the binary through, since the log's offset `since`"""
+            if not os.path.exists(reads):
+                return 0.0
+            with open(reads) as f:
+                f.seek(since)
+                got = [l.split(" ", 2) for l in f.read().splitlines()]
+            return sum(int(n) for pid, n, path in got if int(pid) == d.proc.pid and path == binary) / os.path.getsize(binary)
+
+        def mark():
+            return os.path.getsize(reads) if os.path.exists(reads) else 0
+        try:
+            since = mark()
+            placed(d.send("add %s 0 to 1" % LV2_URI))
+            first = read_through(since)
+            check(0.5 < first < 1.5, "the first add read its binary through %.2f times" % first)
+            since = mark()
+            placed(d.send("add %s 1 to 1" % LV2_URI))
+            check(read_through(since) == 0, "the next instance read it %.2f times" % read_through(since))
+            os.utime(binary)
+            since = mark()
+            placed(d.send("add %s 2 to 1" % LV2_URI))
+            check(read_through(since) >= 1.0, "a binary touched since is read again: %.2f" % read_through(since))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
 def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
     """plugin-hostd#422: the add of an LV2 plugin the daemon has not loaded before walks the LV2 path for the plugin's
     bundle and, for its worker's world, for its data bundles. Both are one walk: no other bundle's manifest is read twice
@@ -6280,6 +6329,41 @@ def pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member
             check(world_of(d, 11) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "the pool's world: %s" % world_of(d, 11))
             i, where, why = placed(d.send("add %s 21 to 7" % uris[0]))
             check(where != "own" and "not-qualified-shared" not in why, "auto shares it: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_member_that_joins_a_shared_worker_is_linked_into_its_world_and_no_other_member_is_looked_for_again():
+    """plugin-hostd#422: the world of a shared worker grew by building the union again at each join, every member's
+    bundle found and linked anew, so a rack of n read n manifests more at its n-th add. The member that joins is linked
+    beside the others now: the third add opens neither the first's nor the second's manifest"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    count = os.path.join(p.dir, "opens.log")
+    try:
+        uris, store = lv2_rack(p, 3)
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT,
+                          "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": p.lv2_dir})
+        try:
+            for k in (1, 2):
+                placed(d.send("add %s %d place=pool:fx" % (uris[k - 1], k)))
+            since = os.path.getsize(count)
+            placed(d.send("add %s 3 place=pool:fx" % uris[2]))
+            with open(count) as f:
+                f.seek(since)
+                opened = [l.split(" ", 1)[1] for l in f.read().splitlines() if int(l.split(" ", 1)[0]) == d.proc.pid]
+            # the walk of the path for a new plugin's bundles reads every manifest on it once (#425); anything past that
+            # is the others' bundles looked for again
+            others = sorted(o for o in opened if "/fx1.lv2/" in o or "/fx2.lv2/" in o)
+            check(sorted(d.holder(3)[1]["inst"]) == [1, 2, 3], "one pool: %s" % d.workers())
+            check(world_of(d, 3) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "its world: %s" % world_of(d, 3))
+            check(all(others.count(o) == 1 for o in others) and all(o.endswith("/manifest.ttl") for o in others),
+                  "the third add looked for the others again: %s" % others)
         finally:
             d.close()
     finally:

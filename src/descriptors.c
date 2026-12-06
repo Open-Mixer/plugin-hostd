@@ -188,7 +188,7 @@ static int identify_full(const char *uri, char *target, size_t tsize, const char
         return -1;
     if ((fd = open(binary, O_RDONLY | O_CLOEXEC)) < 0)
         return -1;
-    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && phd_pin_fd_digest(fd, hex) == 0)
+    if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && pins_fd_digest(fd, &st, hex) == 0)
     {
         snprintf(hash, PHD_DESCRIPTOR_HASH_LEN + 1, "%s", hex);
         if (full)

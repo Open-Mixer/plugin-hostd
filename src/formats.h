@@ -68,6 +68,9 @@ typedef struct FORMAT_T {
      * chain's members for a chain's), malloc'd; NULL when a plugin is not found: never a wider world than the
      * plugins' */
     char *(*narrow_world)(const conf_t *conf, const char *dir, const char *const *uris, int n);
+    /** the world `dir` narrow_world made grown by one plugin's bundles, nothing else in it touched: 0, -1 when the plugin
+     * is not found; needed by a row whose world grows (world_grows), NULL for one whose world is only ever made whole */
+    int (*world_add)(const conf_t *conf, const char *dir, const char *uri);
 
     /** the root and the relative files a host loads for the uri: what a pin holds. SUCCESS, or
      * OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP with the reason on stderr for what cannot be pinned */
@@ -360,6 +363,17 @@ char *lv2_property_set(int id, const char *symbol, const char *value);
  * @pre uri is not NULL.
  */
 int lv2_audio_inputs(const char *uri, const char *search);
+
+/**
+ * @brief Grows a world lv2_narrow_world made by one plugin: a link to its bundle and to each bundle of the search path
+ *        that holds its presets, the links already there kept.
+ *
+ * @param conf the configuration (lv2_path)
+ * @param dir the world's directory
+ * @param uri the plugin's URI
+ * @return 0; -1 when its bundle is not found or a link cannot be made
+ */
+int lv2_world_add(const conf_t *conf, const char *dir, const char *uri);
 
 /**
  * @brief Which LV2 row runs a uri: by the lv2_worker_set override of the uri, else by the lv2_worker setting.

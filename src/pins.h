@@ -25,6 +25,7 @@
 #ifndef PINS_H
 #define PINS_H
 
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include <plugin-db/plugin_db_constants.h>
@@ -127,6 +128,16 @@ int pins_known(const char *uri);
  * @return 0; -1 when the uri has no pin.
  */
 int pins_digest(const char *uri, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1]);
+/**
+ * @brief The digest of an open regular file (plugin-db's phd_pin_fd_digest), taken once while the file keeps its device,
+ *        inode, size, modification and change time: an earlier digest of that very file is given again unread.
+ *
+ * @param fd the file, open for reading
+ * @param st its fstat
+ * @param[out] hex the digest in hex, NUL-terminated
+ * @return 0; -1 when it cannot be read
+ */
+int pins_fd_digest(int fd, const struct stat *st, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1]);
 /** @brief whether a uri's pin carries the verdict in-process, qualified to run in a shared worker
  *
  * @param uri the plugin.
