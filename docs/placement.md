@@ -25,6 +25,9 @@ The policy
   them. The kernel then places the threads: workers that run side by side spread over the audio cores, and workers
   linked in series stay where the last one woke them. A respawned worker, and one made anew (a chain formed, a group
   split by a death, a quarantined member moved out), gets the same mask.
+- **The reserved core is lent** while the workers' audio threads outnumber the audio cores (below, Lending the reserved
+  core): every worker the policy pins is then pinned to the audio cores and the reserved ones, and goes back to the
+  audio cores alone once the threads fit again. The daemon stays on the reserved core throughout.
 - **Chains and isolated plugins.** A chain, whether declared by `chain` or a segment of a `plan`, is one worker. A
   plugin the planner leaves alone, an `isolated` verdict among them, gets a worker of its own, on the
   audio cores as every other. Zynthian still sees one chain.
@@ -72,6 +75,38 @@ or fewer the hops were too few to show.
 
 With the whole audio set the kernel may keep a series chain on the core that woke it, and still spreads workers that run
 side by side. A chain declared as one worker is the cheapest of all and stays the way to run many plugins in series.
+
+Lending the reserved core
+-------------------------
+
+A worker runs one audio thread for each JACK client it opens: one per instance in a worker of its own or a pool, one
+for a whole chain (a `chain`, a segment of a `plan`). JACK wakes the clients that do not feed each other at once, so
+while the audio threads outnumber the audio cores two of them share a core in every period, and the period's critical
+path is two plugins long where a core was left idle for the daemon. On a Pi 5 that is four instruments in workers of
+their own on three audio cores. The Zynthian Pi bench of 2026-12-06 (plugin-hostd 0.23.12, JACK2 dummy driver, 256
+frames, Surge XT, 8 notes over 4 instances, plugin-hostd#447) read JACK's DSP load at 4 instances as:
+
+| rate | plugin-hostd, own, 3 audio cores | omx-clap-host, one process on 4 cores |
+|---|---|---|
+| 48000 | 4.4 % | 2.5 % |
+| 96000 | 8.1 % | 4.6 % |
+| 192000 | 16.4 % | 9.4 % |
+
+and the same for both at 1 and 2 instances. On a build host held to four cpus (AMD Ryzen 7 PRO 8700GE, `taskset -c
+4-7`, 192000 Hz and 256 frames, 4 instances of omx-test-pool-voice with 4 notes each) the doubling is exact: 77.7 %
+under `spread`, 39.3 % for omx-clap-host and 39.3 % for plugin-hostd under `placement none`.
+
+So the count decides. The audio threads are counted over the workers the policy pins (`worker_env` workers are not, they
+run where their list says): one for a chain's worker, one per instance for any other. While they are more than the audio
+cores, every such worker is pinned to the audio cores and the reserved ones; as soon as they fit, back to the audio cores
+alone. The count is taken when a worker is started, so it starts with the mask it needs, and at every tick of the daemon,
+so an instance added to a pool or a worker gone moves the others within a tick. A thread whose mask is not the policy's
+(a CLAP thread pool's helper, pinned to one core of its own) is left where it is. stderr says each change, with the
+count, the audio cores and the reserved ones.
+
+The daemon and the UI keep the reserved core to themselves while the audio fits beside them, and give up a share of it
+only when an audio thread would otherwise wait for another: the kernel puts a woken real-time thread on the reserved
+core when every audio core runs one, since the daemon and the UI run below it.
 
 Which core is reserved
 ----------------------
