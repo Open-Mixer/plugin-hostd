@@ -169,6 +169,23 @@ first add of each plugin in a daemon's life was decided on no pin at all: `auto`
 (`not-qualified-shared`) and `place=chain` or `place=pool` was refused, whatever its record said. On the Pi every rack
 was loaded so.
 
+What loading a rack costs
+------------------------
+
+A rack loads one `add` at a time, and each add is answered only when its plugin runs. On the Zynthian Pi
+(plugin-hostd#422, 2026-12-05, against mod-host 0.10.11) a guitar rack of 7 LV2 plugins took 676 ms where mod-host
+took 205. Most of it was a worker per plugin (above, Pinned LV2 plugins in a shared worker): a shared worker is started
+once for the rack. Of the daemon's own part of each add (`tests/add_cost.py`, `make bench-add-cost`):
+
+- **each file of the plugin is hashed once while it is unchanged.** The store's lookup, the placement, the pin's check and
+  the descriptor's name each took the digest of the same files (four to five reads of the binary per add, and as many
+  for every next instance of the plugin). A digest is kept by the identity of the file it was taken of (device, inode,
+  size, modification and change time) and given again unread while that identity holds; a file written, renamed over
+  or touched since is hashed again. `pins_loaded` trusts the same identity after the add.
+- **a member that joins a shared worker is linked into its world alone**, beside the members' links, so no member's
+  bundle is looked for again: the world was built whole at each join, and the n-th add of a rack read the others'
+  manifests again.
+
 Which core is reserved
 ----------------------
 
