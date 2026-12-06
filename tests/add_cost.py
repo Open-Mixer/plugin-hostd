@@ -15,7 +15,10 @@
 # and, under `full`, what one add opens (tests/open-count.so): the manifests read, and how often each of the plugin's
 # own files is opened, by the daemon alone (a worker's opens are left out by its pid).
 #
-#   python3 tests/add_cost.py [--plugins K] [--others N] [--binary-kb S] [--repeats R] [--json FILE]
+#   python3 tests/add_cost.py [--plugins K] [--others N] [--binary-kb S] [--repeats R] [--place own|auto] [--json FILE]
+#
+# --place auto adds the rack as a Zynthian loads one through the placements of the owner's ruling of 2026-11-30
+# (`add <uri> <n> to 1`, auto deciding each member from its pin, verdict and cost); own, the default, as `add <uri> <n>`.
 #
 # PLUGIN_HOSTD, FAKE_HOST and OPEN_COUNT_SHIM name the daemon's test build, the fake worker and the shim (made by
 # `make tests/plugin-hostd-test tests/fake-host tests/open-count.so`).
@@ -43,7 +46,10 @@ PLUGIN_MANIFEST = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
     rdfs:seeAlso <%(name)s.ttl> .
 """
 
-PLUGIN_TTL = b'@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\nlv2:port [ lv2:index 0 ; lv2:symbol "gain" ] .\n'
+# an effect: an audio input and output, and one control (auto chains a member its chain feeds, docs/placement.md)
+PLUGIN_TTL = (b'@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<%s> lv2:port [ a lv2:AudioPort , lv2:InputPort ; lv2:index 0 ; '
+              b'lv2:symbol "in" ] , [ a lv2:AudioPort , lv2:OutputPort ; lv2:index 1 ; lv2:symbol "out" ] , '
+              b'[ a lv2:ControlPort , lv2:InputPort ; lv2:index 2 ; lv2:symbol "gain" ] .\n')
 
 
 def fake_layout():
@@ -74,7 +80,7 @@ class Tree:
             os.makedirs(bundle)
             write(os.path.join(bundle, "manifest.ttl"), (PLUGIN_MANIFEST % {"uri": uri, "name": name}).encode())
             write(os.path.join(bundle, name + ".so"), os.urandom(binary_bytes))
-            write(os.path.join(bundle, name + ".ttl"), PLUGIN_TTL)
+            write(os.path.join(bundle, name + ".ttl"), PLUGIN_TTL.replace(b"%s", uri.encode()))
             files = sorted((f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", name + ".so", name + ".ttl"))
             records.append({"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": "suitable"})
             self.uris.append(uri)
@@ -86,8 +92,17 @@ class Tree:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
-def run(tree, pins, count=None):
-    """the ms of each add of the rack, and with count (a log file) the daemon's opens of each add"""
+PLACE = "own"
+
+
+def add_line(uri, k):
+    """the add of the rack's k-th member under --place"""
+    return "add %s %d to 1" % (uri, k) if PLACE == "auto" else "add %s %d" % (uri, k)
+
+
+def run(tree, pins, count=None, workers=None):
+    """the ms of each add of the rack, and with count (a log file) the daemon's opens of each add; with workers (a
+    list), the number of workers the rack ran in is appended to it"""
     conf = {"lv2_worker": "omx-clap-host", "lv2_path": tree.lv2, "require_pins": 1 if pins else 0,
             "pin_mode": "first-use", "pin_store": os.path.join(tree.dir, "pins"), "pins_dir": ""}
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": tree.store}
@@ -99,15 +114,17 @@ def run(tree, pins, count=None):
         for k, uri in enumerate(tree.uris):
             seen = os.path.getsize(count) if count and os.path.exists(count) else 0
             t = time.monotonic()
-            got = d.send("add %s %d" % (uri, k), CEILING)
+            got = d.send(add_line(uri, k), CEILING)
             ms.append((time.monotonic() - t) * 1000.0)
-            if got != "resp %d" % k:
+            if got.split()[:2] != ["resp", str(k)]:
                 raise SystemExit("add %s %d -> %r\n%s" % (uri, k, got, d.log()[-800:]))
             if count:
                 with open(count) as f:
                     f.seek(seen)
                     lines = [l.split(" ", 1) for l in f.read().splitlines()]
                 opens.append([p for pid, p in lines if int(pid) == d.proc.pid])
+        if workers is not None:
+            workers.append(len(d.workers()))
     finally:
         d.close()
     return ms, opens
@@ -124,8 +141,11 @@ def main():
     a.add_argument("--others", type=int, default=500)
     a.add_argument("--binary-kb", type=int, default=1024)
     a.add_argument("--repeats", type=int, default=3)
+    a.add_argument("--place", choices=("own", "auto"), default="own")
     a.add_argument("--json")
     o = a.parse_args()
+    global PLACE
+    PLACE = o.place
     for path, what in ((EXE, "the daemon's test build"), (FAKE, "the fake worker"), (SHIM, "the open-count shim")):
         if not os.path.exists(path):
             raise SystemExit("%s %s is not built" % (what, path))
@@ -141,7 +161,8 @@ def main():
             "bare": median_add(alone, False, o.repeats),
         }
         log = os.path.join(full.dir, "opens.log")
-        _, opens = run(full, True, log)
+        workers = []
+        _, opens = run(full, True, log, workers)
         manifests = [sum(1 for p in add if p.endswith("/manifest.ttl")) for add in opens]
         binary = [sum(1 for p in add if p == full.binaries[k]) for k, add in enumerate(opens)]
         own_manifest = [sum(1 for p in add if p == os.path.join(os.path.dirname(full.binaries[k]), "manifest.ttl"))
@@ -149,7 +170,8 @@ def main():
     finally:
         for t in (full, small, alone):
             t.close()
-    print("plugins %d, other bundles %d, binary %d KiB, repeats %d" % (o.plugins, o.others, o.binary_kb, o.repeats))
+    print("plugins %d, other bundles %d, binary %d KiB, repeats %d, place %s: %d worker(s) under full" %
+          (o.plugins, o.others, o.binary_kb, o.repeats, o.place, workers[0]))
     for k, v in row.items():
         print("%-10s %8.2f ms per add" % (k, v))
     print("hashing    %8.2f ms per add (full - small-bin)" % (row["full"] - row["small-bin"]))
@@ -161,7 +183,7 @@ def main():
     if o.json:
         with open(o.json, "w") as f:
             json.dump({"settings": vars(o), "ms": row, "manifests": manifests, "own_manifest": own_manifest,
-                       "binary": binary}, f, indent=1)
+                       "binary": binary, "workers": workers[0]}, f, indent=1)
 
 
 if __name__ == "__main__":

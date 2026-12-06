@@ -85,7 +85,9 @@ What the code assumes and enforces
   code a worker runs is all hashed; a pin of before (file/1 of an ELF file) holds only for the very file it was taken of. Missing pin: `-508`; changed, missing or unheld file: `-509`; `verdict=refused`: `-516` unless the
   user's `pin_accept`. Pin paths are relative, without `..` or empty components, and percent-escaped (`path_valid`,
   `full_path`). A `pin_set` line that does not fit `line_max` is refused. The device, inode, size and change time of each
-  hashed descriptor are kept; once the worker answers the `add` (and each replayed `add`), every pinned path must still
+  hashed descriptor are kept, and a digest is taken once per that identity (with the modification time): a file whose
+  identity holds is not read again for the next check, one written, renamed over or touched since is (`pins_fd_digest`,
+  plugin-hostd#422); once the worker answers the `add` (and each replayed `add`), every pinned path must still
   be that file, unchanged, and the worker's `/proc/<pid>/maps` must map the plugin's binary as that very inode
   (`pins_loaded`). Otherwise the add answers `-509`, a `pin_changed` event is sent, and the worker, which ran what it
   loaded, is stopped; any other instance it held is replayed in a new one.

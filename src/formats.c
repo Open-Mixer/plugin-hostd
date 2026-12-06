@@ -194,6 +194,7 @@ static const format_t g_builtin[] = {
         .declared = lv2_search,
         .world_env = "LV2_PATH",
         .narrow_world = lv2_narrow_world,
+        .world_add = lv2_world_add,
         .pin_collect = lv2_pin_collect,
         .binary = lv2_binary,
         .audio_inputs = lv2_audio_inputs,
@@ -245,6 +246,7 @@ static const format_t g_builtin[] = {
         .declared = lv2_search,
         .world_env = "LV2_PATH",
         .narrow_world = lv2_narrow_world,
+        .world_add = lv2_world_add,
         .pin_collect = lv2_pin_collect,
         .binary = lv2_binary,
         .audio_inputs = lv2_audio_inputs,
@@ -301,8 +303,8 @@ int formats_register(const format_t *f)
         return reject(f, "has an empty prefix");
     if (f->narrow_world && !f->world_env)
         return reject(f, "narrows its world but names no world_env to carry it");
-    if (f->world_grows && (!f->pinned_own_only || !f->narrow_world))
-        return reject(f, "grows a shared worker's world but narrows no world to the plugins of its worker");
+    if (f->world_grows && (!f->pinned_own_only || !f->narrow_world || !f->world_add))
+        return reject(f, "grows a shared worker's world but narrows no world to the plugins of its worker, or adds none to it");
     if (!f->native_instance_verbs && !f->param_info)
         return reject(f, "does not answer the instance verbs and has no param_info for the daemon to answer with");
     for (n = 0; n < g_count; n++)

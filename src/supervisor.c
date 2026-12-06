@@ -751,15 +751,16 @@ static char *narrow_world(worker_t *w, const char *uri)
 static int world_admit(worker_t *w, int fmt, const char *uri)
 {
     const format_t *f = format_at(fmt);
-    char *world;
+    char dir[PATH_MAX];
 
     if (!g_conf.require_pins || !f->pinned_own_only)
         return SUCCESS;
     if (w->fmt != fmt || !world_shared_narrowed(w))
         return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
-    world = world_union(w, uri);
-    free(world);
-    return world ? SUCCESS : OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    /* the members' links are there since the worker's start: the one that joins is linked beside them, and no member's
+     * bundle is looked for again (a rack of n members was linked n times over over its load, #422) */
+    snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
+    return f->world_add(&g_conf, dir, uri) == 0 ? SUCCESS : OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
 }
 
 /* how many times one start asks for ports before it is a failed spawn */
