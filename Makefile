@@ -7,8 +7,12 @@ VERSION = $(shell sed -n "s/^Version: *//p" packaging/plugin-hostd.spec)
 FAKE = tests/fake-host
 # LD_PRELOAD into the daemon under test: fsync as slow as a disk under contention (tests/slow_fsync.c)
 SLOW_FSYNC = tests/slow-fsync.so
+# LD_PRELOAD into the daemon under test: every waitid counted by its idtype (tests/waitid_count.c)
+WAITID_COUNT = tests/waitid-count.so
 # LD_PRELOAD into the daemon under test: scandir lists in the order the bundle rule's test sets (tests/scandir_listing.c)
 SCANDIR_LISTING = tests/scandir-listing.so
+# LD_PRELOAD into the daemon under test: every file it opens under a root written to a log (tests/open_count.c)
+OPEN_COUNT = tests/open-count.so
 FORMAT_TEST = tests/format-test
 HISTORY_TEST = tests/history-test
 PROC_TEST = tests/proc-test
@@ -174,6 +178,9 @@ $(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(wildcard contract.d/qu
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/qualification $(TEST_CONTRACT_TREE) $(PROG)
 	# plugin-db's domain lv2 as installed, whose LV2_UNIT_IDS give a port's unit its standard id (src/lv2.c, #215 M5)
 	mkdir -p $(TEST_CONTRACT_TREE)/lv2 && cp $(CONTRACTDIR)/lv2/lv2.json $(TEST_CONTRACT_TREE)/lv2/
+	# plugin-db's domain plugin-db as installed: a records base older than the store's reader is migrated on open, and
+	# the migration checks the words it adds against it (test-clap-host-store, #373)
+	mkdir -p $(TEST_CONTRACT_TREE)/plugin-db && cp $(CONTRACTDIR)/plugin-db/plugin-db.json $(TEST_CONTRACT_TREE)/plugin-db/
 
 $(TEST_CONTRACT_EMPTY):
 	mkdir -p $@
@@ -200,7 +207,7 @@ PROBE_SRC = src/probe.c src/confine.c src/probe_cgroup.c src/json.c src/describe
 $(PROBE): $(PROBE_SRC) src/confine.h src/probe_cgroup.h src/json.h src/describe.h src/pages.h src/transforms.h src/machine.h src/probe_words.h src/scan_words.h src/domain_words.h src/qualification_words.h src/probe_lock.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -Isrc $(CONTRACT_CFLAGS) $(OMXDSP_CFLAGS) $(DOMAIN_CFLAGS) $(CFLAGS) -D_GNU_SOURCE -DPROBE_VERSION='"$(VERSION)"' \
 	  -DPROBE_CONTRACTDIR='"$(CONTRACTDIR)"' \
-	  -DPROBE_LOCK_PRELOAD='"$(LIBEXECDIR)/plugin-hostd/probe-lock.so"' -o $@ $(PROBE_SRC) -lm $(PIN_LIBS) $(DOMAIN_LIBS) $(CJSON_LIBS)
+	  -DPROBE_PROTOCOL_DOC='"$(DATADIR)/plugin-hostd/probe-protocol.json"' -DPROBE_LOCK_PRELOAD='"$(LIBEXECDIR)/plugin-hostd/probe-lock.so"' -o $@ $(PROBE_SRC) -lm $(PIN_LIBS) $(DOMAIN_LIBS) $(CJSON_LIBS)
 
 # the probe's lock preload (src/probe_lock.c): preloaded into the measured child only, it locks the child's memory before
 # its main; installed where the runner looks for it by default, $(LIBEXECDIR)/plugin-hostd/probe-lock.so
@@ -250,6 +257,7 @@ install_protocol:
 	install -d $(DESTDIR)$(DATADIR)/plugin-hostd
 	install -m 644 protocol/probe-output.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-output.schema.json
 	install -m 644 protocol/preset.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/preset.schema.json
+	install -m 644 protocol/probe-protocol.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-protocol.json
 	install -d $(DESTDIR)$(DATADIR)/plugin-hostd/pins.d
 	install -d $(DESTDIR)$(INCLUDEDIR)/plugin-hostd
 	install -m 644 $(RENDERED) $(DESTDIR)$(INCLUDEDIR)/plugin-hostd/
@@ -536,7 +544,7 @@ fuzz-corpus-check:
 
 # clean rule
 clean:
-	@rm -f src/*.o $(REPLY_WORDS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(SCANDIR_LISTING) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST)
+	@rm -f src/*.o $(REPLY_WORDS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST)
 	@rm -rf build $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs
 
 # the daemon against workers that are not plugin hosts at all (tests/fake-host speaks the same protocol and can be
@@ -596,7 +604,7 @@ test-property-ledger-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE)
 	python3 tests/property_ledger_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(TEST_OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
 
 # the same without the verb table, which is read from the protocol page (PROTOCOL_PAGE)
-test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC)
+test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(OPEN_COUNT)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/daemon_test.py
 
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
@@ -627,8 +635,19 @@ $(FAKE): tests/fake_host.c src/verbs.h $(PROTOCOL_LIB)
 $(SLOW_FSYNC): tests/slow_fsync.c
 	$(CC) $(CFLAGS) -Werror -shared -o $@ $< -ldl
 
+$(WAITID_COUNT): tests/waitid_count.c
+	$(CC) $(CFLAGS) -Werror -shared -o $@ $< -ldl
+
 $(SCANDIR_LISTING): tests/scandir_listing.c
 	$(CC) $(CFLAGS) -Werror -shared -o $@ $<
+
+$(OPEN_COUNT): tests/open_count.c
+	$(CC) $(CFLAGS) -Werror -shared -o $@ $< -ldl
+
+# where the time of one add goes (plugin-hostd#422): a rack of LV2 plugins added under five settings, each changing one
+# thing, and what one add opens; a measurement, never a verdict (tests/add_cost.py)
+bench-add-cost: $(PROG_TEST) $(FAKE) $(OPEN_COUNT)
+	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) OPEN_COUNT_SHIM=./$(OPEN_COUNT) python3 tests/add_cost.py
 
 # the command socket's framing, by omx-clap-core's socket_conformance.py. Which copy runs, in this order: the one
 # SOCKET_CONFORMANCE names; ../omx-clap-core/tests/socket_conformance.py when an omx-clap-core checkout sits beside
@@ -792,7 +811,7 @@ tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
-sabotage: $(PROG_TEST) $(FAKE) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
+sabotage: $(PROG_TEST) $(FAKE) $(OPEN_COUNT) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
@@ -849,14 +868,20 @@ phd_declared = $(shell printf '$(HASH)include <plugin-hostd/protocol.h>\n$(HASH)
 CLAP_HOST_PIN_DECLARED = $(foreach n,OMX_REPLY_HOST_PIN_ABSENT_RESP OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP OMX_REPLY_HOST_PIN_LAYOUT_MISMATCH_RESP OMX_VERB_PIN_EXPECT OMX_VERB_PIN_SET OMX_VERB_PIN_CLEAR PHD_PIN_LAYOUT_SCHEME PHD_READY_LINE OMX_REPLY_HOST_NO_PARAM_CONTRACT_RESP PHD_EVENT_REMOTE_PAGES_CHANGED PHD_PIN_MODE_STRICT,$(n)='$(call phd_declared,$(n))')
 CLAP_HOST_CHAIN_DECLARED = $(foreach n,PHD_READY_LINE OMX_VERB_CHAIN PHD_EVENT_CHAIN_FORMED PHD_EVENT_INSTANCE_QUARANTINED OMX_VERB_WORKER_LIST PHD_PLACE_CHAIN_PREFIX,$(n)='$(call phd_declared,$(n))')
 
-.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain
-test-clap-host: test-clap-host-pin test-clap-host-chain
+CLAP_HOST_STORE_DECLARED = $(foreach n,PHD_READY_LINE PHD_PIN_MODE_FIRST_USE OMX_VERB_WORKER_LIST,$(n)='$(call phd_declared,$(n))')
+
+.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain test-clap-host-store
+test-clap-host: test-clap-host-pin test-clap-host-chain test-clap-host-store
 test-clap-host-pin: $(PROG_TEST)
 	$(CLAP_HOST_PIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_pin_e2e.sh
 test-clap-host-chain: $(PROG_TEST)
 	$(CLAP_HOST_CHAIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_chain_e2e.sh
+# an add whose pin comes from a records base older than the store's reader starts a worker and a JACK client (#373)
+test-clap-host-store: $(PROG_TEST)
+	$(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_store_base_e2e.sh
 
 # MIDI 2.0 input on Zynthian's stack through this daemon (plugin-hostd#363): jackd's dummy driver, the daemon with
 # OMX_CLAP_UMP_INPUT=alsa in its environment, which its omx-clap-host workers inherit, and a virtual UMP device on the
@@ -903,13 +928,14 @@ tests/jack_levels: tests/jack_levels.c
 # man page between their markers, and the probe output's schema. The JSON of the protocol and mod-host's are
 # plugin-hostd-protocol's (PROTOCOL_JSON, MODHOST_JSON)
 GEN = tools/protocol-gen
-GENERATED = docs/guide.md doc/plugin-hostd.1 protocol/probe-output.schema.json
+GENERATED = docs/guide.md doc/plugin-hostd.1 protocol/probe-output.schema.json protocol/probe-protocol.json
 
 $(GEN): tools/protocol-gen.c src/domain_words.c src/domain_words.h src/machine.h src/probe_words.h src/qualification_words.c src/qualification_words.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Wall -Wextra -Werror -std=gnu99 -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(DOMAIN_CFLAGS) -o $@ tools/protocol-gen.c src/domain_words.c src/qualification_words.c $(PIN_LIBS) $(DOMAIN_LIBS)
+	$(CC) -Wall -Wextra -Werror -std=gnu99 -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(OMXDSP_CFLAGS) $(DOMAIN_CFLAGS) -o $@ tools/protocol-gen.c src/domain_words.c src/qualification_words.c $(PIN_LIBS) $(DOMAIN_LIBS)
 
 gen: $(GEN)
 	$(GEN) probe-schema protocol/probe-output.schema.in > protocol/probe-output.schema.json.new && mv protocol/probe-output.schema.json.new protocol/probe-output.schema.json
+	$(GEN) probe-protocol protocol/probe-protocol.json.in > protocol/probe-protocol.json.new && mv protocol/probe-protocol.json.new protocol/probe-protocol.json
 	for f in docs/guide.md doc/plugin-hostd.1; do $(GEN) splice $$f > $$f.new && mv $$f.new $$f || exit 1; done
 
 # fails on any drift: every generated output must be byte-identical to a fresh generation, every region the generator
@@ -918,6 +944,7 @@ gen: $(GEN)
 check-generated: $(GEN)
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
 	$(GEN) probe-schema protocol/probe-output.schema.in > $$tmp/probe; cmp $$tmp/probe protocol/probe-output.schema.json; \
+	$(GEN) probe-protocol protocol/probe-protocol.json.in > $$tmp/protocol; cmp $$tmp/protocol protocol/probe-protocol.json; \
 	for f in docs/guide.md doc/plugin-hostd.1; do $(GEN) splice $$f > $$tmp/out; cmp $$tmp/out $$f; done; \
 	$(GEN) regions > $$tmp/regions; test -s $$tmp/regions; \
 	while read r; do grep -q "BEGIN GENERATED protocol:$$r\( .*\)\?$$" docs/guide.md doc/plugin-hostd.1 || { echo "region $$r is in no file"; exit 1; }; done < $$tmp/regions; \

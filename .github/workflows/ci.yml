@@ -450,7 +450,7 @@ jobs:
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v -e '^d' -e '/\.build-id/' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/bin/plugin-hostd /usr/bin/plugin-hostd-probe /usr/share/man/man1/plugin-hostd.1.gz \
-              /usr/share/man/man1/plugin-hostd-probe.1.gz /usr/libexec/plugin-hostd/probe-lock.so \
+              /usr/share/man/man1/plugin-hostd-probe.1.gz /usr/libexec/plugin-hostd/probe-lock.so /usr/share/plugin-hostd/probe-protocol.json \
               /usr/share/doc/plugin-hostd/README.md /usr/share/licenses/plugin-hostd/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
             rpm -qp --requires "$rpm" | tee requires.txt

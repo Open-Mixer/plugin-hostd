@@ -82,6 +82,8 @@ static int g_npools;
 static worker_env_t g_env[FORMATS_MAX];
 static chain_t *g_chain[MAX_INSTANCE];
 static int g_nchains;
+/* one past the highest chain number in use: what the tick walks, not the MAX_INSTANCE slots of the table (#367) */
+static int g_chain_top;
 /* the audio cores as a cpu list, while placement spread found any (docs/placement.md): every new worker is pinned to
  * the whole list, never to one core of it, so the kernel may keep a chain of workers linked in series on a warm core */
 static char g_audio_cpus[sizeof(((worker_env_t *)0)->cpus)];
@@ -100,6 +102,27 @@ typedef struct PLAN_T {
 } plan_t;
 static plan_t *g_plan[MAX_INSTANCE];
 static int g_nplans;
+/* one past the highest plan number in use, as g_chain_top is for the chains */
+static int g_plan_top;
+
+/* a chain's or a plan's slot set or cleared, and the top of its table kept: the slots at and past the top are empty */
+static void chain_slot(int id, chain_t *c)
+{
+    g_chain[id] = c;
+    if (c && id >= g_chain_top)
+        g_chain_top = id + 1;
+    while (g_chain_top > 0 && !g_chain[g_chain_top - 1])
+        g_chain_top--;
+}
+
+static void plan_slot(int id, plan_t *p)
+{
+    g_plan[id] = p;
+    if (p && id >= g_plan_top)
+        g_plan_top = id + 1;
+    while (g_plan_top > 0 && !g_plan[g_plan_top - 1])
+        g_plan_top--;
+}
 
 static int chain_form(chain_t *c);
 static void rack_forget(int id);
@@ -1463,10 +1486,27 @@ static const char *pin_expect_line(int id, const char *layout)
     return line;
 }
 
-static int replay_line_code(worker_t *w, const char *line, int *code)
+/**
+ * @brief How long a worker may take to answer an add: add_timeout_ms, never less than rpc_timeout_ms.
+ *
+ * An add instantiates the plugin, which no other command does: Guitarix GxDetune takes 16.4 s on a Pi 5 and LSP
+ * Multi-Sampler x48 10.7 s, and at the 5 s every other command waits they were stopped and refused (plugin-hostd#392).
+ *
+ * @return the limit in ms
+ * @post the result is >= g_conf.rpc_timeout_ms and >= g_conf.add_timeout_ms
+ */
+static int add_limit_ms(void)
+{
+    const int limit = g_conf.add_timeout_ms > g_conf.rpc_timeout_ms ? g_conf.add_timeout_ms : g_conf.rpc_timeout_ms;
+
+    return limit;
+}
+
+/* a replayed line and its code, waiting `limit_ms` for the answer */
+static int replay_line_code_within(worker_t *w, const char *line, int limit_ms, int *code)
 {
     char *reply = NULL;
-    int rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+    int rc = proc_rpc_within(w->pid, w->fd, line, limit_ms, &reply);
 
     *code = 0;
     if (rc == RPC_OK)
@@ -1477,6 +1517,11 @@ static int replay_line_code(worker_t *w, const char *line, int *code)
         free(reply);
     }
     return rc;
+}
+
+static int replay_line_code(worker_t *w, const char *line, int *code)
+{
+    return replay_line_code_within(w, line, g_conf.rpc_timeout_ms, code);
 }
 
 static int replay_line(worker_t *w, const char *line)
@@ -1612,7 +1657,7 @@ static int replay_add(worker_t *w, instance_t *i)
         on_death(w, i->id);
         return -1;
     }
-    if (replay_line_code(w, i->add_line, &code) != RPC_OK)
+    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)
     {
         on_death(w, i->id);
         return -1;
@@ -1863,11 +1908,13 @@ void sup_tick(void)
     int n;
     int64_t now = proc_now_ms();
     worker_t *list[1024];
-    int count = g_nworkers < 1024 ? g_nworkers : 1024;
+    int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
 
     sup_pins_poll();
     proc_term_poll();
     moved_dirty();
+    /* one waitid for every child: a worker is asked whether it died only when some child did (#368) */
+    exited = proc_any_exited();
     memcpy(list, g_workers, count * sizeof(worker_t *));
     for (n = 0; n < count; n++)
     {
@@ -1878,7 +1925,7 @@ void sup_tick(void)
             found |= g_workers[i] == w;
         if (!found)
             continue;
-        if (w->state == W_UP && proc_dead(w->pid))
+        if (w->state == W_UP && (exited || w->pid <= 0) && proc_dead(w->pid))
             on_death(w, -1);
         else if (w->leaving_pid > 0)
             leaving_tick(w);
@@ -1905,17 +1952,17 @@ void sup_tick(void)
     history_tick(now / 1000);
     /* a plan is made again at a quarantine of a member and when its regroup timer is due, here and never mid-cycle of a
      * worker: before the chains are gathered, so that a segment the new plan dissolves is not formed first */
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         if (g_plan[n] && (g_plan[n]->replan || (g_plan[n]->regroup_ms && now >= g_plan[n]->regroup_ms)))
             plan_again(n);
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         if (g_chain[n] && g_chain[n]->rejoin)
         {
             g_chain[n]->rejoin = 0;
             if (!chain_whole(g_chain[n]))
                 chain_form(g_chain[n]);
         }
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
     {
         int k;
 
@@ -1929,9 +1976,9 @@ void sup_tick(void)
             }
     }
     /* a chain still forming past chain_form_timeout_ms is said once, with what held it */
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         chain_stall_check(g_chain[n], now);
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
     {
         int k;
 
@@ -1939,10 +1986,10 @@ void sup_tick(void)
             chain_stall_check(g_plan[n]->seg[k], now);
     }
     /* a worker that refused a chain on a respawn or a rejoin: no one is waiting for a reply, the event says it */
-    for (n = 0; g_nchains && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_chain_top; n++)
         if (g_chain[n] && g_chain[n]->refused)
             chain_refused(g_chain[n]);
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         if (g_plan[n])
             plan_worker_refused(g_plan[n]);
 }
@@ -2136,7 +2183,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
         if (!c)
             goto out_of_memory;
         c->id = chain_id;
-        g_chain[chain_id] = c;
+        chain_slot(chain_id, c);
         g_nchains++;
     }
     ids = realloc(c->ids, (c->n + 1) * sizeof(int));
@@ -2184,7 +2231,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     else
     {
         w->chain = NULL;
-        g_chain[chain_id] = NULL;
+        chain_slot(chain_id, NULL);
         g_nchains--;
         free(c->ids);
         free(c);
@@ -2503,8 +2550,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
         }
     }
     add_line_of(format, fwd, id, client, line, sizeof(line));
+    /* the add instantiates the plugin: it waits add_timeout_ms, not every other command's rpc_timeout_ms (#392) */
     if (rc == RPC_OK && !reply)
-        rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);
     if (rc != RPC_OK)
     {
         /* the worker went with `add` or its pin_expect on the wire: the instance is the suspect, and the event names
@@ -2638,7 +2686,7 @@ static void chain_free(chain_t *c)
     }
     else
     {
-        g_chain[c->id] = NULL;
+        chain_slot(c->id, NULL);
         g_nchains--;
     }
     free(c->ids);
@@ -3462,9 +3510,27 @@ char *sup_worker_list(void)
     return buf;
 }
 
+/* the state of an instance held bypassed (R-112), a name of PHD_INSTANCE_STATES: no-verdict while the check of its
+ * plugin runs, the pin's refused once the check refused it and the person has not accepted it; NULL for an instance no
+ * worker holds for another reason */
+static const char *held_state(const instance_t *i)
+{
+    const char *verdict;
+
+    if (!i->bypassed)
+        return NULL;
+    if (unqualified(i->uri))
+        return PHD_INSTANCE_STATE_NO_VERDICT;
+    verdict = pins_verdict(i->uri);
+    if (verdict && !strcmp(verdict, PHD_PIN_VERDICT_REFUSED) && !pins_accepted(i->uri))
+        return PHD_PIN_VERDICT_REFUSED;
+    return NULL;
+}
+
 char *sup_instance_info(int id)
 {
     instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    const char *held;
     meta_t *m;
     char buffer[160];
 
@@ -3472,7 +3538,13 @@ char *sup_instance_info(int id)
         return sup_resp(ERR_INSTANCE_NON_EXISTS);
     m = meta_of(id);
     if (!i->w)
-        return refuse_worker(NULL);
+    {
+        /* held bypassed: no worker by design, so the true state, never the -503 of a worker that failed to start */
+        if (!(held = held_state(i)))
+            return refuse_worker(NULL);
+        snprintf(buffer, sizeof(buffer), "resp 0 " PHD_WORD_NONE " 0 %s %d %d", held, m->crashes, m->quarantined);
+        return strdup(buffer);
+    }
     snprintf(buffer, sizeof(buffer), "resp 0 w%d %d %s %d %d", i->w->k, (int)i->w->pid, g_state_states[i->w->state],
              m->crashes, m->quarantined);
     return strdup(buffer);
@@ -4060,7 +4132,7 @@ char *sup_chain(int id, const int *ids, int n)
             return sup_resp(ERR_MEMORY_ALLOCATION);
         }
         c->id = id;
-        g_chain[id] = c;
+        chain_slot(id, c);
         g_nchains++;
     }
     /* a member the new order leaves out goes back to a worker of its own */
@@ -4411,7 +4483,7 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
         if (at[k] && !formed[k] && !chain_whole(at[k]))
             formed[k] = 1;
     /* the new plan stands before its segments form: a member that leaves one finds it there */
-    g_plan[p->id] = p;
+    plan_slot(p->id, p);
     for (k = 0; k < pp->nseg; k++)
         if (formed[k])
             chain_form(at[k]);
@@ -4539,7 +4611,7 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
             memcpy(p->seg, old->seg, old->nseg * sizeof(chain_t *));
             p->nseg = old->nseg;
         }
-        g_plan[id] = p;
+        plan_slot(id, p);
     }
     if (!old || strcmp(old->segments, p->segments) || strcmp(old->reasons, p->reasons))
         event(PHD_EVENT_PLAN_REASON_FMT, id, p->reasons);
@@ -4646,7 +4718,7 @@ static void plans_replan_for(int id)
 {
     int n, k;
 
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id)
                 g_plan[n]->replan = 1;
@@ -4660,7 +4732,7 @@ static void plans_regroup(int id, int64_t now, int arm)
 
     if (g_conf.history_regroup_s <= 0)
         return;
-    for (n = 0; g_nplans && n < MAX_INSTANCE; n++)
+    for (n = 0; n < g_plan_top; n++)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id && (arm || g_plan[n]->regroup_ms))
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
@@ -4707,7 +4779,7 @@ char *sup_plan_clear(int id)
         chain_free(c);
     }
     /* the members that share with no one are alone already: a plan that is cleared leaves them where they stand */
-    g_plan[id] = NULL;
+    plan_slot(id, NULL);
     g_nplans--;
     plan_free(p);
     return sup_resp(SUCCESS);

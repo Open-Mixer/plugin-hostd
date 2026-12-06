@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # plugin-hostd against workers that are not plugin hosts (tests/fake-host). No jack, no plugin: the daemon's own
 # behaviour, over the wire, the way a controller sees it. tests/jack_e2e.sh runs the real workers.
-import errno, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, time
+import errno, json, os, re, resource, shutil, signal, struct, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
 import scan_fixture
-from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, resp, run_tests, wait_for
+from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
@@ -613,6 +613,45 @@ def sigkill_of_the_daemon_takes_the_workers_with_it():
         wait_for(lambda: not alive(pid), "the orphaned worker to exit (PR_SET_PDEATHSIG)", 5)
     finally:
         d.close()
+
+
+WAITID_COUNT = os.path.abspath(os.environ.get("WAITID_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "waitid-count.so")))
+
+
+@test
+def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
+    """the tick asks once for every child whether one exited, and asks each worker only when one did (#368): with 24
+    workers up and none dying, two seconds of ticks make no waitid of one pid, where each tick asked each of the 24;
+    and a worker killed then is still found dead and started again"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    counter = harness.scratch_path("plugin-hostd-waitid.")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 16)
+    d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
+    try:
+        for i in range(1, 25):
+            d.expect("add clap:fake#idle%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+
+        def read():
+            with open(counter, "rb") as f:
+                return struct.unpack("@2l", f.read(16))
+        pid0, all0 = read()
+        time.sleep(2.0)
+        pid1, all1 = read()
+        check(pid1 - pid0 < 24, "waitid of one pid in 2 s with 24 workers up and none dying: %d, and of every child %d" %
+              (pid1 - pid0, all1 - all0))
+        check(all1 - all0 > 0, "the tick ran and asked for every child at once: %d" % (all1 - all0))
+        k, w = d.holder(5)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("worker_respawned %s " % k, since=mark)
+        d.wait_event("instance_restored 5 ", since=mark)
+    finally:
+        d.close()
+        if os.path.exists(counter):
+            os.unlink(counter)
 
 
 @test
@@ -2931,6 +2970,31 @@ def a_worker_the_daemon_stops_on_a_pin_refusal_blames_and_drops_nothing():
 
 
 @test
+def an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms():
+    """a plugin slower to instantiate than rpc_timeout_ms (GxDetune 16.4 s on a Pi 5, plugin-hostd#392) is added, and its
+    replay on a respawn too: an add waits add_timeout_ms. Another command still waits rpc_timeout_ms, and an add slower
+    than add_timeout_ms is stopped as before"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000})
+    try:
+        start = time.monotonic()
+        d.expect("add fake:slow_add_900 0", "resp 0")
+        took = time.monotonic() - start
+        check(took >= 0.9, "the add was answered when the instantiation ended: %.2f s" % took)
+        k, w = d.wait_up(0)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        check(not [l for l in d.log().splitlines() if "did not answer 'add" in l],
+              "neither the add nor its replay was stopped: %s" % d.log()[-400:])
+        r = d.send("param_set 0 wedge 1")
+        check(r == resp("VERB_DROPPED"), "any other command still waits rpc_timeout_ms: " + r)
+        r = d.send("add fake:slow_add_4000 1")
+        check(r == "resp -102", "an add slower than add_timeout_ms is stopped: " + r)
+    finally:
+        d.close()
+
+
+@test
 def a_worker_that_will_not_leave_on_sigterm_does_not_hold_the_daemon_up_while_it_is_stopped():
     """a worker that does not answer (and ignores SIGTERM, stuck in a plugin) is stopped by the daemon: SIGTERM at once,
     SIGKILL once PROC_TERM_GRACE_MS has passed, and the daemon serves the others meanwhile: the verb that timed out is
@@ -3363,10 +3427,14 @@ def a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_tha
         shutil.copyfile(one, p.clap)
         os.makedirs(os.path.dirname(p.store), exist_ok=True)
         write(p.store, (line(sha(one)) + " verdict=in-process\n").encode())
-        d = p.daemon(conf={"pin_mode": "first-use"})
+        # the store is written after the add's reply (docs/durable-writes.md): a slow disk makes a read that does not
+        # wait for it see the store of before on every run, not on a loaded runner alone
+        mark, env = slow_disk(p, 1000)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
             d.expect("add %s 0" % p.clap_uri, "resp 0")
             check("its pin holds the digest of the whole file (file/1)" in d.log(), "stderr names the migration: %s" % d.log())
+            writes_landed(d)
             held = [w for l in store_lines(p) for w in l if w.startswith("omx-fault.clap=")]
             check(held == ["omx-fault.clap=%s" % pin_one], "the store holds the file's elf-load/1 digest now: %s" % held)
         finally:
@@ -3673,6 +3741,56 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
         p.close()
 
 
+OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "open-count.so")))
+
+
+@test
+def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
+    """plugin-hostd#422: the add of an LV2 plugin the daemon has not loaded before walks the LV2 path for the plugin's
+    bundle and, for its worker's world, for its data bundles. Both are one walk: no other bundle's manifest is read twice
+    by one add (it was 1027 manifests from a path of 507 bundles, each read twice, tests/add_cost.py), and the next
+    add of the same plugin walks none"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    count = os.path.join(p.dir, "opens.log")
+    others = 30
+    try:
+        for k in range(others):
+            bundle = os.path.join(p.lv2_dir, "other%02d.lv2" % k)
+            os.makedirs(bundle)
+            write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % ("urn:test:other:%d" % k)).encode())
+        scheme, _, hexd = fake_layout().partition(":")
+        files = [(f, sha(os.path.join(p.bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+        put_store(store, [{"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable"}])
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT,
+                          "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": p.lv2_dir})
+
+        def manifests_read(since):
+            with open(count) as f:
+                f.seek(since)
+                lines = [l.split(" ", 1) for l in f.read().splitlines()]
+            return [path for pid, path in lines if int(pid) == d.proc.pid and path.endswith("/manifest.ttl")
+                    and "/other" in path]
+        try:
+            since = os.path.getsize(count) if os.path.exists(count) else 0
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            check(d.holder(0)[1]["state"] == "up", "the plugin runs: %s" % d.workers())
+            read = manifests_read(since)
+            twice = sorted(set(m for m in read if read.count(m) > 1))
+            check(len(set(read)) == others, "the walk read every other bundle's manifest: %d of %d" % (len(set(read)), others))
+            check(not twice, "one add read %d manifests %d times: %s read more than once" % (others, len(read), twice[:3]))
+            since = os.path.getsize(count)
+            d.expect("add %s 1" % LV2_URI, "resp 1")
+            check(manifests_read(since) == [], "the plugin's next add walks no path: %s" % manifests_read(since)[:3])
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 @test
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
@@ -3692,6 +3810,73 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
             w = d.holder(0)[1]
             check(w["place"] == "own" and w["state"] == "up", "it is live, by the store's verdict: %s" % w)
             check(spool_requests(p) == {}, "its request is answered: %s" % spool_requests(p))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112():
+    """plugin-hostd#424, the Zynthian Pi's first-use proof: a CLAP whose code no record of the qualification store holds
+    is held at its first add under first-use (no worker, one spool request, qualify_requested once, instance_info
+    no-verdict), whether the store holds no record of it or a record of other code. The pin of an ELF file is its
+    elf-load/1 digest, the segments the loader maps: bytes appended past them (the Pi's probe, five bytes on the .clap)
+    are the same code, so the record of the qualified build still holds for it and it is admitted, as the Pi saw"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    one, code = (os.path.join(p.dir, n) for n in ("one.so", "code.so"))
+    build_elf(p, one, "one/build")
+    build_elf(p, code, "one/build", define="43")
+    pin_one, pin_code = pin_digest(one)[0], pin_digest(code)[0]
+    check(pin_one != pin_code, "the injection landed: the code change has another pin (%s, %s)" % (pin_one[:12], pin_code[:12]))
+
+    def held_with_one_request(d, inst, digest):
+        d.expect("add %s %d" % (p.clap_uri, inst), "resp %d" % inst)
+        check(d.workers() == {}, "no worker holds the plugin whose code no record holds: %s" % d.workers())
+        check(p.received() == [], "no worker was asked anything: %s" % p.received())
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        d.expect("instance_info %d" % inst, held_info("no-verdict"))
+        req = spool_requests(p)
+        check(len(req) == 1, "exactly one request is in the spool: %s" % req)
+        check(list(req.values())[0] == ["uri %s" % p.clap_uri, "file omx-fault.clap %s" % digest],
+              "the request names the files as they are now: %s" % req)
+        d.expect("add %s %d" % (p.clap_uri, inst + 1), "resp %d" % (inst + 1))
+        check(d.workers() == {} and len(spool_requests(p)) == 1, "a second add is held too and asks nothing more: %s %s"
+              % (d.workers(), spool_requests(p)))
+        check(len([e for e in d.events if e.startswith("qualify_requested")]) == 1, "said once: %s" % d.events)
+
+    try:
+        # a store that holds no record of the plugin at all
+        put_store(store, [])
+        shutil.copyfile(code, p.clap)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # a store whose record of the plugin is of other code: the qualified build, not these bytes
+        put_store(store, [store_pin(p, "suitable", digest=pin_one, steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # positive control, the Pi's probe: the qualified build with five bytes appended is other bytes and the same
+        # code, so the record holds and the add is live in a worker of its own
+        with open(one, "rb") as f:
+            write(p.clap, f.read() + b"xxxxx")
+        check(sha(p.clap) != sha(one) and pin_digest(p.clap)[0] == pin_one,
+              "appended bytes change the file and not its pin: %s %s" % (sha(p.clap)[:12], pin_digest(p.clap)[0][:12]))
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            w = d.holder(0)[1]
+            check(w["place"] == "own" and w["state"] == "up", "the record of its code admits it: %s" % w)
+            check(spool_requests(p) == {}, "a plugin whose code a record holds asks for no check: %s" % spool_requests(p))
         finally:
             d.close()
     finally:
@@ -4068,7 +4253,8 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
               "the request names the uri and the file it hashed: %s" % lines)
         check(not [n for n in os.listdir(os.path.join(os.path.dirname(p.store), "qualify")) if not n.endswith(".request")],
               "no temporary file is left in the spool")
-        d.expect("instance_info 0", resp("WORKER_SPAWN"))
+        # a controller that connects late asks and reads the true state, not a dead worker's -503 (protocol#221)
+        d.expect("instance_info 0", held_info("no-verdict"))
         d.expect("remove 0", "resp 0")
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         d.expect("add %s 1" % p.clap_uri, "resp 1")
@@ -4114,10 +4300,13 @@ def a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112():
         d.expect("pin_reload", "resp 0")
         d.expect("add %s 1" % p.clap_uri, refused)
         check(d.workers() == {} and p.received() == [], "still no worker: %s %s" % (d.workers(), p.received()))
+        d.expect("instance_info 0", held_info("refused"))
         check(spool_requests(p) == {}, "a verdict, a refusal too, answers the request: %s" % spool_requests(p))
         d.expect("pin_accept %s" % p.clap_uri, "resp 0")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["inst"] == [0], "after pin_accept it is live, alone: %s" % w)
+        info = d.send("instance_info 0").split()
+        check(info[2] == d.holder(0)[0] and info[4] == "up", "once live, instance_info names its worker: %s" % info)
         d.expect("add %s 1" % p.clap_uri, "resp 1")
         d.expect("pin_clear %s" % p.clap_uri, "resp 0")
         d.expect("add %s 2" % p.clap_uri, refused)
@@ -5091,6 +5280,73 @@ def a_chain_that_does_not_form_is_said_once_with_the_member_the_step_and_the_cod
         for f in (log, refuse):
             if os.path.exists(f):
                 os.unlink(f)
+
+
+@test
+def a_chain_at_the_top_of_the_table_is_still_watched_by_the_tick():
+    """the tick walks the chains up to the highest number in use, not the whole table (#367): a chain numbered 9999, the
+    last slot, that never forms is said stalled as one numbered 5 is, and once 9999 is gone 5 still is watched"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    refuse = harness.scratch_path("plugin-hostd-refuse-add.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_REFUSE_ADD": refuse}, conf={"chain_form_timeout_ms": "600"})
+    try:
+        for i in (1, 2, 3, 4):
+            d.expect("add clap:fake#top%d %d" % (i, i), "resp %d" % i)
+        open(refuse, "w").close()
+        mark = d.mark()
+        d.expect("chain 9999 1 2", "resp 0")
+        stalled = d.wait_event("chain_stalled 9999 ", since=mark)
+        check(stalled.startswith("chain_stalled 9999 1 add "), "the top slot's chain is watched: %s" % stalled)
+        d.expect("chain_clear 9999", "resp 0")
+        mark = d.mark()
+        d.expect("chain 5 3 4", "resp 0")
+        stalled = d.wait_event("chain_stalled 5 ", since=mark)
+        check(stalled.startswith("chain_stalled 5 3 add "), "a chain below a top that went is watched: %s" % stalled)
+    finally:
+        d.close()
+        for f in (log, refuse):
+            if os.path.exists(f):
+                os.unlink(f)
+
+
+def main_thread_cpu_us_per_s(pid, seconds=1.0, windows=3):
+    """the daemon's main thread, where the tick runs: its time on a CPU (schedstat, nanoseconds) per second, the least
+    of a few windows, so that a window another process disturbed does not count"""
+    def oncpu():
+        with open("/proc/%d/task/%d/schedstat" % (pid, pid)) as f:
+            return int(f.read().split()[0])
+    best = None
+    for _ in range(windows):
+        a = oncpu()
+        time.sleep(seconds)
+        v = (oncpu() - a) / seconds / 1e3
+        best = v if best is None else min(best, v)
+    return best
+
+
+@test
+def a_formed_chain_costs_the_idle_tick_next_to_nothing():
+    """the idle tick runs every idle_ms whatever the controller does: a daemon holding one formed chain spends on its
+    main thread about what it spends holding the same members unchained (#367). The tick walked the 10 000 slots of the
+    chain table three times, about 300 000 instructions a tick and four times the time of a tick with no chain"""
+    if not os.path.exists("/proc/self/task/%d/schedstat" % os.getpid()):
+        print("skipping a_formed_chain_costs_the_idle_tick_next_to_nothing: no schedstat", file=sys.stderr)
+        return
+    d = daemon()
+    try:
+        for i in (1, 2):
+            d.expect("add clap:fake#tick%d %d" % (i, i), "resp %d" % i)
+        time.sleep(0.5)
+        unchained = main_thread_cpu_us_per_s(d.proc.pid)
+        mark = d.mark()
+        d.expect("chain 1 1 2", "resp 0")
+        d.wait_event("chain_formed 1 ", since=mark)
+        time.sleep(0.5)
+        chained = main_thread_cpu_us_per_s(d.proc.pid)
+        check_timing(chained <= 1.5 * unchained + 200,
+                     "the tick with one chain: %.0f us/s on the main thread, unchained %.0f us/s" % (chained, unchained))
+    finally:
+        d.close()
 
 
 @test
@@ -6769,7 +7025,9 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         d.expect(pin, "resp 0")
         d.expect("add %s 0" % uri, "resp 0")
         wait_for(lambda: answered(d, uri, s.clap_name()), "descriptor_get answers %s" % s.clap_name())
-        check(s.scans() == ["clap:%s#%s" % (path, CLAP_ID)], "the probe is run for the decoded path: %s" % s.scans())
+        # plugin-hostd#414: the probe is given the uri as it is written and decodes it once itself; a daemon that
+        # decoded it first would decode a file named a%2520b.clap twice
+        check(s.scans() == [uri], "the probe is given the uri as written, %s: %s" % (uri, s.scans()))
         check(['add "clap:%s#%s" 0' % (path, CLAP_ID)] == [c for c in sent_to(env["FAKE_LOG"]) if c.startswith("add ")],
               "the worker is given the decoded path, one quoted word: %s" % sent_to(env["FAKE_LOG"]))
         write(path, b"another build")

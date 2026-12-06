@@ -140,10 +140,10 @@ drive is alone, and three plugins are alone because both their neighbours are is
 
 ### Pool
 
-H2, the same plan, then `pool:g1`.
+H2, the same plan, then `pool:fx`.
 
 Start from the plan. Every plugin the plan left in a worker of its own but whose pin lets it share is removed and added
-again with the placement `pool:g1`, so they all move into one shared worker. The isolated plugins stay alone. The row
+again with the placement `pool:fx`, so they all move into one shared worker. The isolated plugins stay alone. The row
 fails unless the daemon forms the pool from exactly the plugins moved into it.
 
 ![The same eight plugins in five workers: one violet pool worker holding 0 comp, 2 delay and 7 delay, one teal worker holding the chain of 4 comp and 5 comp, and three red isolated drives](img/grouping-pool.svg)
@@ -247,7 +247,7 @@ The first four figures are the ones to compare first; the rest explain them. The
 | add ms | `add_ms` | from the first `add` to the last reply; for a chain and a chain added in place, until the chain runs; for jalv, until the last client is in the graph. How long building the strip takes. |
 | xruns | `xruns` | blocks that came too late in the window: JACK's xrun callbacks, counted by a client of the run's own server, and the server's own log; the larger of the two |
 | latency | `latency_frames` | the capture latency JACK reports at `system:playback_1`, the longest of its range: the delay from the source to the output as the clients on the path declare it, in frames. Divide by the sample rate for time: 256 frames at 48000 Hz is 5.3 ms. It is declared, not a measured round trip; a host that declares none adds none. |
-| processes, JACK clients | `processes`, `jack_clients` | how many programs the row runs (the host and every descendant, plugin-hostd's workers included), and how many clients it put on the JACK graph. This is where the arrangements differ most visibly. |
+| processes, JACK clients | `processes`, `jack_clients` | how many programs the row runs (the host and every descendant; under plugin-hostd the daemon and its workers, not the scan and store-sync children it forks at an add), and how many clients it put on the JACK graph. This is where the arrangements differ most visibly. |
 | rss, pss MB | `rss_mb`, `rss_mb_total`, `pss_mb_total` | rss counts a shared library once in every process that maps it, so many processes look larger than they are; pss shares those pages out between the processes, the honest figure for real memory |
 | cpu % | `cpu_pct` | user and system time of the row's processes over the window, in percent of one core, beside JACK's own DSP load |
 | context switches | `ctx_switches`, `ctx_involuntary`, `ctx_jackd`, `ctx_jackd_involuntary` | how often the row's threads were switched out, and how many of those switches were involuntary; then the same for the JACK server, since a graph of more clients costs it switches too |

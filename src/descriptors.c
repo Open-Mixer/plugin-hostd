@@ -329,12 +329,12 @@ static void scan_start(scan_t *s, int panel)
     s->pid = pid;
 }
 
-/* the target as the probe takes it: a CLAP's path decoded, the id after its # as it is; malloc'd */
+/* the target as the probe takes it: the uri as it is written, a CLAP's file name still percent-encoded. The probe decodes
+ * it once, where it reads the uri (plugin-hostd#414); decoding it here too would decode a file named a%2520b.clap twice.
+ * Pre: target is not NULL. Post: a malloc'd copy of target, or NULL when there is no memory. */
 static char *probe_target(const char *target)
 {
-    char plain[PATH_MAX + 512];
-
-    return strdup(clap_plain_target(target, plain, sizeof(plain)) == 0 ? plain : target);
+    return strdup(target);
 }
 
 void descriptors_add(const char *uri)

@@ -321,6 +321,16 @@ int proc_dead(pid_t pid)
     return info.si_pid == pid;
 }
 
+int proc_any_exited(void)
+{
+    siginfo_t info;
+
+    memset(&info, 0, sizeof(info));
+    if (waitid(P_ALL, 0, &info, WEXITED | WNOHANG | WNOWAIT) < 0)
+        return 1;
+    return info.si_pid != 0;
+}
+
 int proc_exited(pid_t pid, int *status)
 {
     pid_t r;
@@ -484,7 +494,7 @@ static void say_threads(char *out, size_t size, const char *task)
         out[used - 1] = '\0';
 }
 
-/* a worker that did not answer in rpc_timeout_ms is said before it is sent SIGTERM (and SIGKILL if it stays): the command, how long it waited, how much
+/* a worker that did not answer in its limit (rpc_timeout_ms, add_timeout_ms for an add) is said before it is sent SIGTERM (and SIGKILL if it stays): the command, how long it waited, how much
  * of the command it had not read, where each of its threads was, and the daemon's own threads, so a slow machine and a
  * worker stuck behind something each say which */
 static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
@@ -502,6 +512,11 @@ static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
 }
 
 int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+{
+    return proc_rpc_within(pid, fd, msg, conf->rpc_timeout_ms, reply);
+}
+
+int proc_rpc_within(pid_t pid, int fd, const char *msg, int timeout_ms, char **reply)
 {
     size_t len = strlen(msg) + 1, used = 0, cap = 256;
     char *buffer;
@@ -521,7 +536,7 @@ int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **repl
     for (;;)
     {
         struct pollfd pfd = { fd, POLLIN, 0 };
-        int left = conf->rpc_timeout_ms - (int)(proc_now_ms() - start), ready = 0;
+        int left = timeout_ms - (int)(proc_now_ms() - start), ready = 0;
         ssize_t n;
 
         /* a handled signal cuts the wait short: it is no timeout, the wait goes on for what is left of it */
@@ -613,11 +628,90 @@ static int manifest_prefixed(const char *text, const char *uri)
     return 0;
 }
 
-/* MANIFEST_NAMES when the bundle's manifest names the plugin, and MANIFEST_REALISES when it also holds a binary: a bundle
- * that only adds to a plugin, such as a generated MOD GUI, names it too and cannot run it */
+/* MANIFEST_NAMES when the bundle's manifest names the plugin, and MANIFEST_REALISES when the bundle also holds a plugin
+ * binary: in the manifest, or in a Turtle file the manifest links, as lilv reads both (eq10q's sapistaEQv2.lv2 and
+ * lv2-stereo-mixer name lv2:binary only in their linked file). A bundle that only adds to a plugin, such as a generated
+ * MOD GUI or a GTK UI bridge whose manifest holds a ui:binary, names it too and cannot run it (plugin-qualify#274) */
 enum { MANIFEST_NOT, MANIFEST_NAMES, MANIFEST_REALISES };
 
 unsigned long proc_manifest_reads;
+
+/* whether Turtle `text` holds a plugin binary: a "binary" predicate (a prefixed name ending ":binary" or an IRI ending
+ * "#binary>", never a word that only contains it, such as a uri) that is not the UI extension's (ui:binary, or its full
+ * IRI), which names a UI's library and runs no plugin */
+static int holds_plugin_binary(const char *text)
+{
+    const char *at;
+
+    for (at = text; (at = strstr(at, "binary")) != NULL; at += 6)
+    {
+        size_t before = (size_t)(at - text);
+        int after = (unsigned char)at[6];
+
+        if (before == 0 || (at[-1] != ':' && at[-1] != '#'))
+            continue;
+        if (at[-1] == ':' ? name_char(after) && after != '.' : after != '>')
+            continue;
+        if (before >= 3 && !strncmp(at - 3, "ui:", 3) && (before == 3 || !name_char((unsigned char)at[-4])))
+            continue;
+        if (before >= 14 && !strncmp(at - 14, "extensions/ui#", 14))
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
+/* the text of the file `name` of `bundle`, malloc'd, when it is a regular file of at most MANIFEST_MAX bytes; NULL
+ * otherwise. Counted as a manifest read */
+static char *bundle_text(const char *bundle, const char *name)
+{
+    char path[PATH_MAX];
+    FILE *file;
+    long size;
+    char *text;
+    size_t got;
+
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s", bundle, name) >= sizeof(path))
+        return NULL;
+    proc_manifest_reads++;
+    if (!(file = fopen(path, "rb")))
+        return NULL;
+    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 || size > MANIFEST_MAX || fseek(file, 0, SEEK_SET) != 0 ||
+        !(text = malloc((size_t)size + 1)))
+    {
+        fclose(file);
+        return NULL;
+    }
+    got = fread(text, 1, (size_t)size, file);
+    fclose(file);
+    text[got] = '\0';
+    return text;
+}
+
+/* whether a Turtle file the manifest `text` links by a relative IRI (<name.ttl>, inside the bundle: no scheme, no "..")
+ * holds a plugin binary */
+static int linked_binary(const char *bundle, const char *text)
+{
+    const char *open, *close;
+
+    for (open = strchr(text, '<'); open && (close = strchr(open, '>')) != NULL; open = strchr(close, '<'))
+    {
+        char name[PATH_MAX], *linked;
+        size_t len = (size_t)(close - open - 1);
+        int holds;
+
+        if (len < 5 || len >= sizeof(name) || strncmp(close - 4, ".ttl", 4) || memchr(open + 1, ':', len))
+            continue;
+        snprintf(name, sizeof(name), "%.*s", (int)len, open + 1);
+        if (strstr(name, "..") || !strcmp(name, "manifest.ttl") || !(linked = bundle_text(bundle, name)))
+            continue;
+        holds = holds_plugin_binary(linked);
+        free(linked);
+        if (holds)
+            return 1;
+    }
+    return 0;
+}
 
 static int manifest_names(const char *bundle, const char *uri)
 {
@@ -652,7 +746,7 @@ static int manifest_names(const char *bundle, const char *uri)
     snprintf(needle, sizeof(needle), "<%s>", uri);
     found = MANIFEST_NOT;
     if (strstr(text, needle) != NULL || manifest_prefixed(text, uri))
-        found = strstr(text, "binary") != NULL ? MANIFEST_REALISES : MANIFEST_NAMES;
+        found = holds_plugin_binary(text) || linked_binary(bundle, text) ? MANIFEST_REALISES : MANIFEST_NAMES;
     free(text);
     return found;
 }
@@ -793,13 +887,16 @@ static void candidate_offer(struct candidate *c, const char *bundle, const char 
     c->micro = micro;
 }
 
+static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+                             int ndirs);
+
 char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_version_fn version)
 {
     struct bundle_memo *m = bundle_memo_find(lv2_path, uri);
     struct candidate real = { NULL, 0, 0, 0 }, named = { NULL, 0, 0, 0 };
     struct timespec *now = NULL;
-    int ndirs = path_dir_times(lv2_path, &now);
-    char *copy, *dir, *save = NULL;
+    int ndirs = path_dir_times(lv2_path, &now), ndata = 0, data_whole = 1;
+    char *copy, *dir, *save = NULL, **data = NULL;
 
     if (m && bundle_memo_current(m, now, ndirs) && manifest_names(m->bundle, uri) == MANIFEST_REALISES)
     {
@@ -832,15 +929,37 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
                 candidate_offer(&real, bundle, uri, version);
                 break;
             case MANIFEST_NAMES:
+            {
+                char **grown = data_whole ? realloc(data, (ndata + 1) * sizeof(char *)) : NULL;
+
                 /* a manifest may leave the binary to a file it links: those that name the plugin, when none holds one */
                 candidate_offer(&named, bundle, uri, version);
+                /* and every one of them is a data bundle of the plugin, which its worker's world links (#422) */
+                if (grown)
+                    data = grown;
+                if (grown && (data[ndata] = strdup(bundle)) != NULL)
+                    ndata++;
+                else
+                    data_whole = 0;
                 break;
+            }
             }
         }
         if (n >= 0)
             free(list);
     }
     free(copy);
+    /* the walk read every manifest the walk for the data bundles reads, and classed each as it does: what it found of
+     * them is kept as that walk keeps it, so a new plugin's add walks the path once, not twice (#422). A list short of
+     * one for want of memory is kept by no one */
+    if (data_whole)
+        preset_memo_keep(lv2_path, uri, data, ndata, now, ndirs);
+    else
+    {
+        while (ndata > 0)
+            free(data[--ndata]);
+        free(data);
+    }
     if (real.bundle)
     {
         free(named.bundle);
@@ -998,7 +1117,28 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
         /* no memory for the list: the walk again, handing each bundle on as it is found */
         return preset_bundles_walk(lv2_path, uri, fn, ctx);
     }
-    if (!m && g_preset_memos < PRESET_MEMO_MAX && ndirs >= 0)
+    for (k = 0; k < w.n && fn(ctx, w.bundles[k]) == 0; k++)
+        ;
+    same = k < w.n ? -1 : w.n;
+    /* kept with the times the walk began with: a bundle added during it changes them, and the next call walks */
+    preset_memo_keep(lv2_path, uri, w.bundles, w.n, now, ndirs);
+    free(now);
+    return same;
+}
+
+/* keeps the data bundles a walk found for the plugin (bundles, n: taken over, freed when they cannot be kept) with the
+ * path's directory times the walk began with (dirs, ndirs: copied), as proc_lv2_preset_bundles answers them back */
+static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+                             int ndirs)
+{
+    struct preset_memo *m = NULL;
+    struct timespec *copy = ndirs > 0 ? malloc((size_t)ndirs * sizeof(*copy)) : NULL;
+    int k;
+
+    for (k = 0; k < g_preset_memos && !m; k++)
+        if (!strcmp(g_preset_memo[k].uri, uri) && !strcmp(g_preset_memo[k].path, lv2_path))
+            m = &g_preset_memo[k];
+    if (!m && g_preset_memos < PRESET_MEMO_MAX && ndirs > 0 && copy)
     {
         m = &g_preset_memo[g_preset_memos];
         memset(m, 0, sizeof(*m));
@@ -1010,26 +1150,23 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
             m = NULL;
         }
     }
-    if (m)
+    if (!m || !copy)
     {
-        preset_memo_clear(m);
-        m->bundles = w.bundles;
-        m->n = w.n;
-        m->dirs = ndirs >= 0 ? now : NULL;
-        m->ndirs = ndirs >= 0 ? ndirs : 0;
-        now = NULL;
+        /* no times to hold it by: a memo that is kept is one that would answer a walk's question, or none at all */
+        if (m)
+            preset_memo_clear(m);
+        for (k = 0; k < n; k++)
+            free(bundles[k]);
+        free(bundles);
+        free(copy);
+        return;
     }
-    for (k = 0; k < w.n && fn(ctx, w.bundles[k]) == 0; k++)
-        ;
-    same = k < w.n ? -1 : w.n;
-    if (!m)
-    {
-        for (k = 0; k < w.n; k++)
-            free(w.bundles[k]);
-        free(w.bundles);
-    }
-    free(now);
-    return same;
+    memcpy(copy, dirs, (size_t)ndirs * sizeof(*copy));
+    preset_memo_clear(m);
+    m->bundles = bundles;
+    m->n = n;
+    m->dirs = copy;
+    m->ndirs = ndirs;
 }
 
 int proc_parse_stat(const char *text, long long *utime, long long *stime)
