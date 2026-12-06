@@ -109,6 +109,31 @@ The daemon and the UI keep the reserved core to themselves while the audio fits 
 only when an audio thread would otherwise wait for another: the kernel puts a woken real-time thread on the reserved
 core when every audio core runs one, since the daemon and the UI run below it.
 
+Where auto puts a rack's member whose cost is unknown
+----------------------------------------------------
+
+`add <uri> <n> to <rack>` with no `place=` (auto) puts a plugin that may share a worker into the rack's chain: one worker,
+one JACK client, the members run one after the other in one thread. With the members' costs known it stops at
+`group_cost_max` (`cost-over`). With no cost known it used to chain every member, and a chain of instruments is serial
+by construction: four omx-test-pool-voice instances added so (plugin-hostd#452, a build host held to four cpus, 256
+frames, the dummy driver) read 77.9 % DSP at 96000 Hz where each in a worker of its own read 25.2 %, and overloaded at
+192000 Hz (2405 xruns over 3 runs) where own read 40.1 % and none.
+
+A member is fed by the chain only when it has an audio input; a source (an instrument, a generator) after the chain's
+head is a layer, which the chain's worker hands silence and runs after the others in the same thread. So, with no cost
+known, auto chains a member only when:
+
+- the rack's chain holds no member yet (it heads the chain), or
+- the member has an audio input: an LV2 plugin whose Turtle declares an `lv2:AudioPort` that is an `lv2:InputPort`, a
+  CLAP plugin whose descriptor in place (the scan of an earlier add of the same binary, by the digest its pin holds)
+  lists an audio port `in`.
+
+Any other member, a source or a plugin whose ports cannot be read before it runs (a CLAP plugin never scanned here),
+goes into the rack's pool, `pool:rack<rack>`: one process for all of them, a JACK client each, so they run side by side
+on the audio cores; a member whose pin grants the CLAP thread pool, which no pool gives, runs `own`. The reply says
+`cost-unknown` as before. A member whose cost is known is placed as before. A rack of effects with no costs known stays
+one chain once each member's ports are known; until then its members after the head share the pool.
+
 Pinned LV2 plugins in a shared worker
 -------------------------------------
 
