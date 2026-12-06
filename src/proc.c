@@ -114,6 +114,34 @@ void proc_apply_env(pid_t pid, const worker_env_t *env)
     closedir(dir);
 }
 
+int proc_repin(pid_t pid, const char *from, const char *to)
+{
+    char path[64];
+    DIR *dir;
+    struct dirent *entry;
+    cpu_set_t old, new, have;
+    int moved = 0;
+
+    if (pid <= 0 || parse_cpus(from, &old) != 0 || parse_cpus(to, &new) != 0)
+        return -1;
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+    if (!(dir = opendir(path)))
+        return -1;
+    while ((entry = readdir(dir)))
+    {
+        pid_t tid;
+
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        tid = (pid_t)atoi(entry->d_name);
+        if (sched_getaffinity(tid, sizeof(have), &have) == 0 && CPU_EQUAL(&have, &old) &&
+            sched_setaffinity(tid, sizeof(new), &new) == 0)
+            moved++;
+    }
+    closedir(dir);
+    return moved;
+}
+
 void proc_env_report(pid_t pid, const worker_env_t *env)
 {
     int have;
