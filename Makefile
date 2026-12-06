@@ -84,11 +84,16 @@ ifeq ($(shell $(PKG_CONFIG) --exists plugin-qualification-db && echo true), true
 PQDB_CFLAGS = $(shell $(PKG_CONFIG) --cflags plugin-qualification-db)
 PQDB_LIBS = $(shell $(PKG_CONFIG) --libs plugin-qualification-db)
 PQDB_SCHEMA ?= $(shell $(PKG_CONFIG) --variable=schema plugin-qualification-db)
+PQDB_RPATH =
 else
 PQDB_CFLAGS = -I$(PQDB_DIR)/include
 PQDB_LIBS = -L$(PQDB_DIR) -lplugin-qualification-db -Wl,-rpath,$(abspath $(PQDB_DIR))
 PQDB_SCHEMA ?= $(PQDB_DIR)/schema/qualification.sql
+PQDB_RPATH = -Wl,-rpath,$(abspath $(PQDB_DIR))
 endif
+# the daemon is NOT linked with the reader (plugin-hostd#454; owner 2026-12-06: the reader and the records are optional):
+# src/pqdb_load.c loads PQDB_SONAME when the store is first asked for, and with no reader installed every plugin has no
+# verdict from the store and is qualified when it is added (PQDB_SONAME, the reader's soname). The header is still the reader's own, <pqdb.h>
 
 # the descriptions store's reader, omx-panel's libomx-panel-store (<omx-panel/omx_panel_store.h>, omx-panel-store-devel,
 # libomx-panel-store-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
@@ -139,7 +144,7 @@ LDFLAGS += -Wl,--no-undefined
 
 # source and object files
 SRC = src/main.c src/conf.c src/proc.c src/confine.c src/supervisor.c src/verbs.c src/pins.c src/pin_words.c src/relay.c src/formats.c src/lv2.c \
-      src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/placement.c src/session.c src/words.c src/qualify.c
+      src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c
 OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
@@ -156,7 +161,7 @@ $(REPLY_WORDS): $(dir $(PROTOCOL_JSON))plugin-hostd-protocol.json tools/reply-wo
 all: $(PROG) $(PROBE) $(PROBE_LOCK)
 
 $(PROG): $(OBJ) $(PROTOCOL_LIB)
-	$(CC) $(OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+	$(CC) $(OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_RPATH) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@  # READER-LINK-MARK
 
 # the test build of the daemon, never installed or packaged: src/main.c compiled with OMX_CONTRACTDIR, the one directory it
 # reads the machine domain from (the packaged daemon reads the installed contract directory only, no path and no
@@ -1148,3 +1153,12 @@ test-search-path: $(PROG_TEST)
 .PHONY: test-no-backcompat
 test-no-backcompat:
 	sh tests/no-backcompat.sh
+
+# the reader is optional (plugin-hostd#454): the daemon names no libplugin-qualification-db among its NEEDED libraries, and
+# with no reader installed an open refuses by name (qualification-db.absent), which the daemon reads as no store
+test: test-reader-optional
+test-reader-optional: $(PROG)
+	! readelf -d $(PROG) | grep -q 'NEEDED.*libplugin-qualification-db' || { echo "$(PROG) links the qualification reader: it must load it (src/pqdb_load.c)"; exit 1; }
+	$(CC) -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(PQDB_CFLAGS) $(CFLAGS) -Werror -DPQDB_SONAME='"libplugin-qualification-db-absent.so.0"' \
+	    -o tests/reader_absent_test tests/reader_absent_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(PROTOCOL_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
+	./tests/reader_absent_test
