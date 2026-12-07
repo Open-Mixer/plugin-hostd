@@ -230,9 +230,10 @@ def measure_window(runner, bm, pids_of, r, rate, frames, notes):
     x_before = runner.probe.count()
     runner.jack_log_end = bm.jack_log_xruns(runner.jack_log, runner.jack_log_end)[1] if runner.jack_log else 0
     loads = runner.dsp_window(runner.args.window)
-    logged, runner.jack_log_end = (bm.jack_log_xruns(runner.jack_log, runner.jack_log_end) if runner.jack_log
-                                   else (None, 0))
-    r["xruns"], xrun_note = bm.window_xruns(runner.probe.count() - x_before, logged)
+    late, logged, runner.jack_log_end = (bm.jack_log_xrun_lines(runner.jack_log, runner.jack_log_end)
+                                         if runner.jack_log else (None, None, 0))
+    r["xruns"], counters, xrun_note = bm.window_xruns(runner.probe.count() - x_before, logged, late)
+    r.update(counters)
     if xrun_note:
         notes.append(xrun_note)
     after = bm.samples(pids)
