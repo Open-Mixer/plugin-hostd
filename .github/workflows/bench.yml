@@ -6,7 +6,7 @@ name: bench
 #
 # By workflow_dispatch only (delivery pipeline §12, Open-Mixer/plugin-hostd#106: no heavy Action on a push or a pull
 # request; this one builds the daemon's DEBs first). Dispatch it on the head ref of a pull request that touches bench/,
-# tools/zynthian/matrix.py, tools/zynthian/matrix/, tools/zynthian/test_matrix.py or this file:
+# tools/zynthian/matrix.py, tools/zynthian/matrix/, tools/zynthian/test_matrix.py, tools/zynthian/engines-list.py or this file:
 # gh workflow run bench.yml -R Open-Mixer/plugin-hostd --ref <branch>.
 
 # A dispatch only (owner rule 2026-11-15: heavy jobs run on a tag or a dispatch; delivery-pipeline §12): a change to
@@ -163,6 +163,9 @@ jobs:
 
       - name: Unit tests of the harness
         run: python3 -I bench/tests/test_bench.py
+
+      - name: The Zynthian engines family and the native hosts (H0, H5)
+        run: python3 -I bench/tests/test_native.py
 
       - name: Unit tests of the matrix report
         run: python3 -I bench/tests/test_matrix.py
