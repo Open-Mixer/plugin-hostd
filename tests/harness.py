@@ -34,6 +34,15 @@ def resp(name):
     return "resp %d" % CODE[name]
 
 
+def held_info(state):
+    """instance_info's reply for an instance no worker holds, held bypassed (R-112): the worker none, the pid 0 and a
+    state of the declared instance_states; a state the protocol does not declare fails the test, not the daemon"""
+    states = [s["name"] for s in DECLARED.get("instance_states", [])]
+    if state not in states:
+        raise Fail("%s is not one of the protocol's instance_states %s" % (state, states))
+    return "resp 0 %s 0 %s 0 0" % (DECLARED["words"]["none"], state)
+
+
 DAEMONS = []
 
 

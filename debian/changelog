@@ -1,3 +1,41 @@
+plugin-hostd (0.23.12) unstable; urgency=medium
+
+  * probe: describe and panel give the scan the clap file's own name,
+    decoded once; a confined child's HOME is set before its descriptors
+    close (#414)
+  * qualification domain 0.1.3: the four words plugin-qualify writes are
+    declared (#423)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sat, 05 Dec 2026 15:06:52 +0000
+
+plugin-hostd (0.23.11) unstable; urgency=medium
+
+  * bench: what each worker and plugin costs, per audio block, under each
+    placement (#377)
+  * lv2: the pin holds the lv2:binary a Turtle file the manifest names
+    (#397)
+  * add to <rack>: a rack longer than its worker's chain goes on in a next
+    segment (#390)
+  * supervisor: instance_info answers the true state of a held instance
+    (plugin-hostd-protocol#221)
+  * pins: read only when loading, never by the idle tick (#405)
+  * tick: workers are asked for reports only when one waits (#377, #413)
+  * tools/zynthian: a sampler's round trip, LSP Sampler x1 on the Zynthian
+    Pi's JACK2 (#396, #417)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Fri, 04 Dec 2026 23:31:26 +0100
+
+plugin-hostd (0.23.10) unstable; urgency=medium
+
+  * add_timeout_ms: an add and its replay wait for the plugin to
+    instantiate (#392, #394)
+  * instance_info answers the true state of an instance held bypassed
+    (plugin-hostd-protocol#221, #402)
+  * the guide's generated tables match plugin-hostd-protocol 0.22.4, which
+    the 0.23.9 %check failed on
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Fri, 04 Dec 2026 09:30:00 +0100
+
 plugin-hostd (0.23.9) unstable; urgency=medium
 
   * bench/run.sh --stack pipewire, the same graph on PipeWire + WirePlumber
