@@ -175,6 +175,48 @@ static void test_preset_bundles_remembered(void)
           "a bundle added to the directory is found: the walk is made again");
 }
 
+/* a new plugin's add looks up its bundle and then its data bundles (the world of its worker): both are found by one walk
+ * of the path, each manifest read once, never a walk each (plugin-hostd#422: 1027 manifests read per add from a path of
+ * 507 bundles). A walk for the data bundles alone still finds them, and one made since a directory changed walks again */
+static void test_one_walk_finds_both(void)
+{
+    static const char *const uri = "http://example.org/organ";
+    static const char *const plugin = "<http://example.org/organ> a lv2:Plugin ; lv2:binary <organ.so> .\n";
+    static const char *const preset =
+        "<p.ttl> a <http://lv2plug.in/ns/ext/presets#Preset> ; lv2:appliesTo <http://example.org/organ> .\n";
+    static const char *const other = "<http://example.org/other> a lv2:Plugin ; lv2:binary <o.so> .\n";
+    char root[] = "/tmp/proc_test.XXXXXX", dir[PATH_MAX], name[64], what[128], *found;
+    unsigned long reads;
+    int k, seen = 0;
+
+    check(mkdtemp(root) != NULL, "a scratch directory");
+    snprintf(dir, sizeof(dir), "%s/lv2", root);
+    mkdir(dir, 0755);
+    for (k = 0; k < 40; k++)
+    {
+        snprintf(name, sizeof(name), "other%02d.lv2", k);
+        write_manifest(dir, name, other);
+    }
+    write_manifest(dir, "organ.lv2", plugin);
+    write_manifest(dir, "organ-presets.lv2", preset);
+    reads = proc_manifest_reads;
+    found = proc_find_lv2_bundle(dir, uri, NULL);
+    check(found && strstr(found, "/organ.lv2"), "the plugin's bundle among forty-one others");
+    free(found);
+    snprintf(what, sizeof(what), "the walk read each of the 42 manifests once: %lu reads", proc_manifest_reads - reads);
+    check(proc_manifest_reads - reads == 42, what);
+    reads = proc_manifest_reads;
+    check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 1 && seen == 1,
+          "its one data bundle, found by the walk that found its binary");
+    snprintf(what, sizeof(what), "and no manifest read again for them: %lu reads", proc_manifest_reads - reads);
+    check(proc_manifest_reads == reads, what);
+    /* a bundle added since: the walk is made again, and finds it */
+    write_manifest(dir, "user-presets.lv2", preset);
+    seen = 0;
+    check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 2 && seen == 2,
+          "a data bundle added since the walk is found");
+}
+
 int main(void)
 {
     long long u = -1, s = -1, kb = -1;
@@ -185,6 +227,7 @@ int main(void)
     test_bundle_lookup();
     test_bundle_lookup_remembers();
     test_preset_bundles_remembered();
+    test_one_walk_finds_both();
     check(proc_parse_stat("1234 (plain) S 1 1234 1234 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0 100 1000000 50\n", &u, &s) == 0 &&
           u == 7 && s == 3, "utime 7 and stime 3 of a plain stat line");
     u = s = -1;

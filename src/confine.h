@@ -25,4 +25,20 @@
  */
 int proc_confine(const int *keep, int nkeep);
 
+/**
+ * @brief Readies the HOME every child is given when this process has none (plugin-hostd#414).
+ *
+ * A process started with no HOME (a systemd unit with no User=, a transient unit) passes none on, and a plugin may need
+ * one: Surge XT's scan dies on SIGSEGV without it, so its add answers that the scan wrote no panel. When HOME is unset or
+ * empty, this keeps HOME=<the home directory of this process's user> (its passwd entry) for proc_confine to give each
+ * child; this process's own HOME stays as it was, so the daemon's own state paths do not move. Call it once, at start-up,
+ * before any child is started.
+ *
+ * @pre called before the first fork of a child that calls proc_confine, from the one thread that starts.
+ * @post HOME is set and non-empty: nothing kept. Unset or empty and the user has a home directory that fits: kept, and
+ *     proc_confine sets it in each child. Otherwise nothing kept, and the child runs with no HOME, as before.
+ * @return 1 when a HOME was kept for the children, else 0.
+ */
+int proc_child_home_prepare(void);
+
 #endif

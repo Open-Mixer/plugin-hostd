@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Break the daemon on purpose, one guard at a time, and require the named test to go red; the unbroken daemon must
 # pass the same test first, or a red proves nothing. A guard whose sabotage leaves its test green is decoration.
-import os, re, shutil, subprocess, sys, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import declared
 import sabotage_pool
@@ -14,7 +14,7 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 
 # (what is broken, file, text, replacement, the test that must go red[, "jack"]); a "jack" test runs in tests/jack_e2e.sh
 # over the real workers and is skipped when OMX_CLAP_HOST is not set; "meters" is a jack test that also needs
-# omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "lv2" is a jack test that also needs mod-host and
+# omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
 # tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py;
@@ -30,6 +30,19 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # installed document, protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json, and renders it into that copy, as plugin-hostd-protocol renders it.
 PROTOCOL_HEADERS = set(declared.headers())
 PROTOCOL_VERBS = "protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json"
+
+
+def next_reply_code():
+    """the code a word appended to the declared reply codes takes: a code is the word's place in the order, so the
+    count of the codes the installed domain declares (omx-contract refuses any other, contract.file.invalid)"""
+    try:
+        with open(declared.domain_json()) as f:
+            return len(json.load(f)["components"]["schemas"]["PLUGIN_HOSTD_PROTOCOL_REPLY_CODES"]["oneOf"])
+    except (OSError, KeyError, ValueError):
+        return -1  # no domain to read: the arm that appends a code fails on its render, by name
+
+
+NEXT_REPLY_CODE = next_reply_code()
 
 
 def protocol_overlay(tree, path):
@@ -71,16 +84,39 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
+    # an add waits add_timeout_ms, never every other command's rpc_timeout_ms (#392)
+    ('an add waits rpc_timeout_ms again, as every other command does', 'src/supervisor.c',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);\n',
+     '        rc = proc_rpc_within(w->pid, w->fd, line, g_conf.rpc_timeout_ms, &reply);\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
+    ('the replay of an add waits rpc_timeout_ms again', 'src/supervisor.c',
+     '    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)\n',
+     '    if (replay_line_code_within(w, i->add_line, g_conf.rpc_timeout_ms, &code) != RPC_OK)\n',
+     'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
     # core placement (docs/placement.md)
     ('a new worker is not pinned to the audio cores', 'src/supervisor.c',
-     '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n', '        ;\n',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     '        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());\n', '        ;\n',
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('a new worker is pinned to one audio core of its own, round the cores', 'src/supervisor.c',
-     '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n',
+     '        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());\n',
      '        snprintf(env.cpus, sizeof(env.cpus), "%d", w->k % 3 + 1);\n',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('the daemon is not kept on the reserved core', 'src/supervisor.c', '        pin_self(&reserved);\n', '',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+    # lending the reserved core while the audio threads outnumber the audio cores (plugin-hostd#447)
+    ('the reserved core is never lent', 'src/placement.c',
+     '    return audio > 0 && reserved > 0 && threads > audio;\n',
+     '    return audio > 0 && reserved > 0 && threads > audio + CPU_SETSIZE;\n',
+     'the_reserved_core_is_lent_only_while_the_audio_threads_outnumber_the_audio_cores', "placement"),
+    ('the running workers are not moved when the reserved core is lent', 'src/supervisor.c',
+     '                proc_repin(g_workers[n]->pid, from, to);\n', '                ;\n',
+     'a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back'),
+    ('the tick never counts again, so the reserved core is never given back', 'src/supervisor.c',
+     '    (void)policy_cpus();\n', '',
+     'a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back'),
+    ('a pool counts one audio thread for all its instances', 'src/supervisor.c',
+     '    return w->ninst > 0 ? w->ninst : 1;\n', '    return 1;\n',
+     'a_pool_counts_one_audio_thread_per_instance'),
     ('worker_env cpus are overridden by the policy', 'src/supervisor.c',
      '    if (g_audio_cpus[0] && !env.cpus[0])\n', '    if (g_audio_cpus[0])\n',
      'a_format_given_cpus_by_worker_env_is_not_moved_by_the_policy'),
@@ -149,6 +185,12 @@ SABOTAGE = [
      'execlp(bin, bin, "-n", "-p", port_arg, "-f", fb_arg, (char *)NULL);',
      'execlp(bin, bin, "-n", "-p", port_arg, "-f", fb_arg, "-b", "0.0.0.0", (char *)NULL);',
      "lv2_worker_is_not_reached_off_the_loopback", "lv2"),
+    ("the tick asks every worker whether it died", "src/supervisor.c",
+     "    exited = proc_any_exited();\n", "    exited = 1;\n",
+     "an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited"),
+    ("a child that exited is not seen by the one waitid", "src/proc.c",
+     "    return info.si_pid != 0;\n", "    return 0;\n",
+     "an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited"),
     ("the verb tail is not replayed", "src/supervisor.c",
      "if (replay_line(w, i->tail[m].line) != RPC_OK)", "if (0 && replay_line(w, i->tail[m].line) != RPC_OK)",
      "own_crash_respawns_only_that_instance_and_replays_it"),
@@ -158,6 +200,19 @@ SABOTAGE = [
      "for (m = 0; m < 0; m++)\n    {\n        if (replay_line_code(w, i->conns[m]", "connections_are_replayed_and_disconnect_forgets"),
     ("a pool that died in a callback is not split", "src/supervisor.c", "else if (w->ninst > 1)", "else if (0)",
      "pool_callback_crash_splits_the_pool_and_the_culprit_comes_back_own"),
+    ("the tick walks the whole chain table once a chain is made", "src/supervisor.c",
+     "    if (c && id >= g_chain_top)\n        g_chain_top = id + 1;\n    while (g_chain_top > 0 && !g_chain[g_chain_top - 1])\n        g_chain_top--;\n",
+     "    if (c)\n        g_chain_top = MAX_INSTANCE;\n",
+     "a_formed_chain_costs_the_idle_tick_next_to_nothing"),
+    ("the chain at the top of the table is past the tick's walk", "src/supervisor.c",
+     "        g_chain_top = id + 1;\n", "        g_chain_top = id;\n",
+     "a_chain_at_the_top_of_the_table_is_still_watched_by_the_tick"),
+    ("the top of the chain table falls past the chains in use", "src/supervisor.c",
+     "    while (g_chain_top > 0 && !g_chain[g_chain_top - 1])\n", "    while (g_chain_top > 0)\n",
+     "a_chain_at_the_top_of_the_table_is_still_watched_by_the_tick"),
+    ("the plan at the top of the table is past the tick's walk", "src/supervisor.c",
+     "        g_plan_top = id + 1;\n", "        g_plan_top = id;\n",
+     "a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did_not_change_keep_their_workers"),
     ("the verb the worker died on is put in the ledger and replayed", "src/supervisor.c",
      "    event(PHD_EVENT_VERB_DROPPED_FMT, i->id, line);\n", "    ledger_verb(i, line);\n",
      "the_verb_the_worker_died_on_is_dropped_and_not_replayed"),
@@ -213,8 +268,8 @@ SABOTAGE = [
     ("a pin in a scheme this version does not know is a pin", "src/pins.c",
      "if (!p || (strcmp(p->layout, PHD_PIN_LAYOUT_UNKNOWN) && strcmp(p->scheme, PHD_PIN_LAYOUT_SCHEME)))", "if (!p)",
      "an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts"),
-    ("a file whose digest differs passes", "src/pins.c", "else if (phd_pin_fd_digest(fd, hex) != 0 || strcmp(hex, want))",
-     "else if (phd_pin_fd_digest(fd, hex) != 0)", "a_swapped_clap_binary_is_refused_before_any_worker_sees_add"),
+    ("a file whose digest differs passes", "src/pins.c", "    else if (strcmp(hex, want))\n",
+     "    else if (0)\n", "a_swapped_clap_binary_is_refused_before_any_worker_sees_add"),
     ("a pin need not hold the .clap it admits", "src/pins.c", "        if (held(p, files.name[n]) < 0)\n            rc = pin_refuse(uri, files.name[n], \"is named by the plugin", "        if (0)\n            rc = pin_refuse(uri, files.name[n], \"is named by the plugin",
      "a_swapped_clap_binary_is_refused_before_any_worker_sees_add"),
     ("the layout pin is not handed to the CLAP worker", "src/supervisor.c", "    if (layout && format->layout_check)\n", "    if (0)\n",
@@ -230,8 +285,11 @@ SABOTAGE = [
      "a_changed_layout_is_refused_by_the_worker_and_reaches_the_client"),
     ("the manifest may name a file the pin does not hold", "src/pins.c", "        if (held(p, files.name[n]) < 0)\n            rc = pin_refuse(uri, files.name[n], \"is named by the plugin", "        if (0)\n            rc = pin_refuse(uri, files.name[n], \"is named by the plugin",
      "an_lv2_bundle_is_pinned_by_its_manifest_binary_and_seealso"),
-    ("the manifest's bytes are not compared with the pin", "src/pins.c", "else if (phd_pin_fd_digest(fd, hex) != 0 || strcmp(hex, want))",
-     "else if (phd_pin_fd_digest(fd, hex) != 0)", "an_lv2_bundle_is_pinned_by_its_manifest_binary_and_seealso"),
+    ("a whole-file digest of before holds for any ELF file", "src/pins.c",
+     "phd_pin_fd_digest_file(fd, whole) == 0 && !strcmp(whole, want)", "phd_pin_fd_digest_file(fd, whole) == 0",
+     "a_debug_only_rebuild_keeps_the_pin_and_a_pin_of_the_whole_file_holds_for_that_file_alone"),
+    ("the manifest's bytes are not compared with the pin", "src/pins.c", "    else if (strcmp(hex, want))\n",
+     "    else if (0)\n", "an_lv2_bundle_is_pinned_by_its_manifest_binary_and_seealso"),
     ("a pinned LV2 plugin may ask for a pool", "src/supervisor.c",
      "        if (format->pinned_own_only)\n        {\n            if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))\n"
      "                return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);\n", "        if (format->pinned_own_only)\n        {\n", "a_pinned_lv2_plugin_gets_a_worker_of_its_own"),
@@ -243,12 +301,12 @@ SABOTAGE = [
      "what_cannot_be_pinned_is_refused_and_never_pinned_in_part"),
     ("a command is cut at its spaces again", "src/verbs.c", "    ntok = words_read(copy, tok, MAX_TOKENS);\n",
      "    {\n        char *sv = NULL, *t;\n\n        ntok = 0;\n        for (t = strtok_r(copy, \" \\t\", &sv); t && ntok < MAX_TOKENS; t = strtok_r(NULL, \" \\t\", &sv))\n            tok[ntok++] = t;\n    }\n",
-     "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_the_pin_file"),
+     "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
     ("the store writes a uri with a space unquoted", "src/pins.c", "    words_write(p->uri, uri, sizeof(uri));\n",
-     "    snprintf(uri, sizeof(uri), \"%s\", p->uri);\n", "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_the_pin_file"),
+     "    snprintf(uri, sizeof(uri), \"%s\", p->uri);\n", "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
     ("a pin line is cut at its spaces again", "src/pins.c", "    ntok = words_read(line, tok, 8);\n",
      "    {\n        char *sv = NULL, *t;\n\n        ntok = 0;\n        for (t = strtok_r(line, \" \\t\\r\\n\", &sv); t && ntok < 8; t = strtok_r(NULL, \" \\t\\r\\n\", &sv))\n            tok[ntok++] = t;\n    }\n",
-     "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_the_pin_file"),
+     "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
     ("hello reaches the workers", "src/verbs.c", "    if (!strcmp(verb, OMX_VERB_HELLO))\n", "    if (0)\n", "hello_opens_a_session_the_daemon_grants_and_no_worker_hears"),
     ("a tagged line reaches the workers", "src/verbs.c", "    if (verb[0] == '@')\n", "    if (0)\n", "hello_opens_a_session_the_daemon_grants_and_no_worker_hears"),
     ("a refusal goes out without its error word", "src/session.c", "        text = with_word(text);\n", "        (void)with_word;\n", "hello_opens_a_session_the_daemon_grants_and_no_worker_hears"),
@@ -297,8 +355,56 @@ SABOTAGE = [
     ("a plugin with no pin is not given one", "src/supervisor.c", "        if (rc == OMX_REPLY_HOST_PIN_ABSENT_RESP && first_use && !pins_known(fwd))",
      "        if (0)", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
     ("a plugin pinned on first use may share a worker", "src/supervisor.c",
-     "        else if ((first_use && !pins_in_process(fwd)) || (format->thread_pool && pins_pool_cores(fwd)))",
-     "        else if (format->thread_pool && pins_pool_cores(fwd))", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
+     "        else if (first_use && !pins_in_process(fwd))\n",
+     "        else if (0)\n", "first_use_pins_an_unpinned_plugin_and_runs_it_isolated"),
+    ("a chain's worker is kept from the thread pool again (#355)", "src/supervisor.c",
+     "    if (!chain_place(w))\n        return !w->pool && uri && pins_pool_cores(uri);\n",
+     "    if (1)\n        return !w->pool && uri && pins_pool_cores(uri);\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a member whose pin says pool=off no longer keeps a chain's worker off", "src/supervisor.c",
+     "    if (pins_pool_off(uri))\n        return -1;\n", "",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a granting member joins a running chain and the worker keeps its option", "src/supervisor.c",
+     "        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)\n        chain_form(g_chain[chain_id]);\n",
+     "        chain_wants_pool(g_chain[chain_id]) != w->thread_pool)\n        ;\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a plugin whose pin grants the pool is refused in a chain again", "src/supervisor.c",
+     "        else if (first_use && !pins_in_process(fwd))\n",
+     "        else if ((first_use && !pins_in_process(fwd)) || (format->thread_pool && pins_pool_cores(fwd)))\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("a chain or a plan segment refuses a plugin whose pin grants the pool again", "src/supervisor.c",
+     "    /* a plugin whose pin grants the CLAP thread pool may share a chain: the chain's worker then has the pool (#355) */\n    return",
+     "    if (g_conf.require_pins && format_at(i->fmt)->thread_pool && pins_pool_cores(i->uri))\n        return 1;\n    return",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("the planner keeps a plugin whose pin grants the pool alone again", "src/supervisor.c",
+     "    if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))\n        return PLANNER_PIN_IN_PROCESS;\n",
+     "    if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))\n        return pins_pool_cores(uri) ? PLANNER_PIN_ISOLATED : PLANNER_PIN_IN_PROCESS;\n",
+     "a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_off"),
+    ("an add's safety conflict is placed anyway (#354)", "src/supervisor.c",
+     "    if (d.why[0])\n        return refusal(request, &d);\n", "",
+     "a_safety_conflict_is_refused_by_name_and_moves_nothing"),
+    ("a place's safety conflict is moved anyway (#354)", "src/supervisor.c",
+     "    if (d.why[0])\n        return refusal(mode, &d);\n", "",
+     "place_moves_a_running_plugin_and_says_the_restart"),
+    ("a performance conflict overrides the person's choice (#354)", "src/supervisor.c",
+     "    /* a safety conflict: a shared worker the qualification forbids is refused by name, never placed elsewhere */\n",
+     "    if (perf)\n        snprintf(d->placed, sizeof(d->placed), \"%s\", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);\n",
+     "a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost"),
+    ("the rack keeps the decision, not the request (#354)", "src/supervisor.c",
+     "    if (rack >= 0 && rack_join(rack, id, mode ? mode : by == RACK_BY_RACK ? request : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "    if (rack >= 0 && rack_join(rack, id, d.placed) != 0)\n",
+     "an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load"),
+    ("an explicit placement is kept as auto (#354)", "src/supervisor.c",
+     "    if (rack >= 0 && rack_join(rack, id, mode ? mode : by == RACK_BY_RACK ? request : OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "    if (rack >= 0 && rack_join(rack, id, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) != 0)\n",
+     "an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load"),
+    ("auto shares a plugin its verdict isolates (#354)", "src/supervisor.c",
+     "        case PLANNER_REASON_REFUSED:\n        case PLANNER_REASON_VERDICT_ISOLATED:\n            safety = 1;\n",
+     "        case PLANNER_REASON_REFUSED:\n        case PLANNER_REASON_VERDICT_ISOLATED:\n",
+     "an_auto_add_answers_its_placement_and_reason_from_the_qualification_store"),
+    ("an alias says nothing of its deprecation (#354)", "src/verbs.c",
+     "    fprintf(stderr, \"plugin-hostd: \" PHD_DEPRECATED_WORD", "    if (0) fprintf(stderr, \"plugin-hostd: \" PHD_DEPRECATED_WORD",
+     "the_old_placement_words_and_verbs_are_aliases_that_log_their_deprecation"),
     ("a changed plugin is refused and not announced", "src/supervisor.c",
      "    if (code == OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP)\n        event(PHD_EVENT_PIN_CHANGED_FMT, uri, PHD_PIN_CHANGED_FILES);\n",
      "    if (code == OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP)\n        ;\n", "a_plugin_changed_after_first_use_is_refused_with_an_event_until_accepted"),
@@ -480,19 +586,41 @@ SABOTAGE = [
      "a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own"),
     ("the user's choice is not kept past a restart", "src/pins.c", "        accepted_read();\n", "",
      "a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own"),
-    # the default pin_file: settings that name none read the one the qualification sync writes
-    ("settings that name no pin_file read none", "src/main.c",
-     '        snprintf(g_conf.pin_file, sizeof(g_conf.pin_file), "%s", default_pin_file());\n', "",
-     "settings_that_name_no_pin_file_read_the_one_the_qualification_sync_writes"),
-    ("the default pin_file, absent before the first sync, ends the start", "src/main.c",
-     "        pins_file_optional(1);\n", "",
-     "settings_that_name_no_pin_file_read_the_one_the_qualification_sync_writes"),
-    ("a settings line pin_file with no value still reads the default", "src/main.c",
-     " && !g_conf.from_file[CONF_STRING_pin_file])", ")",
-     "settings_that_name_no_pin_file_read_the_one_the_qualification_sync_writes"),
-    ("a refused line of the pin_file wins over the user's choice", "src/pins.c",
+    # the pins from the qualification store (docs/pins-from-the-store.md)
+    ("the store's pins are never looked at", "src/pins.c",
+     "    q = find_in(g_qual, g_nqual, uri);\n", "    q = NULL;\n",
+     "under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_pin_file"),
+    ("a store record of other bytes is the plugin's pin", "src/qualcost.c",
+     "        f->same = 0;\n", "        f->same = 1;\n",
+     "under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_pin_file"),
+    ("the store's verdict is not the pin's", "src/pins.c",
+     "*got.verdict ? got.verdict : NULL", "NULL",
+     "under_first_use_the_store_places_a_plugin_by_its_verdict"),
+    ("the store's record is asked for in the format's order of the files", "src/pins.c",
+     "files.n, sorted, (const char (*)[65])sorted_hex, &got)", "files.n, files.name, (const char (*)[65])hex, &got)",
+     "an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_store"),
+    ("a store written while the daemon runs is not noticed", "src/pins.c",
+     "    if (g_qdb ? pqdb_changed(g_qdb) : (g_qdb = qualcost_open()) != NULL)\n", "    if (0)\n",
+     "a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112"),
+    ("a bypassed insert is promoted without the store's record of its files", "src/supervisor.c",
+     "        pins_resolve(format_at(i->fmt), i->uri, search_of(i->fmt));\n", "",
+     "a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112"),
+    ("pin_file is a setting again", "include/plugin-hostd/protocol.h",
+     "    X(pins_dir, path, PHD_DEFAULT_PINS_DIR,", "    X(pin_file, path, \"\", \"\", \"x\") \\\n    X(pins_dir, path, PHD_DEFAULT_PINS_DIR,",
+     "a_settings_line_naming_pin_file_is_refused_by_name"),
+    ("the daemon's history class is not the store's", "src/qualcost.c",
+     "*g_history_class ? g_history_class : NULL", "\"no/such/class\"",
+     "the_store_pin_takes_the_history_adjusted_verdict_of_this_class"),
+    ("a check that ended with no figures is not read", "src/qualcost.c",
+     "        if (got == 1)\n        {\n            fprintf(stderr, \"plugin-hostd: %s: the qualification store holds a check",
+     "        if (0)\n        {\n            fprintf(stderr, \"plugin-hostd: %s: the qualification store holds a check",
+     "a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept"),
+    ("a store refusal wins over the user's choice", "src/pins.c",
      "PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))", "PHD_PIN_VERDICT_REFUSED))",
-     "a_user_can_load_a_plugin_the_pin_file_refused_and_the_choice_outlives_a_reload"),
+     "pin_accept_loads_a_plugin_the_store_refused_alone"),
+    ("a refused record of the store wins over the user's choice across a reload", "src/pins.c",
+     "PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))", "PHD_PIN_VERDICT_REFUSED))",
+     "a_user_can_load_a_plugin_the_store_refused_and_the_choice_outlives_a_reload"),
     ("pin_clear keeps the user's choice", "src/pins.c", "    if (accepted_drop(", "    if (0 && accepted_drop(",
      "a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own"),
     ("the user's choice is recorded with the package's verdict", "src/pins.c",
@@ -577,8 +705,8 @@ SABOTAGE = [
     ("a message there is no memory to split leaks its line", "src/verbs.c",
      "        reply(fd, NULL, NULL, 0);\n        free(line);\n", "        reply(fd, NULL, NULL, 0);\n", "alloc_test", "alloc"),
     ("an answer there is no memory for is sent anyway", "src/verbs.c", "    if (!text)\n", "    if (0)\n", "alloc_test", "alloc"),
-    ("the host's pin overrides a pins.d refusal", "src/pins.c", "    pin_t *p = pkg_refusal(uri), *pkg;\n\n    if (!p)\n",
-     "    pin_t *p = NULL, *pkg;\n\n    if (!p)\n", "a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host"),
+    ("the host's pin overrides a pins.d refusal", "src/pins.c", "    pin_t *p = pkg_refusal(uri), *pkg, *q;\n\n    if (p)\n",
+     "    pin_t *p = NULL, *pkg, *q;\n\n    if (p)\n", "a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host"),
     ("pin_set overrides a pins.d refusal", "src/pins.c", "    if (pkg_refusal(pin.uri))\n", "    if (0)\n", "a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host"),
     ("of two pins.d pins of one uri the later wins over a refusal", "src/pins.c",
      "    if (old && refused(old) && !refused(pin))\n", "    if (0)\n", "a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host"),
@@ -591,8 +719,9 @@ SABOTAGE = [
      "    return p ? p : pkg;\n}",
      "    return pkg ? pkg : p;\n}",
      "the_host_holds_over_a_pins_d_pin_that_is_not_a_refusal"),
-    ("a bad pins.d line ends the start", "src/pins.c", "    int strict = layer == LAYER_FILE,",
-     "    int strict = layer != LAYER_STORE,", "a_bad_pins_d_line_or_file_is_skipped_and_the_rest_is_read"),
+    ("a bad pins.d line ends the reading of its file", "src/pins.c", "            if (learned)\n                held_add(line);\n",
+     "            if (layer == LAYER_PKG)\n                break;\n            if (learned)\n                held_add(line);\n",
+     "a_bad_pins_d_line_or_file_is_skipped_and_the_rest_is_read"),
     ("a hidden pins.d file is read", "src/pins.c", "entry->d_name[0] != '.' && ", "",
      "a_pins_d_pin_admits_its_plugin_and_of_two_files_the_last_by_name_wins"),
     ("pins_dir is not read", "src/pins.c", "    if (*g_cfg_dir)\n        pkg_read(g_cfg_dir);\n", "",
@@ -678,6 +807,12 @@ SABOTAGE = [
      "presets_are_listed_by_a_clap_worker_and_an_lv2_instance_on_mod_host_answers_no_list"),
     ("the probe's child runs unconfined", "src/probe.c", "            if (proc_confine(keep, nkeep) != 0)\n                _exit(120);\n", "            (void)keep;\n",
      "the_child_runs_confined_as_a_daemon_worker_does", "probe"),
+    ("a child of a caller with no HOME runs with none (#414)", "src/confine.c",
+     "        if (!home || !*home)\n            (void)putenv(g_child_home);", "        (void)home;",
+     "a_child_gets_its_users_home_when_the_caller_gives_none", "probe"),
+    ("the daemon decodes a clap uri before the probe decodes it again (#414)", "src/descriptors.c",
+     "    return strdup(target);\n}", "    char plain[PATH_MAX + 512];\n\n    return strdup(clap_plain_target(target, plain, sizeof(plain)) == 0 ? plain : target);\n}",
+     "a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by_its_percent_encoded_path"),
     ("the probe drops the rt-safety arm's thread figures", "src/probe.c",
      "                        put_thread_figures(&doc, rt);\n", "",
      "the_rt_safety_arm_carries_the_plugins_own_threads_and_what_other_threads_did", "probe"),
@@ -1056,7 +1191,7 @@ SABOTAGE = [
     ("a number the domain host names is named again by the domain plugin-hostd-protocol", PROTOCOL_VERBS,
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
      ',\n          {\n            "const": "reply.plugin-hostd.invalid-operation",\n            "title": "invalidOperation",\n'
-     '            "description": "a second name for -902",\n            "x-code": 39,\n'
+     '            "description": "a second name for -902",\n            "x-code": ' + str(NEXT_REPLY_CODE) + ',\n'
      '            "x-text": "The operation is not valid here; choose another.",\n            "x-args": [],\n'
      '            "x-name": "invalidOperation",\n            "x-resp": -902\n          }'
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
@@ -1207,6 +1342,15 @@ SABOTAGE = [
      '*seconds = (double)(u + s) / (double)hz;',
      '*seconds = (double)(u + s);',
      "proc_test", "proc"),
+    # one walk of the LV2 path finds a new plugin's bundle and its data bundles (#422)
+    ("the walk for a plugin's bundle keeps none of its data bundles", 'src/proc.c',
+     '    if (data_whole)\n        preset_memo_keep(',
+     '    if (0)\n        preset_memo_keep(',
+     "proc_test", "proc"),
+    ("a new plugin's add walks the LV2 path twice", 'src/proc.c',
+     '    if (data_whole)\n        preset_memo_keep(',
+     '    if (0)\n        preset_memo_keep(',
+     'a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once'),
     # the search lists (#212)
     ("the default LV2 list drops Zynthian's /usr/local multiarch folder", 'include/plugin-hostd/search_paths.h',
      '":/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/aarch64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2"',
@@ -1553,8 +1697,8 @@ SABOTAGE = [
      '(arm)',
      'another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s'),
     ('history_regroup_s 0 regroups at once', 'src/supervisor.c',
-     '    if (g_conf.history_regroup_s <= 0)\n        return;\n    for (n = 0; g_nplans',
-     '    for (n = 0; g_nplans',
+     '    if (g_conf.history_regroup_s <= 0)\n        return;\n    for (n = 0; n < g_plan_top',
+     '    for (n = 0; n < g_plan_top',
      'history_regroup_s_zero_leaves_a_split_group_apart_until_the_controller_plans_it_again'),
     ("a bundle's own file:// IRI is matched as written, not decoded", "src/lv2.c",
      "phd_pin_path_decode(iri, decoded, sizeof(decoded)) == 0 &&",
@@ -1586,12 +1730,12 @@ SABOTAGE = [
      'if (c->best < 0)',
      'the_larger_of_two_records_of_one_plugin_stands', "qualcost"),
     ('the plugin is not asked for', 'src/qualcost.c',
-     '    q.uri = id;\n',
-     '    q.uri = NULL;\n',
+     '    q.quantum = quantum;\n    q.uri = id;\n',
+     '    q.quantum = quantum;\n    q.uri = NULL;\n',
      'a_plugin_the_store_does_not_name_has_no_figure', "qualcost"),
     ('an encoded IRI is not asked for in its decoded spelling', 'src/qualcost.c',
-     '    if (strcmp(plain, id))',
-     '    if (0)',
+     '        return status;\n    decode(id, plain, sizeof(plain));\n    if (strcmp(plain, id))',
+     '        return status;\n    decode(id, plain, sizeof(plain));\n    if (0)',
      'a_percent_encoded_iri_finds_the_record_of_its_decoded_spelling', "qualcost"),
     ('the fraction is nanoseconds over a second', 'src/qualcost.c',
      'fraction = r->cost_p_ns * r->rate / 1e9;',
@@ -1617,7 +1761,7 @@ SABOTAGE = [
      '#ifndef VERSION', '#define OMX_QUALIFICATION_TEST_STORE\n#ifndef VERSION',
      'no_test_seam', "seam"),
     ('a query starts zeroed, which matches nothing', 'src/qualcost.c',
-     '    pqdb_query q = PQDB_QUERY_ANY;', '    pqdb_query q = { 0 };',
+     '    pqdb_query q = PQDB_QUERY_ANY; /* a zeroed', '    pqdb_query q = { 0 }; /* a zeroed',
      'the_reader_names_no_record_directory_variable_or_test_entry', "qualcost"),
     ('the reader names the old directory of record files again', 'src/qualcost.c',
      '    pqdb_error err = { NULL, "" };',
@@ -1782,7 +1926,28 @@ SABOTAGE = [
      "    if (!word)\n",
      "preset_show_counts_a_quoted_key_as_one_word_and_asks_the_holder_alone"),
     ("the handler of a declared verb is deleted: plan", "src/verbs.c",
-     "    if (!strcmp(verb, OMX_VERB_PLAN))\n        return plan_words(tok, ntok);\n", "", "verbs_declared", "verbs"),
+     "    if (!strcmp(verb, OMX_VERB_PLAN))\n    {\n        deprecated(ALIAS_PLAN);\n        return plan_words(tok, ntok);\n    }\n", "",
+     "verbs_declared", "verbs"),
+    ("a held instance answers instance_info with a dead worker's -503 (plugin-hostd-protocol#221)", "src/supervisor.c",
+     "        if (!(held = held_state(i)))\n", "        if (1)\n",
+     "a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112"),
+    ("a held instance whose check refused it reads as waiting for its check", "src/supervisor.c",
+     "        return PHD_PIN_VERDICT_REFUSED;\n", "        return PHD_INSTANCE_STATE_NO_VERDICT;\n",
+     "a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112"),
+    # plugin-hostd#424: under first-use a plugin whose code no store record holds is held, with a record of other code too
+    ("first-use loads a plugin with no verdict straight into a worker (plugin-hostd#424)", "src/supervisor.c",
+     "        if (first_use && unqualified(fwd))\n", "        if (0 && first_use && unqualified(fwd))\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
+    ("under first-use a store record of other code is the plugin's verdict (plugin-hostd#424)", "src/qualcost.c",
+     "        f->same = 0;\n", "        f->same = 1;\n",
+     "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
+    # an instrument's saved state loads back through the daemon (#446): a real LV2 (mda Piano) and a real CLAP (Surge XT)
+    ("preset_save is not relayed to the worker that holds the instance", "src/verbs.c",
+     "    EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE, EFFECT_BYPASS,", "    EFFECT_PRESET_LOAD, EFFECT_BYPASS,",
+     "an_lv2_instrument_saves_and_loads_back_its_values", "presets"),
+    ("preset_load is not relayed to the worker that holds the instance", "src/verbs.c",
+     "    EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE, EFFECT_BYPASS,", "    EFFECT_PRESET_SAVE, EFFECT_BYPASS,",
+     "a_clap_instrument_saves_and_loads_back_its_values", "presets"),
 ]
 
 
@@ -2030,6 +2195,10 @@ def run_test(tree, name, jack=False):
     # a sabotaged timing proof is judged as on a quiet node: on a loaded runner its miss would warn and pass, and the
     # arm would read as decoration (ruling 2026-11-11; the load is faked to 0 for the arm and its control alike)
     env = dict(os.environ, ONLY=name, PLUGIN_HOSTD=os.path.join(tree, DAEMON_TEST), FAKE_HOST=FAKE, HOSTD_TEST_LOADAVG="0")
+    if jack == "presets":
+        # the instruments' round trip runs in the same namespace as the jack tests, its own file of tests/
+        env.update(JACK_E2E_PY="preset_round_trip_e2e.py",
+                   PLUGIN_HOSTD_PROBE=os.environ.get("PLUGIN_HOSTD_PROBE") or os.path.join(ROOT, "plugin-hostd-probe"))
     cmd = [os.path.join(ROOT, "tests", "jack_e2e.sh")] if jack else [sys.executable, os.path.join(ROOT, "tests", "daemon_test.py")]
     p = subprocess.run(cmd, env=env, cwd=ROOT, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stdout
@@ -2055,7 +2224,9 @@ def selected(entry, index):
         return "skip sabotage (no FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE of omx-clap-host): %s" % what
     if jack == "info" and not os.environ.get("FAKE_CLAP"):
         return "skip sabotage (no FAKE_CLAP of omx-clap-host): %s" % what
-    if jack in ("jack", "lv2", "meters", "info") and not os.environ.get("OMX_CLAP_HOST"):
+    if jack == "presets" and not (os.environ.get("SURGE_CLAP") and os.environ.get("MDA_PIANO_URI")):
+        return "skip sabotage (no SURGE_CLAP and MDA_PIANO_URI, make test-preset-round-trip's instruments): %s" % what
+    if jack in ("jack", "lv2", "meters", "info", "presets") and not os.environ.get("OMX_CLAP_HOST"):
         return "skip sabotage (no OMX_CLAP_HOST): %s" % what
     if entry[5:] == ("lv2",) and not all(os.environ.get(v) for v in ("MOD_HOST", "LV2_DIR", "LV2_URI", "LV2_BUNDLE", "LV2_PARAM")):
         return "skip sabotage (no LV2 bundle to drive mod-host with): %s" % what
@@ -2063,7 +2234,7 @@ def selected(entry, index):
 
 
 # the arms that start a jack server of their own: one at a time, whatever the number of jobs
-JACK_KINDS = ("jack", "lv2", "meters", "info")
+JACK_KINDS = ("jack", "lv2", "meters", "info", "presets")
 
 
 def run_arm(job):

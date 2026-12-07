@@ -25,6 +25,9 @@ The policy
   them. The kernel then places the threads: workers that run side by side spread over the audio cores, and workers
   linked in series stay where the last one woke them. A respawned worker, and one made anew (a chain formed, a group
   split by a death, a quarantined member moved out), gets the same mask.
+- **The reserved core is lent** while the workers' audio threads outnumber the audio cores (below, Lending the reserved
+  core): every worker the policy pins is then pinned to the audio cores and the reserved ones, and goes back to the
+  audio cores alone once the threads fit again. The daemon stays on the reserved core throughout.
 - **Chains and isolated plugins.** A chain, whether declared by `chain` or a segment of a `plan`, is one worker. A
   plugin the planner leaves alone, an `isolated` verdict among them, gets a worker of its own, on the
   audio cores as every other. Zynthian still sees one chain.
@@ -73,6 +76,39 @@ or fewer the hops were too few to show.
 With the whole audio set the kernel may keep a series chain on the core that woke it, and still spreads workers that run
 side by side. A chain declared as one worker is the cheapest of all and stays the way to run many plugins in series.
 
+Lending the reserved core
+-------------------------
+
+A worker runs one audio thread for each JACK client it opens: one per instance in a worker of its own or a pool, one
+for a whole chain (a `chain`, a segment of a `plan`) in a worker that runs a chain in one client (omx-clap-host), one per
+member in one that does not (mod-host). JACK wakes the clients that do not feed each other at once, so
+while the audio threads outnumber the audio cores two of them share a core in every period, and the period's critical
+path is two plugins long where a core was left idle for the daemon. On a Pi 5 that is four instruments in workers of
+their own on three audio cores. The Zynthian Pi bench of 2026-12-06 (plugin-hostd 0.23.12, JACK2 dummy driver, 256
+frames, Surge XT, 8 notes over 4 instances, plugin-hostd#447) read JACK's DSP load at 4 instances as:
+
+| rate | plugin-hostd, own, 3 audio cores | omx-clap-host, one process on 4 cores |
+|---|---|---|
+| 48000 | 4.4 % | 2.5 % |
+| 96000 | 8.1 % | 4.6 % |
+| 192000 | 16.4 % | 9.4 % |
+
+and the same for both at 1 and 2 instances. On a build host held to four cpus (AMD Ryzen 7 PRO 8700GE, `taskset -c
+4-7`, 192000 Hz and 256 frames, 4 instances of omx-test-pool-voice with 4 notes each) the doubling is exact: 77.7 %
+under `spread`, 39.3 % for omx-clap-host and 39.3 % for plugin-hostd under `placement none`.
+
+So the count decides. The audio threads are counted over the workers the policy pins (`worker_env` workers are not, they
+run where their list says): one for a chain's worker that runs it in one client, one per instance for any other. While they are more than the audio
+cores, every such worker is pinned to the audio cores and the reserved ones; as soon as they fit, back to the audio cores
+alone. The count is taken when a worker is started, so it starts with the mask it needs, and at every tick of the daemon,
+so an instance added to a pool or a worker gone moves the others within a tick. A thread whose mask is not the policy's
+(a CLAP thread pool's helper, pinned to one core of its own) is left where it is. stderr says each change, with the
+count, the audio cores and the reserved ones.
+
+The daemon and the UI keep the reserved core to themselves while the audio fits beside them, and give up a share of it
+only when an audio thread would otherwise wait for another: the kernel puts a woken real-time thread on the reserved
+core when every audio core runs one, since the daemon and the UI run below it.
+
 Which core is reserved
 ----------------------
 
@@ -108,13 +144,44 @@ and it travels in the plugin's pin as the word `pool=cores` (or `pool=off`) afte
 
 A CLAP or lv2-clap worker of a plugin whose pin says `pool=cores` (and is not a refusal) is started with
 `--thread-pool=on`, after the cpus above are set, so the mask it sizes the pool from is the one the policy gave it. The
-plugin runs in a worker of its own: the planner leaves it alone (`verdict-isolated`), a `pool:` placement and a chain
-are refused for it, and a respawn starts the worker with the option again. Every other worker is started with no
-option, the host's `qualified`, which grants the pool to no plugin. The pool's waits past the block are in the worker's
-`xruns` line, so they are attributed as any xrun is. Pins are read while `require_pins` is on, so the pool is too.
+plugin runs in a worker of its own, or as a member of a chain (`chain`, `add ... chain:<chain>`, a plan's segment), whose
+worker is then started with the option too (plugin-hostd#355, the owner's ruling of 2026-11-30): a rack keeps the cheap
+chain and still uses the cores. A `pool:` placement is refused for it, and a pool's worker never gets the option: it
+holds plugins that sit anywhere in the graph.
+
+omx-clap-host's `on` serves every instance of the worker that asks for `clap.thread-pool`; it has no grant per instance
+yet. So a chain's worker gets the option when a member's pin grants it and no member's pin says `pool=off`: a member
+its qualification measured not faster or not safe with the pool keeps the option away from the whole chain. A member
+that asks for the pool with no word in its pin runs its tasks on the helpers as the extension lets any host run them, in
+parallel and at the audio thread's priority (omx-clap-core docs/thread-pool.md). A granting member that joins a running
+chain whose worker was started without the option, or a `pool=off` member that joins one started with it, forms the
+chain again in a worker started as its members now say, a restart of the chain; a respawn starts it with the option
+again. Every other worker is started with no option, the host's `qualified`, which grants the pool to no plugin. The
+pool's waits past the block are in the worker's `xruns` line, so they are attributed as any xrun is. Pins are read while
+`require_pins` is on, so the pool is too.
 
 Measured
 --------
+
+**The thread pool of a chain (plugin-hostd#355), a build host, 2026-11-30.** `bench/chain-thread-pool.sh`: a chain of two
+members, omx-clap-core's pool fixture (`fake_pool`, 16 tasks a block of 48 sine voices each, made an effect by
+`bench/fake_pool_effect.patch`) then a passthrough, added `chain:1` under `require_pins 1`, the workers on cpus 4-7
+(`worker_env`), a private PipeWire at 48000 Hz and 256 frames (budget 5333.3 µs), 60 s each (11 249 blocks), the chain
+node's duration per block from `pw-profiler`. The host (Intel Core Ultra 9 285K) was shared with other jobs, load 16 to 27 on
+24 cores; omx-clap-host 0.36.0. Before, the devel daemon (0.23.2) refused the fixture's pin with `pool=cores` in the
+chain (`resp -501`), and the chain ran with it pinned without the word, serial:
+
+| daemon | pin | worker | mean µs | p50 µs | p99 µs | p99.9 µs | max µs | over budget |
+|---|---|---|---|---|---|---|---|---|
+| devel 0d7c3f54 (before) | `pool=cores` refused, then none | `qualified` | 564.7 | 554.5 | 647.1 | 666.5 | 1248.1 | 0 |
+| this branch (after) | `pool=cores` | `on`, `--thread-pool=on` | 233.8 | 207.6 | 420.5 | 543.9 | 591.0 | 0 |
+| this branch, control | none | `qualified` | 573.9 | 566.9 | 653.3 | 678.8 | 976.3 | 0 |
+
+The chain's block takes 2.7 times less at the median with the pool, 1.5 times less at p99, on four cores (three
+helpers); the control shows the difference is the pool and not the daemon. The Pi 5 figure the ruling cites (48 voices,
+256 frames, the fixture alone in omx-clap-core's bench: 2086 µs serial, 537 µs pooled) is the same fixture on slower
+cores; a chain under plugin-hostd on the Pi is not measured here.
+
 
 On a Pi 5 (docs/evidence/placement-pi5-2026-10-29/): two and three LV2 instruments (Obxd, Monique) in
 workers of their own, 60 s each, under the first `spread` (one core each). The workers sat on cores 1-3 and the daemon

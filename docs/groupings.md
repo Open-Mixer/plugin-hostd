@@ -140,10 +140,10 @@ drive is alone, and three plugins are alone because both their neighbours are is
 
 ### Pool
 
-H2, the same plan, then `pool:g1`.
+H2, the same plan, then `pool:fx`.
 
 Start from the plan. Every plugin the plan left in a worker of its own but whose pin lets it share is removed and added
-again with the placement `pool:g1`, so they all move into one shared worker. The isolated plugins stay alone. The row
+again with the placement `pool:fx`, so they all move into one shared worker. The isolated plugins stay alone. The row
 fails unless the daemon forms the pool from exactly the plugins moved into it.
 
 ![The same eight plugins in five workers: one violet pool worker holding 0 comp, 2 delay and 7 delay, one teal worker holding the chain of 4 comp and 5 comp, and three red isolated drives](img/grouping-pool.svg)
@@ -156,6 +156,50 @@ fails unless the daemon forms the pool from exactly the plugins moved into it.
 
 `grp16` repeats the same five-plugin cycle over 16 plugins: 13 segments in the plan (three chains of two comps, six
 isolated drives, four plugins alone) and 10 workers once those four share the pool.
+
+Placement: one add command, owner ruling 2026-11-30
+---------------------------------------------------
+
+Status: RULED by the owner 2026-11-30, accepted as proposed, and implemented (plugin-hostd#354, #355). This section is
+law for how a plugin is placed; the arrangements above stay what they are, and become the values of one placement. On
+the wire the add is `add <uri> <instance> to <rack> [place=<mode>]`, answered `resp <instance> <placement> <reasons>`;
+a safety refusal is `resp -546 <mode> own <reason>`; `rack_set <rack> placement=<mode>` is the rack's default and
+`rack_get <rack>` gives each member as `<instance>/<request>/<placed>`, the request being what persists. A rack's chain
+is the chain of the rack's number. The issues:
+plugin-hostd-protocol#216 (the words), plugin-hostd#354 (the command), plugin-hostd#355 (the thread pool of a chain),
+zynthian-ui#187 (the plugin card).
+
+**The ruling.** Today a placement takes five verbs (`add` with `own | pool:<name> | chain:<chain> | default`, `chain`,
+`plan`, `policy_set` and the pool). plugin-hostd gets ONE add command with an optional placement:
+
+    add <plugin> to <rack> [place=auto|own|chain|pool[:<name>]]
+
+- **`auto` is the default.** plugin-hostd decides from the qualification store: the plugin's cost, its pin and its
+  isolation verdict, as the planner does today.
+- **Every reply names the placement chosen and its reason**, under `auto` too, for example
+  `placed own: pinned, needs isolation (verdict <date>)`.
+- **A conflict decided by performance:** the person's choice wins, and the reply notes the measured cost.
+- **A conflict decided by safety** (the verdict requires isolation, or the plugin is not qualified for shared workers):
+  REFUSED by name, for example `REFUSED placement chain: plugin requires own (qualification verdict)`. Never silently
+  overridden, never quietly placed somewhere else.
+- **Persistence.** An explicit placement persists in the rack. `auto` is decided again at every load, so a new verdict
+  or a new cost moves it. A rack has a default `placement=`, and a plugin may override it.
+- **Moving a running plugin:** `place <instance> <mode>`. It restarts that plugin, a short audio gap; the reply says so,
+  and a UI warns before it sends the move.
+- **The old verbs.** `own`, `chain`, `plan` and `pool` stay ONE release as aliases of add and place, then are removed
+  (the rename rule: a renamed word is kept one release).
+- **Contract words.** The `placement` enum and the reason words are contract words in plugin-hostd-protocol; a
+  controller reads them from there and retypes none.
+- **Controllers.** Zynthian's plugin card gets "Advanced → Placement": Auto (recommended) / Alone / In chain / Shared
+  pool, showing plugin-hostd's reason line. The console's isolated trips keep sending `auto`.
+
+**The thread pool of a chain (a separate issue, plugin-hostd#355).** Before it only a worker that held one plugin, `own`,
+whose pin grants it, got the CLAP thread pool (`worker_start` in src/supervisor.c: a worker of a pool or a chain kept
+the option away). The ruling grants it to chain workers too, and so it is now: a chain's worker is started with the pool
+when a member's pin grants it and no member's pin says `pool=off` ([placement.md](placement.md#the-clap-thread-pool)). On a Pi 5, 48 voices at 256 frames, the pool takes the
+mean process time from 2086 µs to 537 µs; a chain costs 62 MB and 167 k context switches where the same plugins `own`
+cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). With the pool a rack keeps the cheap chain
+and still uses the Pi's cores.
 
 The comparison
 --------------
@@ -203,7 +247,7 @@ The first four figures are the ones to compare first; the rest explain them. The
 | add ms | `add_ms` | from the first `add` to the last reply; for a chain and a chain added in place, until the chain runs; for jalv, until the last client is in the graph. How long building the strip takes. |
 | xruns | `xruns` | blocks that came too late in the window: JACK's xrun callbacks, counted by a client of the run's own server, and the server's own log; the larger of the two |
 | latency | `latency_frames` | the capture latency JACK reports at `system:playback_1`, the longest of its range: the delay from the source to the output as the clients on the path declare it, in frames. Divide by the sample rate for time: 256 frames at 48000 Hz is 5.3 ms. It is declared, not a measured round trip; a host that declares none adds none. |
-| processes, JACK clients | `processes`, `jack_clients` | how many programs the row runs (the host and every descendant, plugin-hostd's workers included), and how many clients it put on the JACK graph. This is where the arrangements differ most visibly. |
+| processes, JACK clients | `processes`, `jack_clients` | how many programs the row runs (the host and every descendant; under plugin-hostd the daemon and its workers, not the scan and store-sync children it forks at an add), and how many clients it put on the JACK graph. This is where the arrangements differ most visibly. |
 | rss, pss MB | `rss_mb`, `rss_mb_total`, `pss_mb_total` | rss counts a shared library once in every process that maps it, so many processes look larger than they are; pss shares those pages out between the processes, the honest figure for real memory |
 | cpu % | `cpu_pct` | user and system time of the row's processes over the window, in percent of one core, beside JACK's own DSP load |
 | context switches | `ctx_switches`, `ctx_involuntary`, `ctx_jackd`, `ctx_jackd_involuntary` | how often the row's threads were switched out, and how many of those switches were involuntary; then the same for the JACK server, since a graph of more clients costs it switches too |

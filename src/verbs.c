@@ -75,6 +75,37 @@ static int is_placement(const char *token)
            !strncmp(token, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX));
 }
 
+/* the aliases of add and place, kept one release (PHD_PLACEMENT_ALIASES): each use is written to stderr, the alias and
+ * what it is an alias of, so a controller that still sends one is found before the release that removes it */
+enum {
+#define X(id, alias, of) ALIAS_##id,
+    PHD_PLACEMENT_ALIASES(X)
+#undef X
+};
+static const struct { const char *alias, *of; } g_aliases[] = {
+#define X(id, alias, of) { alias, of },
+    PHD_PLACEMENT_ALIASES(X)
+#undef X
+};
+
+static void deprecated(int row)
+{
+    fprintf(stderr, "plugin-hostd: " PHD_DEPRECATED_WORD " %s is an alias of %s, removed in plugin-hostd-protocol %s\n",
+            g_aliases[row].alias, g_aliases[row].of, PHD_PLACEMENT_ALIASES_REMOVED_IN);
+}
+
+/* the row of PHD_PLACEMENT_ALIASES of an add's placement word */
+static int placement_alias(const char *word)
+{
+    if (!strcmp(word, PHD_PLACE_OWN))
+        return ALIAS_OWN;
+    if (!strncmp(word, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX)))
+        return ALIAS_POOL;
+    if (!strncmp(word, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)))
+        return ALIAS_CHAIN_WORD;
+    return ALIAS_DEFAULT;
+}
+
 /* pin_set <uri> <files> <layout> [verdict=<word>] [pool=<word>]; the layout of a pin the controller sets is known */
 static int pin_set_words(const char *line, char **tok, int ntok)
 {
@@ -205,10 +236,10 @@ static char *handle(char *line, char **tok, int ntok)
 
     if (!strcmp(verb, PHD_VERB_ADD))
     {
-        const char *placement = NULL, *client = NULL, *uri;
+        const char *placement = NULL, *client = NULL, *uri, *mode = NULL;
         char joined[PATH_MAX + 256];
         unsigned at;
-        int next, ask = DESC_ASK_DEFAULT;
+        int next, ask = DESC_ASK_DEFAULT, rack = -1, placed = 0;
 
         /* the uri whole: a bare clap: uri whose path holds a space is joined again (phd_add_uri) */
         uri = phd_add_uri(tok, (unsigned)ntok, joined, sizeof(joined), &at);
@@ -218,13 +249,33 @@ static char *handle(char *line, char **tok, int ntok)
         /* the ask word is the line's last word, after any placement and client name, and never a client name */
         if (ntok > next && (!strcmp(tok[ntok - 1], PHD_ADD_ASK) || !strcmp(tok[ntok - 1], PHD_ADD_NO_ASK)))
             ask = !strcmp(tok[--ntok], PHD_ADD_ASK) ? DESC_ASK_YES : DESC_ASK_NO;
-        if (ntok > next && is_placement(tok[next]))
+        /* the one add of the ruling: to <rack>, then place=<mode>, each optional; a line with either is answered with its
+         * placement and reasons, and takes none of the old placement words */
+        if (ntok > next + 1 && !strcmp(tok[next], PHD_ADD_TO))
+        {
+            if (!number(tok[next + 1], &rack) || rack < 0)
+                return sup_resp(ERR_INVALID_OPERATION);
+            next += 2;
+            placed = 1;
+        }
+        if (ntok > next && !strncmp(tok[next], PHD_PLACE_KEY, strlen(PHD_PLACE_KEY)))
+        {
+            mode = tok[next++] + strlen(PHD_PLACE_KEY);
+            placed = 1;
+        }
+        /* an old placement word beside to or place= is no client name: the line mixes the two forms */
+        if (placed && ntok > next && is_placement(tok[next]))
+            return sup_resp(ERR_INVALID_OPERATION);
+        if (!placed && ntok > next && is_placement(tok[next]))
+        {
             placement = tok[next++];
+            deprecated(placement_alias(placement));
+        }
         if (ntok > next)
             client = tok[next++];
         if (ntok > next)
             return sup_resp(ERR_INVALID_OPERATION);
-        reply_text = sup_add(uri, atoi(tok[at]), placement, client);
+        reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, mode, client) : sup_add(uri, atoi(tok[at]), placement, client);
         /* the plugin is running: its files are scanned after the reply, never before it; its store entry is read, and
          * a plugin no layer holds is asked for once the scan has ended */
         if (reply_text && sup_reply_code(reply_text) >= 0)
@@ -271,7 +322,32 @@ static char *handle(char *line, char **tok, int ntok)
     if (!strcmp(verb, OMX_VERB_WORKER_ENV))
         return ntok == 4 ? sup_worker_env(tok[1], tok[2], tok[3]) : sup_resp(ERR_INVALID_OPERATION);
     if (!strcmp(verb, OMX_VERB_CHAIN))
+    {
+        deprecated(ALIAS_CHAIN);
         return chain_words(tok, ntok);
+    }
+    /* place <instance> <mode>: moves a running plugin, the reply says whether it was restarted */
+    if (!strcmp(verb, OMX_VERB_PLACE))
+    {
+        int id;
+
+        return ntok == 3 && number(tok[1], &id) ? sup_place(id, tok[2]) : sup_resp(ERR_INVALID_OPERATION);
+    }
+    /* rack_set <rack> placement=<mode> */
+    if (!strcmp(verb, OMX_VERB_RACK_SET))
+    {
+        int rack;
+
+        if (ntok != 3 || !number(tok[1], &rack) || strncmp(tok[2], PHD_RACK_PLACEMENT_KEY, strlen(PHD_RACK_PLACEMENT_KEY)))
+            return sup_resp(ERR_INVALID_OPERATION);
+        return sup_rack_set(rack, tok[2] + strlen(PHD_RACK_PLACEMENT_KEY));
+    }
+    if (!strcmp(verb, OMX_VERB_RACK_GET))
+    {
+        int rack;
+
+        return ntok == 2 && number(tok[1], &rack) ? sup_rack_get(rack) : sup_resp(ERR_INVALID_OPERATION);
+    }
     if (!strcmp(verb, OMX_VERB_CHAIN_CLEAR))
     {
         int id;
@@ -285,7 +361,10 @@ static char *handle(char *line, char **tok, int ntok)
         return ntok == 2 && number(tok[1], &id) ? sup_chain_get(id) : sup_resp(ERR_INVALID_OPERATION);
     }
     if (!strcmp(verb, OMX_VERB_PLAN))
+    {
+        deprecated(ALIAS_PLAN);
         return plan_words(tok, ntok);
+    }
     if (!strcmp(verb, OMX_VERB_PLAN_GET))
     {
         int id;

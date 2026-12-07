@@ -12,6 +12,10 @@ tables are the correction of plugin-db-qualification 1d8b2e2f2, which a cell nee
   --user-version N   PRAGMA user_version (default: the PQDB_SCHEMA_VERSION of the library's own header, the version its
                      reader reads; 0 is a file that is no store)
   --bad-word         a record whose mc_arch is in no item of the machine domain, with the word check of it recorded
+  --pin F,URI,FILE,SHA256,LAYOUT,RATING
+                     a record that gives a pin (build_pins) instead of cells: format, the CLAP id or LV2 URI, its one
+                     file and that file's digest, its layout (scheme:sha256) and the omx-clap-host verdict's rating
+  --records-at-2     the store as the records package 0.1.4 shipped it, at user_version 2 (as_records_at_2)
   cell               sha256,uri,rate,quantum,median,p95,declared,measured,firstkb,perkb  ("-" is NULL)
 
 A cell is one grid point of one plugin binary (its sha256 is a hex digit or digits repeated to 64 characters) on one host class; its record
@@ -131,19 +135,110 @@ def build(schema, out, cells, user_version=None, bad_word=False):
     db.close()
 
 
+def build_pins(schema, out, records, user_version=None, no_figures=()):
+    """Write a store fixture of records that give pins (docs/pins-from-the-store.md): each record a
+    dict of format, uri (the CLAP id or the LV2 URI), files [(path, sha256)] in byte order of the path (the first is the
+    binary), layout (scheme, sha256), rating (the omx-clap-host verdict's), and optionally measured (1), reasons
+    [(rating, code)], steps [(step, result)], history [(history class, [(host, measured, adjusted)])], unpinnable,
+    host_class (x86-64). One cell, 48000/256, claimed. Written to a
+    temporary file renamed over out, as the store's writer replaces a layer"""
+    if user_version is None:
+        user_version = schema_version()
+    tmp = out + ".new"
+    if os.path.exists(tmp):
+        os.unlink(tmp)
+    db = sqlite3.connect(tmp)
+    with open(schema, encoding="utf-8") as f:
+        db.executescript(f.read())
+    db.execute("PRAGMA foreign_keys = ON")
+    db.execute("INSERT INTO store_info (one, user_layer, record_schema, built_from) VALUES (1, 0, ?, ?)",
+               ("plugin-qualify.qualification-record/1", "0" * 40))
+    set_id = fill(db, "record_set", {"host_class": "x86-64", "name": "fixture", "tier": "reference"})
+    for n, r in enumerate(records):
+        files = r["files"]
+        cls = r.get("host_class", "x86-64")
+        pid = fill(db, "plugin", {"sha256": files[0][1], "format": r["format"], "uri": r["uri"]})
+        rid = fill(db, "record", {"plugin_id": pid, "set_id": set_id, "host_class": cls, "offer": "default",
+                                  "name": "%s@%d" % (r["uri"], n), "probe_sha256": sha("0"), "binary_path": files[0][0],
+                                  "layout_scheme": r["layout"][0], "layout_sha256": r["layout"][1],
+                                  "unpinnable": r.get("unpinnable")})
+        for o, (path, digest) in enumerate(sorted(files)):
+            fill(db, "record_file", {"record_id": rid, "ord": o, "path": path, "sha256": digest})
+        fill(db, "verdict", {"record_id": rid, "ord": 0, "host": "omx-clap-host", "measured": r.get("measured", 1),
+                             "rating": r["rating"], "qualified": 1 if r["rating"] == "suitable" else 0,
+                             "hosting": "isolated", "arm": "run"})
+        for o, (rating, code) in enumerate(r.get("reasons", ())):
+            fill(db, "reason", {"record_id": rid, "verdict_ord": 0, "ord": o, "dimension": "rtSafety", "rating": rating,
+                                "code": code})
+        for o, (step, result) in enumerate(r.get("steps", ())):
+            fill(db, "run_step", {"record_id": rid, "ord": o, "step": step, "result": result})
+        for h, (klass, verdicts) in enumerate(r.get("history", ())):
+            fill(db, "record_history", {"record_id": rid, "ord": h, "host_class": klass, "file": "history", "at": "x", "found": 1})
+            for o, (host, measured, adjusted) in enumerate(verdicts):
+                fill(db, "history_verdict", {"record_id": rid, "history_ord": h, "ord": o, "host": host, "measured": measured,
+                                             "adjusted": adjusted, "move": "demote", "reason": "history.crashed"})
+        fill(db, "cell", {"record_id": rid, "ord": 0, "rate": 48000, "quantum": 256, "outcome": "probe.ok"})
+        fill(db, "claim", {"record_id": rid, "plugin_id": pid, "offer": "default", "host_class": cls, "rate": 48000,
+                           "quantum": 256})
+    # a quick check that ran and ended with no figures: (format, uri, host, reason, [(path, sha256)])
+    for fmt, uri, host, reason, files in no_figures:
+        nf = fill(db, "no_figures", {"format": fmt, "uri": uri, "host": host, "reason": reason, "at": "2026-11-28T00:00:00Z"})
+        for o, (path, digest) in enumerate(sorted(files)):
+            fill(db, "no_figures_file", {"nf_id": nf, "ord": o, "path": path, "sha256": digest})
+    db.commit()
+    db.execute(f"PRAGMA user_version = {user_version}")
+    db.commit()
+    db.close()
+    os.replace(tmp, out)
+
+
+# the domains of a records base the migration of 2 to 4 needs: it adds word_check rows of plugin-db and qualification,
+# which reference their store_domain rows (records-db.py names hosting, machine and probe too; the test build's contract
+# tree holds these two)
+RECORDS_DOMAINS = (("plugin-db", "0.1.0"), ("qualification", "0.1.2"))
+
+
+def as_records_at_2(path):
+    """The store at `path` as the records package 0.1.4 shipped it (plugin-db-qualification#122): its domains named, and
+    the DDL of user_version 2, without what 3 and 4 added (the no_figures tables and their word_check rows,
+    record_file.scheme); every digest the whole file's (file/1), as 2 knew no other"""
+    db = sqlite3.connect(path)
+    db.execute("PRAGMA foreign_keys = OFF")
+    db.executemany("INSERT OR IGNORE INTO store_domain VALUES (?, ?)", RECORDS_DOMAINS)
+    db.execute("DROP TABLE IF EXISTS no_figures_file")
+    db.execute("DROP TABLE IF EXISTS no_figures")
+    db.execute("DELETE FROM word_check WHERE tbl = 'no_figures'")
+    db.execute("ALTER TABLE record_file DROP COLUMN scheme")
+    db.commit()
+    db.execute("PRAGMA user_version = 2")
+    db.commit()
+    db.close()
+
+
 def main(argv):
     """Build the fixture the arguments name."""
     schema, out, rest = argv[1], argv[2], argv[3:]
-    version, bad_word, cells = None, False, []
+    version, bad_word, cells, pins, at_2 = None, False, [], [], False
     while rest:
         arg = rest.pop(0)
         if arg == "--user-version":
             version = int(rest.pop(0))
         elif arg == "--bad-word":
             bad_word = True
+        elif arg == "--pin":
+            fmt, uri, path, digest, layout, rating = rest.pop(0).split(",")
+            scheme, _, lsha = layout.partition(":")
+            pins.append({"format": fmt, "uri": uri, "files": [(path, digest)], "layout": (scheme, lsha), "rating": rating})
+        elif arg == "--records-at-2":
+            at_2 = True
         else:
             cells.append(arg.split(","))
-    build(schema, out, cells, version, bad_word)
+    if pins:
+        build_pins(schema, out, pins, version)
+    else:
+        build(schema, out, cells, version, bad_word)
+    if at_2:
+        as_records_at_2(out)
 
 
 if __name__ == "__main__":

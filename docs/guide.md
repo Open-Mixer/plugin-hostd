@@ -24,12 +24,12 @@ Three things it adds, each optional and taken or left on its own:
 Install
 -------
 
-Fedora:
+Fedora 45 (x86_64, aarch64):
 
     sudo dnf install https://www.openmixer.org/rpm/openmixer-release.noarch.rpm
     sudo dnf install plugin-hostd-full
 
-Debian bookworm and trixie and Raspberry Pi OS (amd64 and arm64):
+Debian trixie (amd64, arm64), also Raspberry Pi OS and Zynthian:
 
     curl -fsSL -o /tmp/openmixer-release.deb https://www.openmixer.org/deb/openmixer-release.deb
     sudo apt install /tmp/openmixer-release.deb
@@ -55,7 +55,7 @@ What the continuous integration runs on every push:
   every guard broken on purpose to see its test go red.
 - The daemon with a real CLAP worker (omx-clap-host) over PipeWire's JACK and over JACK2's `jackd`,
   including meters reaching the controller.
-- RPMs (Fedora 44) and DEBs (bookworm and trixie) built and installed in a clean environment.
+- RPMs (Fedora 45, x86_64 and aarch64) and DEBs (trixie, amd64 and arm64) built and installed in a clean environment.
 
 The LV2 worker (mod-host) is not run in CI; those steps stay in the Makefile for a machine that has
 mod-host and an LV2 bundle.
@@ -145,10 +145,10 @@ It prints `plugin-hostd ready!` once both ports accept.
 No worker exists until the first `add`. `quit` or SIGTERM stops every worker and the daemon;
 after a SIGKILL the workers notice the parent gone (`PR_SET_PDEATHSIG`) and exit.
 
-A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, or whose plugin a pin refuses) is
-sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds later. The daemon does not wait
-for it: the other workers are served meanwhile, the stopped one shows as `backoff` while it leaves, and it is respawned
-only once it is gone.
+A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, an add within `add_timeout_ms`, or
+whose plugin a pin refuses) is sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds
+later. The daemon does not wait for it: the other workers are served meanwhile, the stopped one shows as `backoff` while
+it leaves, and it is respawned only once it is gone.
 
 Both ports listen on 127.0.0.1, so only programs on the same machine reach them. To control the daemon from
 another machine, start it with `--bind-address <address>` or set `bind_address` in the settings; `0.0.0.0` is every
@@ -169,14 +169,13 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `lv2_extra` | `` | the site's own bundle folders, searched after lv2_path: the one declaration of them, which plugin-qualify and omx-panel read too |
 | `clap_path` | `~/.clap:/usr/lib/clap:/usr/local/lib/clap:/usr/lib64/clap:/usr/local/lib64/clap` | where .clap files are searched by whoever searches (plugin-qualify, omx-panel); an add names its file, so the daemon loads none by search; $CLAP_PATH is searched before it |
 | `state_root` | `$XDG_RUNTIME_DIR`, else `/tmp` | the daemon's checkpoints and worker logs |
-| `pin_mode` | `first-use` | strict or first-use, while require_pins is 1: first-use records the pin of a plugin on its first add, strict admits only a plugin a controller, a pin_file or pins_dir pinned |
+| `pin_mode` | `first-use` | strict or first-use, while require_pins is 1: first-use records the pin of a plugin on its first add, strict admits only a plugin the qualification store, a controller or pins_dir pinned |
 | `grouping` | `off` | off or on: whether plan applies its plan (a run of consecutive members that may share a worker is declared as a chain), or only answers it; the default stays off until the benchmark has published a win |
 | `bind_address` | `127.0.0.1` | the IPv4 address the command and feedback ports listen on: this machine alone by default; 0.0.0.0 is every address of the machine, and a controller is not authenticated, so widen it only on a network whose hosts are trusted; --bind-address overrides it |
 | `placement` | `spread` | spread or none (docs/placement.md): spread pins each new worker to the audio core with the least load, the sum of the qualification costs of the workers already on it, or their number while one of them has a member of unknown cost, the lowest core of a tie, and keeps the daemon, its threads and the scans it forks on the reserved cores; a worker keeps its core across respawns, and one whose format worker_env gave a cpu list is not placed; none pins nothing; --placement overrides it |
 | `audio_cores` | `` | the cpus the placement spreads the workers over, a cpu list inside the daemon's own affinity ("1-3"); empty is that affinity less its lowest cpu; the reserved cores are the rest of it |
 | `pin_store` | `` | the file first-use pins are kept in; empty is $XDG_STATE_HOME/plugin-hostd/pins, else $HOME/.local/state/plugin-hostd/pins |
-| `pin_file` | `` | a file of pin lines loaded at start, as plugin-qualify --all --pins writes it; empty is none |
-| `pins_dir` | `/usr/share/plugin-hostd/pins.d` | the read-only pins of packages: every file in it whose name ends in .pins, read at start in name order, under the store, the pin_file and pin_set, except that a pin of verdict=refused there holds over them until the user's pin_accept; empty is none |
+| `pins_dir` | `/usr/share/plugin-hostd/pins.d` | the read-only pins of packages: every file in it whose name ends in .pins, read at start in name order, under the qualification store and pin_set, except that a pin of verdict=refused there holds over them until the user's pin_accept; empty is none |
 | `descriptor_dir` | `$OMX_DESCRIPTOR_DIR`, else `` | the scanned descriptors, one file per plugin binary (<id>@<version>-<hash>.json, the hash the binary's SHA-256), written by the scan of an add and read by descriptor_get; empty is $XDG_STATE_HOME/omx/descriptors, else /var/lib/omx/descriptors run as root (a system service), else $HOME/.local/state/omx/descriptors; its variable is for tests only |
 | `probe` | `plugin-hostd-probe` | the scanner an add runs, as <probe> describe <target>, in a child of its own once per plugin binary; its stdout is the descriptor |
 | `history_file` | `` | the running history: what each plugin did on this machine, kept per plugin, binary and host class; empty is $XDG_STATE_HOME/plugin-hostd/history, else $HOME/.local/state/plugin-hostd/history; local to this machine, mode 0600, written by the daemon alone, and deleted by history_clear |
@@ -184,6 +183,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `ask_unknown` | `auto` | auto, 1 or 0: whether an add of a plugin no layer of the descriptions store holds asks for its qualification and description (plugin-qualify-sync, then omx-panel describe and the generators, as children at idle priority, once per key while the daemon runs); auto asks when plugin-qualify-sync is on the path and does nothing when it is absent, 1 always asks, 0 never does; the add's last word, ask or no-ask, overrides it for that add |
 | `ready_timeout_ms` | 5000 ms | a worker that does not accept in this long is a failed spawn |
 | `rpc_timeout_ms` | 5000 ms | a silent worker gets SIGTERM after this long, SIGKILL 2 s later |
+| `add_timeout_ms` | 30000 ms | an add, and its replay on a respawn, may take this long to instantiate the plugin before the worker counts as silent (rpc_timeout_ms is every other command's limit); the daemon answers nothing else meanwhile |
 | `backoff_base_ms` | 250 ms | respawn backoff, doubling per death in the window |
 | `backoff_max_ms` | 5000 ms | the most a respawn backoff grows to |
 | `storm_deaths` | 5 deaths | deaths inside the window that end respawning of a placement |
@@ -281,28 +281,31 @@ Verbs the daemon adds
 <!-- BEGIN GENERATED protocol:verbs -->
 | verb | arguments | reply | meaning |
 |---|---|---|---|
-| `add` | `<uri> <instance> [own \| pool:<name> \| chain:<chain> \| default] [client_name] [ask \| no-ask]` | `resp <instance>` | mod-host's add with a placement; a token after the instance that is not a placement is the jack client name; a last word ask or no-ask asks, or does not ask, for that add, for the qualification and the description of a plugin no layer of the descriptions store holds, whatever ask_unknown says |
+| `add` | `<uri> <instance> [to <rack>] [place=auto \| own \| chain \| pool[:<name>]] [client_name] [ask \| no-ask]` | `resp <instance> [<placement> <reasons>]` | mod-host's add with a placement (the owner's ruling of 2026-11-30): to <rack> adds the instance at the end of the rack, a number the controller chooses, in signal order; place=<mode> says where it runs: auto (the default, or the rack's placement=) decides from the qualification store, its pin, isolation verdict and cost, at every add, so a new verdict or cost moves it the next time the rack is loaded; own a worker of its own; chain the rack's one chain worker (place chain:<rack>); pool the rack's pool (pool:rack<rack>), pool:<name> a named one. A line that names a rack or a place= is answered with the placement chosen and its reasons, words of PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS joined by ',', a value after ':' (needs-isolation:<date>, measured-cost:<cost>), under auto too. A mode the person names wins over a performance conflict, and the reasons note the measured cost; one the qualification forbids (a safety conflict: the verdict requires isolation, or the plugin is not qualified for a shared worker) is refused with -546, never placed elsewhere; chain with no rack is -501. The placement words own \| pool:<name> \| chain:<chain> \| default in place of place= are aliases for one release (PHD_PLACEMENT_ALIASES), answered resp <instance> alone; a token after the instance that is not a placement is the jack client name; a last word ask or no-ask asks, or does not ask, for that add, for the qualification and the description of a plugin no layer of the descriptions store holds, whatever ask_unknown says |
 | `worker_list` | none | `resp <n> <worker>:<pid>:<format>:<state>:<core>:<pool>:<place>:<i>,<i>,...` | the workers, one record each |
-| `instance_info` | `<instance>` | `resp 0 <worker> <pid> <state> <crashes> <quarantined>` | where an instance lives and what it has cost |
+| `instance_info` | `<instance>` | `resp 0 <worker> <pid> <state> <crashes> <quarantined>` | where an instance lives and what it has cost; an instance no worker holds, held bypassed while the check of its plugin runs or because it refused it (R-112), is answered with the worker -, the pid 0 and a state of PHD_INSTANCE_STATES, never -503 |
 | `supervisor_reset` | `[<worker> \| all]` | `resp 0` | re-arm the storm bound and the backoff of a given-up placement |
 | `quarantine_clear` | `<instance> \| all` | `resp 0` | let a quarantined instance go back where its placement says |
 | `policy_set` | `<format \| *> own \| pool:<name>` | `resp 0` | the placement of an add that says default |
 | `pool_config` | `<name> <max_instances>` | `resp 0` | the instances a pool holds before a sibling opens |
 | `worker_env` | `<format \| *> <cpu-list\|-> <nice\|->` | `resp 0` | the cpu list and the nice value of the workers of a format, at spawn and on the ones running |
-| `pin_set` | `<uri> <path>=<sha256>[,<path>=<sha256>...] <scheme>:<sha256> [verdict=<verdict>] [pool=<pool>]` | `resp 0` | the pin of one plugin: the SHA-256 of every file the host loads for it, a path relative to the bundle (the directory of a single-file format's file), its layout fingerprint and, when they are known, the verdict of its qualification and whether its worker gets the CLAP thread pool; it replaces an earlier pin of the uri; -516 for a plugin whose pins_dir pin carries verdict=refused, which only the user's pin_accept overrides. The pin store, a pin_file and a pins_dir file hold the same line, with or without the verb |
+| `pin_set` | `<uri> <path>=<sha256>[,<path>=<sha256>...] <scheme>:<sha256> [verdict=<verdict>] [pool=<pool>]` | `resp 0` | the pin of one plugin: the SHA-256 of every file the host loads for it, a path relative to the bundle (the directory of a single-file format's file), its layout fingerprint and, when they are known, the verdict of its qualification and whether its worker gets the CLAP thread pool; it replaces an earlier pin of the uri; -516 for a plugin whose pins_dir pin carries verdict=refused, which only the user's pin_accept overrides. The pin store and a pins_dir file hold the same line, with or without the verb |
 | `pin_clear` | `<uri> \| all` | `resp 0` | forget the pin of one plugin, or of every one; a pins_dir pin is read-only and holds again |
-| `pin_reload` | none | `resp 0` | read the pin_file and the pins_dir files again and put the pins in at once, without a restart; the daemon also does this by itself when one of those files changes. Running instances keep running: one the new pins refuse is logged and its id in worker_list is followed by !. The pin_set pins of the controller are kept. -902 under pin_mode off or when the pin_file is gone or has a line outside the grammar, and the earlier pins hold |
-| `pin_changed` | `[<uri>] [files \| layout]` | `resp 0` | the notice the package sync sends to every daemon it knows after it rewrote the pin file: the same as pin_reload, with or without the pin_changed event's words after it; more words than those are -902 |
+| `pin_reload` | none | `resp 0` | read the qualification store and the pins_dir files again and put the pins in at once, without a restart; the daemon also does this by itself when one of them changes. Running instances keep running: one the new pins refuse is logged and its id in worker_list is followed by !. The pin_set pins of the controller are kept. -902 under pin_mode off |
+| `pin_changed` | `[<uri>] [files \| layout]` | `resp 0` | a notice that the pins changed: the same as pin_reload, with or without the pin_changed event's words after it; more words than those are -902 |
 | `lv2_worker_set` | `<uri> <mod-host \| omx-clap-host \| ->` | `resp 0` | the worker of one LV2 plugin, for its adds from now on: it overrides the lv2_worker setting, - takes the override back; -902 for a word that is none of these. Like policy_set it is the controller's, not in the ledger, gone with the daemon |
-| `pin_accept` | `<uri>` | `resp 0` | pin_mode first-use only: take the plugin's files as they are now as its pin, after a pin_changed event; the layout is learned again by the next add and the verdict is dropped. Of a plugin whose pin carries verdict=refused (pins_dir or pin_file) it is the user's choice to load it anyway: kept beside the pin store, it runs alone in a worker of its own, pin_clear takes the choice back; -508 when the plugin has no pin, -509 when its files cannot be collected, -902 under pin_mode strict |
+| `pin_accept` | `<uri>` | `resp 0` | pin_mode first-use only: take the plugin's files as they are now as its pin, after a pin_changed event; the layout is learned again by the next add and the verdict is dropped. Of a plugin whose pin carries verdict=refused (pins_dir or the qualification store) it is the user's choice to load it anyway: kept beside the pin store, it runs alone in a worker of its own, pin_clear takes the choice back; -508 when the plugin has no pin, -509 when its files cannot be collected, -902 under pin_mode strict |
 | `pin_layout` | `<instance>` | `resp 0 <scheme>:<sha256>` | sent by the daemon to a worker of a format that checks layouts, after it accepted the add of a plugin whose layout pin is still unknown: the layout the worker found after init, which the daemon records in the pin |
 | `pin_expect` | `<instance> <scheme>:<sha256>` | `resp 0` | sent by the daemon to a worker of a format that checks layouts, just before the instance's add: the layout pin that add checks after init and before activate; any other reply than resp 0 refuses the add with that code, and the add is never forwarded |
-| `chain` | `<chain> <instance> [<instance> ...]` | `resp 0` | the instances, in this order, are one chain, run in one worker of place chain:<chain>: each member's state is saved, it is removed from the worker it was in and replayed in the chain's. A chain already declared takes the new order, and a member left out of it goes back to a worker of its own; while its worker is up that worker is kept: a new member joins it (its add, the order, its state, its ledger, its connections) and no other member is restarted, unless the new member's format narrows the worker's world, which forms the chain again. Members of clap and lv2-clap form one chain. A worker that runs chains in one client (clap, lv2-clap) is sent this line, with the members it holds, after the adds of its replay; one that does not (mod-host) never is. A worker that refuses the line would not run the members as one: the chain is forgotten and each member runs in a worker of its own, the line answers -501, and the event chain_refused carries the worker's own code, also when the refusal comes later, on a respawn. Every instance verb still names one member by its own number. A member that crashes the worker is quarantined to a worker of its own and the chain goes on without it; quarantine_clear puts it back. -518 for an instance no add made, -519 for one named twice, -520 for one in another chain, -521 for members no one worker program runs together, -501 for a plugin that may not share a worker while require_pins is on (a CLAP plugin whose first-use pin is not in-process; an LV2 member whose bundle is not found, since a chain's worker sees a world narrowed to the union of its members' bundles), -902 for a chain or an instance that is not a number, or fewer than chain_members_min (1) instances |
+| `chain` | `<chain> <instance> [<instance> ...]` | `resp 0` | an alias for one release (PHD_PLACEMENT_ALIASES): the instances, in this order, are one chain, run in one worker of place chain:<chain>: each member's state is saved, it is removed from the worker it was in and replayed in the chain's. A chain already declared takes the new order, and a member left out of it goes back to a worker of its own; while its worker is up that worker is kept: a new member joins it (its add, the order, its state, its ledger, its connections) and no other member is restarted, unless the new member's format narrows the worker's world, which forms the chain again. Members of clap and lv2-clap form one chain. A worker that runs chains in one client (clap, lv2-clap) is sent this line, with the members it holds, after the adds of its replay; one that does not (mod-host) never is. A worker that refuses the line would not run the members as one: the chain is forgotten and each member runs in a worker of its own, the line answers -501, and the event chain_refused carries the worker's own code, also when the refusal comes later, on a respawn. Every instance verb still names one member by its own number. A member that crashes the worker is quarantined to a worker of its own and the chain goes on without it; quarantine_clear puts it back. -518 for an instance no add made, -519 for one named twice, -520 for one in another chain, -521 for members no one worker program runs together, -501 for a plugin that may not share a worker while require_pins is on (a CLAP plugin whose first-use pin is not in-process; an LV2 member whose bundle is not found, since a chain's worker sees a world narrowed to the union of its members' bundles), -902 for a chain or an instance that is not a number, or fewer than chain_members_min (1) instances |
 | `chain_clear` | `<chain>` | `resp 0` | forget the chain: each member goes to a worker of its own; -522 for a chain no chain declared |
 | `chain_get` | `<chain>` | `resp 0 <worker> <instance>,... <instance>,...` | read a chain back: its worker (- when it has none), its members in the declared order, and the members its worker runs now in their order (- for none); a quarantined member is declared and not running; -522 for a chain no chain declared, -902 for a chain that is not a number |
-| `plan` | `<chain> <instance> [<instance> ...]` | `resp 0 <instance>,...;<instance>,...;... <core>,...;<core>,...;...` | the instances, in signal order, are planned (the grouping-planner design note): the daemon decides, from the pin and the cost of each, which runs of consecutive members share a worker. A run of two or more is declared as a chain of place chain:<chain>.<k>, k counting segments from 0; a member that shares with no neighbour is placed own. The reply names the segments in order, the members of one joined by commas and the segments by semicolons, then the cores: the segments again with each member replaced by the audio core of the worker that runs it now, - for one the setting placement did not pin (docs/placement.md). A chain planned again keeps the running worker of every segment that did not change, and the daemon plans it again by itself when a member is quarantined and, history_regroup_s after a death that split its group, to gather it. The plan numbers are its own, apart from chain's. While the setting grouping is off the plan is answered and kept for plan_get and nothing moves. A segment that cannot be formed refuses the whole plan with its own code, moves nothing and is told by plan_get as plan-refused:<code>. A segment its worker refuses, which is known only once it has moved, refuses the plan with -501 too, and then every segment ends and each member runs in a worker of its own. -518 for an instance no add made, -519 for one named twice, -520 for one in a chain or in the plan of another chain, -501 for a segment no world can be built for or its worker refuses, -902 for a chain or an instance that is not a number, or fewer than chain_members_min (1) instances |
+| `plan` | `<chain> <instance> [<instance> ...]` | `resp 0 <instance>,...;<instance>,...;... <core>,...;<core>,...;...` | an alias for one release (PHD_PLACEMENT_ALIASES): the instances, in signal order, are planned (the grouping-planner design note): the daemon decides, from the pin and the cost of each, which runs of consecutive members share a worker. A run of two or more is declared as a chain of place chain:<chain>.<k>, k counting segments from 0; a member that shares with no neighbour is placed own. The reply names the segments in order, the members of one joined by commas and the segments by semicolons, then the cores: the segments again with each member replaced by the audio core of the worker that runs it now, - for one the setting placement did not pin (docs/placement.md). A chain planned again keeps the running worker of every segment that did not change, and the daemon plans it again by itself when a member is quarantined and, history_regroup_s after a death that split its group, to gather it. The plan numbers are its own, apart from chain's. While the setting grouping is off the plan is answered and kept for plan_get and nothing moves. A segment that cannot be formed refuses the whole plan with its own code, moves nothing and is told by plan_get as plan-refused:<code>. A segment its worker refuses, which is known only once it has moved, refuses the plan with -501 too, and then every segment ends and each member runs in a worker of its own. -518 for an instance no add made, -519 for one named twice, -520 for one in a chain or in the plan of another chain, -501 for a segment no world can be built for or its worker refuses, -902 for a chain or an instance that is not a number, or fewer than chain_members_min (1) instances |
 | `plan_get` | `<chain>` | `resp 0 <instance>,...;<instance>,...;... <instance>:<reason>,... <core>,...;<core>,...;...` | read the last plan of a chain back: its segments as plan answered them, then the members that have a reason, instance:reason joined by commas (- for none); the reasons are the words of PLUGIN_HOSTD_GROUPING_REASONS (domain plugin-hostd/grouping), then the cores of the members as plan answers them; -532 for a chain no plan planned, -902 for a chain that is not a number |
 | `plan_clear` | `<chain>` | `resp 0` | forget the plan: each member goes to a worker of its own; -532 for a chain no plan planned |
+| `place` | `<instance> auto \| own \| chain \| pool[:<name>]` | `resp 0 <placement> <reasons> <restart>` | move a running plugin to the placement the mode gives, decided as add decides it, its state, ledger and links replayed where it lands. The reply names the placement, its reasons as add gives them, then restart when the plugin was restarted to move, a short gap in its audio, which a controller warns of before it sends the line, or unchanged when it already ran there. The mode is kept as the member's request in its rack (rack_get). -546 for a mode the qualification forbids, and nothing moves; -501 for chain of an instance in no rack; -1 for an instance no add made; -902 for a line that is not an instance and a mode |
+| `rack_set` | `<rack> placement=<mode>` | `resp 0` | the rack's default placement, the mode of every later add to the rack that names no place= (reason rack-default); a member's own place= overrides it. A rack no line named has the default auto. -902 for a rack that is not a number or a mode that is not one |
+| `rack_get` | `<rack>` | `resp 0 <placement> <instance>/<request>/<placed>,...` | read a rack back: its default placement, then its members in signal order, each <instance>/<request>/<placed>, joined by ',' (- for none): the mode the add or place asked for, which is what persists in the rack (an explicit mode as it is, auto as auto, decided again when the rack is loaded), and the placement it runs in now. -902 for a rack that is not a number |
 | `descriptor_get` | `<uri>` | `resp 0 "<path>"` | the scanned descriptor of the plugin, answered from descriptor_dir: the file named for its binary as it is now (<id>@<version>-<hash>.json), written by the scan the plugin's add ran. -529 when there is none, -530 while its scan runs, -531 when its last scan wrote nothing, -528 when the directory could not be written |
 | `panel_get` | `<uri>` | `resp 0 "<path>"` | the panel the plugin publishes (org.openmixer.panel-description/1), answered from descriptor_dir: the file panels/<id>@<version>-<hash>.json, named as its descriptor, which the same scan writes once the descriptor is in place, {"plugin": {"format", "id"}, "panel": <the panel object omx-clap-scan --json prints for the plugin, null when it serves none>, "meters": [<the clap.meters/1 meters the panel's displays index, each a row of descriptor_get's meters[], same ids>]} (the keys of PHD_PANEL_FILE_KEYS; meters is optional, absent from a file written before it); an LV2 plugin's panel is null and its meters empty. The codes are descriptor_get's: -529 when there is none, -530 while its scan runs, -531 when its last scan wrote nothing, -528 when the directory could not be written |
 | `description_get` | `<uri>` | `resp 0 <sha256> <format> <uri> <layer>` | the key a client reads the plugin's description by in the descriptions store (omx-panel docs/descriptions-store.md): the SHA-256 of its binary, its format (lv2 or clap), its uri and the layer that holds it (user, system or base, the first that does in that order, a stale entry absent); -529 when no layer holds it, -530 while its ask runs. The daemon answers the key, never the description: the client reads it from the store |
@@ -316,8 +319,9 @@ A `<state>` is `up` (accepting commands), `starting` (spawned, not yet accepting
 A record's place holds a colon (`pool:p`), so a `worker_list` record is read from both ends: six fields on the
 left, the instance list on the right, the place in between. The fifth is the audio core the setting `placement` pinned
 the worker to, `-` for none ([docs/placement.md](placement.md)). The sixth is the worker's thread pool: `on` for a
-worker started with `--thread-pool=on`, which only a CLAP or lv2-clap worker of one plugin whose pin carries `pool=cores`
-is, `qualified` for every other (the worker's default, which grants the pool to no plugin).
+worker started with `--thread-pool=on`, which a CLAP or lv2-clap worker is when it holds a plugin whose pin carries
+`pool=cores` alone, or as a member of a chain no member of which carries `pool=off` (plugin-hostd#355); `qualified` for
+every other, a pool's worker always (the worker's default, which grants the pool to no plugin).
 
 `panel_get` gives a host that draws a plugin's panel itself (Zynthian's engine, a console) the panel the plugin
 publishes, as the scan of its add read it: sections, controls with their widget and visibility rule, roles, displays
@@ -353,7 +357,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the SHA-256 of its binary, its format and
+`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store
@@ -386,7 +390,7 @@ Notes are played the same way, by a controller that is not a jack client (a web 
 network): `note_input` says whether an instance takes notes, and `note_on`, `note_off` and `all_notes_off` reach its
 worker unchanged once the daemon has checked their words. A worker answers them from the plugin's note input. mod-host
 takes no notes on its socket, so for an LV2 instance on mod-host the daemon answers all four `-514`, and the plugin is
-played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (FreeMixer/omx-clap-core#122).
+played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap-core#122).
 
 `preset_list` and `preset_get` list a plugin's presets the way `remote_pages` and `remote_page_get` list its pages; the
 key `preset_get` gives is the one `preset_load` takes. mod-host cannot list presets, so for an LV2 instance on mod-host
@@ -410,7 +414,7 @@ A plugin with a window or a surface of its own tells its host when the user take
 moves values by itself, and suggests a remote page. Its worker writes `param_gesture`, mod-host's `param_set` and
 `remote_page_suggest` on its feedback port, and the daemon relays them as written, in order (events below). If the
 worker dies, or the instance is removed, while a gesture is held, the daemon ends the gesture itself, so no control
-stays held at the controller. omx-clap-host writes these lines from FreeMixer/omx-clap-core#87 on.
+stays held at the controller. omx-clap-host writes these lines from Open-Mixer/omx-clap-core#87 on.
 
 <!-- BEGIN GENERATED protocol:instance-verbs -->
 | verb | arguments | reply | meaning |
@@ -526,6 +530,9 @@ mechanism, and they stay optional. The preset verbs and the preset file are [doc
 | `plan` | daemon | required | required | required | required |
 | `plan_get` | daemon | required | required | required | required |
 | `plan_clear` | daemon | required | required | required | required |
+| `place` | daemon | required | required | required | required |
+| `rack_set` | daemon | required | required | required | required |
+| `rack_get` | daemon | required | required | required | required |
 | `descriptor_get` | daemon | required | required | required | required |
 | `panel_get` | daemon | required | required | required | required |
 | `description_get` | daemon | required | required | required | required |
@@ -587,6 +594,7 @@ Error codes the daemon adds to mod-host's:
 | `-542` | `OMX_REPLY_PLUGIN_HOSTD_CURVE_VALUE_NOT_FINITE_RESP` | curve_points of a binding whose value, as the instance holds it, is not finite, or of an instance that runs at no rate: no curve is drawn |
 | `-543` | `OMX_REPLY_PLUGIN_HOSTD_OUTPUT_NOT_MONITORED_RESP` | monitor_output_off of an output this connection did not monitor: a monitor ends with the connection that set it, and only that connection ends it earlier |
 | `-545` | `OMX_REPLY_PLUGIN_HOSTD_LABEL_INVALID_RESP` | node_label of a label longer than PHD_NODE_LABEL_MAX bytes or not UTF-8: the node keeps the label it had |
+| `-546` | `OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_REFUSED_RESP` | a placement a plugin's qualification forbids (a safety conflict): the verdict requires isolation, or the plugin is not qualified for a shared worker, and the add or the place named chain or pool. Answered resp <code> <mode> <required> <reason>, the mode asked for, the placement the qualification requires and the reason word that requires it; nothing is added and nothing moves |
 <!-- END GENERATED protocol:errors -->
 
 A worker's own refusal is returned as it said it. An `add` that killed its worker answers mod-host's `-102`.
@@ -746,8 +754,16 @@ file cannot slip in unchecked. The layout pin also protects the controls: preset
 mapped to the plugin's parameters, and a changed layout would send values to the wrong ones. It also leaves a record
 you can audit: the exact plugin build that processed the audio.
 
-With `require_pins` on, the default, `add` admits only a plugin that has a pin: the SHA-256 of
-every file the host loads for it, and its parameter layout fingerprint. Before any worker is spawned or sees the
+With `require_pins` on, the default, `add` admits only a plugin that has a pin: the digest of
+every file the host loads for it, and its parameter layout fingerprint. The digest is plugin-db's (`pin.h`, its README
+"The digest of a file"): of an ELF file (a `.clap`, an LV2 binary) the SHA-256 of the segments the loader maps
+(`elf-load/1`: the `PT_LOAD` segments, the section header fields and the GNU build id read as zeros), of every other
+file (a `.ttl`) the SHA-256 of all its bytes (`file/1`). So a rebuild that changes only the debug info, the build id or
+the `.gnu_debuglink` CRC keeps the pin, and with it the verdict; a byte of code or data does not. A pin line recorded
+before the schemes holds the `file/1` digest of an ELF file: when that is the digest of the very file installed, the pin
+holds (the daemon says so on stderr, naming both digests), and a pin of the store keeps the file's `elf-load/1` digest
+from then on (the store is written again: its migration, never a new measurement); a pins_dir file is
+never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
 the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin
@@ -763,43 +779,58 @@ is the reply, and one that dies on it or does not answer it is dropped with `PHD
 which the hash covers, in a world of that one bundle; so a pinned LV2 plugin gets a worker of its own, a `default` that
 resolves to a pool is placed `own` and an explicit `pool:<name>` answers `PHD_ERR_PLACEMENT_INVALID`.
 
-Where the pin comes from is `pin_mode`. `strict` takes it from `pin_set` or from a `pin_file` loaded at start, and a
-plugin with no pin is refused. `first-use`, the default, records it: the first `add` of a plugin with no pin hashes its
+Where the pin comes from is `pin_mode`. `strict` takes it from `pin_set`, from the qualification store's record of
+the plugin's files or from a `pins_dir` pin, and a plugin with no pin is refused. `first-use`, the default, records it: the first `add` of a plugin with no pin hashes its
 files and keeps the pin in the pin store (`$XDG_STATE_HOME/plugin-hostd/pins`). A plugin with no verdict is not
 instantiated in any worker (R-112): the `add` answers, the instance exists and its insert passes dry, no worker holds it
 and none loads its code, until its pin carries a verdict or the user chooses with `pin_accept`. The daemon writes one
 request for its quick check into the qualify spool (`qualify/` in the directory of the pin store: one `*.request` file
 per plugin, written whole by a temporary file renamed over its name, the lines `uri <uri>` and `file <path> <sha256>` for
 each file hashed) and says `qualify_requested <uri>` once the file is on disk, at most once for a plugin until a verdict
-lands. The daemon runs no check: the service that watches the spool does, and writes the verdict as a pin in the
-pins_dir. A pin of a verdict other than `refused`, read at the next tick or `pin_reload`, answers the request and makes
+lands. The daemon runs no check: the service that watches the spool does (plugin-qualify-spool, which qualifies the
+plugin as plugin-qualify-sync does), and its verdict arrives as a record of the plugin's files in the qualification
+store, never as a pin file. A verdict other than `refused`, read at the next tick or `pin_reload`, answers the request
+and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
-verdict later turns `refused` keeps playing. A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
+verdict later turns `refused` keeps playing.
+
+<!-- BEGIN GENERATED protocol:held-instance -->
+While an instance is held, `instance_info` answers its true state, `resp 0 - 0 no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads it.
+<!-- END GENERATED protocol:held-instance -->
+
+A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
 daemon's alone). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
 taken by its text and the file's own links not followed, is inside a directory of the declared search path: `clap_path`
 for CLAP, `lv2_path` (with `lv2_extra`) for LV2. A bundle in the search path whose binary is a link out of it (Debian's
 `calf.lv2/calf.so`) is learned, the pin holds the digest of the file the link resolves to and the log names both paths;
 a link put outside the search path that points into it is not. A plugin anywhere else stays unpinned and its `add` answers `-508` (`PIN_ABSENT`), so a controller cannot have any
-path it names trusted; such a plugin needs a `pin_set`, a `pin_file` or a directory added to the search path. A host that pins by itself sets `pin_mode strict`.
-The store, a `pin_file` and `pin_set` carry one line format, `pin_set <uri> <files> <layout> [verdict=<word>]` with the
-verb optional in a file. In `first-use` only a pin with `verdict=in-process`, which plugin-qualify writes, lets a plugin
-share a worker. A pin with `verdict=refused` names files that failed qualification. Their `add` answers `-516`
+path it names trusted; such a plugin needs a `pin_set`, a store record of its files or a directory added to the search path. A host that pins by itself sets `pin_mode strict`.
+The pin store, a `pins_dir` file and `pin_set` carry one line format, `pin_set <uri> <files> <layout> [verdict=<word>]` with the
+verb optional in a file. In `first-use` only a pin with `verdict=in-process`, which the store gives a plugin
+plugin-qualify judged fit to share, lets a plugin share a worker. A pin with `verdict=refused` names files that failed qualification. Their `add` answers `-516`
 (`PIN_REFUSED`), no worker sees it, and a replay is refused with the same code, until the user chooses to load the
 plugin anyway (`pin_accept`, below). A pin that changes to `refused` while
 the instance runs takes effect at its next replay. Files that differ from the pin answer `-509` first, because the
 verdict was given for the pinned files only.
 
-Settings that name no `pin_file` read `/var/lib/omx/qualified.pins`, the pin file plugin-qualify-sync writes, so a
-default install chains what qualified with no configuration. Absent at start (a machine before its first sync) it is
-no pins, never a start that fails, and it is read once the sync writes it. A settings line `pin_file` with no value
-reads none; a `pin_file` the settings name must be there, or the daemon does not start.
+The pins of what qualified come from the qualification store, which the daemon reads through
+libplugin-qualification-db as it reads the costs (the system's store as root, the user's otherwise), so a default
+install chains what qualified with no configuration and no pin file. On an `add` the daemon hashes the files the
+format loads for the plugin, and a record of the plugin (its format, its CLAP id or LV2 URI) whose file list is
+exactly those files and digests is its pin: the record's layout, and the verdict and pool word its rows give under the
+host profile `omx-clap-host` (its verdict, then its isolated step, then the history adjustment the store records for
+this machine's history class, the `host_class` setting or the class of the machine, then its pool step). Of several
+such records the worst verdict stands. A record of other bytes pins nothing. The store's pin holds over a pin the
+daemon learned; a controller's `pin_set` holds over it, and a `pins_dir` refusal over everything but the user's
+choice. A store that cannot be opened is said once on stderr by its `qualification-db.*` name and pins nothing; a
+store that is not there pins nothing. There is no pin file: a settings line `pin_file` is refused by name
+(`bad setting 'pin_file'`) and the daemon does not start.
 
-The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255). The daemon stats the
-`pin_file` and the `pins_dir` files at every idle tick and before every `add`, and reads them again when one changed
-(a rewrite in place or a rename over it); `pin_reload`, and the sync's `pin_changed` notice, do the same at once. The
-new tables are put in whole or not at all: a `pin_file` with a line outside the grammar answers `-902` and the earlier
-pins hold. A `pin_set` of a controller is not in any file and is kept. Running instances keep running: one whose files
+The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255). The daemon asks the
+qualification store whether a layer is another file than the one it opened, and stats the `pins_dir` files, at every
+idle tick and before every `add`, and reads them again when one changed (a rewrite in place or a rename over it);
+`pin_reload` does the same at once. A `pin_set` of a controller is not in any file and is kept. Running instances keep running: one whose files
 the new pins refuse is logged on stderr, and its id in `worker_list` is followed by `!` until a pin holds it again. A plugin that changed since it was pinned is refused (-509, or -510 from the worker), the
 `pin_changed <uri> files|layout` event names what changed, and `pin_accept <uri>` takes the new pin.
 
@@ -809,20 +840,20 @@ their names, in the same line format. A package drops its own file there, so its
 in one transaction and removed together; plugin-hostd owns the directory and another package may co-own it. The
 daemon never writes it. A pin from this layer is trusted as it is, in both pin modes. The rules:
 
-- A pins.d pin with `verdict=refused` holds until the user chooses otherwise. The pin store, a `pin_file` and
-  `pin_set` never override it: `pin_set` of its uri answers `-516` (`PIN_REFUSED`), and a line of the store or of the
-  `pin_file` for it is kept but has no effect, which stderr says at start.
+- A pins.d pin with `verdict=refused` holds until the user chooses otherwise. The pin store, the qualification store
+  and `pin_set` never override it: `pin_set` of its uri answers `-516` (`PIN_REFUSED`), and a line of the pin store for
+  it is kept but has no effect, which stderr says at start.
 - A failed qualification is our advice, not a wall: the user decides. Under `pin_mode first-use`, `pin_accept <uri>` of
-  a plugin whose pin carries `verdict=refused`, from a pins.d file or the `pin_file`, or none (the plugin is bypassed, R-112), records the user's choice, kept beside the pin store in
+  a plugin whose pin carries `verdict=refused`, from a pins.d file or the qualification store, or none (the plugin is bypassed, R-112), records the user's choice, kept beside the pin store in
   `<pin_store>.accepted`, one uri per line, and takes the plugin's files as they are now as its pin, in the store with no
   verdict: the user's choice, not a pass. The plugin then runs alone in a worker of its own, as any plugin not qualified
   for a shared one does, and an explicit `pool:<name>` answers `-501`. The choice holds across a restart and over a
-  `pin_file` that a qualification sync writes again with the refusal, covers the
+  store record that a qualification writes again with the refusal, covers the
   files it was made for (files that change answer `-509` until `pin_accept` again), and `pin_clear` of the uri (or
   `all`) takes it back. Under `pin_mode strict` it counts for nothing: strict admits what passed qualification and
   nothing else, and `pin_accept` answers `-902` there.
-- Any other pins.d pin is under the host's layer. A pin of the same uri in the store, the `pin_file` or from
-  `pin_set` holds over it, and `pin_accept` of a plugin whose files differ from its package pin records the new files
+- Any other pins.d pin is under the host's layer. A pin of the same uri in the pin store, the qualification store or
+  from `pin_set` holds over it, and `pin_accept` of a plugin whose files differ from its package pin records the new files
   in the store, which then hold. `pin_clear` forgets the host's pin only: the package pin holds again.
 - When two pins.d files hold the same uri, a refusal wins; otherwise the file last in name order wins. Two lines of
   one file follow the same rule, the later line in place of the later file.
@@ -855,7 +886,7 @@ nowhere and no verb writes it from outside; `history_clear <uri | all>` deletes 
 at quit. `history_window_s` 0 keeps none.
 
 The first line is `# plugin-hostd history/1`, then one line per key, `history <uri> <binary digest> <host class>
-key=value ...`. The binary digest is the SHA-256 of the first file the plugin's pin holds, so a plugin with no pin has
+key=value ...`. The binary digest is the digest of the first file the plugin's pin holds (plugin-db's: elf-load/1 of an ELF file), so a plugin with no pin has
 no history and a changed plugin starts a record of its own, the old one kept and not read. The host class is
 `arch/cores/clock` as the probe writes it (`x86_64/5-8/2.5-3.5GHz`), or the `host_class` setting. The keys are the
 words of `PLUGIN_HOSTD_HISTORY_KEYS` in [the domain plugin-hostd/history](../contract.d/plugin-hostd/history/history.json): `first`, `last`, `windows_solo`,

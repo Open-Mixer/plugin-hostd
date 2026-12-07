@@ -67,6 +67,10 @@ on:
       staging:
         type: boolean
         default: false
+      # and the wave's own devel channel, devel/<wave>, read above staging; empty off a wave
+      channel-level:
+        type: string
+        default: ''
       staged-deps:
         type: string
         default: ''
@@ -124,6 +128,7 @@ jobs:
       # dispatch asks for the full matrix: every cell its arch-matrix names, trixie amd64 with arm off
       matrix: ${{ inputs.staged == true && 'full' || '' }}
       staging: ${{ inputs.staging == true }}
+      channel-level: ${{ inputs.channel-level }}
       staged-deps: ${{ inputs.staged-deps || '' }}
       package-name: plugin-hostd
       publish: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true }}
@@ -144,6 +149,7 @@ jobs:
       # dispatch asks for the full matrix: every cell its arch-matrix names, trixie amd64 with arm off
       matrix: ${{ inputs.staged == true && 'full' || '' }}
       staging: ${{ inputs.staging == true }}
+      channel-level: ${{ inputs.channel-level }}
       staged-deps: ${{ inputs.staged-deps || '' }}
       package-name: plugin-hostd
       publish: ${{ (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/')) || inputs.publish == true }}

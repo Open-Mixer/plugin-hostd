@@ -5,7 +5,7 @@
 # ONLY=<test name> runs one test (tests/sabotage.py turns each guard off and runs the test that must go red).
 # PLUGIN_QUALIFY_BUILD=<a plugin-qualify checkout's native/build> also runs its real prober and lv2_measure over its own
 # instrument fixtures; without it those tests say they skipped.
-import json, os, resource, shutil, signal, subprocess, sys, tempfile, time
+import json, os, pwd, resource, shutil, signal, subprocess, sys, tempfile, time
 
 try:
     import jsonschema
@@ -13,6 +13,7 @@ except ImportError:
     sys.exit("the probe runner test needs python3-jsonschema (dnf install python3-jsonschema, apt install python3-jsonschema)")
 
 import format_tables
+import scan_fixture
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
@@ -92,8 +93,8 @@ def a_run_that_ends_well_is_a_complete_document():
     valid(doc)
     check(doc["run"]["outcome"] == "probe.ok" and doc["run"]["complete"], "outcome %s" % doc["run"]["outcome"])
     check([s["step"] for s in doc["steps"]] == ["hash", "instantiate", "latency", "lifecycle"], "steps %s" % [s["step"] for s in doc["steps"]])
-    check(doc["binary"]["sha256"] == subprocess.run(["sha256sum", CLAP], capture_output=True, text=True).stdout.split()[0],
-          "the binary is pinned by its own hash")
+    check(doc["binary"]["sha256"] == scan_fixture.pin_sha(CLAP),
+          "the binary is pinned by its own digest, plugin-db's (elf-load/1 of the ELF build): %s" % doc["binary"]["sha256"])
 
 
 @test
@@ -323,6 +324,30 @@ def the_child_runs_confined_as_a_daemon_worker_does():
     check(status.get("Seccomp", "").strip() == "2", "the child runs under a seccomp filter: %s" % status)
     fds = {int(l.split()[1]): (l.split(" ", 2) + [""])[2] for l in lines if l.startswith("fd ")}
     check(set(fds) <= {0, 1, 2, 3}, "the child holds stdin, stdout, stderr and the step records only: %s" % fds)
+
+
+@test
+def a_child_gets_its_users_home_when_the_caller_gives_none():
+    """plugin-hostd#414: a unit with no User= starts the daemon, and so the probe, with no HOME, and Surge XT's scan dies
+    on SIGSEGV without one, so its add answered that the scan wrote no panel. The probe's child gets the home of its
+    user (its passwd entry) when HOME is unset or empty; a HOME the caller gives is passed on as it is"""
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-home.")
+    scan = os.path.join(ROOT, "tests", "fixtures", "fields", "clap-panel-scan.json")
+    child = os.path.join(work, "scan-json-home")
+    with open(child, "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = --json ] && [ \"$HOME\" = \"$WANT_HOME\" ] || exit 9\ncat '%s'\n" % scan)
+    os.chmod(child, 0o700)
+    target = "clap:controls.clap#org.freemixer.plugin-qualify.fixture.controls"
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    for given, want in ((None, home), ("", home), ("/elsewhere", "/elsewhere")):
+        env = {k: v for k, v in os.environ.items() if k != "HOME"}
+        env["WANT_HOME"] = want
+        if given is not None:
+            env["HOME"] = given
+        p = subprocess.run([PROBE, "panel", "--child", child, target], capture_output=True, text=True, timeout=60, env=env)
+        check(p.returncode == 0 and "panel" in json.loads(p.stdout or "{}"),
+              "a caller whose HOME is %r gives the child HOME=%s (exit %d: %s)" % (given, want, p.returncode, p.stderr.strip()))
+    shutil.rmtree(work)
 
 
 @test
@@ -1116,6 +1141,62 @@ def the_measured_child_locks_its_memory_or_the_record_says_why_not():
     valid(doc)
     ml = doc["run"]["memoryLock"]
     check(ml["locked"] is False and "/nonexistent/lock.so" in ml.get("reason", ""), "memoryLock %s" % ml)
+
+PROTOCOL_DOC = os.path.join(ROOT, "protocol", "probe-protocol.json")
+
+
+def standard_quanta():
+    """omx-contract's STANDARD_QUANTA, read from its package of the installed contract directory"""
+    base = subprocess.run(["pkg-config", "--variable=contractdir", "omx-contract"], capture_output=True, text=True, check=True).stdout.strip()
+    for top, _, files in os.walk(os.path.join(base, "omx-contract")):
+        for f in files:
+            if f.endswith(".json") and f != "MANIFEST.json":
+                data = json.load(open(os.path.join(top, f)))
+                if isinstance(data, dict) and "STANDARD_QUANTA" in data:
+                    return data["STANDARD_QUANTA"]["values"]
+    raise AssertionError("omx-contract declares no STANDARD_QUANTA")
+
+
+@test
+def the_protocol_document_is_version_1_of_the_named_protocol_over_the_declared_rates_and_quanta():
+    doc = json.load(open(PROTOCOL_DOC))
+    check(doc["name"] == "plugin-hostd.probe-protocol" and doc["version"] == 1, "name and version %s %s" % (doc["name"], doc["version"]))
+    check(doc["grid"]["rates"] == floor_rates(), "grid.rates %s, ORACLE_FLOOR_RATES %s" % (doc["grid"]["rates"], floor_rates()))
+    check(doc["grid"]["quanta"] == standard_quanta(), "grid.quanta %s, STANDARD_QUANTA %s" % (doc["grid"]["quanta"], standard_quanta()))
+    check((doc["warmupBlocks"], doc["blocks"], doc["minBlocks"]) == (64, 512, 64), "warm-up and lengths %s" % doc)
+    check(doc["stimulus"]["cost"]["amplitude"] == 0.5 and doc["stimulus"]["cost"]["frequencyHz"] == 1000, "stimulus %s" % doc["stimulus"])
+
+
+@test
+def a_run_under_the_protocol_measures_its_rates_and_blocks_and_names_it():
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-test.")
+    argv_file = os.path.join(work, "argv")
+    code, doc, _, _, err = run(rates=None, extra=("--protocol", PROTOCOL_DOC), env={"PROBE_CHILD_ARGV": argv_file})
+    check(code == 0, "exit status %d: %s" % (code, err))
+    valid(doc)
+    got = open(argv_file).read().split("\n")
+    want = ",".join(str(r) for r in json.load(open(PROTOCOL_DOC))["grid"]["rates"])
+    check(got[got.index("--rates") + 1] == want and got[got.index("--blocks") + 1] == "512",
+          "the child is given the document's rates and blocks: %s" % got)
+    check(doc["run"]["protocol"] == {"name": "plugin-hostd.probe-protocol", "version": 1}, "run.protocol %s" % doc["run"]["protocol"])
+    check(sorted({p["rate"] for p in doc["grid"]}) == sorted(int(r) for r in want.split(",")) and
+          {p["quantum"] for p in doc["grid"]} == {256}, "grid points %s" % [(p["rate"], p["quantum"]) for p in doc["grid"]])
+
+
+@test
+def a_protocol_beside_a_shaping_flag_or_off_its_grid_or_of_another_version_is_refused_with_no_document():
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-test.")
+    other = os.path.join(work, "v2.json")
+    d = json.load(open(PROTOCOL_DOC))
+    d["version"] = 2
+    json.dump(d, open(other, "w"))
+    for extra, rates, word in ((("--protocol", PROTOCOL_DOC), "48000", "--rates"),
+                               (("--protocol", PROTOCOL_DOC, "--blocks", "8"), None, "--blocks"),
+                               (("--protocol", PROTOCOL_DOC, "--quantum", "100"), None, "--quantum 100"),
+                               (("--protocol", other), None, "the document is another"),
+                               (("--protocol", os.path.join(work, "none.json")), None, "not a JSON document")):
+        code, doc, _, _, err = run(rates=rates, extra=extra)
+        check(code == 2 and doc is None and word in err, "%s: exit %d, document %s, %s" % (extra, code, doc is not None, err))
 
 
 for t in tests:
