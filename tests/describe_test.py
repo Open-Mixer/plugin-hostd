@@ -319,6 +319,24 @@ def main():
         r = panel("clap:missing.clap#x", ["--child", child])
         check(r.returncode == 3 and "made no scan" in r.stderr and not r.stdout,
               "a child that fails: exit 3, no document (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # plugin-hostd#414: a file name with a space comes percent-encoded in the uri ("Surge XT.clap" is
+        # Surge%20XT.clap); the child opens files, so it is given the file's own name, decoded once
+        spaced = scratch(tmp, "scan-json-spaced", "#!/bin/sh\n[ \"$1\" = --json ] && [ \"$2\" = '/x/Surge XT.clap' ] || exit 9\n"
+                         "cat '%s'\n" % scan)
+        os.chmod(spaced, stat.S_IRWXU)
+        r = panel("clap:/x/Surge%20XT.clap#" + CASES["clap-controls"].split("#")[1], ["--child", spaced])
+        check(r.returncode == 0 and "panel" in json.loads(r.stdout or "{}"),
+              "panel: the child gets the decoded path /x/Surge XT.clap (%d: %s)" % (r.returncode, r.stderr.strip()))
+        r = panel("clap:/x/Surge%2XT.clap#" + CASES["clap-controls"].split("#")[1], ["--child", spaced])
+        check(r.returncode == 2 and "percent" in r.stderr and not r.stdout,
+              "panel: a path that is not percent-encoded is refused, exit 2 (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # decoded once, never twice: a file whose own name is a%20b.clap is written a%2520b.clap in the uri
+        literal = scratch(tmp, "scan-json-literal", "#!/bin/sh\n[ \"$1\" = --json ] && [ \"$2\" = '/x/a%%20b.clap' ] || exit 9\n"
+                          "cat '%s'\n" % scan)
+        os.chmod(literal, stat.S_IRWXU)
+        r = panel("clap:/x/a%2520b.clap#" + CASES["clap-controls"].split("#")[1], ["--child", literal])
+        check(r.returncode == 0 and "panel" in json.loads(r.stdout or "{}"),
+              "panel: a%%2520b.clap reaches the child as a%%20b.clap, decoded once (%d: %s)" % (r.returncode, r.stderr.strip()))
 
         # the child path: a stand-in for omx-clap-scan --fields, run under the runner's limits
         child = scratch(tmp, "omx-clap-scan", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\n"
@@ -331,6 +349,16 @@ def main():
         r = describe("lv2:urn:example:missing", extra=["--child", child])
         check(r.returncode == 3 and "made no dump" in r.stderr and not r.stdout,
               "a child that fails: exit 3, no descriptor (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # plugin-hostd#414: describe hands the child the uri with its file name decoded once
+        spaced = scratch(tmp, "omx-clap-scan-spaced", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\n"
+                         "case $2 in 'clap:/x/Surge XT.clap#urn:example:compressor') cat '%s' ;; *) echo \"got $2\" >&2; exit 1 ;; esac\n"
+                         % os.path.join(FIELDS, "lv2-compressor.tsv"))
+        os.chmod(spaced, stat.S_IRWXU)
+        r = describe("clap:/x/Surge%20XT.clap#urn:example:compressor", extra=["--child", spaced, "--log", os.path.join(tmp, "spaced.log")])
+        check(r.returncode != 3,
+              "describe: the child gets clap:/x/Surge XT.clap#<id>, decoded (%d: %s; child said %s)"
+              % (r.returncode, r.stderr.strip(), open(os.path.join(tmp, "spaced.log")).read().strip()
+                 if os.path.exists(os.path.join(tmp, "spaced.log")) else ""))
     if failed:
         print("describe: %d failed" % failed)
         sys.exit(1)

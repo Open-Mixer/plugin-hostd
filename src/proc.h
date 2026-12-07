@@ -211,6 +211,21 @@ void proc_stop(pid_t pid);
 void proc_apply_env(pid_t pid, const worker_env_t *env);
 
 /**
+ * @brief Moves every thread of the process whose cpu mask is the list `from` to the list `to`.
+ *
+ * A thread pinned to anything else (a CLAP thread pool's helper on one core of its own) keeps its mask, so a policy
+ * that changes its mask moves only what it placed (docs/placement.md, Lending the reserved core).
+ *
+ * @param pid the process; 0 or below does nothing
+ * @param from the mask the threads moved have now, a cpu list
+ * @param to the mask they are given, a cpu list
+ * @pre from and to are not NULL.
+ * @return the threads moved, or -1 when a list does not parse or the process has no threads left to read.
+ * @post every thread read whose mask was `from` has the mask `to`, unless the kernel refused it.
+ */
+int proc_repin(pid_t pid, const char *from, const char *to);
+
+/**
  * @brief Logs on stderr a nice of `env` that the worker `pid` does not have.
  *
  * setpriority is refused to a process without privilege that lowers a nice below its own.
@@ -238,7 +253,8 @@ typedef void (*proc_lv2_version_fn)(const char *bundle, const char *uri, long *m
  * @brief The bundle of LV2_PATH that is the plugin `uri`, by plugin-db's declared rule (PLUGIN_DB_BUNDLE_RULES,
  *        newest-version).
  *
- * Of the bundles whose manifest realises it (or, when none does, that name it), the highest version `version` reads
+ * Of the bundles that realise it (the manifest names it, and it or a Turtle file it links holds a plugin binary, never
+ * only a ui:binary; or, when none does, that name it), the highest version `version` reads
  * (none read, NULL, is all of version 0), and of equal versions the first in the path, each directory's bundles in
  * byte order of their names. A bundle found realising the plugin is remembered by search path and uri, and answered
  * again with only its manifest read while no directory of the path has changed.

@@ -5,7 +5,7 @@
 # ONLY=<test name> runs one test (tests/sabotage.py turns each guard off and runs the test that must go red).
 # PLUGIN_QUALIFY_BUILD=<a plugin-qualify checkout's native/build> also runs its real prober and lv2_measure over its own
 # instrument fixtures; without it those tests say they skipped.
-import json, os, resource, shutil, signal, subprocess, sys, tempfile, time
+import json, os, pwd, resource, shutil, signal, subprocess, sys, tempfile, time
 
 try:
     import jsonschema
@@ -324,6 +324,30 @@ def the_child_runs_confined_as_a_daemon_worker_does():
     check(status.get("Seccomp", "").strip() == "2", "the child runs under a seccomp filter: %s" % status)
     fds = {int(l.split()[1]): (l.split(" ", 2) + [""])[2] for l in lines if l.startswith("fd ")}
     check(set(fds) <= {0, 1, 2, 3}, "the child holds stdin, stdout, stderr and the step records only: %s" % fds)
+
+
+@test
+def a_child_gets_its_users_home_when_the_caller_gives_none():
+    """plugin-hostd#414: a unit with no User= starts the daemon, and so the probe, with no HOME, and Surge XT's scan dies
+    on SIGSEGV without one, so its add answered that the scan wrote no panel. The probe's child gets the home of its
+    user (its passwd entry) when HOME is unset or empty; a HOME the caller gives is passed on as it is"""
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-home.")
+    scan = os.path.join(ROOT, "tests", "fixtures", "fields", "clap-panel-scan.json")
+    child = os.path.join(work, "scan-json-home")
+    with open(child, "w") as f:
+        f.write("#!/bin/sh\n[ \"$1\" = --json ] && [ \"$HOME\" = \"$WANT_HOME\" ] || exit 9\ncat '%s'\n" % scan)
+    os.chmod(child, 0o700)
+    target = "clap:controls.clap#org.freemixer.plugin-qualify.fixture.controls"
+    home = pwd.getpwuid(os.getuid()).pw_dir
+    for given, want in ((None, home), ("", home), ("/elsewhere", "/elsewhere")):
+        env = {k: v for k, v in os.environ.items() if k != "HOME"}
+        env["WANT_HOME"] = want
+        if given is not None:
+            env["HOME"] = given
+        p = subprocess.run([PROBE, "panel", "--child", child, target], capture_output=True, text=True, timeout=60, env=env)
+        check(p.returncode == 0 and "panel" in json.loads(p.stdout or "{}"),
+              "a caller whose HOME is %r gives the child HOME=%s (exit %d: %s)" % (given, want, p.returncode, p.stderr.strip()))
+    shutil.rmtree(work)
 
 
 @test

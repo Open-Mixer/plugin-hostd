@@ -7,6 +7,10 @@
 #define _GNU_SOURCE
 #endif
 #include <errno.h>
+#include <limits.h>
+#include <pwd.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <stddef.h>
 #include <unistd.h>
 #include <linux/audit.h>
@@ -154,6 +158,27 @@ static void close_inherited(const int *keep, int n)
             close((int)fd);
 }
 
+/* "HOME=<dir>", ready before any fork so a child sets it with putenv and no lookup of its own; empty: none kept */
+static char g_child_home[PATH_MAX + 8];
+
+int proc_child_home_prepare(void)
+{
+    const char *home = getenv("HOME");
+    const struct passwd *pw;
+
+    g_child_home[0] = '\0';
+    if (home && *home)
+        return 0;
+    pw = getpwuid(getuid());
+    if (!pw || !pw->pw_dir || !*pw->pw_dir ||
+        snprintf(g_child_home, sizeof(g_child_home), "HOME=%s", pw->pw_dir) >= (int)sizeof(g_child_home))
+    {
+        g_child_home[0] = '\0';
+        return 0;
+    }
+    return 1;
+}
+
 int proc_confine(const int *keep, int nkeep)
 {
     /* nothing the process execs can gain a privilege (setuid, file capabilities); real-time scheduling comes from
@@ -161,6 +186,14 @@ int proc_confine(const int *keep, int nkeep)
      * process that cannot have it is not run */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return -1;
+    /* a plugin may need a HOME (Surge XT dies without one, #414): the one proc_child_home_prepare kept, if any */
+    if (g_child_home[0])
+    {
+        const char *home = getenv("HOME");
+
+        if (!home || !*home)
+            (void)putenv(g_child_home);
+    }
     close_inherited(keep, nkeep);
     confine_syscalls();
     return 0;
