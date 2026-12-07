@@ -30,7 +30,10 @@
  *   window <label> peak <dBFS> rms <dBFS> hz <f> bright <r> frames <n> xruns <k>
  * where peak and rms are over in_1 and in_2, hz is in_1's rising zero crossings per second (a pitch for one note),
  * bright is the RMS of in_1's first difference over its RMS (it grows with the high partials), and xruns counts the
- * server's xruns while the window was open. A silent window prints -inf. "done" ends the run. */
+ * server's xruns while the window was open. A silent window prints -inf. "done" ends the run.
+ * With a third argument, in_1 and in_2 are written there, interleaved float32, from the first cycle after "go" to the
+ * scenario's end: the same frames of two runs of one scenario line up, so a caller can compare two takes sample by
+ * sample (a restored state against the one saved). */
 
 #include <jack/jack.h>
 #include <jack/midiport.h>
@@ -66,6 +69,8 @@ static volatile int g_go, g_xruns;
 static volatile jack_nframes_t g_now;
 static int g_next_ev;
 static float g_prev = 0.0f;
+static float *g_rec;                    // in_1 and in_2 interleaved, g_rec_frames long: NULL when nothing is recorded
+static jack_nframes_t g_rec_frames;
 static int g_zstate = 0;
 
 static int xrun(void *arg)
@@ -93,6 +98,11 @@ static int process(jack_nframes_t n, void *arg)
 
         if (p)
             memcpy(p, e->b, e->len);
+    }
+    for (jack_nframes_t i = 0; g_rec && i < n && t0 + i < g_rec_frames; i++)
+    {
+        g_rec[2 * (t0 + i)] = s[0][i];
+        g_rec[2 * (t0 + i) + 1] = s[1][i];
     }
     for (int w = 0; w < g_nwin; w++)
     {
@@ -147,7 +157,7 @@ int main(int argc, char **argv)
 
     if (!f)
     {
-        fprintf(stderr, "usage: jack-instrument-probe <scenario> [client name]\n");
+        fprintf(stderr, "usage: jack-instrument-probe <scenario> [client name [record.f32]]\n");
         return 2;
     }
     c = jack_client_open(name, JackNoStartServer | JackUseExactName, NULL);
@@ -199,6 +209,12 @@ int main(int argc, char **argv)
     if (open >= 0)
         g_win[open].to = at;
     fclose(f);
+    if (argc > 3 && !(g_rec = calloc((size_t)at * 2u + 2u, sizeof(float))))
+    {
+        fprintf(stderr, "no memory for %u frames\n", at);
+        return 1;
+    }
+    g_rec_frames = at;
     g_midi = jack_port_register(c, "midi_out", JACK_DEFAULT_MIDI_TYPE, JackPortIsOutput, 0);
     g_in[0] = jack_port_register(c, "in_1", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
     g_in[1] = jack_port_register(c, "in_2", JACK_DEFAULT_AUDIO_TYPE, JackPortIsInput, 0);
@@ -241,7 +257,17 @@ int main(int argc, char **argv)
     }
     while (g_now < at)
         usleep(2000);
-    printf("done\n");
     jack_client_close(c);
+    if (g_rec)
+    {
+        FILE *r = fopen(argv[3], "wb");
+
+        if (!r || fwrite(g_rec, sizeof(float) * 2u, g_rec_frames, r) != g_rec_frames || fclose(r) != 0)
+        {
+            fprintf(stderr, "cannot write %s\n", argv[3]);
+            return 1;
+        }
+    }
+    printf("done\n");
     return 0;
 }

@@ -1,5 +1,5 @@
 #!/bin/bash
-# table.sh <file>...: the chains-vs-processes and grouping-vs-processes rows of omx-bench/1 documents as markdown:
+# table.sh [--before <doc>] <file>...: the chains-vs-processes and grouping-vs-processes rows of omx-bench/1 documents as markdown:
 # the figures with their spread, the ratios of one process per plugin to one chain, the xruns summed per mode.
 set -euo pipefail
 

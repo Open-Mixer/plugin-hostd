@@ -116,6 +116,45 @@ file manifest.ttl
 file amp.so" ]; check $? "a bundle directory with a space: its own file:// IRI names a file of the bundle (rc $rc: $(cat "$work/err"))"
 [ "$rc" -eq 0 ] || echo "$out" | sed 's/^/     /'
 
+# a plugin whose lv2:binary is in the file its manifest links (rdfs:seeAlso), as eq10q's sapistaEQv2.lv2 and
+# lv2-stereo-mixer write it on Zynthian, with a GTK UI bridge bundle earlier in the path whose manifest names the plugin
+# too and holds a ui:binary (KXStudio's lv2-gtk-ui-bridge.lv2): the plugin's own bundle is the root, the UI bundle is
+# no candidate, and the binary the linked file names is listed (plugin-qualify#274: 20 records refused
+# binary-not-in-files, their pins holding the bridge's manifest or no binary)
+mkdir -p "$work/lv2a/a-ui-bridge.lv2" "$work/lv2b/sapista-fixture.lv2"
+cat > "$work/lv2a/a-ui-bridge.lv2/manifest.ttl" <<'TTL'
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix ui:   <http://lv2plug.in/ns/extensions/ui#> .
+@prefix gtk2: <https://kx.studio/lv2-gtk2-ui-bridge> .
+gtk2: a ui:X11UI ; ui:binary <lv2-gtk-ui-bridge.so> .
+<urn:plugin-hostd:test:see-also-binary> ui:ui gtk2: .
+TTL
+: > "$work/lv2a/a-ui-bridge.lv2/lv2-gtk-ui-bridge.so"
+sabundle=$work/lv2b/sapista-fixture.lv2
+cat > "$sabundle/manifest.ttl" <<'TTL'
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<urn:plugin-hostd:test:see-also-binary> a lv2:Plugin ; rdfs:seeAlso <eq1qm.ttl> .
+<urn:plugin-hostd:test:see-also-other> a lv2:Plugin ; rdfs:seeAlso <gate.ttl> .
+TTL
+cat > "$sabundle/eq1qm.ttl" <<'TTL'
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+<urn:plugin-hostd:test:see-also-binary> a lv2:Plugin ; lv2:binary <eq1qm.so> ; lv2:port [ a lv2:AudioPort ] .
+TTL
+printf '@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:plugin-hostd:test:see-also-other> lv2:binary <gate.so> .\n' > "$sabundle/gate.ttl"
+: > "$sabundle/eq1qm.so"
+: > "$sabundle/gate.so"
+printf 'lv2_path %s:%s\n' "$work/lv2a" "$work/lv2b" > "$work/conf-see-also"
+out=$("$daemon" -c "$work/conf-see-also" --pin-files urn:plugin-hostd:test:see-also-binary 2>"$work/err"); rc=$?
+[ $rc -eq 0 ] && [ "$out" = "root $sabundle
+file manifest.ttl
+file eq1qm.ttl
+file eq1qm.so" ]; check $? "an LV2 plugin whose binary is in its linked file: its own bundle, not a UI bundle that names it, and that binary (rc $rc: $(cat "$work/err"))"
+[ "$out" = "root $sabundle
+file manifest.ttl
+file eq1qm.ttl
+file eq1qm.so" ] || echo "$out" | sed 's/^/     /'
+
 out=$("$daemon" -c "$work/conf" --pin-files "clap:/usr/lib/clap/some plugin.clap#org.example.x"); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "root /usr/lib/clap
 file some%20plugin.clap" ]; check $? "a CLAP plugin: its .clap file beside its directory, one percent-encoded word"

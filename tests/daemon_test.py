@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
 import scan_fixture
-from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, resp, run_tests, wait_for
+from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
@@ -1361,20 +1361,21 @@ def cores_of(d, insts):
 
 
 @test
-def four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one():
+def three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one():
     """placement spread, the default: the cpu of least capacity in the daemon's mask (the lowest of a tie) is the
     reserved core, the daemon and every
     thread of it are pinned there, and every worker is pinned to all the audio cores, never to one core of its own: a
     chain of workers linked in series hops core to core, and each hop onto a core of its own is a cold wakeup
-    (docs/placement.md, 1100 xruns in 48-worker chains at 96 kHz/64 against 3 for jalv)"""
+    (docs/placement.md, 1100 xruns in 48-worker chains at 96 kHz/64 against 3 for jalv). Three audio threads fit the
+    three audio cores, so nothing is lent"""
     cpus = four_cpus()
     audio, rsv = audio_of(cpus), reserved_cpu(cpus)
     d = daemon(cpus=cpus)
     try:
-        for n in range(4):
+        for n in range(3):
             d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
-        got = cores_of(d, range(4))
-        check(got == [(None, audio)] * 4, "each worker on all the audio cores %s, no core of its own: %s" % (sorted(audio), got))
+        got = cores_of(d, range(3))
+        check(got == [(None, audio)] * 3, "each worker on all the audio cores %s, no core of its own: %s" % (sorted(audio), got))
         pid = d.proc.pid
         check(all(allowed(pid, t) == {rsv} for t in threads(pid)), "every thread of the daemon is on cpu %d: %s" %
               (rsv, [(t, allowed(pid, t)) for t in threads(pid)]))
@@ -1387,17 +1388,85 @@ def four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_d
         d.close()
 
 
+def masks(d, insts):
+    """the mask of every thread of the worker of each instance, one set per thread"""
+    out = []
+    for i in insts:
+        _, w = d.wait_up(i)
+        out.append([allowed(w["pid"], t) for t in threads(w["pid"])])
+    return out
+
+
+@test
+def a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back():
+    """plugin-hostd#447: four instruments in workers of their own on a Pi 5's three audio cores ran two to a core, and
+    the period's DSP load doubled (16.4 % against 9.4 % for omx-clap-host on four cores, Surge XT at 192 kHz/256). While
+    the audio threads (one per instance, one per chain) outnumber the audio cores, every worker the policy pins, every
+    thread of it, is on the audio cores and the reserved one; the daemon stays on the reserved core; and once the
+    threads fit again they are back on the audio cores (docs/placement.md, Lending the reserved core)"""
+    cpus = four_cpus()
+    audio, rsv = audio_of(cpus), reserved_cpu(cpus)
+    every = set(cpus)
+    d = daemon(cpus=cpus)
+    try:
+        for n in range(3):
+            d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
+        check(cores_of(d, range(3)) == [(None, audio)] * 3, "three threads fit the audio cores: %s" % cores_of(d, range(3)))
+        d.expect("add fake:3 3", "resp 3")
+        wait_for(lambda: all(m == [every] * len(m) for m in masks(d, range(4))),
+                 "every thread of the four workers on the audio cores and the reserved one %s: %s" % (sorted(every), masks(d, range(4))))
+        check(cores_of(d, range(4)) == [(None, every)] * 4, "worker_list still names no core: %s" % d.workers())
+        pid = d.proc.pid
+        check(all(allowed(pid, t) == {rsv} for t in threads(pid)), "the daemon stays on cpu %d: %s" %
+              (rsv, [(t, allowed(pid, t)) for t in threads(pid)]))
+        # a respawn while the core is lent starts with the lent mask
+        _, w = d.holder(1)
+        os.kill(w["pid"], signal.SIGKILL)
+        wait_for(lambda: d.holder(1)[1]["pid"] != w["pid"] and d.holder(1)[1]["state"] == "up", "worker of 1 respawned")
+        check(cores_of(d, [1]) == [(None, every)], "the respawned worker borrows the reserved core too: %s" % cores_of(d, [1]))
+        # one worker fewer: three threads fit, every worker goes back to the audio cores
+        d.expect("remove 3", "resp 0")
+        wait_for(lambda: all(m == [audio] * len(m) for m in masks(d, range(3))),
+                 "back on the audio cores %s: %s" % (sorted(audio), masks(d, range(3))))
+    finally:
+        d.close()
+
+
+@test
+def a_pool_counts_one_audio_thread_per_instance():
+    """the count that lends the reserved core is of audio threads, not of workers: a pool's worker runs one JACK client
+    per instance, so two in a pool and two of their own are four threads in three workers on three audio cores, and
+    the reserved core is lent"""
+    cpus = four_cpus()
+    audio = audio_of(cpus)
+    every = set(cpus)
+    d = daemon(cpus=cpus)
+    try:
+        d.expect("add fake:0 0 pool:p", "resp 0")
+        d.expect("add fake:1 1 pool:p", "resp 1")
+        d.expect("add fake:2 2", "resp 2")
+        check(cores_of(d, range(3)) == [(None, audio)] * 3, "three threads fit: %s" % cores_of(d, range(3)))
+        d.expect("add fake:3 3", "resp 3")
+        wait_for(lambda: cores_of(d, range(4)) == [(None, every)] * 4, "two pooled and two own are four threads: %s" % d.workers())
+    finally:
+        d.close()
+
+
 @test
 def audio_cores_names_the_cores_and_a_core_outside_the_mask_refuses_the_start():
     cpus = four_cpus()
     d = daemon(cpus=cpus, conf={"audio_cores": "%d,%d" % (cpus[2], cpus[3])})
     try:
-        for n in range(3):
+        for n in range(2):
             d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
-        check(cores_of(d, range(3)) == [(None, {cpus[2], cpus[3]})] * 3, "each worker on the two audio cores: %s" % d.workers())
+        check(cores_of(d, range(2)) == [(None, {cpus[2], cpus[3]})] * 2, "each worker on the two audio cores: %s" % d.workers())
         pid = d.proc.pid
         check(all(allowed(pid, t) == {cpus[0], cpus[1]} for t in threads(pid)), "the daemon on the other two: %s" %
               [allowed(pid, t) for t in threads(pid)])
+        # a third thread on two audio cores: the reserved ones, both, are lent; the daemon stays on them alone
+        d.expect("add fake:2 2", "resp 2")
+        wait_for(lambda: cores_of(d, range(3)) == [(None, set(cpus))] * 3, "three workers on all four cpus: %s" % d.workers())
+        check(all(allowed(pid, t) == {cpus[0], cpus[1]} for t in threads(pid)), "the daemon still on its two")
     finally:
         d.close()
     # a cpu outside the daemon's mask, a word that is no cpu list, a range with no end
@@ -1413,9 +1482,9 @@ def audio_cores_names_the_cores_and_a_core_outside_the_mask_refuses_the_start():
 @test
 def a_known_cost_pins_no_worker_to_a_core_of_its_own():
     """qualification records at group_rate and group_quantum, one of 60 % of a core and four of 10 %: the costs place no
-    worker on a core of its own, every worker is on all the audio cores, the ones with no record as well"""
+    worker on a core of its own, every worker is on one mask, the ones with no record as well: six audio threads on three
+    audio cores, so the audio cores and the reserved one lent (plugin-hostd#447)"""
     cpus = four_cpus()
-    audio = audio_of(cpus)
     p = Plugins()
     d = p.daemon(conf={"require_pins": 0}, cpus=cpus)
     try:
@@ -1425,8 +1494,8 @@ def a_known_cost_pins_no_worker_to_a_core_of_its_own():
         for n in range(1, 6):
             d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
         d.expect("add fake:x 6", "resp 6")
-        got = cores_of(d, range(1, 7))
-        check(got == [(None, audio)] * 6, "every worker on all the audio cores: %s" % got)
+        wait_for(lambda: cores_of(d, range(1, 7)) == [(None, set(cpus))] * 6,
+                 "every worker on the audio cores and the lent one: %s" % cores_of(d, range(1, 7)))
     finally:
         d.close()
         p.close()
@@ -2970,6 +3039,31 @@ def a_worker_the_daemon_stops_on_a_pin_refusal_blames_and_drops_nothing():
 
 
 @test
+def an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms():
+    """a plugin slower to instantiate than rpc_timeout_ms (GxDetune 16.4 s on a Pi 5, plugin-hostd#392) is added, and its
+    replay on a respawn too: an add waits add_timeout_ms. Another command still waits rpc_timeout_ms, and an add slower
+    than add_timeout_ms is stopped as before"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000})
+    try:
+        start = time.monotonic()
+        d.expect("add fake:slow_add_900 0", "resp 0")
+        took = time.monotonic() - start
+        check(took >= 0.9, "the add was answered when the instantiation ended: %.2f s" % took)
+        k, w = d.wait_up(0)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        check(not [l for l in d.log().splitlines() if "did not answer 'add" in l],
+              "neither the add nor its replay was stopped: %s" % d.log()[-400:])
+        r = d.send("param_set 0 wedge 1")
+        check(r == resp("VERB_DROPPED"), "any other command still waits rpc_timeout_ms: " + r)
+        r = d.send("add fake:slow_add_4000 1")
+        check(r == "resp -102", "an add slower than add_timeout_ms is stopped: " + r)
+    finally:
+        d.close()
+
+
+@test
 def a_worker_that_will_not_leave_on_sigterm_does_not_hold_the_daemon_up_while_it_is_stopped():
     """a worker that does not answer (and ignores SIGTERM, stuck in a plugin) is stopped by the daemon: SIGTERM at once,
     SIGKILL once PROC_TERM_GRACE_MS has passed, and the daemon serves the others meanwhile: the verb that timed out is
@@ -3629,8 +3723,10 @@ def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_p
 
 @test
 def under_first_use_the_store_places_a_plugin_by_its_verdict():
-    """first-use: a record that says in-process (suitable) lets the plugin share a worker; one whose isolated step ran
-    it alone says isolated, and it gets a worker of its own; a learned pin is not needed for either"""
+    """first-use: a record that says in-process (suitable) lets the plugin share a worker, even with an isolated step
+    that ran it alone, which never stands over in-process (store spec 3.7, plugin-db-qualification#131); one whose
+    isolated step stands (no verdict word beside it) says isolated, and it gets a worker of its own; a learned pin is
+    not needed for either"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
@@ -3646,6 +3742,14 @@ def under_first_use_the_store_places_a_plugin_by_its_verdict():
         finally:
             d.close()
         put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.holder(0)[1]["place"] == "pool:shared", "a step's isolated does not stand over in-process: %s" % d.workers())
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "unknown", steps=[("isolated", "isolated")])])
         d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
             d.expect("policy_set * pool:shared", "resp 0")
@@ -3716,6 +3820,56 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
         p.close()
 
 
+OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "open-count.so")))
+
+
+@test
+def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
+    """plugin-hostd#422: the add of an LV2 plugin the daemon has not loaded before walks the LV2 path for the plugin's
+    bundle and, for its worker's world, for its data bundles. Both are one walk: no other bundle's manifest is read twice
+    by one add (it was 1027 manifests from a path of 507 bundles, each read twice, tests/add_cost.py), and the next
+    add of the same plugin walks none"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    count = os.path.join(p.dir, "opens.log")
+    others = 30
+    try:
+        for k in range(others):
+            bundle = os.path.join(p.lv2_dir, "other%02d.lv2" % k)
+            os.makedirs(bundle)
+            write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % ("urn:test:other:%d" % k)).encode())
+        scheme, _, hexd = fake_layout().partition(":")
+        files = [(f, sha(os.path.join(p.bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+        put_store(store, [{"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable"}])
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT,
+                          "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": p.lv2_dir})
+
+        def manifests_read(since):
+            with open(count) as f:
+                f.seek(since)
+                lines = [l.split(" ", 1) for l in f.read().splitlines()]
+            return [path for pid, path in lines if int(pid) == d.proc.pid and path.endswith("/manifest.ttl")
+                    and "/other" in path]
+        try:
+            since = os.path.getsize(count) if os.path.exists(count) else 0
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            check(d.holder(0)[1]["state"] == "up", "the plugin runs: %s" % d.workers())
+            read = manifests_read(since)
+            twice = sorted(set(m for m in read if read.count(m) > 1))
+            check(len(set(read)) == others, "the walk read every other bundle's manifest: %d of %d" % (len(set(read)), others))
+            check(not twice, "one add read %d manifests %d times: %s read more than once" % (others, len(read), twice[:3]))
+            since = os.path.getsize(count)
+            d.expect("add %s 1" % LV2_URI, "resp 1")
+            check(manifests_read(since) == [], "the plugin's next add walks no path: %s" % manifests_read(since)[:3])
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 @test
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
@@ -3735,6 +3889,73 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
             w = d.holder(0)[1]
             check(w["place"] == "own" and w["state"] == "up", "it is live, by the store's verdict: %s" % w)
             check(spool_requests(p) == {}, "its request is answered: %s" % spool_requests(p))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112():
+    """plugin-hostd#424, the Zynthian Pi's first-use proof: a CLAP whose code no record of the qualification store holds
+    is held at its first add under first-use (no worker, one spool request, qualify_requested once, instance_info
+    no-verdict), whether the store holds no record of it or a record of other code. The pin of an ELF file is its
+    elf-load/1 digest, the segments the loader maps: bytes appended past them (the Pi's probe, five bytes on the .clap)
+    are the same code, so the record of the qualified build still holds for it and it is admitted, as the Pi saw"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    one, code = (os.path.join(p.dir, n) for n in ("one.so", "code.so"))
+    build_elf(p, one, "one/build")
+    build_elf(p, code, "one/build", define="43")
+    pin_one, pin_code = pin_digest(one)[0], pin_digest(code)[0]
+    check(pin_one != pin_code, "the injection landed: the code change has another pin (%s, %s)" % (pin_one[:12], pin_code[:12]))
+
+    def held_with_one_request(d, inst, digest):
+        d.expect("add %s %d" % (p.clap_uri, inst), "resp %d" % inst)
+        check(d.workers() == {}, "no worker holds the plugin whose code no record holds: %s" % d.workers())
+        check(p.received() == [], "no worker was asked anything: %s" % p.received())
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        d.expect("instance_info %d" % inst, held_info("no-verdict"))
+        req = spool_requests(p)
+        check(len(req) == 1, "exactly one request is in the spool: %s" % req)
+        check(list(req.values())[0] == ["uri %s" % p.clap_uri, "file omx-fault.clap %s" % digest],
+              "the request names the files as they are now: %s" % req)
+        d.expect("add %s %d" % (p.clap_uri, inst + 1), "resp %d" % (inst + 1))
+        check(d.workers() == {} and len(spool_requests(p)) == 1, "a second add is held too and asks nothing more: %s %s"
+              % (d.workers(), spool_requests(p)))
+        check(len([e for e in d.events if e.startswith("qualify_requested")]) == 1, "said once: %s" % d.events)
+
+    try:
+        # a store that holds no record of the plugin at all
+        put_store(store, [])
+        shutil.copyfile(code, p.clap)
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # a store whose record of the plugin is of other code: the qualified build, not these bytes
+        put_store(store, [store_pin(p, "suitable", digest=pin_one, steps=[("isolated", "isolated")])])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            held_with_one_request(d, 0, pin_code)
+        finally:
+            d.close()
+        shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        # positive control, the Pi's probe: the qualified build with five bytes appended is other bytes and the same
+        # code, so the record holds and the add is live in a worker of its own
+        with open(one, "rb") as f:
+            write(p.clap, f.read() + b"xxxxx")
+        check(sha(p.clap) != sha(one) and pin_digest(p.clap)[0] == pin_one,
+              "appended bytes change the file and not its pin: %s %s" % (sha(p.clap)[:12], pin_digest(p.clap)[0][:12]))
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            w = d.holder(0)[1]
+            check(w["place"] == "own" and w["state"] == "up", "the record of its code admits it: %s" % w)
+            check(spool_requests(p) == {}, "a plugin whose code a record holds asks for no check: %s" % spool_requests(p))
         finally:
             d.close()
     finally:
@@ -4111,7 +4332,8 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
               "the request names the uri and the file it hashed: %s" % lines)
         check(not [n for n in os.listdir(os.path.join(os.path.dirname(p.store), "qualify")) if not n.endswith(".request")],
               "no temporary file is left in the spool")
-        d.expect("instance_info 0", resp("WORKER_SPAWN"))
+        # a controller that connects late asks and reads the true state, not a dead worker's -503 (protocol#221)
+        d.expect("instance_info 0", held_info("no-verdict"))
         d.expect("remove 0", "resp 0")
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         d.expect("add %s 1" % p.clap_uri, "resp 1")
@@ -4157,10 +4379,13 @@ def a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112():
         d.expect("pin_reload", "resp 0")
         d.expect("add %s 1" % p.clap_uri, refused)
         check(d.workers() == {} and p.received() == [], "still no worker: %s %s" % (d.workers(), p.received()))
+        d.expect("instance_info 0", held_info("refused"))
         check(spool_requests(p) == {}, "a verdict, a refusal too, answers the request: %s" % spool_requests(p))
         d.expect("pin_accept %s" % p.clap_uri, "resp 0")
         w = d.holder(0)[1]
         check(w["place"] == "own" and w["inst"] == [0], "after pin_accept it is live, alone: %s" % w)
+        info = d.send("instance_info 0").split()
+        check(info[2] == d.holder(0)[0] and info[4] == "up", "once live, instance_info names its worker: %s" % info)
         d.expect("add %s 1" % p.clap_uri, "resp 1")
         d.expect("pin_clear %s" % p.clap_uri, "resp 0")
         d.expect("add %s 2" % p.clap_uri, refused)
@@ -6879,7 +7104,9 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         d.expect(pin, "resp 0")
         d.expect("add %s 0" % uri, "resp 0")
         wait_for(lambda: answered(d, uri, s.clap_name()), "descriptor_get answers %s" % s.clap_name())
-        check(s.scans() == ["clap:%s#%s" % (path, CLAP_ID)], "the probe is run for the decoded path: %s" % s.scans())
+        # plugin-hostd#414: the probe is given the uri as it is written and decodes it once itself; a daemon that
+        # decoded it first would decode a file named a%2520b.clap twice
+        check(s.scans() == [uri], "the probe is given the uri as written, %s: %s" % (uri, s.scans()))
         check(['add "clap:%s#%s" 0' % (path, CLAP_ID)] == [c for c in sent_to(env["FAKE_LOG"]) if c.startswith("add ")],
               "the worker is given the decoded path, one quoted word: %s" % sent_to(env["FAKE_LOG"]))
         write(path, b"another build")

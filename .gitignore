@@ -5,6 +5,7 @@ tests/plugin-hostd-alloc-fail
 tests/alloc-fail-objs/
 tests/plan-refused-objs/
 tests/plugin-hostd-plan-refused
+tests/reader_absent_test
 tests/plan-refused.out
 tests/*.clap
 __pycache__/
