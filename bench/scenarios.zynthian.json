@@ -205,20 +205,16 @@
      "zynaddsubfx",
      "-U",
      "-A=0",
-     "-o",
+     "-b",
      "{frames}",
      "-r",
      "{rate}",
      "-I",
      "jack",
      "-O",
-     "jack",
-     "-L",
-     "{zyn_preset}"
+     "jack"
     ],
-    "vars": {
-     "zyn_preset": "/usr/share/zynaddsubfx/banks/Pads/0033-Soft Pad.xiz"
-    },
+    "vars": {},
     "midi": true
    },
    "set": "zynthian",
@@ -791,6 +787,36 @@
    "family": "zynthian-rack"
   },
   {
+   "id": "zy-many-sfizz",
+   "title": "Sfizz on 8 channels, chords into every one",
+   "plugins": [
+    "zy-sfizz"
+   ],
+   "repeat": 8,
+   "strips": 8,
+   "parallel": true,
+   "polyphony": [
+    4
+   ],
+   "set": "zynthian",
+   "family": "zynthian-synth-many"
+  },
+  {
+   "id": "zy-many-pianoteq",
+   "title": "Pianoteq on 4 channels, chords into every one",
+   "plugins": [
+    "zy-pianoteq"
+   ],
+   "repeat": 4,
+   "strips": 4,
+   "parallel": true,
+   "polyphony": [
+    4
+   ],
+   "set": "zynthian",
+   "family": "zynthian-synth-many"
+  },
+  {
    "id": "zy-native-rack-zynaddsubfx",
    "title": "rack: ZynAddSubFX natively into three hosted effects",
    "plugins": [
@@ -964,6 +990,28 @@
    {
     "host": "H2",
     "mode": "auto"
+   }
+  ],
+  "zynthian-synth-many": [
+   {
+    "host": "H2",
+    "mode": "individual"
+   },
+   {
+    "host": "H2",
+    "mode": "pool-add"
+   },
+   {
+    "host": "H2",
+    "mode": "auto"
+   },
+   {
+    "host": "H3",
+    "mode": "shared-process"
+   },
+   {
+    "host": "H4",
+    "mode": "individual"
    }
   ]
  }
