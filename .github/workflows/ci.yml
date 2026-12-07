@@ -32,7 +32,7 @@ concurrency:
 jobs:
   trigger-gate:
     name: only this workflow runs on a pull request
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
   # is trixie arm64, run on the ARM runner, since the -dev debs are arm64-only and an amd64 container cannot install them
   checks:
     name: which deb cells this run covers
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       deb: ${{ steps.m.outputs.deb }}
@@ -63,7 +63,7 @@ jobs:
   # on a v* tag; fast-release dispatches this workflow on a release head.
   changes:
     name: what the pull request changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       packages: ${{ steps.diff.outputs.packages }}
@@ -78,7 +78,7 @@ jobs:
 
   test:
     name: build and test
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     # 90: the guards step alone is ~52 minutes on the 4-core runner, steady with no hung arm (545 arms, ~11 a minute;
     # the jack arms run one at a time), after ~12 minutes of build and tests: 60 cancelled it mid-table
     timeout-minutes: 90
@@ -389,7 +389,7 @@ jobs:
     name: RPMs (fc45, ${{ matrix.arch }}), installed in a clean root
     needs: changes
     if: needs.changes.outputs.packages == 'true'
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -882,7 +882,7 @@ jobs:
   # no Zynthian UI.
   zynthian-chain:
     name: a Zynthian chain of omx-plugins members, run by omx-clap-host, its audio measured member by member
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     container:
       image: fedora:45
