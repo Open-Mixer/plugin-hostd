@@ -857,6 +857,21 @@ test-preset-identity: $(PROG_TEST) plugin-hostd-probe tests/stress.clap tests/ja
 	SURGE_CLAP=$(SURGE_CLAP) SURGE_FACTORY_PATCH=$(SURGE_FACTORY_PATCH) PATH=$(abspath .):$$PATH \
 	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
 
+# an instrument's state saved by preset_save loads back (#446): a real LV2 instrument, mda Piano (mda-lv2), through
+# omx-clap-host's LV2 adapter, and a real CLAP one, Surge XT, through the daemon over jack in a PipeWire of its own
+# (JACK_SERVER=jackd for JACK2's dummy backend, as on the Pi). A plugin that is not installed stops the run, never a skip.
+MDA_PIANO_URI ?= http://drobilla.net/plugins/mda/Piano
+
+.PHONY: test-preset-round-trip
+test-preset-round-trip: $(PROG_TEST) plugin-hostd-probe tests/stress.clap tests/jack_levels
+	@for f in "$(SURGE_CLAP)" "$(OMX_CLAP_HOST)"; do \
+	    [ -e "$$f" ] || { echo "test-preset-round-trip: missing '$$f' (Surge XT: clap-surge-xt and surge-xt; omx-clap-host)" >&2; exit 2; }; \
+	done
+	@lv2ls 2>/dev/null | grep -qx "$(MDA_PIANO_URI)" || { echo "test-preset-round-trip: no LV2 plugin $(MDA_PIANO_URI) (mda-lv2), or no lv2ls (lilv)" >&2; exit 2; }
+	JACK_E2E_PY=preset_round_trip_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	PLUGIN_HOSTD_PROBE=$(abspath plugin-hostd-probe) SURGE_CLAP=$(SURGE_CLAP) MDA_PIANO_URI=$(MDA_PIANO_URI) PATH=$(abspath .):$$PATH \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
+
 # test-jack against JACK2's jackd (the server Zynthian runs) instead of pipewire's own jack implementation
 test-jack2:
 	$(MAKE) test-jack JACK_SERVER=jackd
