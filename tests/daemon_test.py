@@ -1361,20 +1361,21 @@ def cores_of(d, insts):
 
 
 @test
-def four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one():
+def three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one():
     """placement spread, the default: the cpu of least capacity in the daemon's mask (the lowest of a tie) is the
     reserved core, the daemon and every
     thread of it are pinned there, and every worker is pinned to all the audio cores, never to one core of its own: a
     chain of workers linked in series hops core to core, and each hop onto a core of its own is a cold wakeup
-    (docs/placement.md, 1100 xruns in 48-worker chains at 96 kHz/64 against 3 for jalv)"""
+    (docs/placement.md, 1100 xruns in 48-worker chains at 96 kHz/64 against 3 for jalv). Three audio threads fit the
+    three audio cores, so nothing is lent"""
     cpus = four_cpus()
     audio, rsv = audio_of(cpus), reserved_cpu(cpus)
     d = daemon(cpus=cpus)
     try:
-        for n in range(4):
+        for n in range(3):
             d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
-        got = cores_of(d, range(4))
-        check(got == [(None, audio)] * 4, "each worker on all the audio cores %s, no core of its own: %s" % (sorted(audio), got))
+        got = cores_of(d, range(3))
+        check(got == [(None, audio)] * 3, "each worker on all the audio cores %s, no core of its own: %s" % (sorted(audio), got))
         pid = d.proc.pid
         check(all(allowed(pid, t) == {rsv} for t in threads(pid)), "every thread of the daemon is on cpu %d: %s" %
               (rsv, [(t, allowed(pid, t)) for t in threads(pid)]))
@@ -1387,17 +1388,85 @@ def four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_d
         d.close()
 
 
+def masks(d, insts):
+    """the mask of every thread of the worker of each instance, one set per thread"""
+    out = []
+    for i in insts:
+        _, w = d.wait_up(i)
+        out.append([allowed(w["pid"], t) for t in threads(w["pid"])])
+    return out
+
+
+@test
+def a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back():
+    """plugin-hostd#447: four instruments in workers of their own on a Pi 5's three audio cores ran two to a core, and
+    the period's DSP load doubled (16.4 % against 9.4 % for omx-clap-host on four cores, Surge XT at 192 kHz/256). While
+    the audio threads (one per instance, one per chain) outnumber the audio cores, every worker the policy pins, every
+    thread of it, is on the audio cores and the reserved one; the daemon stays on the reserved core; and once the
+    threads fit again they are back on the audio cores (docs/placement.md, Lending the reserved core)"""
+    cpus = four_cpus()
+    audio, rsv = audio_of(cpus), reserved_cpu(cpus)
+    every = set(cpus)
+    d = daemon(cpus=cpus)
+    try:
+        for n in range(3):
+            d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
+        check(cores_of(d, range(3)) == [(None, audio)] * 3, "three threads fit the audio cores: %s" % cores_of(d, range(3)))
+        d.expect("add fake:3 3", "resp 3")
+        wait_for(lambda: all(m == [every] * len(m) for m in masks(d, range(4))),
+                 "every thread of the four workers on the audio cores and the reserved one %s: %s" % (sorted(every), masks(d, range(4))))
+        check(cores_of(d, range(4)) == [(None, every)] * 4, "worker_list still names no core: %s" % d.workers())
+        pid = d.proc.pid
+        check(all(allowed(pid, t) == {rsv} for t in threads(pid)), "the daemon stays on cpu %d: %s" %
+              (rsv, [(t, allowed(pid, t)) for t in threads(pid)]))
+        # a respawn while the core is lent starts with the lent mask
+        _, w = d.holder(1)
+        os.kill(w["pid"], signal.SIGKILL)
+        wait_for(lambda: d.holder(1)[1]["pid"] != w["pid"] and d.holder(1)[1]["state"] == "up", "worker of 1 respawned")
+        check(cores_of(d, [1]) == [(None, every)], "the respawned worker borrows the reserved core too: %s" % cores_of(d, [1]))
+        # one worker fewer: three threads fit, every worker goes back to the audio cores
+        d.expect("remove 3", "resp 0")
+        wait_for(lambda: all(m == [audio] * len(m) for m in masks(d, range(3))),
+                 "back on the audio cores %s: %s" % (sorted(audio), masks(d, range(3))))
+    finally:
+        d.close()
+
+
+@test
+def a_pool_counts_one_audio_thread_per_instance():
+    """the count that lends the reserved core is of audio threads, not of workers: a pool's worker runs one JACK client
+    per instance, so two in a pool and two of their own are four threads in three workers on three audio cores, and
+    the reserved core is lent"""
+    cpus = four_cpus()
+    audio = audio_of(cpus)
+    every = set(cpus)
+    d = daemon(cpus=cpus)
+    try:
+        d.expect("add fake:0 0 pool:p", "resp 0")
+        d.expect("add fake:1 1 pool:p", "resp 1")
+        d.expect("add fake:2 2", "resp 2")
+        check(cores_of(d, range(3)) == [(None, audio)] * 3, "three threads fit: %s" % cores_of(d, range(3)))
+        d.expect("add fake:3 3", "resp 3")
+        wait_for(lambda: cores_of(d, range(4)) == [(None, every)] * 4, "two pooled and two own are four threads: %s" % d.workers())
+    finally:
+        d.close()
+
+
 @test
 def audio_cores_names_the_cores_and_a_core_outside_the_mask_refuses_the_start():
     cpus = four_cpus()
     d = daemon(cpus=cpus, conf={"audio_cores": "%d,%d" % (cpus[2], cpus[3])})
     try:
-        for n in range(3):
+        for n in range(2):
             d.expect("add fake:%d %d" % (n, n), "resp %d" % n)
-        check(cores_of(d, range(3)) == [(None, {cpus[2], cpus[3]})] * 3, "each worker on the two audio cores: %s" % d.workers())
+        check(cores_of(d, range(2)) == [(None, {cpus[2], cpus[3]})] * 2, "each worker on the two audio cores: %s" % d.workers())
         pid = d.proc.pid
         check(all(allowed(pid, t) == {cpus[0], cpus[1]} for t in threads(pid)), "the daemon on the other two: %s" %
               [allowed(pid, t) for t in threads(pid)])
+        # a third thread on two audio cores: the reserved ones, both, are lent; the daemon stays on them alone
+        d.expect("add fake:2 2", "resp 2")
+        wait_for(lambda: cores_of(d, range(3)) == [(None, set(cpus))] * 3, "three workers on all four cpus: %s" % d.workers())
+        check(all(allowed(pid, t) == {cpus[0], cpus[1]} for t in threads(pid)), "the daemon still on its two")
     finally:
         d.close()
     # a cpu outside the daemon's mask, a word that is no cpu list, a range with no end
@@ -1413,9 +1482,9 @@ def audio_cores_names_the_cores_and_a_core_outside_the_mask_refuses_the_start():
 @test
 def a_known_cost_pins_no_worker_to_a_core_of_its_own():
     """qualification records at group_rate and group_quantum, one of 60 % of a core and four of 10 %: the costs place no
-    worker on a core of its own, every worker is on all the audio cores, the ones with no record as well"""
+    worker on a core of its own, every worker is on one mask, the ones with no record as well: six audio threads on three
+    audio cores, so the audio cores and the reserved one lent (plugin-hostd#447)"""
     cpus = four_cpus()
-    audio = audio_of(cpus)
     p = Plugins()
     d = p.daemon(conf={"require_pins": 0}, cpus=cpus)
     try:
@@ -1425,8 +1494,8 @@ def a_known_cost_pins_no_worker_to_a_core_of_its_own():
         for n in range(1, 6):
             d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
         d.expect("add fake:x 6", "resp 6")
-        got = cores_of(d, range(1, 7))
-        check(got == [(None, audio)] * 6, "every worker on all the audio cores: %s" % got)
+        wait_for(lambda: cores_of(d, range(1, 7)) == [(None, set(cpus))] * 6,
+                 "every worker on the audio cores and the lent one: %s" % cores_of(d, range(1, 7)))
     finally:
         d.close()
         p.close()
