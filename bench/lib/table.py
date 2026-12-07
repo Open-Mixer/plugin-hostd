@@ -14,10 +14,22 @@ import soundness  # noqa: E402
 WINDOW_S = 10  # the window of a document that does not say its cycles: the runner's default
 
 
+VARIANT_LABELS = (("pool_max", "pool %s"), ("audio_cores", "cores %s"), ("thread_pool", "thread pool %s"),
+                  ("polyphony", "%s notes"))
+
+
+def variant(row, skip=()):
+    """the row's axes beside its mode, as words: `pool 8, cores 1-2`; empty for a row with none. `skip` leaves axes
+    out (a pool size has no meaning for the chain a pool row is set against)"""
+    return ", ".join(fmt % row[k] for k, fmt in VARIANT_LABELS if row.get(k) is not None and k not in skip)
+
+
 def label(row):
-    """the mode as the table names it: plugin-hostd's modes bare, the other hosts' with the host"""
+    """the mode as the table names it: plugin-hostd's modes bare, the other hosts' with the host; the variant after"""
     mode = row.get("mode", "-")
-    return mode if row["host"] == "H2" else "%s %s" % (row["host"], mode)
+    text = mode if row["host"] == "H2" else "%s %s" % (row["host"], mode)
+    v = variant(row)
+    return "%s (%s)" % (text, v) if v else text
 
 
 def figure(row, key, digits=None):
@@ -40,8 +52,9 @@ def jack_periods(doc):
 
 
 def family_rows(doc):
-    """the rows of the scenarios that compare ways of running the same strip: cvp<N>, cvc<N>, cvl<N> and grp<N>"""
-    return [r for r in doc["scenarios"] if re.match(r"^(cvp|cvc|cvl|grp)[0-9]+$", r["id"]) and "mode" in r]
+    """the rows of the scenarios that compare ways of running the same strip: cvp<N>, cvc<N>, cvl<N>, grp<N> and the
+    pedalboard pedal<N>"""
+    return [r for r in doc["scenarios"] if re.match(r"^(cvp|cvc|cvl|grp|pedal|strip)[0-9]+$", r["id"]) and "mode" in r]
 
 
 def unstable_rows(docs):
@@ -68,15 +81,16 @@ def cycle_figure(row, key):
 
 
 def order(row):
-    modes = {"individual": 0, "chain": 1, "chain-add": 2, "plan": 3, "pool": 4}
+    modes = {"auto": 0, "chain-add": 1, "chain": 2, "plan": 3, "pool": 4, "pool-add": 5, "individual": 6}
     return (row["id"], row["rate"], row["frames"], row.get("stress", "none") != "none", row["host"] != "H2",
-            modes.get(row["mode"], 4), row["host"])
+            modes.get(row["mode"], 4), row["host"], variant(row))
 
 
 def table(doc, bad=frozenset()):
     out = ["| scenario | rate/frames | N | stress | mode | procs | RSS MB | PSS MB | cpu_pct | ctx/cycle | invol/cycle |"
-           " jackd/cycle | DSP avg/max % | xruns | latency frames | repeats |",
-           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+           " jackd/cycle | DSP avg/max % | cycle end p99/max µs | xruns driver (clients, log) | latency frames |"
+           " repeats |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for r in sorted(family_rows(doc), key=order):
         head = "| %s | %d/%d | %d | %s | %s |" % (r["id"], r["rate"], r["frames"], len(r["plugins"]),
                                                  r.get("stress", "none"), label(r))
@@ -86,30 +100,66 @@ def table(doc, bad=frozenset()):
         dsp = "%s / %s" % (figure(r, "dsp_load_avg", 2), figure(r, "dsp_load_max", 2))
         if id(r) in bad:
             dsp += " UNSTABLE"
-        out.append("%s %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
+        cyc = "%s / %s" % (figure(r, "cycle_end_p99", 1), figure(r, "cycle_end_max", 1))
+        xr = figure(r, "xruns")
+        if r.get("xruns_clients") is not None or r.get("xruns_log") is not None:
+            xr += " (%s, %s)" % (figure(r, "xruns_clients"), figure(r, "xruns_log"))
+        out.append("%s %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s | %s |" % (
             head, figure(r, "processes"), figure(r, "rss_mb_total", 1), figure(r, "pss_mb_total", 1),
             figure(r, "cpu_pct", 2), cycle_figure(r, "ctx_switches"), cycle_figure(r, "ctx_involuntary"),
-            cycle_figure(r, "ctx_jackd"), dsp, figure(r, "xruns"), figure(r, "latency_frames"), r.get("repeats", 1)))
+            cycle_figure(r, "ctx_jackd"), dsp, cyc, xr, figure(r, "latency_frames"), r.get("repeats", 1)))
     return out
 
 
-def ratios(doc, bad=frozenset()):
-    """one process per plugin over one chain, plugin-hostd, no stress: how many times more each measure is. A pair with
-    an unstable row is left out"""
-    rows = {(r["id"], r["rate"], r["frames"], r["mode"]): r for r in family_rows(doc)
-            if r["host"] == "H2" and r["status"] == "ok" and r.get("stress", "none") == "none" and id(r) not in bad}
-    out = ["| scenario | rate/frames | N | processes | RSS | PSS | cpu_pct | ctx | DSP avg |",
-           "|---|---|---|---|---|---|---|---|---|"]
-    for (sid, rate, frames, mode), ind in sorted(rows.items()):
-        grp = rows.get((sid, rate, frames, "chain"))
-        if mode != "individual" or not grp:
-            continue
+RATIO_PAIRS = (("individual", "chain"), ("pool", "chain"), ("auto", "chain"), ("plan", "chain"),
+               ("pool", "individual"), ("auto", "individual"), ("plan", "individual"))
 
-        def x(key):
-            return "%.2fx" % (ind[key] / grp[key]) if grp.get(key) else "-"
-        out.append("| %s | %d/%d | %d | %d vs %d | %s | %s | %s | %s | %s |" % (
-            sid, rate, frames, len(ind["plugins"]), ind["processes"], grp["processes"], x("rss_mb_total"),
-            x("pss_mb_total"), x("cpu_pct"), x("ctx_switches"), x("dsp_load_avg")))
+
+def ratios(doc, bad=frozenset()):
+    """a placement over another, plugin-hostd, no stress: one process per plugin over one chain (the first table of
+    every run), and the pool, auto and plan rows over the chain and over one process per plugin: how many times more
+    each measure is. A row with a variant is set against its base of the same variant where there is one, else the
+    base with none. A pair with an unstable row is left out"""
+    rows = {(r["id"], r["rate"], r["frames"], r["mode"], variant(r)): r for r in family_rows(doc)
+            if r["host"] == "H2" and r["status"] == "ok" and r.get("stress", "none") == "none" and id(r) not in bad}
+    out = ["| scenario | rate/frames | N | placement | over | processes | RSS | PSS | cpu_pct | ctx | DSP avg |",
+           "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for top, base in RATIO_PAIRS:
+        for (sid, rate, frames, mode, var), a in sorted(rows.items()):
+            if mode != top:
+                continue
+            b = (rows.get((sid, rate, frames, base, var)) or rows.get((sid, rate, frames, base, variant(a, ("pool_max",))))
+                 or rows.get((sid, rate, frames, base, "")))
+            if not b:
+                continue
+
+            def x(key):
+                return "%.2fx" % (a[key] / b[key]) if b.get(key) and a.get(key) is not None else "-"
+            out.append("| %s | %d/%d | %d | %s | %s | %d vs %d | %s | %s | %s | %s | %s |" % (
+                sid, rate, frames, len(a["plugins"]), label(a), base, a["processes"], b["processes"],
+                x("rss_mb_total"), x("pss_mb_total"), x("cpu_pct"), x("ctx_switches"), x("dsp_load_avg")))
+    return out
+
+
+def before_after(doc, before, bad=frozenset()):
+    """the same cell of plugin-hostd's chain and pool rows in a document measured before a change (the #377 before-run,
+    docs/evidence/377-before) and in this one: DSP, cycle-end p99 and PSS per worker side by side. Cells unstable in
+    either are left out"""
+    def cells(d):
+        return {(r["id"], r["rate"], r["frames"], r["mode"], variant(r)): r for r in family_rows(d)
+                if r["host"] == "H2" and r["mode"] in ("chain", "pool", "auto") and r["status"] == "ok"
+                and r.get("stress", "none") == "none" and id(r) not in bad}
+    now, was = cells(doc), cells(before)
+    out = ["| scenario | rate/frames | placement | DSP before | DSP after | p99 µs before | p99 µs after |"
+           " PSS/worker before | PSS/worker after |", "|---|---|---|---|---|---|---|---|---|"]
+
+    def per_worker(r):
+        return "%.1f" % (r["pss_mb_total"] / r["processes"]) if r.get("pss_mb_total") and r.get("processes") else "-"
+    for key in sorted(set(now) & set(was)):
+        a, b = was[key], now[key]
+        out.append("| %s | %d/%d | %s | %s | %s | %s | %s | %s | %s |" % (
+            key[0], key[1], key[2], label(b), figure(a, "dsp_load_avg", 2), figure(b, "dsp_load_avg", 2),
+            figure(a, "cycle_end_p99", 1), figure(b, "cycle_end_p99", 1), per_worker(a), per_worker(b)))
     return out
 
 
@@ -188,7 +238,7 @@ def render(doc, others=()):
            "", "Medians; [min-max] where the repeats differ. ctx/cycle is the context switches of the window over its "
            "cycles (`~` where the document does not say its cycles). A figure marked UNSTABLE failed the soundness "
            "gate: it is shown, and no ratio is made from it.", ""]
-    out += table(doc, bad) + ["", "### One process per plugin over one chain, no stress", ""] + ratios(doc, bad)
+    out += table(doc, bad) + ["", "### One placement over another, no stress", ""] + ratios(doc, bad)
     out += ["", "### Xruns summed over the rows of each mode", ""] + xrun_sums(doc)
     pairs = format_pairs([doc], bad)
     if len(pairs) > 2:
@@ -211,11 +261,20 @@ def render_all(docs):
 
 
 def main():
-    if len(sys.argv) < 2:
-        print("usage: table.sh <omx-bench/1 document>...", file=sys.stderr)
+    argv = sys.argv[1:]
+    before = None
+    if argv[:1] == ["--before"]:
+        if len(argv) < 3:
+            print("usage: table.sh [--before <document measured before>] <omx-bench/1 document>...", file=sys.stderr)
+            sys.exit(2)
+        with open(argv[1]) as f:
+            before = json.load(f)
+        argv = argv[2:]
+    if not argv:
+        print("usage: table.sh [--before <document measured before>] <omx-bench/1 document>...", file=sys.stderr)
         sys.exit(2)
     docs = []
-    for name in sys.argv[1:]:
+    for name in argv:
         with open(name) as f:
             doc = json.load(f)
         if doc.get("schema") != "omx-bench/1":
@@ -224,6 +283,10 @@ def main():
         docs.append(doc)
     for text in render_all(docs):
         print(text)
+    if before is not None:
+        for doc in docs:
+            rows = before_after(doc, before, unstable_rows([doc]))
+            print("### Before and after (%s against %s)\n\n%s\n" % (doc["id"], before.get("id", "?"), "\n".join(rows)))
 
 
 if __name__ == "__main__":
