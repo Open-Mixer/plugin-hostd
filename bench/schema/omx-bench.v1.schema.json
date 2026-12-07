@@ -9,6 +9,69 @@
     "schema": { "const": "omx-bench/1" },
     "id": { "type": "string", "pattern": "^(rpi5|desk|ci)-[0-9]{8}-[0-9]+$" },
     "stress_guard": { "type": "string", "minLength": 1 },
+    "harness": {
+      "type": "object",
+      "required": ["commit"],
+      "additionalProperties": false,
+      "properties": {
+        "commit": { "type": "string", "pattern": "^[0-9a-f]{7,40}$" },
+        "dirty": { "type": "boolean" }
+      }
+    },
+    "channel": {
+      "type": "object",
+      "required": ["name"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "url": { "type": "string", "minLength": 1 }
+      }
+    },
+    "software_channel": { "type": "object", "additionalProperties": { "type": "string", "minLength": 1 } },
+    "matrix_step": { "type": "string", "pattern": "^[a-z0-9-]+$" },
+    "window_s": { "type": "number", "minimum": 1 },
+    "warmup_s": { "type": "number", "minimum": 0 },
+    "composed_from": { "type": "array", "minItems": 2, "items": { "type": "string", "minLength": 1 } },
+    "zynthian_engines": {
+      "type": "object",
+      "required": ["source", "sha256", "items"],
+      "additionalProperties": false,
+      "properties": {
+        "source": { "type": "string", "minLength": 1 },
+        "sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "fetched": { "type": "string", "minLength": 1 },
+        "items": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "required": ["name", "group"],
+            "additionalProperties": false,
+            "properties": {
+              "name": { "type": "string", "minLength": 1 },
+              "group": { "enum": ["native", "synth", "midi", "effect"] },
+              "status": { "enum": ["listed", "new", "removed"] },
+              "hosted": {
+                "oneOf": [
+                  { "type": "string", "minLength": 1 },
+                  {
+                    "type": "object",
+                    "required": ["format", "uri"],
+                    "additionalProperties": false,
+                    "properties": {
+                      "format": { "enum": ["lv2", "clap"] },
+                      "uri": { "type": "string", "minLength": 1 },
+                      "package": { "type": ["string", "null"] },
+                      "version": { "type": ["string", "null"] }
+                    }
+                  }
+                ]
+              },
+              "evidence": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "machine": {
       "type": "object",
       "required": ["class", "model", "cpu", "cores", "ram_mb", "os", "kernel", "governor"],
@@ -21,7 +84,8 @@
         "ram_mb": { "type": "integer", "minimum": 1 },
         "os": { "type": "string", "minLength": 1 },
         "kernel": { "type": "string", "minLength": 1 },
-        "governor": { "type": "string", "minLength": 1 }
+        "governor": { "type": "string", "minLength": 1 },
+        "hostname": { "type": "string", "minLength": 1 }
       }
     },
     "software": {
@@ -60,7 +124,7 @@
         "properties": {
           "id": { "type": "string", "pattern": "^[a-z0-9-]+$" },
           "title": { "type": "string", "minLength": 1 },
-          "host": { "enum": ["H1", "H2", "H3", "H4"] },
+          "host": { "enum": ["H0", "H1", "H2", "H3", "H4", "H5"] },
           "rate": { "type": "integer", "minimum": 8000 },
           "frames": { "type": "integer", "minimum": 16 },
           "plugins": { "type": "array", "items": { "type": "string", "minLength": 1 } },
@@ -72,7 +136,38 @@
           "recover_ms": { "type": ["number", "null"], "minimum": 0 },
           "status": { "enum": ["ok", "unsupported", "failed"] },
           "note": { "type": "string" },
-          "mode": { "enum": ["individual", "chain", "chain-add", "shared-process", "plan", "pool"] },
+          "mode": { "enum": ["individual", "chain", "chain-add", "pool-add", "shared-process", "plan", "pool", "auto"] },
+          "placement_reply": { "type": "array", "items": { "type": "string", "minLength": 1 } },
+          "pool_max": { "type": ["integer", "null"], "minimum": 1 },
+          "pool_shape": { "enum": ["shared", "per-strip"] },
+          "audio_cores": { "type": ["string", "null"], "pattern": "^[0-9]+([-,][0-9]+)*$" },
+          "thread_pool": { "enum": ["pin", "on", "off"] },
+          "instances": { "type": ["integer", "null"], "minimum": 1 },
+          "polyphony": { "type": ["integer", "null"], "minimum": 1 },
+          "upstream": { "type": "string", "minLength": 1 },
+          "period_us": { "type": ["number", "null"], "minimum": 0 },
+          "cycle_end_p50": { "type": ["number", "null"], "minimum": 0 },
+          "cycle_end_p99": { "type": ["number", "null"], "minimum": 0 },
+          "cycle_end_p999": { "type": ["number", "null"], "minimum": 0 },
+          "cycle_end_max": { "type": ["number", "null"], "minimum": 0 },
+          "misses_per_hour": { "type": ["number", "null"], "minimum": 0 },
+          "us_per_lane": { "type": ["number", "null"], "minimum": 0 },
+          "xruns_driver": { "type": ["integer", "null"], "minimum": 0 },
+          "xruns_clients": { "type": ["integer", "null"], "minimum": 0 },
+          "xruns_log": { "type": ["integer", "null"], "minimum": 0 },
+          "latency_measured_frames": { "type": ["integer", "null"], "minimum": 0 },
+          "sched_fifo": { "type": ["boolean", "null"] },
+          "pss_split": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "daemon": { "type": ["number", "null"], "minimum": 0 },
+              "workers": { "type": ["number", "null"], "minimum": 0 },
+              "pool": { "type": ["number", "null"], "minimum": 0 },
+              "jack": { "type": ["number", "null"], "minimum": 0 },
+              "engine": { "type": ["number", "null"], "minimum": 0 }
+            }
+          },
           "processes": { "type": "integer", "minimum": 0 },
           "rss_mb_total": { "type": "number", "minimum": 0 },
           "pss_mb_total": { "type": "number", "minimum": 0 },

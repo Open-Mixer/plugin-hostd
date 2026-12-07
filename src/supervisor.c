@@ -88,6 +88,12 @@ static int g_chain_top;
 /* the audio cores as a cpu list, while placement spread found any (docs/placement.md): every new worker is pinned to
  * the whole list, never to one core of it, so the kernel may keep a chain of workers linked in series on a warm core */
 static char g_audio_cpus[sizeof(((worker_env_t *)0)->cpus)];
+/* the audio cores and the reserved ones together, the mask the workers are given while the reserved cores are lent:
+ * while the audio threads outnumber the audio cores (docs/placement.md, Lending the reserved core, plugin-hostd#447) */
+static char g_lent_cpus[sizeof(g_audio_cpus)];
+static int g_audio_n, g_reserved_n;
+/* 1 while the workers the policy pins are on g_lent_cpus, 0 while on g_audio_cpus */
+static int g_lent;
 
 /* what plan last answered for a chain: its segments, and the chain of each segment of two or more that runs */
 typedef struct PLAN_T {
@@ -802,6 +808,8 @@ int sup_placement_init(void)
     char a[512], r[512];
 
     g_audio_cpus[0] = '\0';
+    g_lent_cpus[0] = '\0';
+    g_audio_n = g_reserved_n = g_lent = 0;
     if (!conf_spread(&g_conf))
         return 0;
     if (sched_getaffinity(0, sizeof(allowed), &allowed) != 0)
@@ -823,6 +831,9 @@ int sup_placement_init(void)
                 sizeof(g_audio_cpus) - 1);
         return -1;
     }
+    placement_list_text(&allowed, g_lent_cpus, sizeof(g_lent_cpus));
+    g_audio_n = CPU_COUNT(&audio);
+    g_reserved_n = g_audio_cpus[0] && strlen(g_lent_cpus) < sizeof(g_lent_cpus) - 1 ? CPU_COUNT(&reserved) : 0;
     snprintf(a, sizeof(a), "%s", g_audio_cpus);
     if (!g_audio_cpus[0])
         fprintf(stderr, "placement spread: the daemon may run on one cpu, %s, and no audio core is left: nothing is pinned\n", r);
@@ -840,6 +851,71 @@ int sup_placement_init(void)
 static int chain_place(const worker_t *w)
 {
     return w->chain || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX));
+}
+
+/* the audio threads of a worker: one per JACK client it opens, so one for a chain's worker whose program runs the chain
+ * in one client (omx-clap-host), one per instance for any other (a worker of its own, a pool, mod-host's chain) */
+static int worker_threads(const worker_t *w)
+{
+    if (chain_place(w) && format_at(w->fmt)->native_chain)
+        return 1;
+    return w->ninst > 0 ? w->ninst : 1;
+}
+
+/* whether the placement policy pins this worker: spread found audio cores and worker_env gave its format no cpus */
+static int policy_pins(const worker_t *w)
+{
+    return g_audio_cpus[0] && !g_env[w->fmt].cpus[0];
+}
+
+/* whether a worker runs or is starting, so its threads take a core: a dead one waiting for its respawn does not */
+static int worker_live(const worker_t *w)
+{
+    return w->state == W_UP || w->state == W_STARTING;
+}
+
+/**
+ * @brief The mask the policy gives a worker now, the reserved cores lent or not, every running worker moved to it.
+ *
+ * Counts the audio threads of the live workers the policy pins (worker_threads) and, when placement_lend's answer
+ * changed since the last count, moves every thread of those workers whose mask was the old one to the new one: a
+ * thread pinned otherwise (a CLAP thread pool's helper on one core of its own) is left where it is. stderr says the
+ * change. Called before a worker is started, with it counted, and at every tick (docs/placement.md, Lending the
+ * reserved core; plugin-hostd#447).
+ *
+ * @pre placement spread found audio cores (g_audio_cpus not empty), else the answer is "" and nothing moves.
+ * @return g_lent_cpus while the audio threads outnumber the audio cores and a reserved core is left to lend, else
+ *         g_audio_cpus.
+ * @post g_lent == placement_lend(<the count>, g_audio_n, g_reserved_n), and every live worker the policy pins has
+ *       been moved to the answer.
+ */
+static const char *policy_cpus(void)
+{
+    int n, threads = 0, lend;
+    const char *from, *to;
+
+    if (!g_audio_cpus[0])
+        return "";
+    for (n = 0; n < g_nworkers; n++)
+        if (policy_pins(g_workers[n]) && worker_live(g_workers[n]))
+            threads += worker_threads(g_workers[n]);
+    lend = placement_lend(threads, g_audio_n, g_reserved_n);
+    if (lend != g_lent)
+    {
+        from = g_lent ? g_lent_cpus : g_audio_cpus;
+        to = lend ? g_lent_cpus : g_audio_cpus;
+        g_lent = lend;
+        if (lend)
+            fprintf(stderr, "placement spread: %d audio threads on %d audio cores %s: the workers are on %s, the reserved "
+                    "cores lent\n", threads, g_audio_n, g_audio_cpus, to);
+        else
+            fprintf(stderr, "placement spread: %d audio threads on %d audio cores %s: the workers are back on them\n",
+                    threads, g_audio_n, g_audio_cpus);
+        for (n = 0; n < g_nworkers; n++)
+            if (policy_pins(g_workers[n]) && worker_live(g_workers[n]) && g_workers[n]->pid > 0)
+                proc_repin(g_workers[n]->pid, from, to);
+    }
+    return g_lent ? g_lent_cpus : g_audio_cpus;
 }
 
 /* one plugin's say in the CLAP thread pool of a chain's worker (plugin-hostd#355), folded into *granted: -1 when its pin
@@ -910,7 +986,7 @@ static int worker_start(worker_t *w, const char *uri)
      * on a cold core at every hop (docs/placement.md, the measurement). The child is pinned before it runs the worker,
      * so every thread it makes is on the audio cores too, and a CLAP thread pool sizes itself from all of them. */
     if (g_audio_cpus[0] && !env.cpus[0])
-        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);
+        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());
     for (attempt = 0;; attempt++)
     {
         rc = proc_spawn(&g_conf, bin_of(w->fmt), format_at(w->fmt)->world_env, world ? world : search_of(w->fmt),
@@ -1491,10 +1567,27 @@ static const char *pin_expect_line(int id, const char *layout)
     return line;
 }
 
-static int replay_line_code(worker_t *w, const char *line, int *code)
+/**
+ * @brief How long a worker may take to answer an add: add_timeout_ms, never less than rpc_timeout_ms.
+ *
+ * An add instantiates the plugin, which no other command does: Guitarix GxDetune takes 16.4 s on a Pi 5 and LSP
+ * Multi-Sampler x48 10.7 s, and at the 5 s every other command waits they were stopped and refused (plugin-hostd#392).
+ *
+ * @return the limit in ms
+ * @post the result is >= g_conf.rpc_timeout_ms and >= g_conf.add_timeout_ms
+ */
+static int add_limit_ms(void)
+{
+    const int limit = g_conf.add_timeout_ms > g_conf.rpc_timeout_ms ? g_conf.add_timeout_ms : g_conf.rpc_timeout_ms;
+
+    return limit;
+}
+
+/* a replayed line and its code, waiting `limit_ms` for the answer */
+static int replay_line_code_within(worker_t *w, const char *line, int limit_ms, int *code)
 {
     char *reply = NULL;
-    int rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+    int rc = proc_rpc_within(w->pid, w->fd, line, limit_ms, &reply);
 
     *code = 0;
     if (rc == RPC_OK)
@@ -1505,6 +1598,11 @@ static int replay_line_code(worker_t *w, const char *line, int *code)
         free(reply);
     }
     return rc;
+}
+
+static int replay_line_code(worker_t *w, const char *line, int *code)
+{
+    return replay_line_code_within(w, line, g_conf.rpc_timeout_ms, code);
 }
 
 static int replay_line(worker_t *w, const char *line)
@@ -1640,7 +1738,7 @@ static int replay_add(worker_t *w, instance_t *i)
         on_death(w, i->id);
         return -1;
     }
-    if (replay_line_code(w, i->add_line, &code) != RPC_OK)
+    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)
     {
         on_death(w, i->id);
         return -1;
@@ -1931,6 +2029,8 @@ void sup_tick(void)
             checkpoint(w);
     }
     abi_isolate();
+    /* a worker gone, an instance added to a pool or removed: the reserved cores lent or taken back within a tick */
+    (void)policy_cpus();
     for (n = 0; n < g_nworkers; n++)
         hist_tick(g_workers[n], now);
     history_tick(now / 1000);
@@ -2560,8 +2660,9 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         }
     }
     add_line_of(format, fwd, id, client, line, sizeof(line));
+    /* the add instantiates the plugin: it waits add_timeout_ms, not every other command's rpc_timeout_ms (#392) */
     if (rc == RPC_OK && !reply)
-        rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);
     if (rc != RPC_OK)
     {
         /* the worker went with `add` or its pin_expect on the wire: the instance is the suspect, and the event names

@@ -145,10 +145,10 @@ It prints `plugin-hostd ready!` once both ports accept.
 No worker exists until the first `add`. `quit` or SIGTERM stops every worker and the daemon;
 after a SIGKILL the workers notice the parent gone (`PR_SET_PDEATHSIG`) and exit.
 
-A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, or whose plugin a pin refuses) is
-sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds later. The daemon does not wait
-for it: the other workers are served meanwhile, the stopped one shows as `backoff` while it leaves, and it is respawned
-only once it is gone.
+A worker the daemon stops itself (one that does not answer within `rpc_timeout_ms`, an add within `add_timeout_ms`, or
+whose plugin a pin refuses) is sent SIGTERM so it closes its JACK client, and SIGKILL if it is still there two seconds
+later. The daemon does not wait for it: the other workers are served meanwhile, the stopped one shows as `backoff` while
+it leaves, and it is respawned only once it is gone.
 
 Both ports listen on 127.0.0.1, so only programs on the same machine reach them. To control the daemon from
 another machine, start it with `--bind-address <address>` or set `bind_address` in the settings; `0.0.0.0` is every
@@ -766,10 +766,8 @@ from then on (the store is written again: its migration, never a new measurement
 never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
-the URI, the manifest among them, every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin,
-and the `lv2:binary` one of those Turtle files states for it (Dexed's manifest names only `Dexed.ttl` and `modgui.ttl`,
-and `Dexed.ttl` names `dexed.so`; a name in a file of a subdirectory is in that subdirectory, and a file that sets a base
-and names the binary is refused) must be held by the pin. No pin, or a layout pin in a scheme this version does not know, answers `PHD_ERR_PIN_ABSENT`;
+the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin
+must be held by the pin. No pin, or a layout pin in a scheme this version does not know, answers `PHD_ERR_PIN_ABSENT`;
 a file missing, changed or not held answers `PHD_ERR_PIN_BINARY_MISMATCH`. The worker opens the files again by path,
 so once it answers the `add` the daemon checks that each pinned path is still the file it hashed (device, inode, size
 and change time) and that the worker maps the plugin's binary as that very inode (`/proc/<pid>/maps`); a file swapped in
@@ -795,10 +793,13 @@ store, never as a pin file. A verdict other than `refused`, read at the next `ad
 and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
-verdict later turns `refused` keeps playing. While it is held, `instance_info` answers its true state, `resp 0 - 0
-no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's
-`instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads
-it. A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
+verdict later turns `refused` keeps playing.
+
+<!-- BEGIN GENERATED protocol:held-instance -->
+While an instance is held, `instance_info` answers its true state, `resp 0 - 0 no-verdict 0 0` while its check runs and `resp 0 - 0 refused 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's `-503`: a controller that connects after `qualify_requested` asks and reads it.
+<!-- END GENERATED protocol:held-instance -->
+
+A verdict never overwrites the user's choice (`<pin_store>.accepted`, the
 daemon's alone). The layout is asked of the worker after the add (`pin_layout`) and recorded too. First use learns only files whose path as listed, `..`
 taken by its text and the file's own links not followed, is inside a directory of the declared search path: `clap_path`
 for CLAP, `lv2_path` (with `lv2_extra`) for LV2. A bundle in the search path whose binary is a link out of it (Debian's

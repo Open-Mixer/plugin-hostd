@@ -4,7 +4,7 @@
   "x-omx-contract": "0.23",
   "info": {
     "title": "What a qualification measures and records",
-    "version": "0.1.2",
+    "version": "0.1.3",
     "x-owner": "plugin-hostd",
     "x-stability": "experimental",
     "x-requires": [
@@ -1017,6 +1017,27 @@
             "description": "Why the figure was not measured, a word of QUALIFICATION_MEASUREMENT_UNMEASURED_REASONS.",
             "x-code": 21,
             "x-text": "Why the figure was not measured."
+          },
+          {
+            "const": "memoryLimitBytes",
+            "title": "memoryLimitBytes",
+            "description": "The memory limit, in bytes, the run ended at.",
+            "x-code": 22,
+            "x-text": "The memory limit, in bytes, the run ended at."
+          },
+          {
+            "const": "memoryLimitMechanism",
+            "title": "memoryLimitMechanism",
+            "description": "How that memory limit was applied, a word of the memory limit mechanisms.",
+            "x-code": 23,
+            "x-text": "How that memory limit was applied, a word of the memory limit mechanisms."
+          },
+          {
+            "const": "threads",
+            "title": "threads",
+            "description": "How many threads the plugin started of its own.",
+            "x-code": 24,
+            "x-text": "How many threads the plugin started of its own."
           }
         ]
       },
@@ -1084,6 +1105,13 @@
             "description": "The data segment of the process was limited with a resource limit.",
             "x-code": 0,
             "x-text": "The data segment of the process was limited with a resource limit."
+          },
+          {
+            "const": "cgroup-memory-max",
+            "title": "cgroupMemoryMax",
+            "description": "The run was placed in a cgroup whose memory.max held the limit; the kernel ended it there.",
+            "x-code": 1,
+            "x-text": "The run was placed in a cgroup whose memory.max held the limit; the kernel ended it there."
           }
         ]
       },

@@ -365,16 +365,14 @@ static int manifest_files(const char *text, size_t size, const char *bundle, con
 }
 
 
-/* the Turtle file `name` of the bundle at `root` into *bytes: 0; -1 when it is no regular file of at most MANIFEST_MAX
- * bytes or cannot be read whole; -2 when memory ran out. The one reader of every Turtle file of a bundle */
-static int read_text(const char *root, const char *name, char **bytes, size_t *size)
+/* the file `name` of the bundle at `root` into *bytes: 0; -1 when it cannot be read; -2 when memory ran out */
+static int read_bundle_file(const char *root, const char *name, char **bytes, size_t *size)
 {
     char full[PATH_MAX * 2];
     struct stat st;
     ssize_t got = 0, r;
     int fd;
 
-    *bytes = NULL;
     snprintf(full, sizeof(full), "%s/%s", root, name);
     fd = open(full, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
@@ -400,64 +398,39 @@ static int read_text(const char *root, const char *name, char **bytes, size_t *s
 /* the manifest of the bundle at `root` into *bytes: 0; -1 when it cannot be read; -2 when memory ran out */
 static int read_manifest(const char *root, char **bytes, size_t *size)
 {
-    return read_text(root, MANIFEST, bytes, size);
+    return read_bundle_file(root, MANIFEST, bytes, size);
 }
 
-/* whether `name`, a word the manifest wrote, is a Turtle file inside the bundle: relative, no "..", not the manifest */
-static int bundle_ttl(const char *name)
+/* the plugin binaries the Turtle files of `linked` (the files the manifest links for the plugin) name for it, added to
+ * `bins` once each: lilv reads a plugin's lv2:binary there too, and eq10q's sapistaEQv2.lv2 and lv2-stereo-mixer name
+ * it only there (plugin-qualify#274). 0; 1 when a linked file sets a base the daemon does not resolve; -1 when memory
+ * ran out */
+static int linked_binaries(const char *root, const char *uri, const names_t *linked, names_t *bins)
 {
-    size_t len = strlen(name);
+    int n, rc = 0;
 
-    return len >= 5 && !strcmp(name + len - 4, ".ttl") && strcmp(name, MANIFEST) && !strstr(name, "..") &&
-           name[0] != '/' && !strchr(name, ':');
-}
-
-/* the lv2:binary of the plugin as the Turtle files the manifest names for it (`named`) state it, each into `names` as a
- * word of the bundle unless it is there: lilv reads every one of them, and a bundle may state its binary in one and not
- * in the manifest (Dexed's manifest names Dexed.ttl and modgui.ttl, and only Dexed.ttl names dexed.so, plugin-hostd#397).
- * A name is relative to the file that writes it. 0; -1 when memory ran out; -2 when a file that names a binary of the
- * plugin sets a base the daemon does not resolve */
-static int seealso_binaries(const char *bundle, const char *uri, const names_t *named, names_t *names)
-{
-    int n, k, rc = 0;
-
-    for (n = 0; n < named->n && rc == 0; n++)
+    for (n = 0; n < linked->n && rc >= 0; n++)
     {
-        names_t found = { NULL, 0 };
         char decoded[PATH_MAX], *text = NULL;
-        const char *slash = strrchr(named->name[n], '/');
-        size_t size = 0;
-        int read, based;
+        size_t len = strlen(linked->name[n]), size = 0;
+        names_t found = { NULL, 0 };
+        int k, based;
 
-        if (!bundle_ttl(named->name[n]) || phd_pin_path_decode(named->name[n], decoded, sizeof(decoded)) != 0)
+        if (len < 4 || strcmp(linked->name[n] + len - 4, ".ttl") || phd_pin_path_decode(linked->name[n], decoded, sizeof(decoded)))
             continue;
-        read = read_text(bundle, decoded, &text, &size);
-        if (read != 0)
+        if (read_bundle_file(root, decoded, &text, &size) == 0)
         {
-            free(text);
-            if (read == -2)
+            based = manifest_files(text, size, root, uri, &found, 1);
+            if (based < 0)
                 rc = -1;
-            continue;
-        }
-        based = manifest_files(text, size, bundle, uri, &found, 1);
-        free(text);
-        if (based < 0)
-            rc = -1;
-        else if (based && found.n)
-            rc = -2;
-        for (k = 0; k < found.n && rc == 0; k++)
-        {
-            char word[PATH_MAX * 2];
-
-            /* a relative name in a file of a subdirectory is a name in that subdirectory */
-            if (slash && !strchr(found.name[k], ':'))
-                snprintf(word, sizeof(word), "%.*s/%s", (int)(slash - named->name[n]), named->name[n], found.name[k]);
-            else
-                snprintf(word, sizeof(word), "%s", found.name[k]);
-            if (!names_has(names, word) && names_add(names, word) != 0)
-                rc = -1;
+            else if (based)
+                rc = rc < 0 ? rc : 1;
+            for (k = 0; k < found.n && rc >= 0; k++)
+                if (!names_has(bins, found.name[k]) && names_add(bins, found.name[k]) != 0)
+                    rc = -1;
         }
         names_free(&found);
+        free(text);
     }
     return rc;
 }
@@ -549,15 +522,22 @@ static void bundle_version(const char *bundle, const char *uri, long *minor, lon
     if (manifest_files(manifest, size, bundle, uri, &names, 0) == 0)
         for (n = 0; n < names.n; n++)
         {
-            char decoded[PATH_MAX];
-            size_t got = 0;
+            char decoded[PATH_MAX], full[PATH_MAX * 2];
+            size_t len = strlen(names.name[n]);
+            FILE *f;
+            long got;
 
-            if (!bundle_ttl(names.name[n]) || phd_pin_path_decode(names.name[n], decoded, sizeof(decoded)))
+            if (len < 4 || strcmp(names.name[n] + len - 4, ".ttl") || phd_pin_path_decode(names.name[n], decoded, sizeof(decoded)))
                 continue;
-            if (read_text(bundle, decoded, &text, &got) == 0)
+            snprintf(full, sizeof(full), "%s/%s", bundle, decoded);
+            if (!(f = fopen(full, "rb")))
+                continue;
+            if (fseek(f, 0, SEEK_END) == 0 && (got = ftell(f)) > 0 && got <= MANIFEST_MAX && fseek(f, 0, SEEK_SET) == 0 &&
+                (text = malloc(got + 1)) && fread(text, 1, got, f) == (size_t)got)
                 text_versions(text, got, uri, minor, micro);
             free(text);
             text = NULL;
+            fclose(f);
         }
     names_free(&names);
     free(manifest);
@@ -580,7 +560,8 @@ int lv2_bundle_dir(const char *uri, const char *search, char *dir, size_t size)
     return 0;
 }
 
-/* the bundle of lv2_path whose manifest names the plugin, and the manifest with the files it names for it */
+/* the bundle of lv2_path whose manifest names the plugin, and the manifest with the files it names for it and the
+ * binary a linked file names for it (plugin-hostd#433) */
 int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size, names_t *files)
 {
     names_t names = { NULL, 0 };
@@ -601,11 +582,6 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
         rc = ERR_MEMORY_ALLOCATION;
     else if (based)
         rc = pin_refuse(uri, MANIFEST, "sets a base the daemon does not resolve");
-    /* the binary a file the manifest names states, as the host finds it: the pin holds the code it loads (#397) */
-    else if ((based = seealso_binaries(root, bare(uri), &names, &names)) == -1)
-        rc = ERR_MEMORY_ALLOCATION;
-    else if (based == -2)
-        rc = pin_refuse(uri, root, "names its binary in a file that sets a base the daemon does not resolve");
     if (rc == SUCCESS && names_add(files, MANIFEST) != 0)
         rc = ERR_MEMORY_ALLOCATION;
     for (n = 0; n < names.n && rc == SUCCESS; n++)
@@ -617,33 +593,54 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
         else if (!names_has(files, names.name[n]) && names_add(files, names.name[n]) != 0)
             rc = ERR_MEMORY_ALLOCATION;
     }
+    /* and the binary a linked file names for the plugin, where the manifest leaves it there */
+    if (rc == SUCCESS)
+    {
+        names_t bins = { NULL, 0 };
+
+        based = linked_binaries(root, bare(uri), &names, &bins);
+        if (based < 0)
+            rc = ERR_MEMORY_ALLOCATION;
+        else if (based)
+            rc = pin_refuse(uri, MANIFEST, "links a file that sets a base the daemon does not resolve");
+        for (n = 0; n < bins.n && rc == SUCCESS; n++)
+        {
+            char decoded[PATH_MAX];
+
+            if (phd_pin_path_decode(bins.name[n], decoded, sizeof(decoded)) != 0)
+                rc = pin_refuse(uri, bins.name[n], "is not a percent-encoded name");
+            else if (!names_has(files, bins.name[n]) && names_add(files, bins.name[n]) != 0)
+                rc = ERR_MEMORY_ALLOCATION;
+        }
+        names_free(&bins);
+    }
     names_free(&names);
     free(manifest);
     return rc;
 }
 
-/* the one lv2:binary the manifest of the plugin's bundle names for it */
+/* the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
+ * files it links name (plugin-hostd#433) */
 int lv2_binary(const char *uri, const char *search, char *path, size_t size)
 {
     names_t names = { NULL, 0 };
     char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version), *manifest = NULL, decoded[PATH_MAX];
     size_t manifest_size = 0;
-    int rc = -1, ok;
+    int rc = -1;
 
     if (!bundle)
         return -1;
-    /* the manifest's lv2:binary, else the one a file it names for the plugin states (#397) */
-    ok = read_manifest(bundle, &manifest, &manifest_size) == 0 &&
-         !manifest_files(manifest, manifest_size, bundle, bare(uri), &names, 1);
-    if (ok && names.n == 0)
+    if (read_manifest(bundle, &manifest, &manifest_size) == 0 &&
+        !manifest_files(manifest, manifest_size, bundle, bare(uri), &names, 1) && names.n == 0)
     {
-        names_t named = { NULL, 0 };
+        /* the manifest leaves the binary to a file it links (plugin-qualify#274): the one that file names */
+        names_t linked = { NULL, 0 };
 
-        ok = !manifest_files(manifest, manifest_size, bundle, bare(uri), &named, 0) &&
-             !seealso_binaries(bundle, bare(uri), &named, &names);
-        names_free(&named);
+        if (!manifest_files(manifest, manifest_size, bundle, bare(uri), &linked, 0))
+            linked_binaries(bundle, bare(uri), &linked, &names);
+        names_free(&linked);
     }
-    if (ok && names.n == 1 && phd_pin_path_decode(names.name[0], decoded, sizeof(decoded)) == 0)
+    if (manifest && names.n == 1 && phd_pin_path_decode(names.name[0], decoded, sizeof(decoded)) == 0)
     {
         snprintf(path, size, "%s/%s", bundle, decoded);
         rc = 0;
@@ -1120,20 +1117,34 @@ static int bundle_graph(const char *uri, const char *search, graph_t *g)
     free(manifest);
     for (n = 0; n < names.n; n++)
     {
-        char *bytes = NULL;
-        size_t got = 0;
-        int read;
+        size_t len = strlen(names.name[n]);
+        char path[PATH_MAX * 2], *bytes;
+        struct stat st;
+        ssize_t got = 0, r;
+        int fd;
 
-        if (!bundle_ttl(names.name[n]))
+        if (len < 5 || strcmp(names.name[n] + len - 4, ".ttl") || strstr(names.name[n], "..") || names.name[n][0] == '/' ||
+            strchr(names.name[n], ':'))
             continue;
-        read = read_text(bundle, names.name[n], &bytes, &got);
-        if (read == -2)
+        snprintf(path, sizeof(path), "%s/%s", bundle, names.name[n]);
+        fd = open(path, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > MANIFEST_MAX)
         {
+            close(fd);
+            continue;
+        }
+        if (!(bytes = malloc(st.st_size + 1)))
+        {
+            close(fd);
             short_of_memory = 1;
             break;
         }
-        if (read == 0)
-            graph_parse(g, bytes, got);
+        while (got < st.st_size && (r = read(fd, bytes + got, st.st_size - got)) > 0)
+            got += r;
+        close(fd);
+        graph_parse(g, bytes, got);
         free(bytes);
     }
     names_free(&names);

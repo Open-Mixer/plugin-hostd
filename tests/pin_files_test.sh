@@ -116,49 +116,44 @@ file manifest.ttl
 file amp.so" ]; check $? "a bundle directory with a space: its own file:// IRI names a file of the bundle (rc $rc: $(cat "$work/err"))"
 [ "$rc" -eq 0 ] || echo "$out" | sed 's/^/     /'
 
-# a bundle whose lv2:binary is in a file the manifest names, not in the manifest (Dexed's: the manifest names Dexed.ttl
-# and modgui.ttl, and only Dexed.ttl names dexed.so, plugin-hostd#397): the host loads that binary, so the pin holds it;
-# without it the store's record (which holds it) is never matched and the code the worker loads is checked by nothing
-dbundle=$work/lv2/dexed-fixture.lv2
-mkdir -p "$dbundle/gui"
-: > "$dbundle/dexed.so"
-: > "$dbundle/presets.ttl"
-cat > "$dbundle/manifest.ttl" <<'TTL'
+# a plugin whose lv2:binary is in the file its manifest links (rdfs:seeAlso), as eq10q's sapistaEQv2.lv2 and
+# lv2-stereo-mixer write it on Zynthian, with a GTK UI bridge bundle earlier in the path whose manifest names the plugin
+# too and holds a ui:binary (KXStudio's lv2-gtk-ui-bridge.lv2): the plugin's own bundle is the root, the UI bundle is
+# no candidate, and the binary the linked file names is listed (plugin-qualify#274: 20 records refused
+# binary-not-in-files, their pins holding the bridge's manifest or no binary)
+mkdir -p "$work/lv2a/a-ui-bridge.lv2" "$work/lv2b/sapista-fixture.lv2"
+cat > "$work/lv2a/a-ui-bridge.lv2/manifest.ttl" <<'TTL'
+@prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
+@prefix ui:   <http://lv2plug.in/ns/extensions/ui#> .
+@prefix gtk2: <https://kx.studio/lv2-gtk2-ui-bridge> .
+gtk2: a ui:X11UI ; ui:binary <lv2-gtk-ui-bridge.so> .
+<urn:plugin-hostd:test:see-also-binary> ui:ui gtk2: .
+TTL
+: > "$work/lv2a/a-ui-bridge.lv2/lv2-gtk-ui-bridge.so"
+sabundle=$work/lv2b/sapista-fixture.lv2
+cat > "$sabundle/manifest.ttl" <<'TTL'
 @prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
-@prefix pset: <http://lv2plug.in/ns/ext/presets#> .
-<urn:plugin-hostd:test:dexed> a lv2:Plugin ; rdfs:seeAlso <Dexed.ttl> ; rdfs:seeAlso <modgui.ttl> .
-<urn:plugin-hostd:test:dexed#p1> a pset:Preset ; lv2:appliesTo <urn:plugin-hostd:test:dexed> ; rdfs:seeAlso <presets.ttl> .
-<urn:plugin-hostd:test:sub> a lv2:Plugin ; rdfs:seeAlso <gui/sub.ttl> .
-<urn:plugin-hostd:test:based> a lv2:Plugin ; rdfs:seeAlso <based.ttl> .
+<urn:plugin-hostd:test:see-also-binary> a lv2:Plugin ; rdfs:seeAlso <eq1qm.ttl> .
+<urn:plugin-hostd:test:see-also-other> a lv2:Plugin ; rdfs:seeAlso <gate.ttl> .
 TTL
-cat > "$dbundle/Dexed.ttl" <<'TTL'
+cat > "$sabundle/eq1qm.ttl" <<'TTL'
 @prefix lv2:  <http://lv2plug.in/ns/lv2core#> .
-@prefix dexed_lv2: <urn:plugin-hostd:test:dexed#> .
-<urn:plugin-hostd:test:dexed> a lv2:InstrumentPlugin, lv2:Plugin ; lv2:minorVersion 0 ; lv2:binary <dexed.so> .
-<urn:plugin-hostd:test:other> a lv2:Plugin ; lv2:binary <other.so> .
+<urn:plugin-hostd:test:see-also-binary> a lv2:Plugin ; lv2:binary <eq1qm.so> ; lv2:port [ a lv2:AudioPort ] .
 TTL
-printf '@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:plugin-hostd:test:dexed> lv2:extensionData <urn:x> .\n' > "$dbundle/modgui.ttl"
-printf '@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:plugin-hostd:test:sub> lv2:binary <sub.so> .\n' > "$dbundle/gui/sub.ttl"
-: > "$dbundle/gui/sub.so"
-printf '@base <http://example.org/> .\n@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:plugin-hostd:test:based> lv2:binary <based.so> .\n' > "$dbundle/based.ttl"
-out=$("$daemon" -c "$work/conf" --pin-files urn:plugin-hostd:test:dexed); rc=$?
-want="root $dbundle
+printf '@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<urn:plugin-hostd:test:see-also-other> lv2:binary <gate.so> .\n' > "$sabundle/gate.ttl"
+: > "$sabundle/eq1qm.so"
+: > "$sabundle/gate.so"
+printf 'lv2_path %s:%s\n' "$work/lv2a" "$work/lv2b" > "$work/conf-see-also"
+out=$("$daemon" -c "$work/conf-see-also" --pin-files urn:plugin-hostd:test:see-also-binary 2>"$work/err"); rc=$?
+[ $rc -eq 0 ] && [ "$out" = "root $sabundle
 file manifest.ttl
-file Dexed.ttl
-file modgui.ttl
-file dexed.so"
-[ $rc -eq 0 ] && [ "$out" = "$want" ]; check $? "a binary named only in a file the manifest names for the plugin is pinned, another plugin's and the presets' are not (rc $rc)"
-[ "$out" = "$want" ] || echo "$out" | sed 's/^/     /'
-out=$("$daemon" -c "$work/conf" --pin-files urn:plugin-hostd:test:sub); rc=$?
-want="root $dbundle
+file eq1qm.ttl
+file eq1qm.so" ]; check $? "an LV2 plugin whose binary is in its linked file: its own bundle, not a UI bundle that names it, and that binary (rc $rc: $(cat "$work/err"))"
+[ "$out" = "root $sabundle
 file manifest.ttl
-file gui/sub.ttl
-file gui/sub.so"
-[ $rc -eq 0 ] && [ "$out" = "$want" ]; check $? "a binary a file of a subdirectory names is a name in that subdirectory (rc $rc)"
-[ "$out" = "$want" ] || echo "$out" | sed 's/^/     /'
-"$daemon" -c "$work/conf" --pin-files urn:plugin-hostd:test:based >/dev/null 2>"$work/err"; rc=$?
-[ $rc -eq 1 ] && grep -q 'names its binary in a file that sets a base' "$work/err"; check $? "a binary named in a file that sets a base is refused with its reason ($rc: $(cat "$work/err"))"
+file eq1qm.ttl
+file eq1qm.so" ] || echo "$out" | sed 's/^/     /'
 
 out=$("$daemon" -c "$work/conf" --pin-files "clap:/usr/lib/clap/some plugin.clap#org.example.x"); rc=$?
 [ $rc -eq 0 ] && [ "$out" = "root /usr/lib/clap

@@ -12,6 +12,9 @@ its repeats were taken back to back on the same machine state.
             cycle, the per-cycle overhead is shared)
   state     a repeat ran throttled or under-voltage, or the CPU frequency moved between repeats
   output    a cell that should make sound is silent, or its level differs from the same set run one process per plugin
+            (or, where that row is absent, placed by the daemon's own choice, auto)
+  sched     a worker that runs the plugins has no SCHED_FIFO thread while the JACK server has one (the row's
+            sched_fifo false): its audio ran under the normal scheduler
 
 A cell that breaks one is `unstable`: it is rerun alone, and one that still breaks is published as unstable and no
 ratio is made from it. Everything here is a pure function of the documents."""
@@ -29,10 +32,15 @@ THROTTLE_NOW = 0x7  # vcgencmd get_throttled: under-voltage, frequency capped, t
 OUTPUT_HOSTS = ("H1", "H2")  # same plugin builds: H3 and H4 run other builds of the effects, their level may differ
 
 
+VARIANT_KEYS = ("pool_max", "audio_cores", "thread_pool", "polyphony")  # the axes of a row beside its mode
+
+
 def cell(row, doc):
+    """(id, host, mode, rate, frames, periods, stress, variant): the variant (pool size, audio cores, thread pool,
+    polyphony) last, so two pool sizes are two cells and never each other's twins"""
     jack = doc.get("jack") or {}
     return (row.get("id"), row.get("host"), row.get("mode"), row.get("rate"), row.get("frames"),
-            jack.get("periods"), row.get("stress", "none"))
+            jack.get("periods"), row.get("stress", "none"), tuple(row.get(k) for k in VARIANT_KEYS))
 
 
 def usable(row):
@@ -131,9 +139,15 @@ def advisories(row):
     return list(dict.fromkeys(notes))
 
 
+def sched_reasons(row):
+    if row.get("sched_fifo") is False:
+        return ["sched: a process that runs the plugins has no SCHED_FIFO thread"]
+    return []
+
+
 def check_row(row):
-    """what one row says against itself: its spread and the machine state of its repeats"""
-    return spread_reasons(row) + state_reasons(row) if usable(row) else []
+    """what one row says against itself: its spread, the machine state of its repeats and its scheduling"""
+    return spread_reasons(row) + state_reasons(row) + sched_reasons(row) if usable(row) else []
 
 
 def check(docs):
@@ -147,7 +161,7 @@ def check(docs):
             bad[ref].append(why)
 
     for ref, row, _ in es:
-        for why in spread_reasons(row) + state_reasons(row):
+        for why in check_row(row):
             flag(ref, why)
 
     # twins: the same cell, whatever the period count
@@ -174,7 +188,7 @@ def check(docs):
     # stress adds load: the unstressed cell cannot read higher than the stressed one at the same period count
     by = {}
     for ref, row, c in es:
-        by.setdefault(c[:6], {}).setdefault(c[6] != "none", []).append((ref, row))
+        by.setdefault(c[:6] + c[7:], {}).setdefault(c[6] != "none", []).append((ref, row))
     for sides in by.values():
         if True in sides and False in sides:
             low = min(r["dsp_load_avg"] for _, r in sides[True])
@@ -194,10 +208,13 @@ def check(docs):
                     b["dsp_load_avg"], fb, a["dsp_load_avg"], fa))
 
     # output
+    # the reference level: the same set one process per plugin, else placed by the daemon (auto); the polyphony of an
+    # instrument is part of the set
     ref_level = {}
-    for ref, row, c in es:
-        if c[1] == "H2" and c[2] == "individual" and isinstance((row.get("output") or {}).get("rms_db"), (int, float)):
-            ref_level[(c[0], c[3], c[4], c[5], c[6])] = row["output"]["rms_db"]
+    for want_mode in ("auto", "individual"):
+        for ref, row, c in es:
+            if c[1] == "H2" and c[2] == want_mode and isinstance((row.get("output") or {}).get("rms_db"), (int, float)):
+                ref_level[(c[0], c[3], c[4], c[5], c[6], c[7][3])] = row["output"]["rms_db"]
     for ref, row, c in es:
         out = row.get("output")
         if not isinstance(out, dict) or not row.get("plugins"):
@@ -206,7 +223,7 @@ def check(docs):
         if not isinstance(db, (int, float)) or db < SILENT_DB:
             flag(ref, "output: silent")
             continue
-        want = ref_level.get((c[0], c[3], c[4], c[5], c[6]))
+        want = ref_level.get((c[0], c[3], c[4], c[5], c[6], c[7][3]))
         if c[1] in OUTPUT_HOSTS and want is not None and abs(db - want) > OUTPUT_DB:
             flag(ref, "output: %.1f dB against %.1f dB of the same set, one process per plugin" % (db, want))
     return bad
