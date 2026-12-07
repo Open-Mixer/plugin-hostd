@@ -171,6 +171,49 @@ class Schema(unittest.TestCase):
 bench = load("bench_runner", os.path.join(BENCH, "lib", "bench.py"))
 
 
+class HeldRowNamed(unittest.TestCase):
+    """a row whose plugin-hostd add was held for qualification (R-112: no verdict, or a refused one) names that, never
+    'no JACK client' (Dexed on the Pi 5, 2026-12-04: its record refused by the store, so held at every rate)"""
+
+    class Ctl:
+        def __init__(self, replies):
+            self.replies, self.asked = replies, []
+
+        def cmd(self, line):
+            self.asked.append(line)
+            return self.replies.get(line, "resp -2")
+
+    class H:
+        def __init__(self, key, replies):
+            self.key, self.ctl = key, HeldRowNamed.Ctl(replies)
+
+    def test_a_held_instance_is_named_with_its_state(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 - 0 no-verdict 0 0"})
+        why = bench.missing_clients(h, ["effect_0"])
+        self.assertIn("held for qualification", why)
+        self.assertIn("effect_0 no-verdict", why)
+        self.assertNotIn("no JACK client", why)
+        self.assertEqual(h.ctl.asked, ["instance_info 0"])
+
+    def test_a_refused_verdict_is_named(self):
+        h = self.H("H2", {"instance_info 3": "resp 0 - 0 refused 0 0"})
+        self.assertIn("effect_3 refused", bench.missing_clients(h, ["effect_3"]))
+
+    def test_a_daemon_before_held_states_answers_503_and_reads_as_before(self):
+        """plugin-hostd 0.23.9 (before instance_info named a held instance) answers -503: no claim of a hold"""
+        h = self.H("H2", {"instance_info 0": "resp -503"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+
+    def test_a_running_worker_with_no_client_is_still_no_jack_client(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 w1 1234 running 0 0"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+
+    def test_other_hosts_are_not_asked(self):
+        h = self.H("H3", {})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+        self.assertEqual(h.ctl.asked, [])
+
+
 class FakeJack:
     """libjack as far as the probe uses it: the calls are Python functions, the xrun callback is kept for the test
     to fire as JACK's notification thread would"""
@@ -2433,6 +2476,119 @@ class Fan(unittest.TestCase):
         self.assertEqual(sorted(a for a, b in host.wired if b == "mono:in"), ["st:out_l", "st:out_r"])
         self.assertIn(("mono:out", "system:playback_1"), host.wired)
         self.assertIn(("mono:out", "system:playback_2"), host.wired)
+
+
+class ParallelInstruments(unittest.TestCase):
+    """The same instrument on many channels (Zynthian: one sfizz per channel; plugin-hostd#400): each instance is a
+    channel of its own, the chords reach every one and every one is heard. wire() chained them in series, an
+    instrument into the next instrument (which has no audio input), so seven of eight heard no MIDI and the row
+    measured one instrument and seven idle ones"""
+
+    GRAPH = {"seq": {"midi_out": ["seq:out"]},
+             "sfz1": {"midi_in": ["sfz1:midi"], "audio_out": ["sfz1:L", "sfz1:R"]},
+             "sfz2": {"midi_in": ["sfz2:midi"], "audio_out": ["sfz2:L", "sfz2:R"]},
+             "sfz3": {"midi_in": ["sfz3:midi"], "audio_out": ["sfz3:L", "sfz3:R"]},
+             "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+
+    def wired(self, parallel):
+        keep = bench.ports
+        bench.ports = lambda env: self.GRAPH
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        out = bench.wire(host, {}, ["sfz1", "sfz2", "sfz3"], True, parallel=parallel)
+        return host.wired, out
+
+    def test_every_parallel_instrument_hears_the_chords_and_is_heard(self):
+        wired, out = self.wired(True)
+        for c in ("sfz1", "sfz2", "sfz3"):
+            self.assertIn(("seq:out", c + ":midi"), wired)
+            self.assertIn((c + ":L", "system:playback_1"), wired)
+            self.assertIn((c + ":R", "system:playback_2"), wired)
+        self.assertEqual(out, ["sfz3:L", "sfz3:R"])
+
+    def test_in_series_only_the_first_hears_the_chords_positive_control(self):
+        wired, _ = self.wired(False)
+        self.assertEqual([b for a, b in wired if a == "seq:out"], ["sfz1:midi"])
+
+
+class InstalledStorePins(unittest.TestCase):
+    """--thread-pool pin runs the planner rows on the installed qualification store's verdicts (plugin-hostd 0.23.9 reads
+    pins from the store and writes no pin_store file for a qualified plugin, so the learned-pins path of plan_conf finds
+    no file). A plugin with no record is learned first-use into a pin store of the row's own work directory: the Pi's
+    own pin store is never written by a bench row"""
+
+    def conf(self, mode):
+        runner = types.SimpleNamespace(plan_conf=lambda *a, **k: self.fail("plan_conf is the fabricated store"))
+        return bench.Runner.host_conf(runner, "/w/row", ["lv2:urn:x"], set(), mode,
+                                      dict.fromkeys(bench.VARIANT_KEYS) | {"thread_pool": "pin"}, False)
+
+    def test_auto_reads_the_installed_store_and_learns_into_the_rows_own_pin_store(self):
+        c = self.conf("auto")
+        self.assertIn("require_pins 1", c)
+        self.assertIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+    def test_own_rows_learn_into_the_rows_own_pin_store_too_positive_control(self):
+        c = self.conf("individual")
+        self.assertNotIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+
+class ChainAddSupported(unittest.TestCase):
+    """plugin-hostd 0.23.9 answers chain_get 1 with -522 until a chain 1 exists; the bench read that as a daemon before
+    #348 and refused every chain-add row of the Pi 5 run of 4 December"""
+
+    def test_a_chain_not_declared_yet_is_a_daemon_that_adds_into_chains(self):
+        self.assertTrue(bench.chain_add_supported("resp -522"))
+        self.assertTrue(bench.chain_add_supported("resp 0 w3 0,1,2 0,2"))
+
+    def test_a_daemon_without_chain_get_is_refused_positive_control(self):
+        self.assertFalse(bench.chain_add_supported("not found"))
+        self.assertFalse(bench.chain_add_supported("resp -1"))
+
+
+class KeptCaptures(unittest.TestCase):
+    """Sound identity across hosts needs the captures themselves, not only their level: with OMX_BENCH_KEEP_CAPTURES
+    set the capture of a row is kept there under the row's cell name; without it the file goes, as before"""
+
+    def run_capture(self, keep_dir):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        runner = types.SimpleNamespace(work=work, env={}, capture_tag="pedal7-H2-auto-48000-p0-r1")
+
+        def fake_run(argv, env, timeout=None):
+            path = argv[argv.index("-f") + 1]
+            import wave
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+                w.writeframes(b"\x00\x10" * 480)
+            return ""
+        keep_run, keep_which = bench.run, bench.shutil.which
+        bench.run, bench.shutil.which = fake_run, (lambda n: "/usr/bin/" + n)
+        self.addCleanup(setattr, bench, "run", keep_run)
+        self.addCleanup(setattr, bench.shutil, "which", keep_which)
+        env_keep = os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+        if keep_dir:
+            os.environ["OMX_BENCH_KEEP_CAPTURES"] = keep_dir
+        try:
+            level = bench.Runner.capture_output(runner, ["x:out"], [])
+        finally:
+            os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+            if env_keep is not None:
+                os.environ["OMX_BENCH_KEEP_CAPTURES"] = env_keep
+        return level, work
+
+    def test_the_capture_is_kept_under_the_cell_name(self):
+        keep = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, keep, True)
+        level, _ = self.run_capture(keep)
+        self.assertEqual(os.listdir(keep), ["pedal7-H2-auto-48000-p0-r1.wav"])
+        self.assertEqual(level["capture"], "pedal7-H2-auto-48000-p0-r1.wav")
+
+    def test_without_the_setting_no_file_stays_positive_control(self):
+        level, work = self.run_capture(None)
+        self.assertEqual([f for f in os.listdir(work) if f.endswith(".wav")], [])
+        self.assertNotIn("capture", level)
 
 
 class SideChains(unittest.TestCase):
