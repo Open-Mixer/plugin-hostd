@@ -59,6 +59,29 @@ class Schema(unittest.TestCase):
         code, out = validate(doc)
         self.assertEqual(code, 0, out)
 
+    def test_the_fields_of_the_2026_12_02_review_are_valid_together(self):
+        doc = example()
+        doc.update({"harness": {"commit": "0123456", "dirty": False}, "channel": {"name": "staging", "url": "https://x"},
+                    "software_channel": {"plugin-hostd": "https://www.openmixer.org/deb/staging trixie/main"},
+                    "matrix_step": "night-a", "window_s": 60, "warmup_s": 5,
+                    "zynthian_engines": {"source": "https://zynthian.org/engines", "sha256": "0" * 64, "items": [
+                        {"name": "Aeolus", "group": "native", "hosted": "no LV2/CLAP build", "evidence": "lv2ls: none"},
+                        {"name": "Dexed", "group": "synth",
+                         "hosted": {"format": "lv2", "uri": "urn:x", "package": "dexed", "version": "1"}}]}})
+        doc["machine"]["hostname"] = "omx"
+        first_ok(doc).update({
+            "mode": "auto", "placement_reply": ["0 own measured-cost:0.4"], "pool_max": 8, "pool_shape": "shared",
+            "audio_cores": "1-3", "thread_pool": "pin", "polyphony": 8, "period_us": 5333.3, "cycle_end_p50": 100.0,
+            "cycle_end_p99": 200.0, "cycle_end_p999": 300.0, "cycle_end_max": 400.0, "misses_per_hour": 0.0,
+            "xruns_driver": 0, "xruns_clients": 3, "xruns_log": 1, "sched_fifo": True,
+            "pss_split": {"daemon": 1.9, "workers": 10.0, "pool": None, "jack": 3.0}})
+        code, out = validate(doc)
+        self.assertEqual(code, 0, out)
+        doc["zynthian_engines"]["items"][0]["hosted"] = {"format": "vst"}
+        code, out = validate(doc)
+        self.assertNotEqual(code, 0, "a hosted build of no known form is red")
+        self.assertIn("oneOf", out)
+
     def test_a_repeat_state_as_the_runner_reads_it_is_valid(self):
         # what machine_state writes before and after each window, the core of each frequency included
         doc = example()
@@ -148,6 +171,49 @@ class Schema(unittest.TestCase):
 bench = load("bench_runner", os.path.join(BENCH, "lib", "bench.py"))
 
 
+class HeldRowNamed(unittest.TestCase):
+    """a row whose plugin-hostd add was held for qualification (R-112: no verdict, or a refused one) names that, never
+    'no JACK client' (Dexed on the Pi 5, 2026-12-04: its record refused by the store, so held at every rate)"""
+
+    class Ctl:
+        def __init__(self, replies):
+            self.replies, self.asked = replies, []
+
+        def cmd(self, line):
+            self.asked.append(line)
+            return self.replies.get(line, "resp -2")
+
+    class H:
+        def __init__(self, key, replies):
+            self.key, self.ctl = key, HeldRowNamed.Ctl(replies)
+
+    def test_a_held_instance_is_named_with_its_state(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 - 0 no-verdict 0 0"})
+        why = bench.missing_clients(h, ["effect_0"])
+        self.assertIn("held for qualification", why)
+        self.assertIn("effect_0 no-verdict", why)
+        self.assertNotIn("no JACK client", why)
+        self.assertEqual(h.ctl.asked, ["instance_info 0"])
+
+    def test_a_refused_verdict_is_named(self):
+        h = self.H("H2", {"instance_info 3": "resp 0 - 0 refused 0 0"})
+        self.assertIn("effect_3 refused", bench.missing_clients(h, ["effect_3"]))
+
+    def test_a_daemon_before_held_states_answers_503_and_reads_as_before(self):
+        """plugin-hostd 0.23.9 (before instance_info named a held instance) answers -503: no claim of a hold"""
+        h = self.H("H2", {"instance_info 0": "resp -503"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+
+    def test_a_running_worker_with_no_client_is_still_no_jack_client(self):
+        h = self.H("H2", {"instance_info 0": "resp 0 w1 1234 running 0 0"})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+
+    def test_other_hosts_are_not_asked(self):
+        h = self.H("H3", {})
+        self.assertIn("no JACK client of effect_0", bench.missing_clients(h, ["effect_0"]))
+        self.assertEqual(h.ctl.asked, [])
+
+
 class FakeJack:
     """libjack as far as the probe uses it: the calls are Python functions, the xrun callback is kept for the test
     to fire as JACK's notification thread would"""
@@ -227,7 +293,7 @@ class Xruns(unittest.TestCase):
         lib.xrun(4)
         before = probe.count()
         lib.xrun(2)
-        self.assertEqual(bench.window_xruns(probe.count() - before, 0), (2, ""))
+        self.assertEqual(bench.window_xruns(probe.count() - before, 0, 0)[::2], (2, ""))
 
     def test_the_latency_is_the_longest_of_the_range(self):
         lib = FakeJack(ports={"system:playback_1": 512})
@@ -241,21 +307,40 @@ class Xruns(unittest.TestCase):
         bench.JackProbe("bench1", lib=lib).close()
         self.assertEqual(lib.calls[-2:], ["deactivate", "close"])
 
-    def test_a_windows_xruns_are_the_larger_of_the_probe_and_the_log(self):
-        """a client that misses its cycle is an xrun the server logs and tells that client alone; the probe hears the
-        driver's overruns only. Neither source may understate the other"""
-        self.assertEqual(bench.window_xruns(0, 13), (13, "xruns: the probe counted 0, jackd logged 13 event(s)"))
-        self.assertEqual(bench.window_xruns(50, 10), (50, "xruns: the probe counted 50, jackd logged 10 event(s)"))
-        self.assertEqual(bench.window_xruns(0, 0), (0, ""))
-        self.assertEqual(bench.window_xruns(3, 1), (3, ""), "within the tolerance: no note")
-        self.assertEqual(bench.window_xruns(100, 92), (100, ""), "a tenth of the larger: no note")
-        self.assertEqual(bench.window_xruns(100, 88), (100, "xruns: the probe counted 100, jackd logged 88 event(s)"))
+    def test_a_windows_xruns_are_the_drivers_with_the_other_two_counters_beside(self):
+        """review 2026-12-02 F12: jack2 notifies every client once per driver overrun AND once per client late in the
+        cycle (JackEngine::CheckXRun), so the probe counted 36 where jackd logged 3 events under 16 clients. The row's
+        xruns is the driver's (the probe's count less the late-client lines); no rule takes the larger"""
+        xr, c, note = bench.window_xruns(36, 3, 36)
+        self.assertEqual((xr, c), (0, {"xruns_clients": 36, "xruns_log": 3, "xruns_driver": 0}))
+        self.assertIn("the probe heard 36", note)
+        xr, c, note = bench.window_xruns(40, 3, 36)
+        self.assertEqual((xr, c["xruns_driver"]), (4, 4), "four overruns of the driver beside 36 late-client lines")
+        self.assertEqual(bench.window_xruns(0, 0, 0), (0, {"xruns_clients": 0, "xruns_log": 0, "xruns_driver": 0}, ""))
+        self.assertEqual(bench.window_xruns(3, 1, 1)[2], "", "within the tolerance: no note")
+        self.assertEqual(bench.window_xruns(100, 92, 92), (8, {"xruns_clients": 100, "xruns_log": 92, "xruns_driver": 8}, ""),
+                         "a tenth of the larger: no note")
+        self.assertIn("jackd logged 88", bench.window_xruns(100, 88, 88)[2])
 
     def test_a_deaf_probe_is_not_zero_and_not_a_failure(self):
-        self.assertEqual(bench.window_xruns(0, 2), (2, ""), "two events the probe missed: the log's count, inside the tolerance")
-        xruns, note = bench.window_xruns(0, 13)
-        self.assertEqual(xruns, 13)
-        self.assertIn("counted 0", note)
+        """a probe that heard fewer notifications than the log proves were sent: the driver's count is not known and
+        the row counts the log's events, never 0"""
+        xr, c, note = bench.window_xruns(0, 13, 13)
+        self.assertEqual((xr, c["xruns_driver"]), (13, None))
+        self.assertIn("not known", note)
+        self.assertEqual(bench.window_xruns(0, 2, 2)[:2], (2, {"xruns_clients": 0, "xruns_log": 2, "xruns_driver": None}))
+
+    def test_the_driver_count_is_the_probe_less_the_late_client_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            log = os.path.join(d, "jackd.log")
+            with open(log, "w") as f:
+                f.write("JackEngine::XRun: client = a was not finished, state = Triggered\n"
+                        "JackEngine::XRun: client = b was not finished, state = Triggered\n"
+                        "something else\n"
+                        "JackEngine::XRun: client = a was not finished, state = Triggered\n")
+            lines, events, end = bench.jack_log_xrun_lines(log, 0)
+            self.assertEqual((lines, events, end), (3, 2, os.path.getsize(log)))
+            self.assertEqual(bench.window_xruns(5, events, lines)[0], 2)
 
     def test_the_servers_log_counts_new_xrun_events_only(self):
         """the server writes one XRun line per client late in the cycle, together: a burst is one event"""
@@ -378,11 +463,11 @@ class Stress(unittest.TestCase):
             fake = types.SimpleNamespace(args=types.SimpleNamespace(hosts=["H2"], scenarios=["cvp8", "clap1"],
                                                                     stress=choice), table=table)
             rows = bench.Runner.plan(fake)
-            self.assertEqual(sorted({st for sc, _, _, st in rows if sc["id"] == "cvp8"}), want)
-            self.assertEqual({st for sc, _, _, st in rows if sc["id"] == "clap1"}, {False},
+            self.assertEqual(sorted({st for sc, _, _, st, _ in rows if sc["id"] == "cvp8"}), want)
+            self.assertEqual({st for sc, _, _, st, _ in rows if sc["id"] == "clap1"}, {False},
                              "a scenario that declares no stress never runs under it")
-            self.assertEqual(sorted(m for sc, _, m, st in rows if sc["id"] == "cvp8" and st == want[0]),
-                             ["chain", "chain-add", "individual"])
+            self.assertEqual(sorted(m for sc, _, m, st, _ in rows if sc["id"] == "cvp8" and st == want[0]),
+                             ["auto", "chain", "chain-add", "individual", "plan", "pool", "pool-add"])
 
 
 def run_row(**kw):
@@ -586,7 +671,7 @@ class JackUnanswered(unittest.TestCase):
         def jack_start(rate, frames):
             starts.append((rate, frames))
 
-        def row(s, hkey, mode, rate, frames, stress=False):
+        def row(s, hkey, mode, rate, frames, stress=False, var=None):
             rows.append(s["id"])
             if s["id"] == "wedged":
                 return bench.Runner.row_failed_by(fake, bench.JackUnanswered("JACK did not answer: jack_lsp timed out"),
@@ -721,10 +806,12 @@ class FakeDaemon:
     `isolated` share a worker. `pool_apart` makes it put each pooled member in a worker of its own, and `pool_as` puts them
     in a pool of another name, as a daemon that ignored the place would"""
 
-    def __init__(self, isolated, pool_apart=False, one_segment=False, pool_as=None):
+    def __init__(self, isolated, pool_apart=False, one_segment=False, pool_as=None, before_place=False, auto_as="own"):
         import socketserver
         import threading
         self.isolated, self.pool_apart, self.one_segment, self.pool_as = set(isolated), pool_apart, one_segment, pool_as
+        self.before_place, self.auto_as = before_place, auto_as  # a daemon before #354; where its auto places
+        self.pool_max = {}
         self.inst = {}  # instance -> place
         self.log = []
         daemon = self
@@ -754,12 +841,33 @@ class FakeDaemon:
         self.log.append(line)
         w = line.split()
         if w[0] == "add":
-            place = w[3] if len(w) > 3 else "own"
+            placed = None
+            if len(w) > 5 and w[3] == "to":
+                if self.before_place:
+                    return "resp -902"
+                want = w[5].split("=", 1)[1]
+                place = self.auto_as if want == "auto" else want
+                placed = "%s %s" % (place, "measured-cost:0.4" if want == "auto" else "named")
+            else:
+                place = w[3] if len(w) > 3 else "own"
+                place = "own" if place == "default" else place
+            if place.startswith("pool:"):
+                name = place[5:]
+                cap = self.pool_max.get(name, 8)
+                k = 1
+                while sum(1 for p in self.inst.values() if p == (place if k == 1 else "%s#%d" % (place, k))) >= cap:
+                    k += 1
+                place = place if k == 1 else "%s#%d" % (place, k)
             self.inst[int(w[2])] = self.pool_as if self.pool_as and place.startswith("pool:") else place
-            return "resp %s" % w[2]
+            return "resp %s" % w[2] + (" " + placed if placed else "")
+        if w[0] == "pool_config":
+            self.pool_max[w[1]] = int(w[2])
+            return "resp 0"
         if w[0] == "remove":
             self.inst.pop(int(w[1]))
             return "resp 0"
+        if w[0] == "param_set":
+            return "resp 0" if int(w[1]) in self.inst and w[2] != "no_such_port" else "resp -5"
         if w[0] == "plan":
             members = [int(x) for x in w[2:]]
             segs, cur = [], []
@@ -803,6 +911,110 @@ def daemon_host(daemon, case):
     host.ctl = bench.Control(daemon.port, Gone())
     case.addCleanup(host.ctl.close)
     return host
+
+
+class Params(unittest.TestCase):
+    """a plugin's controls (scenarios.json `params`) reach every host: jalv as -c at its start, the others as param_set
+    right after the add, and a control the host refuses fails the row instead of measuring the defaults"""
+
+    def test_the_daemon_hosts_get_a_param_set_after_the_add(self):
+        d = FakeDaemon(isolated=[])
+        try:
+            host = daemon_host(d, self)
+            host.add("lv2:urn:x", 3, None, {"enabled": 1, "mix": 0.2})
+            self.assertEqual(d.log, ["add lv2:urn:x 3", "param_set 3 enabled 1", "param_set 3 mix 0.2"])
+        finally:
+            d.close()
+
+    def test_a_refused_control_fails_the_row(self):
+        d = FakeDaemon(isolated=[])
+        try:
+            host = daemon_host(d, self)
+            with self.assertRaises(bench.Failed) as cm:
+                host.add("lv2:urn:x", 0, None, {"no_such_port": 1})
+            self.assertIn("param_set 0 no_such_port 1", str(cm.exception))
+        finally:
+            d.close()
+
+    def test_jalv_takes_the_controls_at_its_start(self):
+        argvs = []
+
+        class Procs:
+            def spawn(self, argv, name, env=None):
+                argvs.append(argv)
+                return Gone()
+
+        keep = bench.ports
+        bench.ports = lambda env: {"effect_0": {}}
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = bench.Host("H4", Procs(), {}, "/nonexistent", 0)
+        self.assertEqual(host.add("urn:x", 0, None, {"enabled": 1, "mix": 0.2}), "effect_0")
+        self.assertEqual(argvs, [["jalv", "-i", "-n", "effect_0", "-c", "enabled=1", "-c", "mix=0.2", "urn:x"]])
+
+    def test_every_declared_control_is_a_symbol_and_a_number(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            table = json.load(f)
+        used = [k for k in table["plugins"] if table["plugins"][k].get("params")]
+        self.assertIn("hex-drive", used)
+        for k in used:
+            for sym, v in table["plugins"][k]["params"].items():
+                self.assertRegex(sym, r"^[A-Za-z_][A-Za-z0-9_]*$", k)
+                self.assertIsInstance(v, (int, float), "%s %s" % (k, sym))
+
+
+class PoolAdd(unittest.TestCase):
+    """pool-add: every plugin added pool:fx, one worker holds them all (and pool:fx#2 past pool_max), or the row fails"""
+
+    def setUp(self):
+        keep = bench.READY_LIMIT_S
+        bench.READY_LIMIT_S = 0.5
+        self.addCleanup(setattr, bench, "READY_LIMIT_S", keep)
+
+    def test_one_pool_worker_holds_every_plugin(self):
+        d = FakeDaemon(isolated=[])
+        try:
+            host = daemon_host(d, self)
+            for i in range(3):
+                host.add("lv2:urn:x%d" % i, i, "pool:fx")
+            ws = host.pooled_all([0, 1, 2], bench.POOL_MAX)
+            self.assertEqual((ws[0][4], sorted(ws[0][5])), ("pool:fx", [0, 1, 2]))
+            self.assertIn("add lv2:urn:x0 0 pool:fx", d.log)
+        finally:
+            d.close()
+
+    def test_a_daemon_that_spreads_the_pool_fails_the_row(self):
+        d = FakeDaemon(isolated=[], pool_apart=True)
+        try:
+            host = daemon_host(d, self)
+            for i in range(3):
+                host.add("lv2:urn:x%d" % i, i, "pool:fx")
+            with self.assertRaises(bench.Failed):
+                host.pooled_all([0, 1, 2], bench.POOL_MAX)
+        finally:
+            d.close()
+
+    def test_a_pool_of_another_name_fails_the_row(self):
+        d = FakeDaemon(isolated=[], pool_as="pool:other")
+        try:
+            host = daemon_host(d, self)
+            for i in range(2):
+                host.add("lv2:urn:x%d" % i, i, "pool:fx")
+            with self.assertRaises(bench.Failed) as cm:
+                host.pooled_all([0, 1], bench.POOL_MAX)
+            self.assertIn("not 1 of pool:fx", str(cm.exception))
+        finally:
+            d.close()
+
+    def test_the_pedalboard_family_runs_every_host_and_the_pool(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            table = json.load(f)
+        modes = [(m["host"], m["mode"]) for m in table["modes"]["pedalboard"]]
+        self.assertIn(("H1", "shared-process"), modes)
+        self.assertIn(("H2", "pool-add"), modes)
+        self.assertIn(("H3", "shared-process"), modes)
+        self.assertIn(("H4", "individual"), modes)
+        pedal = next(s for s in table["scenarios"] if s["id"] == "pedal7")
+        self.assertLessEqual(len(pedal["plugins"]), bench.POOL_MAX)
 
 
 class Grouping(unittest.TestCase):
@@ -854,10 +1066,10 @@ class Grouping(unittest.TestCase):
             segs, pooled = host.declare_pool(list(range(6)), self.uris, alone={2, 4})
             self.assertEqual(segs, [[0, 1], [2], [3], [4], [5]])
             self.assertEqual(pooled, [3, 5], "the isolated members stay out of the pool")
-            self.assertEqual(d.inst[3], "pool:g1")
-            self.assertEqual(d.inst[5], "pool:g1")
+            self.assertEqual(d.inst[3], "pool:fx")
+            self.assertEqual(d.inst[5], "pool:fx")
             self.assertEqual(d.inst[2], "own")
-            self.assertIn("add clap:/c#comp 3 pool:g1", d.log)
+            self.assertIn("add clap:/c#comp 3 pool:fx", d.log)
         finally:
             d.close()
 
@@ -878,7 +1090,7 @@ class Grouping(unittest.TestCase):
             host = daemon_host(d, self)
             for i, u in enumerate(self.uris):
                 host.add(u, i)
-            with self.assertRaisesRegex(bench.Failed, "pool:g1 holds"):
+            with self.assertRaisesRegex(bench.Failed, "pool:fx holds"):
                 host.declare_pool(list(range(6)), self.uris, alone={2, 4})
         finally:
             d.close()
@@ -906,11 +1118,26 @@ class Scenarios(unittest.TestCase):
                 self.assertIn(sc["family"], table["modes"], sc["id"])
             self.assertTrue(set(sc.get("unshared", [])) <= set(sc["plugins"]), sc["id"])
 
-    def test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut(self):
+    def test_surge_is_a_clap_instrument_with_no_lv2_build(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            table = json.load(f)
+        sc = next(s for s in table["scenarios"] if s["id"] == "surge")
+        self.assertEqual(sc["plugins"], ["surge"])
+        p = table["plugins"]["surge"]
+        self.assertTrue(p["instrument"])
+        self.assertIn("clap", p)
+        self.assertNotIn("lv2", p)
+        cat = bench.Catalog(table, None)
+        for host in ("H3", "H4"):
+            with self.assertRaises(bench.Refused) as cm:
+                cat.for_host("surge", host)
+            self.assertIn("no LV2 build", str(cm.exception))
+
+    def test_the_grouping_scenarios_have_all_five_modes_and_a_strip_the_pins_cut(self):
         with open(os.path.join(BENCH, "scenarios.json")) as f:
             table = json.load(f)
         modes = [m["mode"] for m in table["modes"]["grouping-vs-processes"]]
-        self.assertEqual(modes, ["individual", "chain", "plan", "pool"])
+        self.assertEqual(modes, ["individual", "chain", "plan", "pool", "auto"])
         for sc in table["scenarios"]:
             if sc.get("family") != "grouping-vs-processes":
                 continue
@@ -923,6 +1150,309 @@ class Scenarios(unittest.TestCase):
 
 
 table = load("bench_table", os.path.join(BENCH, "lib", "table.py"))
+
+
+class Placements(unittest.TestCase):
+    """review 2026-12-02 F5-F8: auto (the daemon's default, its reply kept), pools past pool_max, a pool two strips
+    share"""
+
+    def setUp(self):
+        keep = bench.READY_LIMIT_S
+        bench.READY_LIMIT_S = 0.5
+        self.addCleanup(setattr, bench, "READY_LIMIT_S", keep)
+
+    def daemon(self, **kw):
+        d = FakeDaemon(isolated=[], **kw)
+        self.addCleanup(d.close)
+        host = daemon_host(d, self)
+        host.replies, host.predates_place, host.own_fallback = [], False, set()
+        return d, host
+
+    def test_auto_sends_the_one_add_and_keeps_the_placed_reply(self):
+        d, host = self.daemon(auto_as="chain:1")
+        host.add("clap:/c#comp", 0, "place=auto", rack=1)
+        host.add("clap:/c#comp", 1, "place=auto", rack=2)
+        self.assertEqual(d.log[:2], ["add clap:/c#comp 0 to 1 place=auto", "add clap:/c#comp 1 to 2 place=auto"])
+        self.assertEqual(host.replies, ["0 chain:1 measured-cost:0.4", "1 chain:1 measured-cost:0.4"])
+        self.assertFalse(host.predates_place)
+
+    def test_a_daemon_before_place_gets_its_default_and_the_row_says_so(self):
+        d, host = self.daemon(before_place=True)
+        host.add("clap:/c#comp", 0, "place=auto", rack=1)
+        self.assertEqual(d.log, ["add clap:/c#comp 0 to 1 place=auto", "add clap:/c#comp 0 default"])
+        self.assertTrue(host.predates_place)
+        self.assertEqual(host.replies, [])
+
+    def test_an_explicit_place_that_is_refused_fails_the_row(self):
+        d, host = self.daemon()
+        d.reply = lambda line: "resp -546 pool own needs-isolation"
+        with self.assertRaisesRegex(bench.Failed, "resp -546"):
+            host.add("clap:/c#comp", 0, "place=pool:fx", rack=1)
+
+    def test_a_pool_past_its_max_opens_the_second_and_both_are_counted(self):
+        d, host = self.daemon()
+        self.assertEqual(host.ctl.cmd("pool_config fx 4"), "resp 0")
+        for i in range(6):
+            host.add("clap:/c#comp", i, "pool:fx")
+        ws = host.pooled_all(list(range(6)), 4, "fx")
+        self.assertEqual(sorted((w[4], len(w[5])) for w in ws), [("pool:fx", 4), ("pool:fx#2", 2)])
+
+    def test_a_pool_that_does_not_overflow_as_configured_fails(self):
+        d, host = self.daemon()
+        for i in range(6):
+            host.add("clap:/c#comp", i, "pool:fx")  # the daemon's own max (8): one worker, where 4 a pool was asked
+        with self.assertRaisesRegex(bench.Failed, "1 workers up of 2 wanted"):
+            host.pooled_all(list(range(6)), 4, "fx")
+
+    def test_two_strips_plan_into_one_shared_pool(self):
+        uris = ["clap:/c#comp", "clap:/x#drive", "clap:/c#comp", "clap:/x#drive", "clap:/c#comp", "clap:/x#drive",
+                "clap:/c#comp", "clap:/x#drive"]
+        d, host = self.daemon()
+        d.isolated = {1, 3, 5, 7}
+        for i, u in enumerate(uris):
+            host.add(u, i)
+        _, first = host.declare_pool([0, 1, 2, 3], uris, {1, 3}, "fx", 8, 1, 4)
+        _, second = host.declare_pool([4, 5, 6, 7], uris, {5, 7}, "fx", 8, 2, len(host.workers()) - 4, first)
+        self.assertEqual((first, second), ([0, 2], [4, 6]))
+        pool = [w for w in host.workers() if w[4] == "pool:fx"]
+        self.assertEqual(sorted(pool[0][5]), [0, 2, 4, 6], "one pool holds both strips' shareable members")
+
+    def test_the_runner_names_the_placement_of_each_mode(self):
+        fake = types.SimpleNamespace(args=types.SimpleNamespace(pool="shared"))
+        fake.pool_name = lambda k: bench.Runner.pool_name(fake, k)
+        place = lambda mode, grouping=False, strip=0: bench.Runner.placement(fake, "H2", mode, grouping, strip)
+        self.assertEqual([place(m) for m in ("individual", "chain-add", "pool-add", "pool", "auto", "chain", "plan")],
+                         ["own", "chain:1", "pool:fx", "place=pool:fx", "place=auto", None, None])
+        self.assertIsNone(place("pool", grouping=True), "the grouping pool is declared after the plan")
+        fake.args.pool = "per-strip"
+        self.assertEqual(place("pool-add", strip=1), "pool:fx2")
+        self.assertIsNone(bench.Runner.placement(fake, "H3", "auto", False, 0))
+
+
+class Variants(unittest.TestCase):
+    def test_each_axis_applies_where_it_means_something(self):
+        args = types.SimpleNamespace(pool_max=[8, 16], audio_cores=["1", "1-2"], thread_pool=["pin", "off"],
+                                     polyphony=None)
+        s = {"id": "x", "polyphony": [1, 8]}
+        self.assertEqual(len(bench.variants(s, "H2", "pool", args, False)), 8)
+        self.assertEqual(len(bench.variants(s, "H2", "chain", args, False)), 4, "no pool size for a chain")
+        self.assertEqual(len(bench.variants(s, "H1", "shared-process", args, False)), 2, "the thread pool only")
+        self.assertEqual(bench.variants(s, "H3", "shared-process", args, False), [dict.fromkeys(bench.VARIANT_KEYS)])
+        self.assertEqual([v["polyphony"] for v in bench.variants(s, "H3", None, args, True)], [1, 8])
+
+    def test_a_cell_key_holds_the_variant(self):
+        a = run_row(id="cvc16", host="H2", mode="pool", pool_max=8)
+        b = run_row(id="cvc16", host="H2", mode="pool", pool_max=16)
+        self.assertNotEqual(bench.cell_key(a), bench.cell_key(b))
+
+
+class RatioVariants(unittest.TestCase):
+    def test_a_pool_row_is_set_against_the_chain_of_its_cores(self):
+        rows = [run_row(id="cvc16", host="H2", mode="chain", audio_cores="1-2", pss_mb_total=10.0),
+                run_row(id="cvc16", host="H2", mode="pool", audio_cores="1-2", pool_max=8, pss_mb_total=20.0)]
+        doc = {"id": "ci-20261203-1", "scenarios": rows}
+        lines = table.ratios(doc)
+        self.assertEqual(len(lines), 3, lines)
+        self.assertIn("pool (pool 8, cores 1-2) | chain", lines[2])
+
+
+class Resume(unittest.TestCase):
+    """--resume: a stopped night continues where it was, appending, never measuring a held cell again"""
+
+    def test_the_held_cells_are_left_out_and_a_failed_one_is_measured_again(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", out]))
+        held = run_row(id="a", host="H2", mode="chain", rate=48000, frames=128)
+        failed = dict(run_row(id="b", host="H2", mode="chain", rate=48000, frames=128), status="failed", note="x")
+        doc = {"schema": "omx-bench/1", "id": "ci-20261203-1", "scenarios": [held, failed]}
+        with open(os.path.join(out, "ci-20261203-1.json.partial"), "w") as f:
+            json.dump(doc, f)
+        path, got = bench.latest_document(out, "ci")
+        self.assertEqual(got["id"], "ci-20261203-1")
+        cells = bench.held_cells(got)
+        ran = []
+        fake = types.SimpleNamespace(held=cells, jack_stop=lambda: None, jack_dirty=False)
+        fake.blank_row = lambda *a: bench.Runner.blank_row(fake, *a)
+        fake.measure_group = lambda g: [ran.append(p[0]["id"]) or run_row(id=p[0]["id"]) for p in g]
+        plan = [({"id": i, "title": i}, "H2", "chain", False, dict.fromkeys(bench.VARIANT_KEYS)) for i in "abc"]
+        bench.Runner.run_cell(fake, 48000, 128, plan)
+        self.assertEqual(ran, ["b", "c"])
+
+    def test_the_steps_of_one_pass_never_share_an_id(self):
+        top = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", top]))
+        ids = []
+        for step in ("night-a", "night-b-rack"):
+            out = os.path.join(top, step)
+            fake = types.SimpleNamespace(args=types.SimpleNamespace(cls="ci", out=out, matrix_step=step))
+            ids.append(bench.Runner.doc_id(fake))
+            open(os.path.join(out, ids[-1] + ".json"), "w").close()
+        self.assertNotEqual(ids[0], ids[1])
+
+    def test_an_archive_says_its_commit_through_the_environment(self):
+        os.environ["OMX_BENCH_HARNESS_COMMIT"] = "0123456789abcdef0123456789abcdef01234567"
+        self.addCleanup(os.environ.pop, "OMX_BENCH_HARNESS_COMMIT", None)
+        self.assertEqual(bench.harness_commit("/nonexistent")["commit"], "0123456789abcdef0123456789abcdef01234567")
+
+    def test_no_document_is_no_resume(self):
+        out = tempfile.mkdtemp()
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", out]))
+        self.assertEqual(bench.latest_document(out, "ci"), (None, None))
+
+
+class Preflight(unittest.TestCase):
+    """review 2026-12-02 F25: a run whose plugins are not on the machine stops before it starts, naming the package"""
+
+    def test_a_missing_plugin_is_named_with_its_package_and_an_unsupported_pairing_is_not(self):
+        table = bench.load_table()
+
+        class Cat(bench.Catalog):
+            def lv2_installed(self, p):
+                if p["name"] == "DISTRHO 3 Band EQ":
+                    raise bench.Refused("%s is not installed (no LV2 bundle names %s)" % (p["name"], p["lv2"]))
+
+        cat = Cat(table, None)
+        keep = bench.clap_uri
+        bench.clap_uri = lambda spec: ("clap:/x#" + spec, "/x")
+        self.addCleanup(setattr, bench, "clap_uri", keep)
+        keep_which = bench.shutil.which
+        bench.shutil.which = lambda prog: "/usr/bin/" + prog
+        self.addCleanup(setattr, bench.shutil, "which", keep_which)
+        fake = types.SimpleNamespace(cat=cat)
+        fake.plugin_list = lambda s: bench.Runner.plugin_list(fake, s)
+        tp10 = next(s for s in table["scenarios"] if s["id"] == "tp10")
+        surge = next(s for s in table["scenarios"] if s["id"] == "surge")
+        missing = bench.Runner.preflight(fake, [(tp10, "H4", "individual", False, {}), (surge, "H3", None, False, {})])
+        self.assertEqual(len(missing), 1, missing)
+        self.assertIn("DISTRHO 3 Band EQ (package dpf-plugins)", missing[0])
+        bench.shutil.which = lambda prog: None if prog == "mod-host" else "/usr/bin/" + prog
+        missing = bench.Runner.preflight(fake, [(surge, "H3", None, False, {})])
+        self.assertEqual(missing, ["the host program mod-host (package mod-host)"])
+
+    def test_every_plugin_names_its_package(self):
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            plugins = json.load(f)["plugins"]  # the generated Zynthian family resolves its own on the bench host
+        for k, p in plugins.items():
+            self.assertTrue(p.get("package"), k)
+
+
+class MachineName(unittest.TestCase):
+    """review 2026-12-02 F23: desk-20261202-1 read "Default string Default string" as its model"""
+
+    def test_a_placeholder_product_falls_back_to_the_board_then_the_hostname(self):
+        dmi = {"sys_vendor": "Default string", "product_name": "Default string", "board_vendor": "ASRock",
+               "board_name": "N100DC-ITX"}
+        self.assertEqual(bench.dmi_model(dmi.get, "omx"), "ASRock N100DC-ITX")
+        dmi = {"sys_vendor": "To be filled by O.E.M.", "product_name": "To be filled by O.E.M.",
+               "board_vendor": "Default string", "board_name": "Default string"}
+        self.assertEqual(bench.dmi_model(dmi.get, "omx"), "omx")
+        self.assertEqual(bench.dmi_model({"sys_vendor": "LENOVO", "product_name": "20XW"}.get, "x"), "LENOVO 20XW")
+
+    def test_the_machine_says_its_hostname(self):
+        self.assertTrue(bench.machine("ci")["hostname"])
+
+
+class Channels(unittest.TestCase):
+    """review 2026-12-02 F22: every package with the channel it came from; software from no channel refuses a run"""
+
+    POLICY = """omx-clap-host:
+  Installed: 0.37.0-1
+  Candidate: 0.37.0-1
+  Version table:
+ *** 0.37.0-1 500
+        500 https://www.openmixer.org/deb/staging trixie/main arm64 Packages
+        100 /var/lib/dpkg/status
+     0.36.0-1 500
+        500 https://www.openmixer.org/deb trixie/main arm64 Packages
+"""
+
+    def test_the_origin_of_the_installed_version(self):
+        self.assertEqual(bench.apt_origin(self.POLICY), "https://www.openmixer.org/deb/staging trixie/main")
+        local = " *** 0.10.6-1 100\n        100 /var/lib/dpkg/status\n"
+        self.assertEqual(bench.apt_origin("mod-host:\n  Installed: 0.10.6-1\n" + local), "local")
+        self.assertIsNone(bench.apt_origin("x:\n  Installed: (none)\n"))
+
+    def test_software_from_no_channel_is_named(self):
+        sw = {"plugin-hostd": "0.24.0-1", "mod-host": "0.10.6-595-g6c1cdd8 (not packaged)", "jalv": None,
+              "omx-clap-host": "0.37.0", "kernel": "6.12"}
+        ch = {"plugin-hostd": "https://www.openmixer.org/deb/staging trixie/main", "omx-clap-host": "@commandline"}
+        loose = bench.unpackaged(sw, ch)
+        self.assertEqual(len(loose), 2, loose)
+        self.assertTrue(any(x.startswith("mod-host") for x in loose))
+        self.assertTrue(any("omx-clap-host" in x and "@commandline" in x for x in loose))
+        self.assertEqual(bench.unpackaged({"plugin-hostd": "0.24.0-1"}, {"plugin-hostd": "fc45-devel"}), [])
+
+
+class CycleEnd(unittest.TestCase):
+    def test_the_percentiles_and_the_misses_of_a_window(self):
+        ends = [100.0] * 990 + [2000.0] * 9 + [3000.0]
+        got = bench.cycle_summary(ends, 2666.7, 3.6)
+        self.assertEqual((got["cycle_end_p50"], got["cycle_end_p99"], got["cycle_end_p999"], got["cycle_end_max"]),
+                         (100.0, 2000.0, 3000.0, 3000.0))
+        self.assertEqual(got["misses_per_hour"], 1000.0, "one miss in 3.6 s")
+        self.assertIsNone(bench.cycle_summary([], 2666.7, 10)["cycle_end_p99"])
+        with self.assertRaises(ValueError):
+            bench.cycle_summary([1.0], 0, 10)
+
+
+class ScratchHome(unittest.TestCase):
+    """plugin-hostd#383: with no HOME Surge XT does not load, under the daemon's scan included"""
+
+    def test_a_run_without_home_gives_its_programs_one(self):
+        keep = os.environ.pop("HOME", None)
+        self.addCleanup(lambda: keep is not None and os.environ.__setitem__("HOME", keep))
+        args = types.SimpleNamespace(pianoteq_dir=None, logs=None, stack="jack2")
+        r = bench.Runner(args, bench.load_table())
+        self.addCleanup(shutil.rmtree, r.work, True)
+        self.assertTrue(os.path.isdir(r.env["HOME"]))
+        self.assertTrue(r.env["HOME"].startswith(r.work))
+
+
+class MatrixPlan(unittest.TestCase):
+    """bench/matrix.json, the one matrix the ops playbook runs: every step is a command line bench.py takes, naming
+    scenarios and modes that exist"""
+
+    def setUp(self):
+        with open(os.path.join(BENCH, "matrix.json")) as f:
+            self.matrix = json.load(f)
+        self.table = bench.load_table()
+
+    @staticmethod
+    def argv(args):
+        out = []
+        for k, v in args.items():
+            if v is True:
+                out.append("--" + k)
+            elif v is False or v is None:
+                continue
+            elif isinstance(v, list):
+                out += ["--" + k, (";" if k == "audio-cores" else ",").join(str(x) for x in v)]
+            else:
+                out += ["--" + k, str(v)]
+        return out
+
+    def test_every_step_on_every_host_is_a_command_line_the_runner_takes(self):
+        ap = bench.parser()
+        families = {s.get("family") for s in self.table["scenarios"]}
+        for host, h in self.matrix["hosts"].items():
+            for step in self.matrix["steps"]:
+                if step.get("family") and step["family"] not in h.get("families", []):
+                    continue
+                args = dict(self.matrix["defaults"], **h.get("args", {}), **step["args"])
+                if step.get("per_audio_cores"):
+                    args["audio-cores"] = h["audio_cores"]
+                argv = ["--class", h["class"], "--out", "/nonexistent", "--resume", "--matrix-step", step["name"]]
+                parsed = ap.parse_args(argv + self.argv(args))
+                if parsed.family in ("zynthian",) and parsed.family not in families:
+                    continue  # generated on the Pi by tools/zynthian/engines-list.py
+                self.assertIsNone(bench.check_args(parsed, self.table), "%s %s" % (host, step["name"]))
+
+    def test_the_steps_have_names_and_the_defaults_hold_the_owners_rates(self):
+        names = [s["name"] for s in self.matrix["steps"]]
+        self.assertEqual(len(names), len(set(names)))
+        self.assertEqual(self.matrix["defaults"]["rates"], [48000, 96000, 192000])
+        for s in self.matrix["steps"]:
+            self.assertRegex(s["name"], r"^[a-z0-9-]+$")
 
 
 def family_doc():
@@ -946,7 +1476,7 @@ def family_doc():
 class Table(unittest.TestCase):
     def test_the_ratios_of_individual_over_chain(self):
         lines = table.ratios(family_doc())
-        self.assertEqual(lines[2], "| cvp8 | 48000/256 | 8 | 9 vs 2 | 7.46x | 2.56x | 1.50x | 7.14x | 1.23x |")
+        self.assertEqual(lines[2], "| cvp8 | 48000/256 | 8 | individual | chain | 9 vs 2 | 7.46x | 2.56x | 1.50x | 7.14x | 1.23x |")
 
     def test_xruns_are_summed_per_mode_with_and_without_stress(self):
         lines = table.xrun_sums(family_doc())
@@ -1456,7 +1986,7 @@ class Interleave(unittest.TestCase):
         order = []
         fake = types.SimpleNamespace(args=types.SimpleNamespace(repeats=repeats), jack_dirty=False, cell_rate=48000,
                                      cell_frames=256)
-        fake.row = lambda s, h, mode, rate, frames, stress: order.append(h) or run_row(host=h)
+        fake.row = lambda s, h, mode, rate, frames, stress, var=None: order.append(h) or run_row(host=h)
         return fake, order
 
     def test_the_hosts_take_turns_across_the_repeats(self):
@@ -1471,7 +2001,7 @@ class Interleave(unittest.TestCase):
         order = []
         fake = types.SimpleNamespace(args=types.SimpleNamespace(repeats=2), jack_dirty=False, cell_rate=48000,
                                      cell_frames=256)
-        fake.row = lambda s, h, mode, rate, frames, stress: order.append(h) or (
+        fake.row = lambda s, h, mode, rate, frames, stress, var=None: order.append(h) or (
             run_row(host=h, status="failed", note="broke") if h == "H2" else run_row(host=h))
         rows = bench.Runner.measure_group(fake, [({"id": "x"}, h, "m", False) for h in ("H1", "H2", "H3")])
         self.assertEqual(order, ["H1", "H2", "H3", "H1", "H3"])
@@ -1613,7 +2143,7 @@ class TableSoundness(unittest.TestCase):
         docs = [pi("p2-f256"), pi("p3-f256")]
         text = table.render(docs[1], [docs[0]])
         self.assertIn("7.87 [7.47-8.16] / 8.36 [8.35-8.52] UNSTABLE", text)
-        self.assertNotIn("| cvp16 | 48000/256 | 16 | 17 vs 2", text)
+        self.assertNotIn("| cvp16 | 48000/256 | 16 | individual | chain | 17 vs 2", text)
 
     def test_a_cell_that_agrees_keeps_its_ratio(self):
         doc = family_doc()
@@ -1734,18 +2264,21 @@ class PartialResults(unittest.TestCase):
         graph = dict(self.GRAPH, **{"fx": {"audio_in": ["fx:in"], "audio_out": ["fx:out"]}})
         self.assertEqual(self.wire_on(graph, ["fx"], False), ["fx:out"])
 
+
     def runner(self, out, cells):
         """a Runner whose cells are `cells` (a list of rows, or an exception to raise), nothing else of the machine"""
-        for name, value in (("machine", lambda cls: {"class": cls}), ("software", lambda files: {})):
+        for name, value in (("machine", lambda cls: {"class": cls}),
+                            ("software", lambda files, with_channels=False: ({}, {}) if with_channels else {})):
             keep = getattr(bench, name)
             setattr(bench, name, value)
             self.addCleanup(setattr, bench, name, keep)
         fake = types.SimpleNamespace(args=types.SimpleNamespace(cls="ci", out=out, rates=[48000, 96000], frames=[64],
-                                                                stress_guard=None, qualify=False),
+                                                                stress_guard=None, qualify=False, window=10, warmup=5),
                                      cat=types.SimpleNamespace(files=lambda: []), seen=[])
         fake.governor_on = lambda: None
         fake.jack_doc = lambda: {"driver": "dummy", "priority": 70}
         fake.plan = lambda: ["row"]
+        fake.preflight = lambda rows: []
         fake.doc_id = lambda: bench.Runner.doc_id(fake)
         fake.settle_gate = lambda doc, rows: None
 
@@ -1790,6 +2323,346 @@ class PartialResults(unittest.TestCase):
         with open(path) as f:
             self.assertEqual([r["id"] for r in json.load(f)["scenarios"]], ["a", "b"])
 
+
+class PipewireStack(unittest.TestCase):
+    """--stack pipewire: the private PipeWire stands where jackd would, same name, clock, priority, card and periods"""
+
+    def files(self, **kw):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, "card3"))
+        os.symlink("card3", os.path.join(d, "Babyface"))
+        shipped = os.path.join(d, "pipewire.conf")
+        with open(shipped, "w") as f:
+            f.write("context.modules = [ { name = libpipewire-module-rt args = { rt.prio = 88 } } ]\n")
+        return bench.pipewire_files("bench7", 96000, 128, 70, shipped=shipped, asound=d, **kw)
+
+    def test_the_socket_clock_and_priority_are_the_jack_servers(self):
+        f = self.files()
+        conf = f["pipewire/pipewire.conf.d/omx-bench.conf"]
+        self.assertIn('core.name = "bench7"', conf)
+        for key in ("default.clock.force-rate = 96000", "default.clock.force-quantum = 128",
+                    "default.clock.allowed-rates = [ 96000 ]"):
+            self.assertIn(key, conf)
+        self.assertIn("rt.prio = 70", f["pipewire/pipewire.conf"])
+        self.assertNotIn("rt.prio = 88", f["pipewire/pipewire.conf"])
+        self.assertIn("jack.default-as-system = true", f["pipewire/jack.conf.d/omx-bench.conf"])
+
+    def test_without_a_card_null_nodes_on_pipewires_timer_stand_for_the_dummy_driver(self):
+        f = self.files()
+        self.assertIn("support.null-audio-sink", f["pipewire/pipewire.conf.d/omx-bench.conf"])
+        self.assertNotIn("device.disabled = false", f["wireplumber/wireplumber.conf.d/omx-bench.conf"])
+
+    def test_a_card_by_name_or_number_is_the_only_one_enabled_with_its_periods(self):
+        for dev in ("hw:3", "hw:Babyface"):
+            f = self.files(alsa=dev, periods=3)
+            wp = f["wireplumber/wireplumber.conf.d/omx-bench.conf"]
+            self.assertIn('api.alsa.card = "3"', wp)
+            self.assertIn("api.alsa.period-size = 128, api.alsa.period-num = 3", wp)
+            self.assertNotIn("support.null-audio-sink", f["pipewire/pipewire.conf.d/omx-bench.conf"])
+
+    def test_a_card_that_is_not_there_has_no_index(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        self.assertIsNone(bench.alsa_card_index("hw:Nope", d))
+        self.assertIsNone(bench.alsa_card_index("default", d))
+        self.assertEqual(bench.alsa_card_index("hw:2,0", d), 2)
+
+    def test_the_clients_reach_it_by_pipewire_remote_since_pipewire_jack_ignores_the_server_name(self):
+        env = bench.pipewire_env("/w", "bench7")
+        self.assertEqual(env["PIPEWIRE_REMOTE"], "bench7")
+        self.assertEqual(env["PIPEWIRE_RUNTIME_DIR"], env["XDG_RUNTIME_DIR"])
+
+    def test_no_server_log_means_the_probes_count_alone(self):
+        self.assertEqual(bench.window_xruns(4, None),
+                         (4, {"xruns_clients": 4, "xruns_log": None, "xruns_driver": None}, ""))
+        self.assertEqual(bench.window_xruns(4, 4, 0)[0], 4, "four overruns of the driver and no late client")
+
+
+class HostPids(unittest.TestCase):
+    """the processes a row measures: under plugin-hostd the daemon and its workers, never the daemon's bookkeeping
+    children (its descriptor scan and store sync of a plugin new to the run's state directory), whose normal exit was
+    read as a host crash and whose memory joined the row (plugin-hostd#383)"""
+    DAEMON, WORKER, PROBE, SCAN, SYNC, LOCK = 500, 501, 502, 503, 504, 505
+
+    def setUp(self):
+        self.live = {self.DAEMON, self.WORKER, self.PROBE, self.SCAN, self.SYNC, self.LOCK}
+        tree = {self.DAEMON: 1, self.WORKER: self.DAEMON, self.PROBE: self.DAEMON, self.SCAN: self.PROBE,
+                self.SYNC: self.DAEMON, self.LOCK: self.SYNC}
+        for name, fake in (("ppid_map", lambda: {p: pp for p, pp in tree.items() if p in self.live}),
+                           ("alive", lambda p: p in self.live)):
+            keep = getattr(bench, name)
+            setattr(bench, name, fake)
+            self.addCleanup(setattr, bench, name, keep)
+
+    def host(self, key="H2", ctl=True):
+        host = bench.Host.__new__(bench.Host)
+        host.key, host.jalvs = key, {}
+        host.proc = types.SimpleNamespace(pid=self.DAEMON, poll=lambda: None)
+        host.ctl = types.SimpleNamespace(cmd=lambda line: "resp 1 w1:%d:clap:up:-:qualified:own:0" % self.WORKER) \
+            if ctl else None
+        return host
+
+    def test_plugin_hostd_pids_are_the_daemon_and_its_workers(self):
+        self.assertEqual(self.host().pids(), [self.DAEMON, self.WORKER])
+
+    def test_the_other_hosts_count_every_descendant(self):
+        self.assertEqual(sorted(self.host("H1").pids()), sorted(self.live))
+
+    def test_bookkeeping_names_the_daemons_other_children_and_theirs(self):
+        self.assertEqual(sorted(self.host().bookkeeping()), [self.PROBE, self.SCAN, self.SYNC, self.LOCK])
+        self.assertEqual(self.host("H1").bookkeeping(), [])
+
+    def test_pids_without_the_controller_is_refused_by_name(self):
+        with self.assertRaises(bench.Failed) as caught:
+            self.host(ctl=False).pids()
+        self.assertIn("controller", str(caught.exception))
+
+    def test_wait_bookkeeping_returns_once_they_are_gone(self):
+        host = self.host()
+        calls = []
+
+        def tick(_):
+            calls.append(1)
+            self.live -= {self.PROBE, self.SCAN, self.SYNC, self.LOCK}
+
+        keep = bench.time.sleep
+        bench.time.sleep = tick
+        self.addCleanup(setattr, bench.time, "sleep", keep)
+        self.assertEqual(host.wait_bookkeeping(5.0), [])
+        self.assertEqual(len(calls), 1)
+
+    def test_wait_bookkeeping_hands_back_what_outlives_the_limit(self):
+        keep = bench.time.sleep
+        bench.time.sleep = lambda _: None
+        self.addCleanup(setattr, bench.time, "sleep", keep)
+        self.assertEqual(sorted(self.host().wait_bookkeeping(0.05)), [self.PROBE, self.SCAN, self.SYNC, self.LOCK])
+
+    def test_wait_bookkeeping_refuses_a_limit_that_is_no_wait(self):
+        with self.assertRaises(ValueError) as caught:
+            self.host().wait_bookkeeping(0)
+        self.assertIn("limit", str(caught.exception))
+
+
+class Fan(unittest.TestCase):
+    """2026-12-02, the Pi 5: the ten-plugin chain in one worker read 3 to 7 dB above the same plugins one process per
+    plugin, and the gate called it unstable. The worker sums L+R into a mono member of a stereo chain, as Zynthian
+    routes one (omx-clap-host clap_chain.c run_mono); wire() gave a mono plugin after a stereo one L alone"""
+
+    def test_a_mono_input_after_a_stereo_client_takes_both_sides(self):
+        self.assertEqual(sorted(bench.fan(["a:L", "a:R"], ["m:in"])), [("a:L", "m:in"), ("a:R", "m:in")])
+
+    def test_a_stereo_input_after_a_mono_client_takes_it_on_both_sides(self):
+        self.assertEqual(bench.fan(["m:out"], ["b:L", "b:R"]), [("m:out", "b:L"), ("m:out", "b:R")])
+
+    def test_same_widths_wire_side_to_side_positive_control(self):
+        self.assertEqual(bench.fan(["a:L", "a:R"], ["b:L", "b:R"]), [("a:L", "b:L"), ("a:R", "b:R")])
+
+    def test_no_port_on_a_side_is_refused(self):
+        for outs, ins in (([], ["b:in"]), (["a:out"], [])):
+            with self.assertRaises(ValueError):
+                bench.fan(outs, ins)
+
+    def test_wire_sums_a_stereo_client_into_a_mono_plugin(self):
+        graph = {"sine": {"audio_out": ["sine:output1", "sine:output2"]},
+                 "st": {"audio_in": ["st:in_l", "st:in_r"], "audio_out": ["st:out_l", "st:out_r"]},
+                 "mono": {"audio_in": ["mono:in"], "audio_out": ["mono:out"]},
+                 "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+        keep = bench.ports
+        bench.ports = lambda env: graph
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        self.assertEqual(bench.wire(host, {}, ["st", "mono"], False), ["mono:out"])
+        self.assertEqual(sorted(a for a, b in host.wired if b == "mono:in"), ["st:out_l", "st:out_r"])
+        self.assertIn(("mono:out", "system:playback_1"), host.wired)
+        self.assertIn(("mono:out", "system:playback_2"), host.wired)
+
+
+class ParallelInstruments(unittest.TestCase):
+    """The same instrument on many channels (Zynthian: one sfizz per channel; plugin-hostd#400): each instance is a
+    channel of its own, the chords reach every one and every one is heard. wire() chained them in series, an
+    instrument into the next instrument (which has no audio input), so seven of eight heard no MIDI and the row
+    measured one instrument and seven idle ones"""
+
+    GRAPH = {"seq": {"midi_out": ["seq:out"]},
+             "sfz1": {"midi_in": ["sfz1:midi"], "audio_out": ["sfz1:L", "sfz1:R"]},
+             "sfz2": {"midi_in": ["sfz2:midi"], "audio_out": ["sfz2:L", "sfz2:R"]},
+             "sfz3": {"midi_in": ["sfz3:midi"], "audio_out": ["sfz3:L", "sfz3:R"]},
+             "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+
+    def wired(self, parallel):
+        keep = bench.ports
+        bench.ports = lambda env: self.GRAPH
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        out = bench.wire(host, {}, ["sfz1", "sfz2", "sfz3"], True, parallel=parallel)
+        return host.wired, out
+
+    def test_every_parallel_instrument_hears_the_chords_and_is_heard(self):
+        wired, out = self.wired(True)
+        for c in ("sfz1", "sfz2", "sfz3"):
+            self.assertIn(("seq:out", c + ":midi"), wired)
+            self.assertIn((c + ":L", "system:playback_1"), wired)
+            self.assertIn((c + ":R", "system:playback_2"), wired)
+        self.assertEqual(out, ["sfz3:L", "sfz3:R"])
+
+    def test_in_series_only_the_first_hears_the_chords_positive_control(self):
+        wired, _ = self.wired(False)
+        self.assertEqual([b for a, b in wired if a == "seq:out"], ["sfz1:midi"])
+
+
+class InstalledStorePins(unittest.TestCase):
+    """--thread-pool pin runs the planner rows on the installed qualification store's verdicts (plugin-hostd 0.23.9 reads
+    pins from the store and writes no pin_store file for a qualified plugin, so the learned-pins path of plan_conf finds
+    no file). A plugin with no record is learned first-use into a pin store of the row's own work directory: the Pi's
+    own pin store is never written by a bench row"""
+
+    def conf(self, mode):
+        runner = types.SimpleNamespace(plan_conf=lambda *a, **k: self.fail("plan_conf is the fabricated store"))
+        return bench.Runner.host_conf(runner, "/w/row", ["lv2:urn:x"], set(), mode,
+                                      dict.fromkeys(bench.VARIANT_KEYS) | {"thread_pool": "pin"}, False)
+
+    def test_auto_reads_the_installed_store_and_learns_into_the_rows_own_pin_store(self):
+        c = self.conf("auto")
+        self.assertIn("require_pins 1", c)
+        self.assertIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+    def test_own_rows_learn_into_the_rows_own_pin_store_too_positive_control(self):
+        c = self.conf("individual")
+        self.assertNotIn("grouping on", c)
+        self.assertIn("pin_store /w/row/pins", c)
+
+
+class ChainAddSupported(unittest.TestCase):
+    """plugin-hostd 0.23.9 answers chain_get 1 with -522 until a chain 1 exists; the bench read that as a daemon before
+    #348 and refused every chain-add row of the Pi 5 run of 4 December"""
+
+    def test_a_chain_not_declared_yet_is_a_daemon_that_adds_into_chains(self):
+        self.assertTrue(bench.chain_add_supported("resp -522"))
+        self.assertTrue(bench.chain_add_supported("resp 0 w3 0,1,2 0,2"))
+
+    def test_a_daemon_without_chain_get_is_refused_positive_control(self):
+        self.assertFalse(bench.chain_add_supported("not found"))
+        self.assertFalse(bench.chain_add_supported("resp -1"))
+
+
+class KeptCaptures(unittest.TestCase):
+    """Sound identity across hosts needs the captures themselves, not only their level: with OMX_BENCH_KEEP_CAPTURES
+    set the capture of a row is kept there under the row's cell name; without it the file goes, as before"""
+
+    def run_capture(self, keep_dir):
+        work = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, work, True)
+        runner = types.SimpleNamespace(work=work, env={}, capture_tag="pedal7-H2-auto-48000-p0-r1")
+
+        def fake_run(argv, env, timeout=None):
+            path = argv[argv.index("-f") + 1]
+            import wave
+            with wave.open(path, "wb") as w:
+                w.setnchannels(1); w.setsampwidth(2); w.setframerate(48000)
+                w.writeframes(b"\x00\x10" * 480)
+            return ""
+        keep_run, keep_which = bench.run, bench.shutil.which
+        bench.run, bench.shutil.which = fake_run, (lambda n: "/usr/bin/" + n)
+        self.addCleanup(setattr, bench, "run", keep_run)
+        self.addCleanup(setattr, bench.shutil, "which", keep_which)
+        env_keep = os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+        if keep_dir:
+            os.environ["OMX_BENCH_KEEP_CAPTURES"] = keep_dir
+        try:
+            level = bench.Runner.capture_output(runner, ["x:out"], [])
+        finally:
+            os.environ.pop("OMX_BENCH_KEEP_CAPTURES", None)
+            if env_keep is not None:
+                os.environ["OMX_BENCH_KEEP_CAPTURES"] = env_keep
+        return level, work
+
+    def test_the_capture_is_kept_under_the_cell_name(self):
+        keep = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, keep, True)
+        level, _ = self.run_capture(keep)
+        self.assertEqual(os.listdir(keep), ["pedal7-H2-auto-48000-p0-r1.wav"])
+        self.assertEqual(level["capture"], "pedal7-H2-auto-48000-p0-r1.wav")
+
+    def test_without_the_setting_no_file_stays_positive_control(self):
+        level, work = self.run_capture(None)
+        self.assertEqual([f for f in os.listdir(work) if f.endswith(".wav")], [])
+        self.assertNotIn("capture", level)
+
+
+class SideChains(unittest.TestCase):
+    """2026-12-02, the same chain: ZamComp's second input is its side chain (lv2:isSideChain). wire() gave it the right
+    side of the stereo reverb before it, so its main input heard L alone, while a chain's worker sums L+R into the main
+    input and keeps the side chain off the flow, as Zynthian routes it: 6 dB more in the chain"""
+
+    ZAMCOMP = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+<urn:zamaudio:ZamComp> a lv2:Plugin ;
+    lv2:port [ a lv2:InputPort, lv2:AudioPort ; lv2:index 0 ; lv2:symbol "lv2_audio_in_1" ; lv2:name "Audio Input 1" ; ] ,
+    [ a lv2:InputPort, lv2:AudioPort ; lv2:index 1 ; lv2:symbol "lv2_sidechain_in" ; lv2:name "Sidechain [in]" ;
+      lv2:portProperty lv2:isSideChain ; ] ,
+    [ a lv2:OutputPort, lv2:AudioPort ; lv2:index 2 ; lv2:symbol "lv2_audio_out_1" ; ] ,
+    [ a lv2:InputPort, lv2:ControlPort ; lv2:symbol "att" ; units:unit [ units:symbol "ms" ] ; ] ."""
+
+    def test_the_symbol_of_a_side_chain_port_is_read(self):
+        self.assertEqual(bench.side_chain_symbols(self.ZAMCOMP), ["lv2_sidechain_in"])
+
+    def test_the_full_iri_form_is_read_too(self):
+        ttl = ('[ <http://lv2plug.in/ns/lv2core#symbol> "sc" ; '
+               '<http://lv2plug.in/ns/lv2core#portProperty> <http://lv2plug.in/ns/lv2core#isSideChain> ]')
+        self.assertEqual(bench.side_chain_symbols(ttl), ["sc"])
+
+    def test_a_plugin_without_a_side_chain_has_none_positive_control(self):
+        self.assertEqual(bench.side_chain_symbols(self.ZAMCOMP.replace("lv2:portProperty lv2:isSideChain ;", "")), [])
+
+    def test_a_side_chain_port_is_named_alone_or_by_its_chain_member(self):
+        sc = {"lv2_sidechain_in"}
+        self.assertTrue(bench.side_chain_port("effect_1:lv2_sidechain_in", sc))
+        self.assertTrue(bench.side_chain_port("effect_0:effect_1_lv2_sidechain_in", sc))
+        self.assertFalse(bench.side_chain_port("effect_1:lv2_audio_in_1", sc))
+        self.assertFalse(bench.side_chain_port("effect_1:my_lv2_sidechain_in", sc))
+
+    def test_wire_leaves_a_side_chain_unwired_and_sums_into_the_main_input(self):
+        graph = {"sine": {"audio_out": ["sine:output1", "sine:output2"]},
+                 "effect_0": {"audio_in": ["effect_0:in", "effect_0:in1"], "audio_out": ["effect_0:out", "effect_0:out1"]},
+                 "effect_1": {"audio_in": ["effect_1:lv2_audio_in_1", "effect_1:lv2_sidechain_in"],
+                              "audio_out": ["effect_1:lv2_audio_out_1"]},
+                 "system": {"audio_in": ["system:playback_1", "system:playback_2"]}}
+        keep = bench.ports
+        bench.ports = lambda env: graph
+        self.addCleanup(setattr, bench, "ports", keep)
+        host = PartialResults.Host()
+        bench.wire(host, {}, ["effect_0", "effect_1"], False, frozenset({"lv2_sidechain_in"}))
+        self.assertEqual([a for a, b in host.wired if b == "effect_1:lv2_sidechain_in"], [])
+        self.assertEqual(sorted(a for a, b in host.wired if b == "effect_1:lv2_audio_in_1"),
+                         ["effect_0:out", "effect_0:out1"])
+
+    def test_the_catalog_reads_the_side_chain_from_the_bundle_that_names_the_plugin(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        os.makedirs(os.path.join(d, "ZamComp.lv2"))
+        with open(os.path.join(d, "ZamComp.lv2", "manifest.ttl"), "w") as f:
+            f.write("<urn:zamaudio:ZamComp> a <http://lv2plug.in/ns/lv2core#Plugin> .\n")
+        with open(os.path.join(d, "ZamComp.lv2", "ZamComp_dsp.ttl"), "w") as f:
+            f.write(self.ZAMCOMP)
+        keep = bench.lv2_dirs
+        bench.lv2_dirs = lambda: [d]
+        self.addCleanup(setattr, bench, "lv2_dirs", keep)
+        cat = bench.Catalog({"plugins": {"zam-comp": {"name": "ZamComp", "lv2": "urn:zamaudio:ZamComp"},
+                                         "omx": {"name": "omx-comp", "clap": "x.clap#y"}}, "midi": {}}, None)
+        self.assertEqual(cat.side_chains("zam-comp"), {"lv2_sidechain_in"})
+        self.assertEqual(cat.side_chains("omx"), frozenset())
+
+
+class ManifestNames(unittest.TestCase):
+    """a bundle names its plugin whole or through a @prefix line; a longer local name is another plugin"""
+
+    def test_prefixed_and_whole(self):
+        m = "@prefix fil4: <http://gareus.org/oss/lv2/fil4#> .\n\nfil4:mono\n\ta lv2:Plugin .\n\nfil4:stereo\n\ta lv2:Plugin .\n"
+        self.assertTrue(bench._names(m, "http://gareus.org/oss/lv2/fil4#stereo"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/fil4#ster"))
+        self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/tuna#one"))
+        self.assertTrue(bench._names("<urn:x:y> a lv2:Plugin .", "urn:x:y"))
 
 if __name__ == "__main__":
     unittest.main()

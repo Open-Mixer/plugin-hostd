@@ -24,6 +24,9 @@
  *   protocol-gen regions       the name of every region, one per line
  *   protocol-gen probe-schema TEMPLATE   TEMPLATE on stdout with each @PHD_PROBE_...@ token replaced by that list of the header,
  *                              and each @PROBE_<ITEM>@ / @MACHINE_<ITEM>@ / @QUALIFICATION_<ITEM>@ token by the words of that item of the domain
+ *   protocol-gen probe-protocol TEMPLATE   the protocol document (probe-protocol.json): TEMPLATE on stdout with its name
+ *                              and version from the header, and the grid's rates and quanta from omx-dsp's
+ *                              ORACLE_FLOOR_RATES and omx-contract's STANDARD_QUANTA, so no figure of it is typed by hand
  *   protocol-gen splice FILE   FILE on stdout with every generated region replaced; a region is the lines between
  *                              "BEGIN GENERATED protocol:<name>" and "END GENERATED protocol:<name>" */
 
@@ -33,6 +36,7 @@
 #include <string.h>
 
 #include <omxcontract/omx_contract_limits.h>
+#include <omxdsp/omxdsp_definitions.h>
 #include <plugin-hostd/protocol.h>
 #include "domain_words.h"
 #include "machine.h"
@@ -314,6 +318,16 @@ static void region_readiness(void)
     printf("It prints `%s` once both ports accept.\n", PHD_READY_LINE);
 }
 
+/* what instance_info answers for an instance held bypassed (R-112): every word and code from the declaration */
+static void region_held_instance(void)
+{
+    printf("While an instance is held, `%s` answers its true state, `resp 0 %s 0 %s 0 0` while its check runs and "
+           "`resp 0 %s 0 %s 0 0` once the check refused it (the protocol's `instance_states`), never a dead worker's "
+           "`%d`: a controller that connects after `%s` asks and reads it.\n",
+           OMX_VERB_INSTANCE_INFO, PHD_WORD_NONE, PHD_INSTANCE_STATE_NO_VERDICT, PHD_WORD_NONE, PHD_PIN_VERDICT_REFUSED,
+           OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP, PHD_EVENT_QUALIFY_REQUESTED);
+}
+
 static void region_worker_ready(void)
 {
     printf("- print a line ending `%s` on stdout once its socket accepts;\n", PHD_WORKER_READY_MARKER);
@@ -404,7 +418,7 @@ static const struct {
     { "config", region_config }, { "constants", region_constants }, { "placement", region_placement },
     { "verbs", region_verbs }, { "instance-verbs", region_instance_verbs }, { "host-verbs", region_host_verbs }, { "errors", region_errors }, { "events", region_events },
     { "pin-limits", region_pin_limits }, { "man-pin-limits", region_man_pin_limits },
-    { "readiness", region_readiness }, { "worker-ready", region_worker_ready },
+    { "readiness", region_readiness }, { "held-instance", region_held_instance }, { "worker-ready", region_worker_ready },
     { "man-keys", region_man_keys }, { "man-dirs", region_man_dirs }, { "man-ready", region_man_ready }, { "man-port", region_man_port },
     { "relay", region_relay }, { "man-relay", region_man_relay }, { "host-settings", region_host_settings },
     { "man-host-settings", region_man_host_settings },
@@ -659,6 +673,70 @@ static int probe_schema(const char *path)
     return 0;
 }
 
+/* the protocol document of a measurement (probe-output-interface §5.5): its grid is the declared rates and quanta,
+ * written in from the headers at build; a token the template names and this function does not know is refused */
+static const unsigned g_grid_rates[] = OMX_ORACLE_FLOOR_RATES_INIT;
+static const unsigned g_grid_quanta[] = OMX_STANDARD_QUANTA_INIT;
+_Static_assert(sizeof(g_grid_rates) / sizeof(*g_grid_rates) == OMX_ORACLE_FLOOR_RATES_COUNT,
+               "the grid's rates are every one of ORACLE_FLOOR_RATES");
+_Static_assert(sizeof(g_grid_quanta) / sizeof(*g_grid_quanta) == OMX_STANDARD_QUANTA_COUNT,
+               "the grid's quanta are every one of STANDARD_QUANTA");
+
+static void put_unsigned_list(const unsigned *v, size_t n)
+{
+    size_t k;
+
+    for (k = 0; k < n; k++)
+        printf("%s%u", k ? ", " : "", v[k]);
+}
+
+static int probe_protocol(const char *path)
+{
+    FILE *f = fopen(path, "r");
+    char line[1024];
+
+    if (f == NULL)
+    {
+        perror(path);
+        return 1;
+    }
+    while (fgets(line, sizeof(line), f))
+    {
+        char *at;
+
+        for (at = line; (at = strchr(at, '@')) != NULL;)
+        {
+            static const char *const TOKENS[] = { "@PHD_PROBE_PROTOCOL_NAME@", "@PHD_PROBE_PROTOCOL_VERSION@",
+                                                  "@OMX_ORACLE_FLOOR_RATES@", "@OMX_STANDARD_QUANTA@" };
+            size_t t, len = 0;
+
+            fwrite(line, 1, (size_t)(at - line), stdout);
+            for (t = 0; t < sizeof(TOKENS) / sizeof(*TOKENS); t++)
+                if (!strncmp(at, TOKENS[t], len = strlen(TOKENS[t])))
+                    break;
+            if (t == 0)
+                printf("%s", PHD_PROBE_PROTOCOL_NAME);
+            else if (t == 1)
+                printf("%d", PHD_PROBE_PROTOCOL_VERSION);
+            else if (t == 2)
+                put_unsigned_list(g_grid_rates, sizeof(g_grid_rates) / sizeof(*g_grid_rates));
+            else if (t == 3)
+                put_unsigned_list(g_grid_quanta, sizeof(g_grid_quanta) / sizeof(*g_grid_quanta));
+            else
+            {
+                fprintf(stderr, "%s: no value of the headers is called %s", path, at);
+                fclose(f);
+                return 1;
+            }
+            memmove(line, at + len, strlen(at + len) + 1);
+            at = line;
+        }
+        fputs(line, stdout);
+    }
+    fclose(f);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (!scales_are_the_contracts())
@@ -667,6 +745,8 @@ int main(int argc, char **argv)
         return splice(argv[2]);
     if (argc == 3 && !strcmp(argv[1], "probe-schema"))
         return probe_schema(argv[2]);
+    if (argc == 3 && !strcmp(argv[1], "probe-protocol"))
+        return probe_protocol(argv[2]);
     if (argc == 2 && !strcmp(argv[1], "regions"))
     {
         size_t n;
@@ -675,6 +755,6 @@ int main(int argc, char **argv)
             puts(REGIONS[n].name);
         return 0;
     }
-    fprintf(stderr, "usage: protocol-gen regions | splice FILE | probe-schema TEMPLATE\n");
+    fprintf(stderr, "usage: protocol-gen regions | splice FILE | probe-schema TEMPLATE | probe-protocol TEMPLATE\n");
     return 2;
 }
