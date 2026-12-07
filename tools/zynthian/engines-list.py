@@ -104,10 +104,11 @@ PINNED = {
 # per cell, {var} from `vars` (the Pi's own paths: the playbook overrides them). `lscp`: lines sent to LinuxSampler's
 # control port once it listens, to load the same SFZ the hosted row loads.
 NATIVE = {
-    "zynaddsubfx": {"command": ["zynaddsubfx", "-U", "-A=0", "-o", "{frames}", "-r", "{rate}", "-I", "jack",
-                                "-O", "jack", "-L", "{zyn_preset}"],
-                    "vars": {"zyn_preset": "/usr/share/zynaddsubfx/banks/Pads/0033-Soft Pad.xiz"},
-                    "package": "zynaddsubfx"},
+    # the default instrument, as the hosted row's LV2 build starts: the same patch on both rows (a preset of the
+    # page's 0033-Soft Pad name is not in Debian's banks, and zynaddsubfx exits 1 on a missing -L file)
+    "zynaddsubfx": {"command": ["zynaddsubfx", "-U", "-A=0", "-b", "{frames}", "-r", "{rate}", "-I", "jack",
+                                "-O", "jack"],
+                    "vars": {}, "package": "zynaddsubfx"},
     "fluidsynth": {"command": ["fluidsynth", "-a", "jack", "-m", "jack", "-g", "1", "-i", "-s", "{sf2}"],
                    "vars": {"sf2": "/usr/share/sounds/sf2/FluidR3_GM.sf2"}, "package": "fluidsynth"},
     "setbfree": {"command": ["setBfree", "-p", "{setbfree_pgm}", "midi.driver=jack"],
@@ -125,6 +126,9 @@ NATIVE = {
 RACK_EFFECTS = ["x42-fil4", "x42-darc", "mverb"]
 RACK_SYNTHS = ["pianoteq", "surge", "odin2", "helm", "monique"]
 RACK_AMPS = ["nam", "aidax", "ratatouille"]
+# the same instrument on many channels, each its own channel and rack, the chords into every one (Zynthian runs one
+# sfizz per channel, and Pianoteq per channel; plugin-hostd#400 groups instances of one binary)
+MANY_CHANNELS = {"sfizz": 8, "pianoteq": 4}
 
 MODES = {
     # the engine as Zynthian starts it
@@ -141,6 +145,10 @@ MODES = {
     "zynthian-rack": [{"host": "H2", "mode": m} for m in ("chain-add", "pool", "auto")]
     + [{"host": "H3", "mode": "shared-process"}, {"host": "H4", "mode": "individual"}],
     "zynthian-native-rack": [{"host": "H2", "mode": m} for m in ("chain", "pool", "auto")],
+    # one instrument on many channels: a worker each, one pool, auto (the binary grouping), mod-host's one process,
+    # jalv's one process each
+    "zynthian-synth-many": [{"host": "H2", "mode": m} for m in ("individual", "pool-add", "auto")]
+    + [{"host": "H3", "mode": "shared-process"}, {"host": "H4", "mode": "individual"}],
 }
 
 ARTICLE = re.compile(r'<article class="product-card" data-cat="([^"]*)" data-tag="([^"]*)">(.*?)</article>', re.S)
@@ -362,6 +370,11 @@ def scenarios(items, pinned=PINNED, native=NATIVE):
         if s in keys_of:
             rows.append({"id": "zy-rack-nam-" + s, "title": "rack: %s into three effects" % pinned[s]["name"],
                          "plugins": [keys_of[s][0]] + fx, "set": "zynthian", "family": "zynthian-rack"})
+    for s, n in MANY_CHANNELS.items():
+        if s in keys_of:
+            rows.append({"id": "zy-many-%s" % s, "title": "%s on %d channels, chords into every one"
+                         % (pinned[s]["name"], n), "plugins": [keys_of[s][0]], "repeat": n, "strips": n,
+                         "parallel": True, "polyphony": [4], "set": "zynthian", "family": "zynthian-synth-many"})
     for s in native:
         if s in keys_of:
             rows.append({"id": "zy-native-rack-" + s, "title": "rack: %s natively into three hosted effects"
