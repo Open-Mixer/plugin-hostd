@@ -713,6 +713,29 @@ static int linked_binary(const char *bundle, const char *text)
     return 0;
 }
 
+/* whether Turtle `text` types a subject lv2:Plugin (a prefixed name ending ":Plugin", or the class's full IRI): lilv
+ * finds a plugin only where a manifest says so, and reads that plugin's linked files. A data bundle's manifest (a
+ * pset:Preset that lv2:appliesTo the plugin) types none, so no file it links can hold the plugin's binary */
+static int declares_plugin(const char *text)
+{
+    const char *at;
+
+    for (at = text; (at = strstr(at, "Plugin")) != NULL; at += 6)
+    {
+        size_t before = (size_t)(at - text);
+        int after = (unsigned char)at[6];
+
+        if (before == 0 || (at[-1] != ':' && at[-1] != '#'))
+            continue;
+        if (at[-1] == ':' ? name_char(after) && after != '.' : after != '>')
+            continue;
+        if (at[-1] == '#' && (before < 8 || strncmp(at - 8, "lv2core#", 8)))
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
 static int manifest_names(const char *bundle, const char *uri)
 {
     char path[PATH_MAX], *text, needle[2048];
@@ -746,7 +769,8 @@ static int manifest_names(const char *bundle, const char *uri)
     snprintf(needle, sizeof(needle), "<%s>", uri);
     found = MANIFEST_NOT;
     if (strstr(text, needle) != NULL || manifest_prefixed(text, uri))
-        found = holds_plugin_binary(text) || linked_binary(bundle, text) ? MANIFEST_REALISES : MANIFEST_NAMES;
+        found = holds_plugin_binary(text) || (declares_plugin(text) && linked_binary(bundle, text)) ? MANIFEST_REALISES
+                                                                                          : MANIFEST_NAMES;
     free(text);
     return found;
 }
