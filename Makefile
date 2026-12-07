@@ -889,8 +889,9 @@ CLAP_HOST_PIN_DECLARED = $(foreach n,OMX_REPLY_HOST_PIN_ABSENT_RESP OMX_REPLY_PL
 CLAP_HOST_CHAIN_DECLARED = $(foreach n,PHD_READY_LINE OMX_VERB_CHAIN PHD_EVENT_CHAIN_FORMED PHD_EVENT_INSTANCE_QUARANTINED OMX_VERB_WORKER_LIST PHD_PLACE_CHAIN_PREFIX,$(n)='$(call phd_declared,$(n))')
 
 CLAP_HOST_STORE_DECLARED = $(foreach n,PHD_READY_LINE PHD_PIN_MODE_FIRST_USE OMX_VERB_WORKER_LIST,$(n)='$(call phd_declared,$(n))')
+CLAP_HOST_MPE_DECLARED = $(foreach n,PHD_READY_LINE,$(n)='$(call phd_declared,$(n))')
 
-.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain test-clap-host-store
+.PHONY: test-clap-host test-clap-host-pin test-clap-host-chain test-clap-host-store test-clap-host-mpe
 test-clap-host: test-clap-host-pin test-clap-host-chain test-clap-host-store
 test-clap-host-pin: $(PROG_TEST)
 	$(CLAP_HOST_PIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
@@ -898,6 +899,15 @@ test-clap-host-pin: $(PROG_TEST)
 test-clap-host-chain: $(PROG_TEST)
 	$(CLAP_HOST_CHAIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_chain_e2e.sh
+# MPE through the daemon's worker under a private JACK2 on the dummy driver, the Zynthian path (#460): an instrument the
+# daemon hosts gets an MPE zone's bends, pressure and controller 74 as note expressions on the right note ids (the
+# worker's note trace), merged for a MIDI plugin, raw for an MPE one, Surge XT's two pitches bent apart; 48, 96 and
+# 192 kHz. Needs jackd and an omx-clap-host with the note trace (omx-clap-core#322): desk only until a released
+# omx-clap-host carries them
+test-clap-host-mpe: $(PROG_TEST)
+	$(CLAP_HOST_MPE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	    ./tests/clap-host/hostd_mpe_e2e.sh
+
 # an add whose pin comes from a records base older than the store's reader starts a worker and a JACK client (#373)
 test-clap-host-store: $(PROG_TEST)
 	$(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
