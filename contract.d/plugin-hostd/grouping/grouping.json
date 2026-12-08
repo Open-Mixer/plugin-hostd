@@ -116,24 +116,17 @@
             "x-group": "final"
           },
           {
-            "const": "grouping-off",
-            "title": "groupingOff",
-            "description": "The setting grouping is off: the plugin would share a worker, and the plan was answered and not applied.",
-            "x-code": 14,
-            "x-group": "final"
-          },
-          {
             "const": "history-unavailable",
             "title": "historyUnavailable",
             "description": "The history cannot be read, its file is blocked or history_window_s is 0: the plan was made from the pins and the costs alone, as for a plugin with no history, and this plugin had nothing harder to say.",
-            "x-code": 15,
+            "x-code": 14,
             "x-group": "final"
           },
           {
             "const": "plan-refused",
             "title": "planRefused",
             "description": "A segment could not be formed: the plan was not applied and nothing moved. The word is followed by a colon and the number of the refusal, plan-refused:-501.",
-            "x-code": 16,
+            "x-code": 15,
             "x-group": "retry"
           }
         ]

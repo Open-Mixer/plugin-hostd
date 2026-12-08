@@ -1507,7 +1507,7 @@ def an_isolated_plugin_gets_a_worker_of_its_own_placed_by_the_same_rule_and_a_se
     isolated member a worker of its own on another, and plan and plan_get say where"""
     cpus = four_cpus()
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"}, cpus=cpus)
+    d = p.daemon(conf={"pin_mode": "first-use"}, cpus=cpus)
     try:
         for n in (1, 2):
             d.expect(pin_n(p, n, "in-process"), "resp 0")
@@ -1538,7 +1538,7 @@ def the_owner_client_reads_every_typed_reply_and_feedback_line_the_daemon_writes
     proto = Protocol()
     cpus = four_cpus()
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"}, cpus=cpus)
+    d = p.daemon(conf={"pin_mode": "first-use"}, cpus=cpus)
 
     def read(line, verb):
         w = d.send(line).split()
@@ -5666,7 +5666,7 @@ def a_chain_its_worker_refuses_later_ends_and_the_event_says_so():
 def a_plan_whose_segment_the_worker_refuses_is_answered_and_every_member_runs_alone():
     path = refusal_file()
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"}, env={"FAKE_REFUSE_CHAIN": path})
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"FAKE_REFUSE_CHAIN": path})
     try:
         for n in (1, 2):
             d.expect(pin_n(p, n, "in-process"), "resp 0")
@@ -5859,7 +5859,7 @@ def a_worker_of_a_plugin_whose_pin_says_pool_cores_starts_with_the_thread_pool_o
     --thread-pool=on; those of 2 (no word) and 3 (pool=off) with no option, and 4 (pool=cores, refused) is not started;
     worker_list says which, and a pool placement is refused for it (a chain is not, since #355: the next test)"""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"})
+    d = p.daemon(conf={"pin_mode": "first-use"})
     try:
         d.expect(pool_pin(p, 1, "in-process", "cores"), "resp 0")
         d.expect(pool_pin(p, 2, "in-process", None), "resp 0")
@@ -5902,7 +5902,7 @@ def a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_of
     plan lets the granting member share a segment, whose worker has the pool; a pool:<name> placement is still refused
     for it, and a pool's worker never gets the pool."""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on"})
+    d = p.daemon(conf={"pin_mode": "first-use"})
     try:
         d.expect(pool_pin(p, 1, "in-process", "cores"), "resp 0")
         d.expect(pool_pin(p, 2, "in-process", None), "resp 0")
@@ -5962,7 +5962,7 @@ def place_daemon():
     """five pinned plugins of one file under first-use: 1, 4 and 5 in-process, 3 in-process and dear (60 % of a core at
     48 kHz, over group_cost_max 50), 2 isolated; 6 never given a verdict. 1 costs 24 %"""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on", "group_cost_max": 50, "group_rate": 48000,
+    d = p.daemon(conf={"pin_mode": "first-use", "group_cost_max": 50, "group_rate": 48000,
                        "group_quantum": 128})
     for n in (1, 3, 4, 5):
         d.expect(pin_n(p, n, "in-process"), "resp 0")
@@ -6285,11 +6285,11 @@ def record_for(d, plugin_id, ns_p95, rate=48000, quantum=128, name=None):
 
 
 def plan_run(conf=None, history=None):
-    """five pinned plugins of one file under first-use, 3 of verdict isolated and 6 never given a verdict, a daemon with
-    grouping on. history is the body of a history file the daemon finds at start: the lines of {n: "key=value ..."}, each
+    """five pinned plugins of one file under first-use, 3 of verdict isolated and 6 never given a verdict, and a daemon.
+    history is the body of a history file the daemon finds at start: the lines of {n: "key=value ..."}, each
     for the n-th plugin and the binary its pin holds, under the test's own host class, or a string written as it is"""
     p = Plugins()
-    c = {"pin_mode": "first-use", "grouping": "on"}
+    c = {"pin_mode": "first-use"}
     if history is not None:
         path = os.path.join(p.dir, "history")
         if isinstance(history, str):
@@ -6400,41 +6400,8 @@ def a_plan_that_keeps_a_segment_in_another_place_renames_its_worker_and_restarts
 
 
 @test
-def while_grouping_is_off_a_plan_is_answered_and_kept_and_nothing_moves():
-    d = daemon()
-    try:
-        for i in (1, 2, 3):
-            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
-        before = d.workers()
-        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
-        check(d.workers() == before and not any(w["place"].startswith("chain:") for w in d.workers().values()),
-              "nothing moved: %s" % d.workers())
-        expect_plan(d, "plan_get 1", "resp 0 1,2,3 1:grouping-off,2:grouping-off,3:grouping-off")
-        d.expect("plan_clear 1", "resp 0")
-        check(d.workers() == before, "and clearing it moves nothing: %s" % d.workers())
-        d.expect("plan_get 1", resp("NO_SUCH_PLAN"))
-    finally:
-        d.close()
-
-
-@test
-def a_setting_that_is_none_of_the_grouping_modes_stops_the_daemon_and_names_the_modes():
-    p = Plugins()
-    try:
-        try:
-            d = p.daemon(conf={"grouping": "maybe"})
-        except Fail as e:
-            check("grouping 'maybe' is not one of: off on" in str(e), "stderr names the modes: %s" % e)
-        else:
-            d.close()
-            raise Fail("a daemon started with grouping maybe")
-    finally:
-        p.close()
-
-
-@test
 def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
-    d = daemon(conf={"grouping": "on"})
+    d = daemon()
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -6463,7 +6430,7 @@ def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
 
 @test
 def plan_clear_gives_every_member_a_worker_of_its_own_and_forgets_the_plan():
-    d = daemon(conf={"grouping": "on"})
+    d = daemon()
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -6488,7 +6455,7 @@ def plan_clear_gives_every_member_a_worker_of_its_own_and_forgets_the_plan():
 @test
 def a_member_that_is_removed_leaves_its_segment_and_the_worker_is_told_the_order_without_it():
     log = harness.scratch_path("plugin-hostd-fake-log.")
-    d = daemon(conf={"grouping": "on"}, env={"FAKE_LOG": log})
+    d = daemon(env={"FAKE_LOG": log})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -6509,7 +6476,7 @@ def a_member_that_is_removed_leaves_its_segment_and_the_worker_is_told_the_order
 
 @test
 def a_segment_whose_worker_dies_is_respawned_with_its_members_in_order_and_its_plan_is_still_read_back():
-    d = daemon(conf={"grouping": "on"})
+    d = daemon()
     try:
         for i in (10, 11, 12):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -6579,12 +6546,12 @@ def cell_for(d, plugin_id, median, measured=None, declared=0, rate=48000, quantu
 
 
 def estimate_daemon(history=None):
-    """plugins 1 and 2 of one file pinned in-process, 3 isolated, 4 in-process, none added; grouping on, first-use.
+    """plugins 1 and 2 of one file pinned in-process, 3 isolated, 4 in-process, none added; first-use.
     history is {n: "key=value ..."} for the n-th plugin and the binary its pin holds, on the test's host class. The records:
     1 at 48000/128 (2000 ns, 64 frames measured), 2 only at 96000/128, 3 at 48000/128 (3000 ns, 128 frames declared), 4
     none"""
     p = Plugins()
-    c = {"pin_mode": "first-use", "grouping": "on"}
+    c = {"pin_mode": "first-use"}
     if history is not None:
         path = os.path.join(p.dir, "history")
         write(path, ("# plugin-hostd history/1\n" + "".join(
@@ -6651,7 +6618,7 @@ def an_estimate_says_what_is_held_what_the_members_add_with_what_they_share_coun
     10; 3 is isolated, so it adds its whole figure. A member with no figure is counted and never read as 0, and with none
     known the answer is -"""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on", "ram_budget_mb": 2048})
+    d = p.daemon(conf={"pin_mode": "first-use", "ram_budget_mb": 2048})
     mib = 1024 * 1024
     try:
         for n in (1, 2):
@@ -6689,7 +6656,7 @@ def verdict_daemon(budget_mb=120):
     at 48 kHz, the ceiling itself; 10 and 10 MiB), and 5 again at 44100/128 in a record of its own (13606 ns: 60.00246
     percent, which the reply writes 60.00 and is over the ceiling)"""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "grouping": "on", "ram_budget_mb": budget_mb})
+    d = p.daemon(conf={"pin_mode": "first-use", "ram_budget_mb": budget_mb})
     for n in (1, 2, 4, 5):
         d.expect(pin_n(p, n, "in-process"), "resp 0")
     d.expect(pin_n(p, 3, "isolated"), "resp 0")
@@ -6926,8 +6893,8 @@ def a_history_that_cannot_be_read_or_is_off_plans_as_without_one_and_says_so():
 
 
 def plan_of_five(conf=None):
-    """a fake-host daemon with grouping on and the members 1 to 5 planned"""
-    c = {"grouping": "on"}
+    """a fake-host daemon with the members 1 to 5 planned"""
+    c = {}
     c.update(conf or {})
     d = daemon(conf=c)
     for i in range(1, 6):
@@ -6990,7 +6957,7 @@ def kill_chain(d, plan, k):
 
 @test
 def a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_regroup_s_of_steady_running():
-    d = daemon(conf={"grouping": "on", "history_regroup_s": 3})
+    d = daemon(conf={"history_regroup_s": 3})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -7013,7 +6980,7 @@ def a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_reg
 
 @test
 def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s():
-    d = daemon(conf={"grouping": "on", "history_regroup_s": 3, "group_max": 2})
+    d = daemon(conf={"history_regroup_s": 3, "group_max": 2})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -7041,7 +7008,7 @@ def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s(
 
 @test
 def history_regroup_s_zero_leaves_a_split_group_apart_until_the_controller_plans_it_again():
-    d = daemon(conf={"grouping": "on", "history_regroup_s": 0})
+    d = daemon(conf={"history_regroup_s": 0})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -8034,7 +8001,7 @@ if os.environ.get("PLUGIN_HOSTD_WORLD_REFUSE"):
     def a_refused_plan_shorter_than_the_one_before_it_keeps_every_segment():
         programs = Programs()
         p = Plugins()
-        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", grouping="on", group_max=2))
+        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", group_max=2))
         try:
             for n in (1, 2, 3, 4):
                 d.expect(pin_n(p, n, "in-process"), "resp 0")

@@ -56,10 +56,10 @@ static planner_member_t costed(int id, double cost)
     return m;
 }
 
-/* require_pins, first-use pins, grouping on, no limits */
+/* require_pins, first-use pins, no limits */
 static planner_settings_t settings(void)
 {
-    planner_settings_t s = { 1, 1, 1, 0, 0, 0 };
+    planner_settings_t s = { 1, 1, 0, 0, 0 };
 
     return s;
 }
@@ -97,7 +97,7 @@ static void the_reasons_are_the_words_of_the_declaration(void)
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_XRUNS, OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_OVER,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_SIBLING, OMX_PLUGIN_HOSTD_GROUPING_REASONS_FORMAT_MIXED, OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_FULL,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_COST, OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_ASSUMED,
-        OMX_PLUGIN_HOSTD_GROUPING_REASONS_NO_NEIGHBOUR, OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUPING_OFF,
+        OMX_PLUGIN_HOSTD_GROUPING_REASONS_NO_NEIGHBOUR,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_UNAVAILABLE, OMX_PLUGIN_HOSTD_GROUPING_REASONS_PLAN_REFUSED,
     };
     int r;
@@ -336,23 +336,6 @@ static void no_neighbour_is_said_of_a_member_alone_for_the_members_around_it(voi
           "the unfit one says why, its neighbours that they have no one: %s", reasons(m, &p));
     CHECK(plan(&s, m, 1, &p) == 0 && !strcmp(segments(m, &p), "1") && !strcmp(reasons(m, &p), "1:no-neighbour"),
           "a plan of one member is a member with no neighbour: %s", reasons(m, &p));
-}
-
-static void grouping_off_says_what_would_have_shared(void)
-{
-    planner_settings_t s = settings();
-    planner_member_t m[4] = { member(1), member(2), member(3), costed(4, 0.1) };
-    planner_plan_t p;
-
-    m[2].pin = PLANNER_PIN_ISOLATED;
-    s.grouping_on = 0;
-    CHECK(plan(&s, m, 4, &p) == 0, "planned");
-    CHECK(!strcmp(segments(m, &p), "1,2;3;4"), "the plan is the one grouping on would make: %s", segments(m, &p));
-    CHECK(!strcmp(reasons(m, &p), "1:grouping-off,2:grouping-off,3:verdict-isolated,4:no-neighbour"),
-          "the members of a segment that is not applied say so, the others as before: %s", reasons(m, &p));
-    s.grouping_on = 1;
-    CHECK(plan(&s, m, 4, &p) == 0 && !strcmp(segments(m, &p), "1,2;3;4"), "on: the same segments");
-    CHECK(!strcmp(reasons(m, &p), "3:verdict-isolated,4:no-neighbour"), "on: %s", reasons(m, &p));
 }
 
 static void a_refused_plan_gives_every_member_the_refusal(void)
@@ -937,11 +920,6 @@ static void history_unavailable_is_said_of_every_member_with_nothing_harder_to_s
     CHECK(!strcmp(reasons(m, &p),
                   "1:history-unavailable,2:history-unavailable,3:verdict-isolated,4:history-unavailable,5:history-unavailable"),
           "the members that share say it, in place of cost-assumed: %s", reasons(m, &p));
-    s.grouping_on = 0;
-    CHECK(plan(&s, m, 5, &p) == 0 && !strcmp(segments(m, &p), "1,2;3;4,5"), "grouping off: the same segments");
-    CHECK(p.reason[0] == PLANNER_REASON_HISTORY_UNAVAILABLE && p.reason[2] == PLANNER_REASON_VERDICT_ISOLATED,
-          "it is the history that is missing, said before the setting: %s", reasons(m, &p));
-    s.grouping_on = 1;
     CHECK(plan(&s, m, 1, &p) == 0 && !strcmp(reasons(m, &p), "1:history-unavailable"), "a lone member too: %s", reasons(m, &p));
 }
 
@@ -1012,7 +990,6 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(members_of_unknown_cost_alone_in_a_segment_count_for_nothing),
     T(cost_assumed_is_said_of_a_member_that_joined_on_an_assumption),
     T(no_neighbour_is_said_of_a_member_alone_for_the_members_around_it),
-    T(grouping_off_says_what_would_have_shared),
     T(a_refused_plan_gives_every_member_the_refusal),
     T(the_first_rule_that_matches_decides),
     T(format_mixed_comes_before_group_full_and_group_cost),

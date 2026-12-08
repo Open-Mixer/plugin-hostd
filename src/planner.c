@@ -237,8 +237,6 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
                 out->reason[j] = PLANNER_REASON_HISTORY_UNAVAILABLE;
             else if (len == 1)
                 out->reason[j] = PLANNER_REASON_NO_NEIGHBOUR;
-            else if (!s->grouping_on)
-                out->reason[j] = PLANNER_REASON_GROUPING_OFF;
             else if (member_cost(&m[j]) == PLANNER_COST_UNKNOWN)
                 out->reason[j] = PLANNER_REASON_COST_ASSUMED;
         }

@@ -68,7 +68,6 @@ enum {
     PLANNER_REASON_GROUP_COST,          /**< starts a segment: its cost would take the last past group_cost_max */
     PLANNER_REASON_COST_ASSUMED,        /**< shares a segment with a cost nobody measured, while grouping is on */
     PLANNER_REASON_NO_NEIGHBOUR,        /**< a segment of one that no rule above made */
-    PLANNER_REASON_GROUPING_OFF,        /**< shares a segment while grouping is off */
     PLANNER_REASON_HISTORY_UNAVAILABLE, /**< the plan was made without the history, and no rule above spoke */
     PLANNER_REASON_PLAN_REFUSED,        /**< a refused plan: planner_format_reasons writes it, planner_plan never */
     PLANNER_REASON_COUNT                /**< the number of reasons */
@@ -112,8 +111,6 @@ typedef struct PLANNER_MEMBER_T {
 typedef struct PLANNER_SETTINGS_T {
     int require_pins;           /**< the pin rules are read only while this is set */
     int pins_first_use;         /**< pin_mode is first-use, else strict */
-    /** off: the segments are the same, and a member that shares one says PLANNER_REASON_GROUPING_OFF */
-    int grouping_on;
     int group_max;              /**< most members of a segment, 0 for no limit */
     double group_cost_max;      /**< most the costs of a segment add to, a fraction of one core, 0 for no limit */
     int history_unavailable;    /**< the history is blocked or off: the plan is made without it, and says so */

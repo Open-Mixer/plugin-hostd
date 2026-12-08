@@ -4630,13 +4630,12 @@ static void plan_settings(planner_settings_t *s)
 {
     s->require_pins = g_conf.require_pins;
     s->pins_first_use = conf_pins_first_use(&g_conf);
-    s->grouping_on = conf_grouping_on(&g_conf);
     s->group_max = g_conf.group_max;
     s->group_cost_max = g_conf.group_cost_max / 100.0;
     s->history_unavailable = !history_available();
 }
 
-/* the members are planned and the plan is applied, or only kept while grouping is off or a segment cannot be formed; the
+/* the members are planned and the plan is applied, or only kept while a segment cannot be formed; the
  * plan before it is dropped, its segments that did not change are the new plan's. *refused is the code of the refusal, 0
  * for none. The members are checked by the caller. */
 static plan_t *plan_run(int id, const int *ids, int n, int *code)
@@ -4657,7 +4656,7 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
     planner_plan(&s, m, n, &pp);
 
     /* every segment is checked before any is made: a plan that cannot be formed moves nothing */
-    for (k = 0, first = 0; s.grouping_on && !refused && k < pp.nseg; first += pp.seg_len[k++])
+    for (k = 0, first = 0; !refused && k < pp.nseg; first += pp.seg_len[k++])
         if (pp.seg_len[k] > 1)
             refused = segment_refusal(ids + first, pp.seg_len[k]);
 
@@ -4679,13 +4678,13 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
 
     /* no memory for the plan: nothing has moved, and the plan before it stands */
     if (!p->ids || !p->seg || !p->segments || !p->reasons ||
-        (s.grouping_on && !refused && plan_apply(old, p, &pp, ids) != 0))
+        (!refused && plan_apply(old, p, &pp, ids) != 0))
     {
         plan_free(p);
         *code = ERR_MEMORY_ALLOCATION;
         return NULL;
     }
-    if (!s.grouping_on || refused)
+    if (refused)
     {
         /* nothing moves: the segments that run stay as they are, and the plan is kept to be read back */
         if (old)
