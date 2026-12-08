@@ -128,8 +128,10 @@ H2, pins checked, a verdict per plugin, then `plan 1 <instances>`.
 plugin-hostd's planner reads each plugin's pin and cost, and its running history on this machine, and decides which
 runs of consecutive plugins share a worker. A run of two or more becomes a chain of place `chain:1.<k>`, `k` counting
 the segments from 0. A plugin that shares with no neighbour, an isolated one among them, is placed `own`. `plan_get`
-says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). A plan is always
-applied. A sibling, a plugin that takes no output of the one before it by its descriptor, starts a segment of its own
+says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). A plan places
+the plugins that are not running and never moves one that runs (the grouping planner, design v2.1, slice (a)); the plan
+row adds its plugins before it plans them, so it runs them as the individual row does until a later slice moves running
+plugins, and the daemon logs the plan beside what runs ([the guide](guide.md) gives the line). A sibling, a plugin that takes no output of the one before it by its descriptor, starts a segment of its own
 and says `sibling`; the plugins in series after it join it, so an instrument heads the chain of its effects, and two
 instruments are two segments, never one chain ([the guide](guide.md#the-running-history)).
 

@@ -1507,7 +1507,7 @@ def an_isolated_plugin_gets_a_worker_of_its_own_placed_by_the_same_rule_and_a_se
     isolated member a worker of its own on another, and plan and plan_get say where"""
     cpus = four_cpus()
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use"}, cpus=cpus)
+    d = p.daemon(conf=dict(DOWN_CONF, pin_mode="first-use"), cpus=cpus)
     try:
         for n in (1, 2):
             d.expect(pin_n(p, n, "in-process"), "resp 0")
@@ -1515,6 +1515,8 @@ def an_isolated_plugin_gets_a_worker_of_its_own_placed_by_the_same_rule_and_a_se
         for n in (1, 2, 3):
             d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
         check(cores_of(d, (1, 2, 3)) == [(None, audio_of(cpus))] * 3, "three own workers on the audio cores: %s" % d.workers())
+        # a plan places members that are not running (the planner design v2.1, slice (a))
+        down(d, (1, 2, 3))
         cores = expect_plan(d, "plan 1 1 2 3", "resp 0 1,2;3")
         seg = plan_of(d, 1)[0]
         _, w3 = d.wait_up(3)
@@ -5666,11 +5668,13 @@ def a_chain_its_worker_refuses_later_ends_and_the_event_says_so():
 def a_plan_whose_segment_the_worker_refuses_is_answered_and_every_member_runs_alone():
     path = refusal_file()
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use"}, env={"FAKE_REFUSE_CHAIN": path})
+    d = p.daemon(conf=dict(DOWN_CONF, pin_mode="first-use"), env={"FAKE_REFUSE_CHAIN": path})
     try:
         for n in (1, 2):
             d.expect(pin_n(p, n, "in-process"), "resp 0")
             d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
+            d.wait_up(n)
+        down(d, (1, 2))
         d.expect("plan 1 1 2", resp("PLACEMENT_INVALID"))
         each_alone(d, (1, 2))
         r = d.send("plan_get 1")
@@ -5902,7 +5906,7 @@ def a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_of
     plan lets the granting member share a segment, whose worker has the pool; a pool:<name> placement is still refused
     for it, and a pool's worker never gets the pool."""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use"})
+    d = p.daemon(conf=dict(DOWN_CONF, pin_mode="first-use"))
     try:
         d.expect(pool_pin(p, 1, "in-process", "cores"), "resp 0")
         d.expect(pool_pin(p, 2, "in-process", None), "resp 0")
@@ -5937,6 +5941,9 @@ def a_chain_worker_gets_the_thread_pool_when_a_member_grants_it_and_none_says_of
         # the plan lets the granting member share a segment, and that segment's worker has the pool
         d.expect("add %s 11 own" % clap_n(p, 1), "resp 11")
         d.expect("add %s 12 own" % clap_n(p, 2), "resp 12")
+        d.wait_up(11)
+        d.wait_up(12)
+        down(d, (11, 12))
         expect_plan(d, "plan 7 11 12", "resp 0 11,12")
         check("11:verdict-isolated" not in d.send("plan_get 7"), "the granting member is not left alone: %s" % d.send("plan_get 7"))
         seg = wait_for(lambda: next((w for w in plan_of(d, 7).values() if sorted(w["inst"]) == [11, 12] and w["state"] == "up"),
@@ -6309,14 +6316,120 @@ def plan_run(conf=None, history=None):
     return p, d
 
 
+# the planner design v2.1, slice (a): a plan is applied to members that are not running (a replay after a crash or a
+# restart) and never moves a running one; what it would move is logged, and moving a running member is slice (c)
+DOWN_CONF = {"backoff_base_ms": 4000, "backoff_max_ms": 4000}
+# for the regroup tests: down long enough to plan, back up well before history_regroup_s, so the replan finds them running
+DOWN_SHORT = {"backoff_base_ms": 1500, "backoff_max_ms": 1500}
+
+
+def pids_and_places(d):
+    """{member: (pid, place)} of every worker's members"""
+    return {i: (w["pid"], w["place"]) for w in d.workers().values() for i in w["inst"]}
+
+
+def plan_lines(d, plan, why):
+    """the lines the daemon logged setting plan `plan` beside what runs, asked for by `why` (verb: the plan verb; again:
+    the daemon's own replan; graph: the live graph): each
+    as (segments planned, reasons, segments running)"""
+    pat = re.compile(r"^plugin-hostd: plan %d %s: plans (\S+) reasons (\S+) runs (\S+), moves nothing$" % (plan, why), re.M)
+    return pat.findall(d.log())
+
+
+def down(d, members):
+    """each member's worker killed from outside (no culprit) and left in backoff (DOWN_CONF): the members are not
+    running, so a plan made now places them"""
+    for pid in {d.holder(n)[1]["pid"] for n in members}:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+    wait_for(lambda: all(d.holder(n)[1]["state"] == "backoff" for n in members), "the members are down: %s" % d.workers())
+    # the kills are the test's, not the plugins': the history forgets them, or the planner would keep each member alone
+    # (a daemon with the history off answers that it has none, and has nothing to forget)
+    d.send("history_clear all")
+
+
+@test
+def a_plan_over_running_members_moves_no_worker_and_logs_what_it_would_move():
+    """three members that run, each in a worker of its own: plan 1 1 2 3 answers its one segment and keeps it for plan_get,
+    but every member stays in the worker it ran in (the same process, the same place), no chain forms, and the daemon
+    logs the plan against what runs"""
+    d = daemon()
+    try:
+        for i in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        before = pids_and_places(d)
+        mark = d.mark()
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        expect_plan(d, "plan_get 1", "resp 0 1,2,3 1:cost-assumed,2:cost-assumed,3:cost-assumed")
+        time.sleep(1.0)
+        check(pids_and_places(d) == before, "no worker changed: %s, was %s" % (pids_and_places(d), before))
+        check(not any(e.startswith("chain_formed") for e in d.events[mark:]), "no chain formed: %s" % d.events[mark:])
+        check(plan_lines(d, 1, "verb") == [("1,2,3", "1:cost-assumed,2:cost-assumed,3:cost-assumed", "1;2;3")],
+              "the plan and what runs are logged: %s" % d.log()[-600:])
+        # planned again the same: still nothing moves, and the line says so again
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        check(pids_and_places(d) == before, "planned again, no worker changed: %s" % pids_and_places(d))
+    finally:
+        d.close()
+
+
+@test
+def a_plan_over_members_that_are_down_forms_its_segments_and_logs_nothing():
+    """the same three members, each worker killed and waiting out a long backoff: they are not running, so the plan
+    places them, one chain worker of place chain:1.0 holding 1, 2 and 3 in order, and its running matches the plan"""
+    d = daemon(conf=DOWN_CONF)
+    try:
+        for i in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
+        mark = d.mark()
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ", since=mark)
+        check(places(d) == {"chain:1.0": [1, 2, 3]}, "one chain worker: %s" % d.workers())
+        check(not plan_lines(d, 1, "verb"), "nothing to log: %s" % d.log()[-600:])
+    finally:
+        d.close()
+
+
+@test
+def a_plan_over_a_running_chain_and_a_member_that_is_down_moves_only_the_one_that_is_down():
+    """1 and 2 run as segment 1.0 (formed while they were down); 3 runs alone and 4 is down. plan 1 1 2 3 4 under
+    group_max 2 cuts [1 2] [3 4]: segment 1.0 did not change and keeps its worker; [3 4] holds 3, which runs, so it is not
+    formed and 3 stays where it runs; 4, not running, is placed alone; the log names what was not moved"""
+    d = daemon(conf=dict(DOWN_CONF, group_max=2))
+    try:
+        for i in (1, 2, 3, 4):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2))
+        expect_plan(d, "plan 1 1 2", "resp 0 1,2")
+        d.wait_event("chain_formed 1.0 ")
+        first = plan_of(d, 1)[0]["pid"]
+        p3 = d.holder(3)[1]["pid"]
+        down(d, (4,))
+        expect_plan(d, "plan 1 1 2 3 4", "resp 0 1,2;3,4")
+        time.sleep(1.0)
+        check(plan_of(d, 1)[0]["pid"] == first, "segment 1.0 kept its worker: %s" % d.workers())
+        check(d.holder(3)[1]["pid"] == p3 and d.holder(3)[1]["place"] == "own", "3 did not move: %s" % d.workers())
+        check(d.holder(4)[1]["place"] == "own", "4 is placed alone: %s" % d.workers())
+        check([(seg, runs) for seg, _, runs in plan_lines(d, 1, "verb")] == [("1,2;3,4", "1,2;3;4")], "the diff: %s" % d.log()[-600:])
+    finally:
+        d.close()
+
+
 @test
 def a_plan_forms_the_runs_that_may_share_and_leaves_the_member_that_may_not_in_a_worker_of_its_own():
     """A B C D E with C isolated is [A B] [C] [D E]: chain workers of place chain:1.0 and chain:1.2 (k counts the segments of
     the plan, the lone one too), and C own"""
-    p, d = plan_run()
+    p, d = plan_run(conf=DOWN_CONF)
     try:
         for n in range(1, 6):
             d.expect("param_set %d gain 0.%d000" % (n, n), "resp 0")
+        down(d, (1, 2, 3, 4, 5))
         mark = d.mark()
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3;4,5")
         e0 = d.wait_event("chain_formed 1.0 ", since=mark)
@@ -6342,17 +6455,22 @@ def a_plan_forms_the_runs_that_may_share_and_leaves_the_member_that_may_not_in_a
 
 @test
 def a_plan_again_keeps_the_worker_of_a_segment_that_did_not_change_and_forms_the_ones_that_did():
-    p, d = plan_run()
+    p, d = plan_run(conf=DOWN_CONF)
     try:
+        down(d, (1, 2, 3, 4, 5))
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3;4,5")
         d.wait_event("chain_formed 1.2 ")
+        for n in (1, 2, 3, 4, 5):
+            d.wait_up(n)
         segs = plan_of(d, 1)
         first, second = segs[0], segs[2]
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3;4,5")
         again = plan_of(d, 1)
         check(again[0]["pid"] == first["pid"] and again[2]["pid"] == second["pid"] and again[0]["name"] == first["name"],
               "the same plan moves nothing: %s" % d.workers())
-        # the plan loses its last two members: [1 2] stays where it runs, 4 and 5 are alone
+        # the plan loses its last two members: [1 2] stays where it runs, and 4 and 5, which no longer run (a plan moves
+        # no member that runs), are alone
+        down(d, (4, 5))
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2;3")
         now = plan_of(d, 1)
         check(sorted(now) == [0] and now[0]["pid"] == first["pid"], "the segment that did not change keeps its worker: %s" % d.workers())
@@ -6361,21 +6479,30 @@ def a_plan_again_keeps_the_worker_of_a_segment_that_did_not_change_and_forms_the
             check(w["place"] == "own" and w["inst"] == [n], "%d is alone: %s" % (n, w))
         # 3 earns an in-process verdict: all of 1 2 3 are one segment, in a worker that is formed again
         d.expect(pin_n(p, 3, "in-process"), "resp 0")
+        d.wait_up(3)
+        # over members that run, the plan answers and logs, and moves nothing
+        before = pids_and_places(d)
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        check(pids_and_places(d) == before, "nothing moved: %s" % d.workers())
+        check(plan_lines(d, 1, "verb")[-1][::2] == ("1,2,3", "1,2;3"), "and the plan is logged: %s" % plan_lines(d, 1, "verb"))
+        down(d, (1, 2, 3))
         mark = d.mark()
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
         d.wait_event("chain_formed 1.0 ", since=mark)
         now = plan_of(d, 1)
         check(sorted(now) == [0] and now[0]["inst"] == [1, 2, 3], "one segment of three: %s" % d.workers())
-        # a segment that moves to another place in the plan keeps its worker and takes the place's name
-        expect_plan(d, "plan 1 4 1 2 3", "resp 0 4,1,2,3")
-        moved = plan_of(d, 1)
-        check(sorted(moved) == [0] and moved[0]["inst"] == [4, 1, 2, 3], "four in one: %s" % d.workers())
+        # a segment that moves to another place in the plan keeps its worker and takes the place's name; 4, which runs
+        # alone, stays where it runs
         d.expect(pin_n(p, 4, "isolated"), "resp 0")
+        d.wait_up(1)
+        _, was4 = d.wait_up(4)
+        three = plan_of(d, 1)[0]["pid"]
         expect_plan(d, "plan 1 4 1 2 3", "resp 0 4;1,2,3")
         moved2 = plan_of(d, 1)
-        check(sorted(moved2) == [1] and moved2[1]["inst"] == [1, 2, 3],
-              "the segment of 1 2 3 is the plan's second now and its worker is named for it: %s" % d.workers())
-        check(any(w["place"] == "own" and w["inst"] == [4] for w in d.workers().values()), "and 4 is alone: %s" % d.workers())
+        check(sorted(moved2) == [1] and moved2[1]["inst"] == [1, 2, 3] and moved2[1]["pid"] == three,
+              "the segment of 1 2 3 is the plan's second now, the same worker named for it: %s" % d.workers())
+        _, w4 = d.wait_up(4)
+        check(w4["place"] == "own" and w4["inst"] == [4] and w4["pid"] == was4["pid"], "and 4 is alone, as it ran: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6383,9 +6510,10 @@ def a_plan_again_keeps_the_worker_of_a_segment_that_did_not_change_and_forms_the
 
 @test
 def a_plan_that_keeps_a_segment_in_another_place_renames_its_worker_and_restarts_nothing():
-    p, d = plan_run()
+    p, d = plan_run(conf=DOWN_CONF)
     try:
         d.expect(pin_n(p, 1, "isolated"), "resp 0")
+        down(d, (2, 3, 4, 5))
         expect_plan(d, "plan 1 2 3 4 5", "resp 0 2;3;4,5")
         d.wait_event("chain_formed 1.2 ")
         was = plan_of(d, 1)[2]
@@ -6401,7 +6529,7 @@ def a_plan_that_keeps_a_segment_in_another_place_renames_its_worker_and_restarts
 
 @test
 def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
-    d = daemon()
+    d = daemon(conf=DOWN_CONF)
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -6417,6 +6545,9 @@ def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
         d.expect("chain 9 1 2", "resp 0")
         d.expect("plan 1 2 3", resp("CHAIN_INSTANCE_BUSY"))
         d.expect("chain_clear 9", "resp 0")
+        d.wait_up(2)
+        d.wait_up(3)
+        down(d, (2, 3))
         expect_plan(d, "plan 1 2 3", "resp 0 2,3")
         d.expect("plan 2 3", resp("CHAIN_INSTANCE_BUSY"))
         d.expect("chain 9 3 1", resp("CHAIN_INSTANCE_BUSY"))
@@ -6430,11 +6561,13 @@ def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
 
 @test
 def plan_clear_gives_every_member_a_worker_of_its_own_and_forgets_the_plan():
-    d = daemon()
+    d = daemon(conf=DOWN_CONF)
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
             d.expect("param_set %d gain 0.%d000" % (i, i), "resp 0")
+            d.wait_up(i)
+        down(d, (1, 2, 3))
         mark = d.mark()
         expect_plan(d, "plan 4 1 2 3", "resp 0 1,2,3")
         d.wait_event("chain_formed 4.0 ", since=mark)
@@ -6455,11 +6588,14 @@ def plan_clear_gives_every_member_a_worker_of_its_own_and_forgets_the_plan():
 @test
 def a_member_that_is_removed_leaves_its_segment_and_the_worker_is_told_the_order_without_it():
     log = harness.scratch_path("plugin-hostd-fake-log.")
-    d = daemon(env={"FAKE_LOG": log})
+    d = daemon(conf=DOWN_CONF, env={"FAKE_LOG": log})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ")
         w = plan_of(d, 1)[0]
         d.expect("remove 2", "resp 0")
         check(plan_of(d, 1)[0]["inst"] == [1, 3], "the segment goes on without it: %s" % d.workers())
@@ -6476,10 +6612,12 @@ def a_member_that_is_removed_leaves_its_segment_and_the_worker_is_told_the_order
 
 @test
 def a_segment_whose_worker_dies_is_respawned_with_its_members_in_order_and_its_plan_is_still_read_back():
-    d = daemon()
+    d = daemon(conf=DOWN_CONF)
     try:
         for i in (10, 11, 12):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (10, 11, 12))
         expect_plan(d, "plan 7 10 11 12", "resp 0 10,11,12")
         d.wait_event("chain_formed 7.0 ")
         os.kill(plan_of(d, 7)[0]["pid"], signal.SIGKILL)
@@ -6909,10 +7047,17 @@ def places(d):
 
 @test
 def a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did_not_change_keep_their_workers():
-    d = plan_of_five({"group_max": 2})
+    """the plan is made again when a member is quarantined, and plan_get tells it; the planner design v2.1, slice (a): the
+    replan moves no member that runs, so the segment it would dissolve runs on as it ran, and the daemon logs the replan
+    against what runs; the segment that did not change never restarts, and once the quarantine is cleared the plan is the
+    first one again"""
+    d = plan_of_five(dict(DOWN_CONF, group_max=2))
     try:
+        down(d, (1, 2, 3, 4, 5))
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
         d.wait_event("chain_formed 1.1 ")
+        for i in (1, 2, 3, 4, 5):
+            d.wait_up(i)
         first = plan_of(d, 1)[0]["pid"]
         mark = d.mark()
         d.expect("param_set 4 crash 1", "resp 0")
@@ -6925,21 +7070,16 @@ def a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did
         check(places(d)["chain:1.0"] == [1, 2], "the first segment runs: %s" % d.workers())
         check(plan_of(d, 1)[0]["pid"] == first, "and it is the worker it was: no restart")
         check(not any(w["place"].startswith("chain:1.") and w["place"] != "chain:1.0" for w in d.workers().values()),
-              "the dissolved segment left no worker: %s" % d.workers())
+              "the death split the second segment, and no worker of it is left: %s" % d.workers())
         check(sorted(w["inst"][0] for w in d.workers().values() if w["place"] == "own") == [3, 4, 5], "three alone: %s" % d.workers())
-        # cleared, the daemon plans it again and the member goes back in its place: the history holds nothing against it
-        mark = d.mark()
+        # cleared, the daemon plans it again: the first plan, which would gather 3 and 4, which run: it is logged and
+        # nothing moves (gathering running members is slice (c))
+        before = pids_and_places(d)
         d.expect("quarantine_clear 4", "resp 0")
         wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1,2;3,4;5 "), "the plan once more: %s" % d.send("plan_get 1"))
-        d.wait_event("chain_formed 1.1 ", since=mark)
-        check(places(d)["chain:1.1"] == [3, 4] and plan_of(d, 1)[0]["pid"] == first, "3 and 4 share again: %s" % d.workers())
-        # quarantined again, and all quarantines cleared at once: the same
-        mark = d.mark()
-        d.expect("param_set 4 crash 1", "resp 0")
-        d.wait_event("instance_quarantined 4 ", since=mark)
-        wait_for(lambda: "4:history-crashed" in d.send("plan_get 1"), "the plan again: %s" % d.send("plan_get 1"))
-        d.expect("quarantine_clear all", "resp 0")
-        wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1,2;3,4;5 "), "the plan once more: %s" % d.send("plan_get 1"))
+        wait_for(lambda: any(seg == "1,2;3,4;5" and runs == "1,2;3;4;5" for seg, _, runs in plan_lines(d, 1, "again")),
+                 "the replan is logged: %s" % d.log()[-800:])
+        check(pids_and_places(d) == before, "nothing moved: %s, was %s" % (pids_and_places(d), before))
         check(plan_of(d, 1)[0]["pid"] == first, "and the first segment never restarted: %s" % d.workers())
     finally:
         d.close()
@@ -6956,37 +7096,48 @@ def kill_chain(d, plan, k):
 
 
 @test
-def a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_regroup_s_of_steady_running():
-    d = daemon(conf={"history_regroup_s": 3})
+def a_group_split_by_a_death_with_no_culprit_is_planned_again_after_history_regroup_s_and_logged_not_moved():
+    """a segment's worker killed from outside names no culprit: its members run apart, each in a worker of its own. After
+    history_regroup_s of steady running the plan is made again; the planner design v2.1, slice (a): its members run, so
+    the replan moves none of them (gathering a running group is the migration of slice (c)) and is logged against what
+    runs, about history_regroup_s after the death and not before"""
+    d = daemon(conf=dict(DOWN_SHORT, history_regroup_s=3))
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
         d.wait_event("chain_formed 1.0 ")
+        d.wait_up(1)
         mark = d.mark()
         t0 = kill_chain(d, 1, 0)
         time.sleep(1.2)
-        check(not plan_of(d, 1) and not any(e.startswith("chain_formed") for e in d.events[mark:]),
-              "not before its time: %s %s" % (d.workers(), d.events[mark:]))
-        d.wait_event("chain_formed 1.0 ", since=mark)
+        check(not plan_lines(d, 1, "again"), "not before its time: %s" % d.log()[-600:])
+        wait_for(lambda: plan_lines(d, 1, "again"), "the replan is logged: %s" % d.log()[-600:])
         late = time.monotonic() - t0
         check(late > 2.0, "about 3 s of steady running after the death: %.1f s" % late)
         check_timing(late < 8.0, "about 3 s of steady running after the death: %.1f s" % late)
-        check(places(d) == {"chain:1.0": [1, 2, 3]}, "the group runs as one again: %s" % d.workers())
+        check(plan_lines(d, 1, "again")[0] == ("1,2,3", "1:cost-assumed,2:cost-assumed,3:cost-assumed", "1;2;3"),
+              "the plan against what runs: %s" % plan_lines(d, 1, "again"))
+        check(not plan_of(d, 1) and not any(e.startswith("chain_formed") for e in d.events[mark:]),
+              "and nothing moved: %s %s" % (d.workers(), d.events[mark:]))
         expect_plan(d, "plan_get 1", "resp 0 1,2,3 1:cost-assumed,2:cost-assumed,3:cost-assumed")
     finally:
         d.close()
 
-
 @test
 def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s():
-    d = daemon(conf={"history_regroup_s": 3, "group_max": 2})
+    d = daemon(conf=dict(DOWN_SHORT, history_regroup_s=3, group_max=2))
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2;3")
         d.wait_event("chain_formed 1.0 ")
-        mark = d.mark()
+        for i in (1, 2, 3):
+            d.wait_up(i)
         os.kill(plan_of(d, 1)[0]["pid"], signal.SIGKILL)
         t0 = time.monotonic()
         wait_for(lambda: not plan_of(d, 1), "the group split")
@@ -6997,33 +7148,35 @@ def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s(
         t1 = time.monotonic()
         d.wait_up(3)
         time.sleep(max(0, 3.6 - (time.monotonic() - t0)))
-        check(not plan_of(d, 1), "3 s after the first death, 1.8 s after the second: still apart: %s" % d.workers())
-        d.wait_event("chain_formed 1.0 ", since=mark)
+        check(not plan_lines(d, 1, "again"), "3 s after the first death, 1.8 s after the second: no replan yet: %s" % d.log()[-600:])
+        wait_for(lambda: plan_lines(d, 1, "again"), "the replan is logged: %s" % d.log()[-600:])
         late = time.monotonic() - t1
         check(late > 2.0, "3 s after the second death, not 3 s after the first: %.1f s" % late)
-        check(places(d) == {"chain:1.0": [1, 2], "own": [3]}, "gathered: %s" % d.workers())
+        check(not plan_of(d, 1), "the replan moved nothing: %s" % d.workers())
     finally:
         d.close()
 
-
 @test
-def history_regroup_s_zero_leaves_a_split_group_apart_until_the_controller_plans_it_again():
-    d = daemon(conf={"history_regroup_s": 0})
+def history_regroup_s_zero_leaves_a_split_group_apart_and_a_plan_over_its_running_members_moves_nothing():
+    d = daemon(conf=dict(DOWN_SHORT, history_regroup_s=0))
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
         d.wait_event("chain_formed 1.0 ")
+        d.wait_up(1)
         kill_chain(d, 1, 0)
         time.sleep(4.5)
         check(not plan_of(d, 1) and [w["place"] for w in d.workers().values()] == ["own", "own", "own"], "apart after longer than the timer of the other tests: %s" % d.workers())
-        mark = d.mark()
+        check(not plan_lines(d, 1, "again"), "no replan: %s" % d.log()[-600:])
+        before = pids_and_places(d)
         expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
-        d.wait_event("chain_formed 1.0 ", since=mark)
-        check(places(d) == {"chain:1.0": [1, 2, 3]}, "and a plan call gathers it, though the segment did not change: %s" % d.workers())
+        check(pids_and_places(d) == before, "a plan over its running members moves nothing: %s" % d.workers())
+        check(plan_lines(d, 1, "verb")[-1] == ("1,2,3", "1:cost-assumed,2:cost-assumed,3:cost-assumed", "1;2;3"), "it logs: %s" % d.log()[-600:])
     finally:
         d.close()
-
 
 @test
 def a_clap_member_and_an_lv2_member_of_the_adapter_row_form_one_chain():
@@ -8001,11 +8154,13 @@ if os.environ.get("PLUGIN_HOSTD_WORLD_REFUSE"):
     def a_refused_plan_shorter_than_the_one_before_it_keeps_every_segment():
         programs = Programs()
         p = Plugins()
-        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", group_max=2))
+        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", group_max=2, **DOWN_CONF))
         try:
             for n in (1, 2, 3, 4):
                 d.expect(pin_n(p, n, "in-process"), "resp 0")
                 d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
+                d.wait_up(n)
+            down(d, (1, 2, 3, 4))
             expect_plan(d, "plan 1 1 2 3 4", "resp 0 1,2;3,4")
             d.wait_event("chain_formed 1.0 ")
             d.wait_event("chain_formed 1.1 ")
