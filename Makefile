@@ -885,6 +885,13 @@ test-observe: $(PROG_TEST) tests/stress.clap tests/jack_levels
 test-observe-jack2:
 	$(MAKE) test-observe JACK_SERVER=jackd
 
+# whether the jack server runs separate clients in parallel (the grouping planner, design v2.1 §5 2c; owner ruling Q6:
+# measured first, published either way; docs/groupings.md, Parallel clients by server): PAR_N stress instances spinning
+# PAR_HOG_US each, as own, pool and chain, the server's DSP load over the floor; prints PARALLELISM-ROW <json>
+bench-parallelism: $(PROG_TEST) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=parallelism_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
+
 # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: a lower layer tests
 # against nothing above it, so the tests that need this daemon live here): layout pinning with require_pins 1
 # (tests/clap-host/hostd_pin_e2e.sh) and a chain's crash drill (tests/clap-host/hostd_chain_e2e.sh), each over jack in a

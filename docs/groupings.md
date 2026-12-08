@@ -244,6 +244,35 @@ The individual and chain rows run with `require_pins 0`; the plan and pool rows 
 store holding the verdicts and no package pins. Other scenarios (`cvp`, mixed CLAP and LV2; `tp10`, third-party LV2
 effects) are listed in [bench/README.md](../bench/README.md#scenarios).
 
+Parallel clients by server
+--------------------------
+
+A chain is one JACK client, one thread, its members in series: its cost is the sum of theirs. Separate clients are
+woken by the server on as many cores as are ready, so their cost is the largest of theirs, when the server runs them in
+parallel. The grouping planner prices them so (design v2.1 §5); the console runs its workers on PipeWire's jack
+(`pipewire-jack`) and Zynthian and the benchmark on JACK2, so the premise is measured on both
+(`make bench-parallelism [JACK_SERVER=jackd]`, [tests/parallelism_e2e.py](../tests/parallelism_e2e.py)): 8 instances of
+the test plugin `tests/stress.clap`, each spinning 400 µs in every process call, at 48000 Hz and 256 frames (a
+5333 µs period: one instance is 7.5 % of it, eight in series 60.0 %), as 8 workers (`own`), one worker of 8 clients
+(`pool:p`) and one chain (`chain:1`), none linked, in a private server. The figure is the rise of the server's DSP load
+(`jack_cpu_load`) over the same arrangement with the spin at 0, the median of 0.25 s readings over 6 s. The run proves
+its injection: a chain that does not rise to half of the serial 60 % prints no row (sabotage: the spin written to
+another parameter, a rise of -0.5 %, refused).
+
+| Server | CPU, threads | own | pool | chain | Separate clients |
+|---|---|---|---|---|---|
+| PipeWire 1.6.12 | AMD Ryzen 7 PRO 8700GE, 16 (other jobs running) | 7.9, 8.7 % | 8.0, 8.2 % | 60.0, 60.1 % | in parallel |
+| JACK2 1.9.22 | AMD Ryzen 7 PRO 8700GE, 16 (other jobs running) | 7.5, 7.7, 7.5 % | 7.7, 7.6, 7.6 % | 60.0, 60.0, 60.0 % | in parallel |
+| PipeWire 1.6.12 | Intel Pentium Gold 8505, 6 (idle) | 14.1, 13.6 % | 13.7, 13.4 % | 59.2, 58.8 % | in parallel |
+| JACK2 1.9.22 | Intel Pentium Gold 8505, 6 (idle) | 14.3, 14.3 % | 14.3, 14.3 % | 60.2, 60.1 % | in parallel |
+
+Measured 2026-12-08, each figure one run. PipeWire runs separate pipewire-jack clients in parallel as JACK2 does: 8
+clients cost one to two instances' time (two on 6 threads, one P-core and four E-cores), the chain the sum of eight, on
+both servers alike. So the planner's "parallel = max" holds on the console's server too, and its cost model needs no
+chains-only fallback there. Not measured: clients linked in series and joins (the order the graph imposes), the console's
+own node group and quantum, real instruments (the fair benchmark's rows, on both servers, are a later slice), and the
+Pi.
+
 What each row measures
 ----------------------
 
