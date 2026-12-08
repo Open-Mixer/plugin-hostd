@@ -23,6 +23,7 @@
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_CRASHED "history-crashed" ///< The history marks the plugin as crashed on this host class, a crash within the last 30 days, or the supervisor has quarantined it now: the plugin stays alone.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_XRUNS "history-xruns" ///< The history marks the plugin as raising xruns when grouped, its share of xrun windows in a group over its share alone by the margin after enough windows: the plugin stays alone.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_OVER "cost-over" ///< The plugin's cost, alone, is over group_cost_max: it stays alone.
+#define OMX_PLUGIN_HOSTD_GROUPING_REASONS_SIBLING "sibling" ///< The plugin takes no output of the member before it: a source (its descriptor holds the instrument feature, or no audio input of the main role) or a member beside the others rather than after them. It never joins the open segment and starts one of its own, so the runtime runs it beside its siblings, not after them; a rack's add places it in the rack's pool under auto. Its cost is never added to a segment it is not in.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_FORMAT_MIXED "format-mixed" ///< No one worker program runs this plugin together with the open segment: it starts a new segment.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_FULL "group-full" ///< The open segment holds group_max members: the plugin starts a new segment.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_COST "group-cost" ///< Adding the plugin's cost takes the open segment over group_cost_max: it starts a new segment.
@@ -32,15 +33,16 @@
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_UNAVAILABLE "history-unavailable" ///< The history cannot be read, its file is blocked or history_window_s is 0: the plan was made from the pins and the costs alone, as for a plugin with no history, and this plugin had nothing harder to say.
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS_PLAN_REFUSED "plan-refused" ///< A segment could not be formed: the plan was not applied and nothing moved. The word is followed by a colon and the number of the refusal, plan-refused:-501.
 /** The number of words of PLUGIN_HOSTD_GROUPING_REASONS. */
-#define OMX_PLUGIN_HOSTD_GROUPING_REASONS_COUNT 16u
+#define OMX_PLUGIN_HOSTD_GROUPING_REASONS_COUNT 17u
 /** The words of PLUGIN_HOSTD_GROUPING_REASONS in their declared order, as a C initializer list. */
-#define OMX_PLUGIN_HOSTD_GROUPING_REASONS_INIT { "refused", "no-pin", "no-verdict", "verdict-isolated", "format-world", "history-crashed", "history-xruns", "cost-over", "format-mixed", "group-full", "group-cost", "cost-assumed", "no-neighbour", "grouping-off", "history-unavailable", "plan-refused" }
+#define OMX_PLUGIN_HOSTD_GROUPING_REASONS_INIT { "refused", "no-pin", "no-verdict", "verdict-isolated", "format-world", "history-crashed", "history-xruns", "cost-over", "sibling", "format-mixed", "group-full", "group-cost", "cost-assumed", "no-neighbour", "grouping-off", "history-unavailable", "plan-refused" }
 /** Expands `X(code, "word", NAME)` once per word of PLUGIN_HOSTD_GROUPING_REASONS, in order, the code being its place in the order. Why a member of a plan is not in a segment with its neighbours, or is in one on an assumption (the grouping-planner design note, The planner), in the order the planner's rules decide them. plan_get answers them as instance:reason; a plan_reason event carries the same. A controller reads these words and retypes none. */
 #define OMX_PLUGIN_HOSTD_GROUPING_REASONS(X) \
     X(0u, "refused", REFUSED) X(1u, "no-pin", NO_PIN) X(2u, "no-verdict", NO_VERDICT) X(3u, "verdict-isolated", VERDICT_ISOLATED) \
     X(4u, "format-world", FORMAT_WORLD) X(5u, "history-crashed", HISTORY_CRASHED) X(6u, "history-xruns", HISTORY_XRUNS) X(7u, "cost-over", COST_OVER) \
-    X(8u, "format-mixed", FORMAT_MIXED) X(9u, "group-full", GROUP_FULL) X(10u, "group-cost", GROUP_COST) X(11u, "cost-assumed", COST_ASSUMED) \
-    X(12u, "no-neighbour", NO_NEIGHBOUR) X(13u, "grouping-off", GROUPING_OFF) X(14u, "history-unavailable", HISTORY_UNAVAILABLE) X(15u, "plan-refused", PLAN_REFUSED)
+    X(8u, "sibling", SIBLING) X(9u, "format-mixed", FORMAT_MIXED) X(10u, "group-full", GROUP_FULL) X(11u, "group-cost", GROUP_COST) \
+    X(12u, "cost-assumed", COST_ASSUMED) X(13u, "no-neighbour", NO_NEIGHBOUR) X(14u, "grouping-off", GROUPING_OFF) X(15u, "history-unavailable", HISTORY_UNAVAILABLE) \
+    X(16u, "plan-refused", PLAN_REFUSED)
 
 /* PLUGIN_HOSTD_GROUPING_REASON_GROUPS (contract.d/plugin-hostd/grouping/grouping.json) */
 #define OMX_PLUGIN_HOSTD_GROUPING_REASON_GROUPS_RETRY "retry" ///< A later plan may not give this reason again with the chain as it is: a pin may gain a verdict, what refused a segment may pass. A controller may ask again.

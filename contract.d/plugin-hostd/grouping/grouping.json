@@ -4,7 +4,7 @@
   "x-omx-contract": "0.23",
   "info": {
     "title": "The grouping planner's words: why a member of a plan is or is not in a segment, and whether asking again may change it",
-    "version": "0.1.0",
+    "version": "0.2.0",
     "x-owner": "plugin-hostd",
     "x-stability": "experimental"
   },
@@ -74,59 +74,66 @@
             "x-group": "final"
           },
           {
+            "const": "sibling",
+            "title": "sibling",
+            "description": "The plugin takes no output of the member before it: a source (its descriptor holds the instrument feature, or no audio input of the main role) or a member beside the others rather than after them. It never joins the open segment and starts one of its own, so the runtime runs it beside its siblings, not after them; a rack's add places it in the rack's pool under auto. Its cost is never added to a segment it is not in.",
+            "x-code": 8,
+            "x-group": "final"
+          },
+          {
             "const": "format-mixed",
             "title": "formatMixed",
             "description": "No one worker program runs this plugin together with the open segment: it starts a new segment.",
-            "x-code": 8,
+            "x-code": 9,
             "x-group": "final"
           },
           {
             "const": "group-full",
             "title": "groupFull",
             "description": "The open segment holds group_max members: the plugin starts a new segment.",
-            "x-code": 9,
+            "x-code": 10,
             "x-group": "final"
           },
           {
             "const": "group-cost",
             "title": "groupCost",
             "description": "Adding the plugin's cost takes the open segment over group_cost_max: it starts a new segment.",
-            "x-code": 10,
+            "x-code": 11,
             "x-group": "final"
           },
           {
             "const": "cost-assumed",
             "title": "costAssumed",
             "description": "The plugin has no known cost and joined a segment at the median of the known costs of that segment, zero when none is known.",
-            "x-code": 11,
+            "x-code": 12,
             "x-group": "final"
           },
           {
             "const": "no-neighbour",
             "title": "noNeighbour",
             "description": "The plugin passed every rule but has no neighbour it can share a worker with: it is alone only because of the members around it.",
-            "x-code": 12,
+            "x-code": 13,
             "x-group": "final"
           },
           {
             "const": "grouping-off",
             "title": "groupingOff",
             "description": "The setting grouping is off: the plugin would share a worker, and the plan was answered and not applied.",
-            "x-code": 13,
+            "x-code": 14,
             "x-group": "final"
           },
           {
             "const": "history-unavailable",
             "title": "historyUnavailable",
             "description": "The history cannot be read, its file is blocked or history_window_s is 0: the plan was made from the pins and the costs alone, as for a plugin with no history, and this plugin had nothing harder to say.",
-            "x-code": 14,
+            "x-code": 15,
             "x-group": "final"
           },
           {
             "const": "plan-refused",
             "title": "planRefused",
             "description": "A segment could not be formed: the plan was not applied and nothing moved. The word is followed by a colon and the number of the refusal, plan-refused:-501.",
-            "x-code": 15,
+            "x-code": 16,
             "x-group": "retry"
           }
         ]
