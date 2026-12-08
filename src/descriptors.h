@@ -85,6 +85,16 @@ int descriptors_key(const char *uri, descriptors_key_t *k);
  */
 int descriptors_busy(const char *uri);
 
+/**
+ * @brief The audio inputs the descriptor in place of a plugin's binary lists: its ports of kind audio, direction in.
+ *        Nothing is hashed: the binary is named by the digest its pin holds.
+ *
+ * @param uri the plugin as an add names it
+ * @param digest the SHA-256 of its binary, in hex (pins_digest)
+ * @return the count (0 for a source); -1 when no descriptor of that binary is in place, or it cannot be read
+ */
+int descriptors_audio_inputs(const char *uri, const char *digest);
+
 /** @brief stops the scans still running and removes what they were writing */
 void descriptors_finish(void);
 

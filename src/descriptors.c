@@ -578,6 +578,50 @@ char *descriptors_panel_get(const char *uri)
     return resp_path(panel);
 }
 
+int descriptors_audio_inputs(const char *uri, const char *digest)
+{
+    char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX], buf[65536];
+    const char *fwd, *id;
+    int fmt = format_of_uri(uri, &fwd), fd, n = 0;
+    const format_t *f = fmt >= 0 ? format_at(fmt) : NULL;
+    sb_t text = { .keep_going = 1 };
+    const cJSON *ports;
+    cJSON *doc;
+    ssize_t got;
+    size_t k;
+
+    if (!g_conf || !f || !digest || strlen(digest) < PHD_DESCRIPTOR_HASH_LEN)
+        return -1;
+    if (f->prefix && strncmp(fwd, f->prefix, strlen(f->prefix)))
+        snprintf(target, sizeof(target), "%s%s", f->prefix, fwd);
+    else
+        snprintf(target, sizeof(target), "%s", fwd);
+    if (describe_format(target) == NULL || (id = describe_id(target)) == NULL)
+        return -1;
+    snprintf(hash, sizeof(hash), "%.*s", PHD_DESCRIPTOR_HASH_LEN, digest);
+    if (lookup(id, hash, path, sizeof(path)) != 0 || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
+        return -1;
+    while ((got = read(fd, buf, sizeof(buf))) > 0)
+        sb_put(&text, buf, (size_t)got);
+    close(fd);
+    doc = text.len ? jparse(text.s) : NULL;
+    free(text.s);
+    ports = doc ? jget(doc, "ports") : NULL;
+    if (!ports || !cJSON_IsArray(ports))
+    {
+        cJSON_Delete(doc);
+        return -1;
+    }
+    for (k = 0; k < jcount(ports); k++)
+    {
+        const char *kind = jstr(jkid(ports, k), "kind"), *direction = jstr(jkid(ports, k), "direction");
+
+        n += kind && direction && !strcmp(kind, "audio") && !strcmp(direction, "in");
+    }
+    cJSON_Delete(doc);
+    return n;
+}
+
 /* ---------------------------------------------------------------- the key of the descriptions store */
 
 int descriptors_key(const char *uri, descriptors_key_t *k)
