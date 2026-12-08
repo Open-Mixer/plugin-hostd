@@ -108,6 +108,7 @@ typedef struct PLAN_T {
     int replan;                 /* a member was quarantined: the tick plans it again */
     int64_t regroup_ms;         /* when a plan whose group a death split is made again, 0 for never */
     char *graph_line;           /* the last line the live graph's plan of it logged, malloc'd, NULL for none */
+    char *graph_segments;       /* the segments the live graph's plan of it gave last, malloc'd, NULL for none */
 } plan_t;
 static plan_t *g_plan[MAX_INSTANCE];
 /* one more each time a worker comes up: a JACK server is there then, so the observer tries to open its client again */
@@ -4453,6 +4454,7 @@ static void plan_free(plan_t *p)
     free(p->segments);
     free(p->reasons);
     free(p->graph_line);
+    free(p->graph_segments);
     free(p);
 }
 
@@ -4913,6 +4915,11 @@ static void plan_graph(int id)
     segments = plan_text(segments_text, m, &pp, 0);
     reasons = plan_text(planner_format_reasons, m, &pp, 0);
     line = plan_line(id, PHD_PLAN_WHY_GRAPH, segments, reasons, p->ids, p->n, &differ);
+    if (segments)
+    {
+        free(p->graph_segments);
+        p->graph_segments = strdup(segments);
+    }
     if (line && (!p->graph_line || strcmp(line, p->graph_line) != 0))
     {
         fprintf(stderr, "%s\n", line);
@@ -5033,6 +5040,50 @@ static void plans_regroup(int id, int64_t now, int arm)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id && (arm || g_plan[n]->regroup_ms))
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
+}
+
+char *sup_plan_get_all(void)
+{
+    size_t used = 0, cap = 64;
+    char *head = malloc(32), *body = malloc(cap), *reply = NULL;
+    int n, count = 0, failed = 0;
+
+    if (!head || !body)
+    {
+        free(head);
+        free(body);
+        return NULL;
+    }
+    body[0] = '\0';
+    for (n = 0; n < g_plan_top && !failed; n++)
+    {
+        const plan_t *p = g_plan[n];
+        char *runs;
+
+        if (!p)
+            continue;
+        runs = running_segments(p->ids, p->n);
+        if (!runs)
+            failed = 1;
+        else
+            put(&body, &used, &cap, " %d:%s:%s", n, p->graph_segments ? p->graph_segments : p->segments, runs);
+        free(runs);
+        failed |= !body;
+        count++;
+    }
+    if (!failed)
+    {
+        snprintf(head, 32, "resp %d", count);
+        reply = malloc(strlen(head) + used + 1);
+        if (reply)
+        {
+            strcpy(reply, head);
+            strcat(reply, body);
+        }
+    }
+    free(head);
+    free(body);
+    return reply;
 }
 
 char *sup_plan_get(int id)

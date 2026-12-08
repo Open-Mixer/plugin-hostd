@@ -86,6 +86,8 @@ def a_branch_wired_live_is_logged_as_a_sibling_and_no_worker_moves():
         got = wait_for(lambda: [l for l in lines(d, "graph") if l[0] == "1,2;3"], "the graph's plan: %s" % d.log()[-1200:], timeout=10)
         took = time.monotonic() - t0
         check("3:sibling" in got[-1][1] and got[-1][2] == "1;2;3", "3 is a sibling by the live graph: %s" % (got,))
+        # the host-wide plan answers the graph's plan beside what runs
+        check(d.send("plan_get") == "resp 1 1:1,2;3:1;2;3", "plan_get with no chain: %s" % d.send("plan_get"))
         print("     the graph's plan was logged %.3f s after the link" % took, flush=True)
         time.sleep(0.5)
         check(pids(d) == before, "no worker changed: %s, was %s" % (pids(d), before))

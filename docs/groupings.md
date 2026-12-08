@@ -240,6 +240,12 @@ The two families, from the `modes` table of [bench/scenarios.json](../bench/scen
   omx-drive, omx-comp, every drive pinned isolated, under plugin-hostd only. Rows: individual, chain, plan and pool. It
   asks whether the planner keeps the isolation the pins ask for while costing close to a full chain.
 
+A plan places only plugins that are not running (the grouping planner, design v2.1, slice (a)), so a grouped row must
+plan BEFORE it adds: the fair benchmark declares the rack (`add … to <rack> place=auto`, or a plan made before the
+adds) and its rows are measured that way; a row that adds its plugins and then plans them waits for slice (b), which
+applies a plan to new adds, and until then runs them as the individual row does (owner ruling 2026-12-08). `plan_get`
+with no chain answers each plan beside what runs, so a row can show that its plan was applied.
+
 The individual and chain rows run with `require_pins 0`; the plan and pool rows with pins on, the daemon's own pin
 store holding the verdicts and no package pins. Other scenarios (`cvp`, mixed CLAP and LV2; `tp10`, third-party LV2
 effects) are listed in [bench/README.md](../bench/README.md#scenarios).

@@ -6377,6 +6377,29 @@ def a_plan_over_running_members_moves_no_worker_and_logs_what_it_would_move():
 
 
 @test
+def plan_get_with_no_chain_answers_every_plan_beside_what_runs():
+    """the host-wide plan (owner ruling 2026-12-08: plan_get with no chain, no new word): one record per plan,
+    <chain>:<planned>:<running>; a plan over running members shows the move it did not make, a formed one none"""
+    d = daemon(conf=DOWN_CONF)
+    try:
+        d.expect("plan_get", "resp 0")
+        for i in (1, 2, 3, 4, 5):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        before = pids_and_places(d)
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.expect("plan_get", "resp 1 1:1,2,3:1;2;3")
+        down(d, (4, 5))
+        expect_plan(d, "plan 7 4 5", "resp 0 4,5")
+        d.wait_event("chain_formed 7.0 ")
+        d.expect("plan_get", "resp 2 1:1,2,3:1;2;3 7:4,5:4,5")
+        check({i: before[i] for i in (1, 2, 3)} == {i: pids_and_places(d)[i] for i in (1, 2, 3)}, "it moved nothing: %s" % d.workers())
+        d.expect("plan_get 1 2", "resp -902")
+    finally:
+        d.close()
+
+
+@test
 def a_plan_over_members_that_are_down_forms_its_segments_and_logs_nothing():
     """the same three members, each worker killed and waiting out a long backoff: they are not running, so the plan
     places them, one chain worker of place chain:1.0 holding 1, 2 and 3 in order, and its running matches the plan"""
@@ -6536,7 +6559,7 @@ def a_plan_is_refused_for_what_chain_refuses_and_moves_nothing():
         before = d.workers()
         d.expect("plan 1 1 2 77", resp("CHAIN_UNKNOWN_INSTANCE"))
         d.expect("plan 1 1 2 1", resp("CHAIN_DUPLICATE"))
-        for bad in ("plan 1", "plan x 1 2", "plan 1 1 two", "plan -1 1 2", "plan_get", "plan_get x", "plan_clear", "plan_clear x"):
+        for bad in ("plan 1", "plan x 1 2", "plan 1 1 two", "plan -1 1 2", "plan_get x", "plan_clear", "plan_clear x"):
             d.expect(bad, "resp -902")
         d.expect("plan_get 1", resp("NO_SUCH_PLAN"))
         d.expect("plan_clear 1", resp("NO_SUCH_PLAN"))
