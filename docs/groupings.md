@@ -30,7 +30,11 @@ chip.
   `chain` or a `plan` says which plugins a worker holds.
 - **Chain.** Plugins in series inside one worker, declared by `chain` or by a segment of a `plan`. A worker that runs a
   chain in one JACK client (omx-clap-host) passes the sound from one plugin to the next in memory; one that does not
-  (mod-host) keeps a client per plugin. One crash stops the whole chain.
+  (mod-host) keeps a client per plugin. One crash stops the whole chain. A chain in one client is one thread, so its
+  block costs the sum of its members: only plugins in series belong in it.
+- **Sibling.** A plugin that takes no output of the one before it: an instrument, or a plugin with no main audio input.
+  Siblings run side by side, so the planner never chains them; under `auto` a sibling in a rack runs in the rack's pool,
+  where JACK runs each client in parallel and the block costs the largest of them, not the sum.
 - **Pool.** A shared worker named by the placement `pool:<name>`. It takes plugins that may share a worker wherever they
   sit in the signal path, so each does not need a worker of its own. A full pool, `pool_max` instances (8 by default),
   opens a sibling, `<name>#2`.
@@ -119,13 +123,15 @@ refuses (a width its head does not take) is added `own` instead, as Zynthian add
 
 ### Plan
 
-H2, `grouping on`, pins checked, a verdict per plugin, then `plan 1 <instances>`.
+H2, pins checked, a verdict per plugin, then `plan 1 <instances>`.
 
 plugin-hostd's planner reads each plugin's pin and cost, and its running history on this machine, and decides which
 runs of consecutive plugins share a worker. A run of two or more becomes a chain of place `chain:1.<k>`, `k` counting
 the segments from 0. A plugin that shares with no neighbour, an isolated one among them, is placed `own`. `plan_get`
-says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). With the setting
-`grouping` off, the default, the plan is only answered and nothing moves.
+says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). A plan is always
+applied. A sibling, a plugin that takes no output of the one before it by its descriptor, starts a segment of its own
+and says `sibling`; the plugins in series after it join it, so an instrument heads the chain of its effects, and two
+instruments are two segments, never one chain ([the guide](guide.md#the-running-history)).
 
 `grp8` runs comp, drive, delay, drive, comp, comp, drive, delay, with every drive pinned isolated and the rest
 in-process. By the rules above that is seven segments: the two comps that sit next to each other share a worker, each
@@ -175,7 +181,9 @@ zynthian-ui#187 (the plugin card).
     add <plugin> to <rack> [place=auto|own|chain|pool[:<name>]]
 
 - **`auto` is the default.** plugin-hostd decides from the qualification store: the plugin's cost, its pin and its
-  isolation verdict, as the planner does today.
+  isolation verdict, as the planner does today. A sibling (owner ruling 2026-12-08: an instrument, or a plugin with no
+  main audio input, by its descriptor) goes to the rack's pool, `pool:rack<rack>`, never its chain, and says `sibling`;
+  its cost is never added to the chain's.
 - **Every reply names the placement chosen and its reason**, under `auto` too, for example
   `placed own: pinned, needs isolation (verdict <date>)`.
 - **A conflict decided by performance:** the person's choice wins, and the reply notes the measured cost.
