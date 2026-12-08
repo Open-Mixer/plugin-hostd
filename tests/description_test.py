@@ -128,6 +128,15 @@ class World:
         os.makedirs(self.bin)
         for name in programs:
             self.exe(os.path.join("bin", name), STANDIN % {"name": name, "extra": DESCRIBE if name == "omx-panel" else ""})
+        # the system programs a daemon may run, WITHOUT the ask's own: a host that has plugin-qualify-sync or omx-panel in
+        # /usr/bin (the refreshed image does) must not answer for a world that stands them in, or leaves them out
+        self.sysbin = os.path.join(self.dir, "sysbin")
+        os.makedirs(self.sysbin)
+        for d in ("/usr/bin", "/bin"):
+            for name in os.listdir(d) if os.path.isdir(d) else ():
+                link = os.path.join(self.sysbin, name)
+                if name not in PROGRAMS and not os.path.lexists(link):
+                    os.symlink(os.path.join(d, name), link)
         self.ask_log = os.path.join(self.dir, "ask.log")
         self.scan_log = os.path.join(self.dir, "scans.log")
         self.store = Store(base=base)
@@ -141,7 +150,7 @@ class World:
     def daemon(self, conf=None, env=None):
         c = {"probe": self.scanner, "lv2_path": self.lv2_dir, "descriptor_dir": self.descriptors, "clap_path": os.path.dirname(self.clap)}
         c.update(conf or {})
-        e = {"PATH": self.bin + ":" + os.environ.get("PATH", ""), "ASK_LOG": self.ask_log, "SCAN_LOG": self.scan_log,
+        e = {"PATH": self.bin + ":" + self.sysbin, "ASK_LOG": self.ask_log, "SCAN_LOG": self.scan_log,
              "DESC_STORE_DIR": self.store.dir, "DESC_BUNDLE": self.bundle, "DESC_GROUPS": repr(STORE_GROUPS),
              "DESC_FIXTURE_DIR": os.path.dirname(os.path.abspath(__file__))}
         e.update(self.store.daemon_env())
@@ -179,14 +188,14 @@ def an_lv2_plugin_with_no_pg_group_pages_by_the_groups_its_store_entry_holds():
     w = World()
     try:
         w.put_lv2()
-        d = w.daemon(conf={}, env={"PATH": "/usr/bin:/bin"})
+        d = w.daemon(conf={}, env={"PATH": w.sysbin})
         try:
             d.expect("add %s 0 no-ask" % w.lv2_uri, "resp 0")
             check(pages(d, 0) == STORE_PAGES, "the store's groups page the plugin: %s" % pages(d, 0))
         finally:
             d.close()
         w.store.remove(sha(w.lv2_binary), "lv2", UNGROUPED)
-        d = w.daemon(env={"PATH": "/usr/bin:/bin"})
+        d = w.daemon(env={"PATH": w.sysbin})
         try:
             d.expect("add %s 0 no-ask" % w.lv2_uri, "resp 0")
             check(pages(d, 0) == DECLARED_PAGES, "with no entry the declared groups: %s" % pages(d, 0))
@@ -201,7 +210,7 @@ def with_no_store_installed_the_add_pages_by_the_declared_groups_and_description
     w = World(base=False)
     try:
         w.put_lv2()     # a layer above no base: a store whose base is absent is no store
-        d = w.daemon(env={"PATH": "/usr/bin:/bin"})
+        d = w.daemon(env={"PATH": w.sysbin})
         try:
             d.expect("add %s 0" % w.lv2_uri, "resp 0")
             check(pages(d, 0) == DECLARED_PAGES, "no store: the declared groups: %s" % pages(d, 0))
@@ -220,7 +229,7 @@ def a_changed_ttl_stales_the_entry_and_the_plugin_pages_by_its_declared_groups()
         w.put_lv2()
         with open(os.path.join(w.bundle, "ungrouped.ttl"), "a") as f:
             f.write("# an edit\n")
-        d = w.daemon(env={"PATH": "/usr/bin:/bin"})
+        d = w.daemon(env={"PATH": w.sysbin})
         try:
             d.expect("add %s 0" % w.lv2_uri, "resp 0")
             check(pages(d, 0) == DECLARED_PAGES, "a stale entry is absent: %s" % pages(d, 0))
@@ -237,7 +246,7 @@ def a_changed_ttl_stales_the_entry_and_the_plugin_pages_by_its_declared_groups()
 def description_get_answers_the_key_and_the_layer_that_holds_it():
     w = World()
     try:
-        d = w.daemon(env={"PATH": "/usr/bin:/bin"})
+        d = w.daemon(env={"PATH": w.sysbin})
         try:
             d.expect("description_get %s" % w.lv2_uri, resp("DESCRIPTOR_ABSENT"))
             d.expect("description_get clap:/nonexistent.clap#x", resp("DESCRIPTOR_ABSENT"))
