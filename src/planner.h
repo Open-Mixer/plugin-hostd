@@ -62,6 +62,7 @@ enum {
     PLANNER_REASON_HISTORY_CRASHED,     /**< alone: its history says crashed */
     PLANNER_REASON_HISTORY_XRUNS,       /**< alone: its history says raises_xruns */
     PLANNER_REASON_COST_OVER,           /**< alone: its known cost is above group_cost_max */
+    PLANNER_REASON_SIBLING,             /**< starts a segment: it takes no output of the member before it */
     PLANNER_REASON_FORMAT_MIXED,        /**< starts a segment: its class is not that of the segment before it */
     PLANNER_REASON_GROUP_FULL,          /**< starts a segment: the one before it holds group_max members */
     PLANNER_REASON_GROUP_COST,          /**< starts a segment: its cost would take the last past group_cost_max */
@@ -100,6 +101,11 @@ typedef struct PLANNER_MEMBER_T {
     /** a fraction of one core at the daemon's rate and quantum, PLANNER_COST_UNKNOWN for none */
     double cost;
     const planner_history_t *history; /**< its history, NULL for none */
+    /** the edge before it: 1 when it takes no output of the member before it (a source, an instrument, a member beside
+     * the others), 0 when it takes that member's output, which is the default a zeroed member has, so a caller that
+     * reads no edge plans as a run in series. A sibling never joins the open segment (the grouping-planner design
+     * note, The planner: a chain is one thread whose members run in series, so only a serial edge may be clustered). */
+    int sibling;
 } planner_member_t;
 
 /** @brief The settings a plan is made under. */
@@ -121,10 +127,21 @@ typedef struct PLANNER_PLAN_T {
 } planner_plan_t;
 
 /**
+ * @brief Whether a member takes no output of the member before it.
+ *
+ * @param m the member
+ * @return 1 for a sibling, 0 for a member in series with the one before it
+ * @pre m is not NULL.
+ * @post the result is 1 exactly when m->sibling is not 0; nothing is written.
+ */
+int planner_sibling(const planner_member_t *m);
+
+/**
  * @brief Plans n members into segments.
  *
- * A member a rule leaves alone is a segment of one; the others join the segment before them while their class, the
- * group_max and the group_cost_max allow. In a segment a member of unknown cost counts as the median of the known
+ * A member a rule leaves alone is a segment of one; a sibling starts a segment of its own (it says sibling, the first
+ * member excepted); the others join the segment before them while their class, the group_max and the group_cost_max
+ * allow. A sibling's cost is never added to a segment it is not in. In a segment a member of unknown cost counts as the median of the known
  * costs of the members before it in the segment (0 when none is known), and the first member of a segment as 0.
  *
  * @param s the settings
@@ -132,7 +149,10 @@ typedef struct PLANNER_PLAN_T {
  * @param n the number of members, 1 to PLANNER_MEMBERS_MAX
  * @param[out] out the plan, written on 0 only
  * @return 0, or -1 for a number of members outside that
- * @pre s, m and out are not NULL; m holds n members, each with a klass.
+ * @pre s, m and out are not NULL; m holds n members, each with a klass. m[0].sibling is read as 0: nothing is before it.
+ * @post on 0: the segment lengths add to n; every member of a segment but its first has sibling 0, so two members
+ *       share a segment only along an unbroken serial run; every sibling after m[0] that no rule leaves alone says
+ *       PLANNER_REASON_SIBLING; with every sibling 0 the plan is the one made before the edge was read.
  */
 int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, planner_plan_t *out);
 

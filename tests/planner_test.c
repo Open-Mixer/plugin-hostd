@@ -35,7 +35,7 @@ static int g_failed;
 /* a member of the CLAP program's chain class with a pin that lets it share and a small cost */
 static planner_member_t member(int id)
 {
-    planner_member_t m = { id, "omx-clap-host", PLANNER_PIN_IN_PROCESS, 1, 0.01, NULL };
+    planner_member_t m = { id, "omx-clap-host", PLANNER_PIN_IN_PROCESS, 1, 0.01, NULL, 0 };
 
     return m;
 }
@@ -95,7 +95,7 @@ static void the_reasons_are_the_words_of_the_declaration(void)
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_NO_VERDICT, OMX_PLUGIN_HOSTD_GROUPING_REASONS_VERDICT_ISOLATED,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_FORMAT_WORLD, OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_CRASHED,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_XRUNS, OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_OVER,
-        OMX_PLUGIN_HOSTD_GROUPING_REASONS_FORMAT_MIXED, OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_FULL,
+        OMX_PLUGIN_HOSTD_GROUPING_REASONS_SIBLING, OMX_PLUGIN_HOSTD_GROUPING_REASONS_FORMAT_MIXED, OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_FULL,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_COST, OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_ASSUMED,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_NO_NEIGHBOUR, OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUPING_OFF,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_UNAVAILABLE, OMX_PLUGIN_HOSTD_GROUPING_REASONS_PLAN_REFUSED,
@@ -532,6 +532,228 @@ static void the_same_members_give_the_same_bytes(void)
     CHECK(!strcmp(seg, "10;11;12,13;14;15"), "and the plan is the worked one: %s (%s)", seg, why);
 }
 
+/* ---------------------------------------------------------------- siblings: members side by side, never in series */
+
+static planner_history_t hist(int crashed, int xruns, double cpu);
+
+/* a member that takes no output of the member before it: an instrument, a source, a branch beside the others */
+static planner_member_t sib(int id)
+{
+    planner_member_t m = member(id);
+
+    m.sibling = 1;
+    return m;
+}
+
+static void planner_sibling_reads_the_edge(void)
+{
+    planner_member_t a = member(1), b = sib(2);
+
+    CHECK(planner_sibling(&a) == 0 && planner_sibling(&b) == 1, "a serial member is no sibling, a source is one");
+}
+
+/* A, B, C side by side: three segments, and the two after the first say sibling (the first has nothing before it) */
+static void parallel_members_are_never_chained(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[3] = { sib(1), sib(2), sib(3) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1;2;3"), "parallel: %s", segments(m, &p));
+    CHECK(!strcmp(reasons(m, &p), "1:no-neighbour,2:sibling,3:sibling"), "the reasons: %s", reasons(m, &p));
+    CHECK(p.reason[1] == PLANNER_REASON_SIBLING && p.reason[2] == PLANNER_REASON_SIBLING, "the reason is sibling");
+}
+
+/* A B C in series: one segment, exactly as before the edge was read */
+static void serial_members_still_share_one_segment(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[3] = { member(1), member(2), member(3) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3") && !strcmp(reasons(m, &p), "-"),
+          "series: %s %s", segments(m, &p), reasons(m, &p));
+}
+
+/* a diamond A->B, A->C, B->D, C->D in signal order A B C D: C takes A's output, not B's, and D takes two, neither alone
+ * the member before it, so both are siblings in the list: [A B] [C] [D]. The serial path is kept, the branch is cut and
+ * the join is not merged across it. */
+static void a_diamond_keeps_its_serial_path_and_cuts_the_branch(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[4] = { member(1), member(2), sib(3), sib(4) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 4, &p) == 0 && !strcmp(segments(m, &p), "1,2;3;4"), "diamond: %s", segments(m, &p));
+    CHECK(!strcmp(reasons(m, &p), "3:sibling,4:sibling"), "the reasons: %s", reasons(m, &p));
+}
+
+/* an instrument then its effects is one chain (clap-core#303's Zynthian chain); a second instrument starts its own */
+static void an_instrument_heads_the_chain_of_its_effects(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t a[3] = { sib(1), member(2), member(3) };
+    planner_member_t b[5] = { sib(1), member(2), sib(3), member(4), member(5) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, a, 3, &p) == 0 && !strcmp(segments(a, &p), "1,2,3") && !strcmp(reasons(a, &p), "-"),
+          "instrument, fx, fx: %s %s", segments(a, &p), reasons(a, &p));
+    CHECK(plan(&s, b, 5, &p) == 0 && !strcmp(segments(b, &p), "1,2;3,4,5") && !strcmp(reasons(b, &p), "3:sibling"),
+          "two instruments, each with its effects: %s %s", segments(b, &p), reasons(b, &p));
+}
+
+/* instrument then instrument: two segments, never a chain */
+static void two_instruments_are_two_segments(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[2] = { sib(1), sib(2) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(segments(m, &p), "1;2") && !strcmp(reasons(m, &p), "1:no-neighbour,2:sibling"),
+          "I I: %s %s", segments(m, &p), reasons(m, &p));
+}
+
+/* the first member has nothing before it: its edge is read as serial (planner_plan's precondition) */
+static void the_first_member_is_never_a_sibling(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[2] = { sib(1), member(2) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(segments(m, &p), "1,2") && !strcmp(reasons(m, &p), "-"),
+          "a source first heads the segment: %s %s", segments(m, &p), reasons(m, &p));
+}
+
+/* eight instruments at 0.5 of a core each under a limit of 0.6: eight segments for sibling, none for group-cost, since a
+ * sibling's cost is never added to a segment it is not in (ZynAddSubFX x8 spilled on that sum, plan-vs-pool) */
+static void a_siblings_cost_is_never_added_to_another_segment(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[8];
+    planner_plan_t p;
+    int k;
+
+    for (k = 0; k < 8; k++)
+    {
+        m[k] = sib(k + 1);
+        m[k].cost = 0.5;
+    }
+    s.group_cost_max = 0.6;
+    CHECK(plan(&s, m, 8, &p) == 0 && !strcmp(segments(m, &p), "1;2;3;4;5;6;7;8"), "segments: %s", segments(m, &p));
+    for (k = 1; k < 8; k++)
+        CHECK(p.reason[k] == PLANNER_REASON_SIBLING, "member %d says %s, not sibling", k + 1, planner_reason_word(p.reason[k]));
+}
+
+/* a sibling after a member left alone still says sibling: the add of a rack pools it on that word */
+static void a_sibling_after_a_lone_member_says_sibling(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[3] = { member(1), sib(2), member(3) };
+    planner_plan_t p;
+
+    m[0].pin = PLANNER_PIN_ISOLATED;
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1;2,3") &&
+          !strcmp(reasons(m, &p), "1:verdict-isolated,2:sibling"), "%s %s", segments(m, &p), reasons(m, &p));
+}
+
+/* the rules that leave a member alone come before sibling: an isolated source says verdict-isolated */
+static void the_alone_rules_come_before_sibling(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[3] = { member(1), sib(2), member(3) };
+    planner_plan_t p;
+
+    m[1].pin = PLANNER_PIN_ISOLATED;
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1;2;3") &&
+          !strcmp(reasons(m, &p), "1:no-neighbour,2:verdict-isolated,3:no-neighbour"), "%s %s", segments(m, &p),
+          reasons(m, &p));
+}
+
+/* sibling comes before format-mixed: a source of another class says sibling */
+static void sibling_comes_before_format_mixed(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[2] = { member(1), sib(2) };
+    planner_plan_t p;
+
+    m[1].klass = "jalv";
+    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(reasons(m, &p), "1:no-neighbour,2:sibling"), "%s", reasons(m, &p));
+}
+
+/* a small deterministic generator, so a failing case names its seed and runs again */
+static unsigned rnd(unsigned *state)
+{
+    *state = *state * 1103515245u + 12345u;
+    return (*state >> 16) & 0x7fff;
+}
+
+/*
+ * The invariant, over 10 000 random plans of up to PLANNER_MEMBERS_MAX members (random pins, classes, costs known and
+ * unknown, histories, limits and edges):
+ *  - every member of a segment but its first is serial: two members share a segment only along an unbroken serial run;
+ *  - every sibling after the first member that no earlier rule leaves alone says sibling;
+ *  - a sibling cuts and nothing else: the plan is the plans of the serial runs between siblings, each planned alone,
+ *    put end to end (the cuts of both are the same), so a plan with no sibling is the plan made before the edge was read.
+ */
+static void siblings_never_share_a_segment_property(void)
+{
+    static const char *const klass[] = { "omx-clap-host", "jalv" };
+    planner_history_t h[PLANNER_MEMBERS_MAX];
+    planner_member_t m[PLANNER_MEMBERS_MAX], run[PLANNER_MEMBERS_MAX];
+    planner_plan_t p, q;
+    unsigned seed;
+
+    for (seed = 1; seed <= 10000; seed++)
+    {
+        unsigned st = seed;
+        planner_settings_t s = settings();
+        int n = 1 + (int)(rnd(&st) % PLANNER_MEMBERS_MAX), k, j, at;
+        char cut_p[PLANNER_MEMBERS_MAX + 1] = { 0 }, cut_q[PLANNER_MEMBERS_MAX + 1] = { 0 };
+
+        s.group_max = (int)(rnd(&st) % 5);
+        s.group_cost_max = rnd(&st) % 2 ? 0 : 0.2 + (rnd(&st) % 80) / 100.0;
+        s.pins_first_use = (int)(rnd(&st) % 2);
+        for (k = 0; k < n; k++)
+        {
+            m[k] = member(k + 1);
+            m[k].klass = klass[rnd(&st) % 8 == 0];
+            m[k].pin = (int)(rnd(&st) % 16 == 0 ? rnd(&st) % 5 : PLANNER_PIN_IN_PROCESS);
+            m[k].cost = rnd(&st) % 4 == 0 ? PLANNER_COST_UNKNOWN : (rnd(&st) % 60) / 100.0;
+            h[k] = hist(rnd(&st) % 20 == 0, rnd(&st) % 20 == 0, PLANNER_COST_UNKNOWN);
+            m[k].history = rnd(&st) % 3 == 0 ? &h[k] : NULL;
+            m[k].sibling = (int)(rnd(&st) % 3 == 0);
+        }
+        CHECK(planner_plan(&s, m, n, &p) == 0, "seed %u: planned", seed);
+        for (k = 0, at = 0; k < p.nseg; at += p.seg_len[k++])
+        {
+            cut_p[at] = 1;
+            for (j = at + 1; j < at + p.seg_len[k]; j++)
+                CHECK(!m[j].sibling, "seed %u: member %d, a sibling, shares the segment of member %d", seed, j + 1, at + 1);
+        }
+        /* the serial runs between siblings, each planned alone: its first member is read as serial */
+        for (k = 0; k < n; k = j)
+        {
+            int len, r, a;
+
+            for (j = k + 1; j < n && !m[j].sibling; j++)
+                ;
+            len = j - k;
+            memcpy(run, m + k, (size_t)len * sizeof(run[0]));
+            CHECK(planner_plan(&s, run, len, &q) == 0, "seed %u: the run at %d planned", seed, k + 1);
+            for (r = 0, a = k; r < q.nseg; a += q.seg_len[r++])
+                cut_q[a] = 1;
+        }
+        for (k = 1; k < n; k++)
+        {
+            CHECK(!m[k].sibling || planner_alone_reason(&s, &m[k]) != PLANNER_REASON_NONE ||
+                      p.reason[k] == PLANNER_REASON_SIBLING,
+                  "seed %u: sibling %d says %s", seed, k + 1, planner_reason_word(p.reason[k]) ? planner_reason_word(p.reason[k]) : "-");
+            CHECK(cut_q[k] == cut_p[k], "seed %u: before %d the plan %s and the runs planned alone %s", seed, k + 1,
+                  cut_p[k] ? "cuts" : "does not cut", cut_q[k] ? "cut" : "do not");
+        }
+    }
+}
+
 /* ---------------------------------------------------------------- the history */
 
 /* what the supervisor tells the planner of a history: crashed, raises xruns, the solo cost (a fraction of a core) */
@@ -816,6 +1038,18 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(history_unavailable_is_said_of_every_member_with_nothing_harder_to_say),
     T(a_plan_without_the_history_has_the_segments_of_a_plan_with_none),
     T(the_same_members_with_a_history_give_the_same_bytes),
+    T(planner_sibling_reads_the_edge),
+    T(parallel_members_are_never_chained),
+    T(serial_members_still_share_one_segment),
+    T(a_diamond_keeps_its_serial_path_and_cuts_the_branch),
+    T(an_instrument_heads_the_chain_of_its_effects),
+    T(two_instruments_are_two_segments),
+    T(the_first_member_is_never_a_sibling),
+    T(a_siblings_cost_is_never_added_to_another_segment),
+    T(a_sibling_after_a_lone_member_says_sibling),
+    T(the_alone_rules_come_before_sibling),
+    T(sibling_comes_before_format_mixed),
+    T(siblings_never_share_a_segment_property),
 #undef T
 };
 
