@@ -609,6 +609,27 @@ int descriptors_key(const char *uri, descriptors_key_t *k)
     return 0;
 }
 
+int descriptors_source(const char *uri)
+{
+    char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX];
+    const char *format, *id;
+    char *text = NULL;
+    size_t len = 0;
+    FILE *f;
+    int source = -1;
+
+    if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0 || lookup(id, hash, path, sizeof(path)) != 0)
+        return -1;
+    if ((f = fopen(path, "r")) == NULL)
+        return -1;
+    /* a descriptor is a small file the daemon wrote itself; it is read whole, as describe wrote it */
+    if (getdelim(&text, &len, '\0', f) > 0)
+        source = describe_is_source(text);
+    free(text);
+    fclose(f);
+    return source;
+}
+
 int descriptors_busy(const char *uri)
 {
     char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1];

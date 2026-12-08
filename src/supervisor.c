@@ -40,6 +40,7 @@
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
+#include "descriptors.h"
 #include "history.h"
 #include "pins.h"
 #include "placement.h"
@@ -4403,6 +4404,9 @@ static void plan_member(const instance_t *i, planner_member_t *m, planner_histor
     m->world_ok = chain_world_found(&m->id, 1);
     m->cost = plan_cost(i->uri);
     m->history = plan_history(i->uri, meta_of(i->id)->quarantined, h);
+    /* the edge before it, from its descriptor: a source takes no output of the member before it; none known yet is a
+     * member in series, the plan of before the edge was read */
+    m->sibling = descriptors_source(i->uri) == 1;
 }
 
 /* the refusal chain would give the members of a segment of two or more, apart from the ones of the numbers: 0 for none */
@@ -5263,9 +5267,16 @@ static double rack_chain_cost(int rack)
     return sum;
 }
 
-/* the placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
- * auto decides from the qualification store, its pin, isolation verdict, history and cost, as the planner judges one
- * member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one */
+/*
+ * The placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
+ * auto decides from the qualification store, its pin, isolation verdict, history, cost and edge, as the planner judges
+ * one member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one.
+ *
+ * PRE: fwd and mode are not NULL; d is writable.
+ * POST: under auto in a rack, a sibling (a source by its descriptor: descriptors_source) that no safety or performance
+ * reason keeps own is placed pool:rack<rack> and its reasons carry sibling, never chain; its cost is its own, never
+ * added to the rack's chain's. A plugin whose descriptor is not in place yet is decided as a member in series.
+ */
 static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, decision_t *d)
 {
     planner_settings_t s;
@@ -5274,6 +5285,7 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     char cost_text[32];
     double cost;
     int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    int sibling = rack >= 0 && descriptors_source(fwd) == 1;
     const char *alone_word = NULL;
 
     memset(d, 0, sizeof(*d));
@@ -5285,7 +5297,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     g_qual = qualcost_open();
     m.cost = plan_cost(fwd);
     m.history = plan_history(fwd, 0, &h);
-    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && g_chain[rack])
+    m.sibling = sibling;
+    /* a sibling never joins the chain, so its cost is never added to the chain's */
+    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && g_chain[rack] && !sibling)
         cost = rack_chain_cost(rack) + m.cost;
     else
         cost = m.cost;
@@ -5342,6 +5356,10 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     {
         if (safety || perf || rack < 0)
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+        /* a sibling runs beside the chain, one client of its own in the rack's pool, so JACK runs it in parallel */
+        else if (sibling)
+            snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR
+                     PHD_RACK_POOL_PREFIX "%d", rack);
         else
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
     }
@@ -5385,6 +5403,8 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_QUALIFIED_SHARED, NULL);
     if (!safety && !perf && rack < 0 && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NO_RACK, NULL);
+    if (!safety && !perf && sibling && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_SIBLING, NULL);
     /* a performance conflict: auto runs it own; a mode a person named stands, and the reasons say what it costs */
     if (perf)
         reason(d, alone_word, NULL);

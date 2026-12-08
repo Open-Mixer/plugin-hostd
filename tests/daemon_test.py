@@ -6076,6 +6076,73 @@ def an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load
         p.close()
 
 
+def instrument_descriptor(d, p, n, audio_in=False, instrument=True):
+    """the descriptor of the n-th plugin of the fault file, put in place as a scan writes one: a note input and a main
+    audio output; with audio_in a main audio input too (an LV2 instrument may declare one, clap-core#303); with
+    instrument the instrument feature and block. descriptors_source reads it as a source, a sibling of the member before
+    it, by its instrument block, or by its having no main audio input (a generator)"""
+    ports = [{"id": 0, "name": "notes", "kind": "note", "direction": "in"},
+             {"id": 1, "name": "out", "kind": "audio", "direction": "out", "role": "main", "channels": 2}]
+    if audio_in:
+        ports.append({"id": 2, "name": "in", "kind": "audio", "direction": "in", "role": "main", "channels": 2})
+    doc = {"plugin": {"id": "org.openmixer.fault.%d" % n, "name": "fault %d" % n,
+                      "features": ["instrument"] if instrument else ["audio-effect"]}, "ports": ports}
+    if instrument:
+        doc["instrument"] = {"polyphonic": True}
+    path = descriptor_name(os.path.join(d.tmp, "descriptors"), "org.openmixer.fault.%d" % n, "1", p.clap)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    write(path, json.dumps(doc).encode())
+    return path
+
+
+@test
+def an_auto_add_puts_a_sibling_in_the_racks_pool_never_in_its_chain():
+    """the grouping planner, A (owner ruling 2026-12-08, Q1): a plugin whose descriptor says it takes no output of the
+    member before it (an instrument) joins its rack's pool under auto, one client beside the chain, and says sibling;
+    its cost is never added to the chain's, so a sibling the chain's sum would have spilled own is pooled. A serial
+    member still joins the chain; a person's chain stands"""
+    p, d = place_daemon()
+    try:
+        # 4 and 5 are instruments; 4 costs 0.300 of a core, which the chain's 0.240 would take over group_cost_max 0.5
+        instrument_descriptor(d, p, 4)
+        instrument_descriptor(d, p, 5)
+        record_for(d, "org.openmixer.fault.4", 6250)
+        i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
+        check(where == "chain" and "sibling" not in why, "1, serial, joins the chain: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
+        check(where == "pool:rack5" and "sibling" in why and "cost-over" not in why and "measured-cost:0.300" in why,
+              "4, an instrument, runs in the rack's pool and is never summed into the chain: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 5 to 5" % clap_n(p, 5)))
+        check(where == "pool:rack5" and "sibling" in why, "5 too: %s %s" % (where, why))
+        w4, w5 = runs_in(d, 4, "pool:rack5"), runs_in(d, 5, "pool:rack5")
+        check(w4 is w5 or w4 == w5, "4 and 5 share one pool worker: %s" % d.workers())
+        check(place_of(d, 1) == "chain:5", "1 stays in the chain: %s" % d.workers())
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,4/auto/pool:rack5,5/auto/pool:rack5")
+        # a person's chain stands: a layer is a chain of siblings someone asked for
+        i, where, why = placed(d.send("add %s 6 to 5 place=chain" % clap_n(p, 5)))
+        check(where == "chain" and why[0] == "person-choice" and "sibling" not in why, "6: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def plan_cuts_its_segments_at_a_sibling():
+    """plan of 1 4 5 with 4 a generator (no audio input) and 5 an instrument declaring a main audio input: three
+    segments, never 1,4,5; 4 and 5 say sibling"""
+    p, d = place_daemon()
+    try:
+        instrument_descriptor(d, p, 4, instrument=False)
+        instrument_descriptor(d, p, 5, audio_in=True)
+        for n in (1, 4, 5):
+            d.expect("add %s %d" % (clap_n(p, n), n), "resp %d" % n)
+        expect_plan(d, "plan 9 1 4 5", "resp 0 1;4;5")
+        expect_plan(d, "plan_get 9", "resp 0 1;4;5 1:no-neighbour,4:sibling,5:sibling")
+    finally:
+        d.close()
+        p.close()
+
+
 @test
 def a_rack_default_placement_is_taken_by_an_add_that_names_none():
     p, d = place_daemon()

@@ -103,4 +103,35 @@ int describe_panel(const char *scan_json, const char *target, sb_t *out, char *w
 int describe_pages(const char *table_text, const char *dump_text, const char *target, const char *roles_dir,
                    sb_t *out, char *why, size_t why_size);
 
+/** @brief The descriptor's key of the instrument block, written exactly when the plugin's features hold the instrument
+ *  feature (omx-contract's contract.descriptor.instrument holds the two together). */
+#define DESCRIBE_KEY_INSTRUMENT "instrument"
+/** @brief The descriptor's key of the ports. */
+#define DESCRIBE_KEY_PORTS "ports"
+/** @brief A port's kind, direction and role as the descriptor writes them (omx-contract's descriptor schema, $defs.port). */
+#define DESCRIBE_PORT_KIND_AUDIO "audio"
+#define DESCRIBE_PORT_KIND_NOTE "note"
+#define DESCRIBE_PORT_DIRECTION_IN "in"
+#define DESCRIBE_PORT_DIRECTION_OUT "out"
+#define DESCRIBE_PORT_ROLE_MAIN "main"
+#define DESCRIBE_PORT_ROLE_AUX "aux"
+/** @brief A word as a JSON string literal, the form the writer compares and writes. */
+#define DESCRIBE_LIT(word) "\"" word "\""
+
+/**
+ * @brief Whether a descriptor is the one of a source: a plugin that takes no audio from the member before it.
+ *
+ * A source is an instrument (the descriptor holds the instrument block, which it holds exactly when the plugin's
+ * features hold the instrument feature: clap-core#303, an LV2 instrument too, even with an audio input) or a plugin with
+ * no audio input of the main role. The grouping planner reads it as a sibling (the grouping-planner design note, The
+ * planner, "Where the edge comes from").
+ *
+ * @param text the descriptor's text, as describe_dump wrote it
+ * @return 1 for a source, 0 for a plugin with a main audio input and no instrument block, -1 for a text that is not a
+ *         descriptor (not a JSON object, or no ports array)
+ * @pre text is not NULL.
+ * @post nothing is kept: the text is parsed and freed in the call.
+ */
+int describe_is_source(const char *text);
+
 #endif
