@@ -76,12 +76,34 @@ jobs:
         run: |
           if [ "$EVENT" = workflow_dispatch ]; then echo "packages=true"; else echo "packages=false"; fi >> "$GITHUB_OUTPUT"
 
-  test:
-    name: build and test
+  # The build and its tests, split across runners (one runner ran them in a row: ~13 minutes of `make test` and ~50 to 64
+  # of `make sabotage`, 61 to 79 minutes a run). Each cell builds the tree and runs one part: the tests over real
+  # workers (part "servers"), one shard of `make test` (TEST_SHARD, part "make test") or one shard of the sabotage table
+  # (SABOTAGE_SHARD, part "sabotage"); a shard takes every n-th item, so the slow kinds spread over the shards. Nothing is
+  # dropped: the job `build and test` after them is red unless every cell passed and the shards' manifests cover
+  # TEST_TARGETS and the whole sabotage table once each (tests/sabotage_pool.py complete).
+  test-part:
+    name: build and test, ${{ matrix.part }} (${{ matrix.shard }} of ${{ matrix.of }})
     runs-on: ubuntu-latest
-    # 90: the guards step alone is ~52 minutes on the 4-core runner, steady with no hung arm (545 arms, ~11 a minute;
-    # the jack arms run one at a time), after ~12 minutes of build and tests: 60 cancelled it mid-table
-    timeout-minutes: 90
+    # a sabotage shard is ~8 minutes of its 70-odd arms on the 4-core runner after ~3 of set-up and build
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: servers, shard: 1, of: 1 }
+          - { part: make test, shard: 1, of: 4 }
+          - { part: make test, shard: 2, of: 4 }
+          - { part: make test, shard: 3, of: 4 }
+          - { part: make test, shard: 4, of: 4 }
+          - { part: sabotage, shard: 1, of: 8 }
+          - { part: sabotage, shard: 2, of: 8 }
+          - { part: sabotage, shard: 3, of: 8 }
+          - { part: sabotage, shard: 4, of: 8 }
+          - { part: sabotage, shard: 5, of: 8 }
+          - { part: sabotage, shard: 6, of: 8 }
+          - { part: sabotage, shard: 7, of: 8 }
+          - { part: sabotage, shard: 8, of: 8 }
     container:
       image: fedora:45
       # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own
@@ -150,20 +172,23 @@ jobs:
       # satisfies its schema, a C consumer compiles against the installed header, and changing the declaration in a
       # scratch copy moves the daemon and the docs
       - name: Test the daemon against workers that die on cue, and the declared protocol
+        if: matrix.part == 'make test'
         # the container holds the grant: a real-time or memory-lock arm of the probe test that cannot be taken fails
         env:
           PROBE_REQUIRE_REALTIME: "1"
-        run: make test
+        run: make test-shard TEST_SHARD=${{ matrix.shard }}/${{ matrix.of }} TEST_MANIFEST=shard.json
 
       # the package as a reader of the installed contract directory reads it: install-contract into a staging directory,
       # then the installed omx-contract (the builddep above) validates it with its own tables and omx-clap-core's; red on
       # any table its schema refuses, and red when the command is absent (#165)
       - name: Validate the staged contract directory with the installed omx-contract
+        if: matrix.part == 'servers'
         run: make check-contract-dir
 
       # panel_get on the wire: the installed omx-clap-scan (0.31.2 or later, which the test checks) reads the panel of a
       # plugin of omx-plugins-clap that publishes one and of omx-clap-host-tests' fake compressor, which publishes none
       - name: Test panel_get against the installed scanner and real plugins
+        if: matrix.part == 'servers'
         run: |
           bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-contract
           make test-panel-wire
@@ -171,6 +196,7 @@ jobs:
       # mod-host itself, the LV2 worker, from the OpenMixer channel, with the patches Open-Mixer/.github carries. The
       # floor is the first build whose ports listen on 127.0.0.1 unless told otherwise (11.3).
       - name: Install mod-host from the channel
+        if: matrix.part != 'make test'
         run: |
           set -euo pipefail
           bounded-install dnf install -y --setopt=retries=10 mod-host
@@ -186,6 +212,7 @@ jobs:
       # runner that refuses one cannot run it, and the step fails (tests/ci_guards.py holds both branches to that). The
       # LV2 steps are required to have run: a run that skipped them fails here.
       - name: Test the daemon with real workers over jack, CLAP and LV2
+        if: matrix.part == 'servers'
         run: |
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
@@ -211,6 +238,7 @@ jobs:
       # the channel serves. A fixture that is not installed fails the step by name (exit 2), never a skip. Same
       # namespace rule as test-jack above.
       - name: Test omx-clap-host behind the daemon, pins and a chain's crash drill
+        if: matrix.part == 'servers'
         run: |
           set -euo pipefail
           bounded-install dnf install -y --setopt=retries=10 jq
@@ -222,12 +250,13 @@ jobs:
             exit 1
           fi
 
-      # every guard broken on purpose (~52 minutes: 545 arms on a 4-core runner): push to main, tags and dispatch, never a
-      # pull request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
+      # every guard broken on purpose, one shard of the table a cell (the whole table was 50 to 64 minutes on one 4-core
+      # runner): push to main, tags and dispatch, never a pull request (owner ruling 2026-11-09; tests/ci_guards.py holds it)
       - name: Break every guard on purpose
-        if: github.event_name != 'pull_request'
+        if: matrix.part == 'sabotage' && github.event_name != 'pull_request'
         run: |
           set -euo pipefail
+          export SABOTAGE_SHARD=${{ matrix.shard }}/${{ matrix.of }} SABOTAGE_MANIFEST=$PWD/shard.json
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
           export JACK_METER_SOURCE=/usr/libexec/omx-clap-host/tests/jack_meter_source
           export FAKE_CLAP=/usr/libexec/omx-clap-host/tests/fake.clap
@@ -245,6 +274,44 @@ jobs:
   # there runs through the rlimit. Here it is the other way round, as AmbientCapabilities=CAP_SYS_NICE leaves a service:
   # the highest-priority arm must get SCHED_FIFO 99 with grantedBy cap, and the describe child beside it keeps the limits
   # the runner was started with (#252)
+
+      # the shard's manifest (the whole list and the items this cell ran), for the job `build and test` to check
+      - name: Keep the shard's manifest
+        if: matrix.part != 'servers'
+        uses: actions/upload-artifact@v4
+        with:
+          name: shard-${{ matrix.part == 'sabotage' && 'sabotage' || 'test' }}-${{ matrix.shard }}
+          path: shard.json
+          if-no-files-found: error
+          retention-days: 1
+
+  # the one check of the build and its tests: red unless every cell of test-part passed and the shards covered their lists
+  # once each, so a cell that never ran, ran short or was cancelled is red here by name
+  test:
+    name: build and test
+    needs: test-part
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: tests/sabotage_pool.py
+          sparse-checkout-cone-mode: false
+      - name: Every cell passed
+        env:
+          RESULT: ${{ needs.test-part.result }}
+        run: test "$RESULT" = success || { echo "::error::a cell of build and test is $RESULT"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: shard-*
+          path: shards
+      - name: The shards of make test cover TEST_TARGETS once each
+        run: python3 tests/sabotage_pool.py complete 4 shards/shard-test-*/shard.json
+      - name: The sabotage shards cover the whole table once each
+        if: github.event_name != 'pull_request'
+        run: python3 tests/sabotage_pool.py complete 8 shards/shard-sabotage-*/shard.json
+
   probe-cap:
     name: the probe's real-time arm under CAP_SYS_NICE
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
