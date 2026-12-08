@@ -941,22 +941,13 @@ member excepted: nothing is before it); serial members after it join it, so an i
 effects. Under `auto`, an add of a sibling to a rack that no safety or performance reason keeps `own` goes to the
 rack's pool, `pool:rack<rack>`, one client of its own in one worker beside the chain, and the reply's reasons say
 `sibling`; its cost is never added to the chain's, so eight instruments are eight pooled clients and none spills `own`
-for the chain's sum. A person's `place=chain` stands: a layer is a chain of siblings someone asked for. No setting
-keeps a plan to an answer, and a plan never moves a member that runs: it places the members whose worker is down (a
-replay after a crash or a restart), a segment that holds a running member is not formed, and a segment a worker runs
-stays as it runs. What the plan would have moved is logged, one line beside what runs:
-
-    plugin-hostd: plan <chain> <why>: plans <segments> reasons <reasons> runs <segments>, moves nothing
-
-`<why>` is `verb` for the plan verb and `again` for the daemon's own replan. Moving a
-running member is the make-before-break migration of a later slice of the planner (design v2.1, slice (c)).
-
+for the chain's sum. A person's `place=chain` stands: a layer is a chain of siblings someone asked for. A plan is
+always applied; no setting keeps it to an answer.
 
 A plan is made again by the daemon, never in the middle of a cycle of a worker, when a member of it is quarantined or
 its quarantine is cleared, and `history_regroup_s` seconds after a death that named no culprit and split a group, if no
-member of the plan has died since: the segments that did not change keep their workers, and the member the history
-marks goes alone when it is not running; a split group whose members run again is not gathered (that would move them),
-the replan is logged with `again`. The new reasons come as a `plan_reason` event and in `plan_get`.
+member of the plan has died since: the segments that did not change keep their workers, a group that was split is
+gathered, and the member the history marks goes alone. The new reasons come as a `plan_reason` event and in `plan_get`.
 
 `estimate <rate> <quantum> <uri> [<uri> ...]` answers what a chain of those plugins would cost before any of them is
 added: a chain editor asks it before an insert. It loads nothing and moves nothing. The figures come from the

@@ -41,6 +41,7 @@
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
 #include "descriptors.h"
+#include "observe.h"
 #include "history.h"
 #include "pins.h"
 #include "placement.h"
@@ -106,14 +107,21 @@ typedef struct PLAN_T {
     char *reasons;              /* plan_get's second word */
     int replan;                 /* a member was quarantined: the tick plans it again */
     int64_t regroup_ms;         /* when a plan whose group a death split is made again, 0 for never */
+    char *graph_line;           /* the last line the live graph's plan of it logged, malloc'd, NULL for none */
 } plan_t;
 static plan_t *g_plan[MAX_INSTANCE];
+/* one more each time a worker comes up: a JACK server is there then, so the observer tries to open its client again */
+static unsigned g_up_seq;
+static unsigned g_observe_seq;
+/* the daemon's own JACK client (src/observe.h), the observer of the planner design v2.1 slice (a) */
+#define PHD_OBSERVER_CLIENT "plugin-hostd"
 /* what asked for a plan, as plan_line names it: the plan verb, the daemon's own replan (a quarantine, the regroup
- * timer). None is a verb's word: the binary's strings are scanned for the verbs it answers
+ * timer), the live graph. None is a verb's word: the binary's strings are scanned for the verbs it answers
  * (tests/verbs_declared.py), and a word that ends in a verb's would hide it (the compiler stores "plan" as the tail of
  * "replan") */
 #define PHD_PLAN_WHY_PLAN "verb"
 #define PHD_PLAN_WHY_REPLAN "again"
+#define PHD_PLAN_WHY_GRAPH "graph"
 static int g_nplans;
 /* one past the highest plan number in use, as g_chain_top is for the chains */
 static int g_plan_top;
@@ -144,6 +152,7 @@ static int plan_worker_refused(plan_t *p);
 static void plans_replan_for(int id);
 static void plans_regroup(int id, int64_t now, int arm);
 static void plan_again(int id);
+static void observe_tick(void);
 static const char *record_id(const char *uri);
 
 /* a chain as the controller names it: the number chain declared, or <plan>.<k> for segment k of a plan */
@@ -1035,6 +1044,7 @@ static int worker_start(worker_t *w, const char *uri)
         return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
     }
     w->state = W_UP;
+    g_up_seq++;
     return SUCCESS;
 }
 
@@ -1894,6 +1904,7 @@ static void replay(worker_t *w, int64_t started)
         count++;
     }
     w->state = W_UP;
+    g_up_seq++;
     event(PHD_EVENT_WORKER_RESPAWNED_FMT, w->k, (int)w->pid, count, (int)(proc_now_ms() - started));
     for (n = 0; n < w->ninst; n++)
         if (!w->inst[n]->unreplayed)
@@ -2077,6 +2088,7 @@ void sup_tick(void)
     for (n = 0; n < g_plan_top; n++)
         if (g_plan[n])
             plan_worker_refused(g_plan[n]);
+    observe_tick();
 }
 
 /* ---------------------------------------------------------------- init and finish */
@@ -2116,6 +2128,8 @@ const char *sup_root(void)
 void sup_finish(void)
 {
     int n;
+
+    observe_finish();
 
     for (n = g_nworkers - 1; n >= 0; n--)
     {
@@ -4438,6 +4452,7 @@ static void plan_free(plan_t *p)
     free(p->seg);
     free(p->segments);
     free(p->reasons);
+    free(p->graph_line);
     free(p);
 }
 
@@ -4857,6 +4872,81 @@ static char *plan_cores(const char *segments)
             put(&buf, &used, &cap, "%c", *p++);
     }
     return buf;
+}
+
+/*
+ * The plan of a chain made again from the live graph, logged and applied to nothing (the planner design v2.1, slice
+ * (a)): each member's edge to the one before it is the graph's where the snapshot knows both clients (a member the
+ * member before it does not feed, while something else feeds it, is a sibling), else the descriptor's (plan_member).
+ * The line (plan_line) is logged when it is not the one the graph logged last for this plan.
+ *
+ * PRE: g_plan[id] is a plan; observe_snapshot ran.
+ * POST: no worker, chain or plan changes; at most one line on stderr; p->graph_line is the line, when one was made.
+ */
+static void plan_graph(int id)
+{
+    plan_t *p = g_plan[id];
+    planner_member_t m[PLANNER_MEMBERS_MAX];
+    planner_history_t h[PLANNER_MEMBERS_MAX];
+    planner_settings_t s;
+    planner_plan_t pp;
+    char *segments, *reasons, *line;
+    int k, differ = 0;
+
+    for (k = 0; k < p->n; k++)
+        if (!g_inst[p->ids[k]])
+            return;
+    g_qual = qualcost_open();
+    for (k = 0; k < p->n; k++)
+    {
+        const instance_t *a = k ? g_inst[p->ids[k - 1]] : NULL, *b = g_inst[p->ids[k]];
+        int fed;
+
+        plan_member(b, &m[k], &h[k]);
+        if (a && a->client && b->client && strcmp(a->client, b->client) != 0 && (fed = observe_feeds(a->client, b->client)) >= 0)
+            m[k].sibling = !fed;
+    }
+    qualcost_close(g_qual);
+    g_qual = NULL;
+    plan_settings(&s);
+    planner_plan(&s, m, p->n, &pp);
+    segments = plan_text(segments_text, m, &pp, 0);
+    reasons = plan_text(planner_format_reasons, m, &pp, 0);
+    line = plan_line(id, PHD_PLAN_WHY_GRAPH, segments, reasons, p->ids, p->n, &differ);
+    if (line && (!p->graph_line || strcmp(line, p->graph_line) != 0))
+    {
+        fprintf(stderr, "%s\n", line);
+        free(p->graph_line);
+        p->graph_line = line;
+        line = NULL;
+    }
+    free(line);
+    free(segments);
+    free(reasons);
+}
+
+/*
+ * The observer's part of the tick: the client is opened when a worker came up since the last try (a server is there
+ * then: no timer, no poll of the server), and when a callback marked the graph changed every plan is made again from the
+ * links and logged (plan_graph). Nothing moves.
+ *
+ * PRE: main thread, from sup_tick.
+ * POST: no worker, chain or plan changes.
+ */
+static void observe_tick(void)
+{
+    int n;
+
+    if (!observe_open() && g_observe_seq != g_up_seq)
+    {
+        g_observe_seq = g_up_seq;
+        observe_start(PHD_OBSERVER_CLIENT);
+    }
+    if (!observe_changed() || observe_snapshot() < 0)
+        return;
+    for (n = 0; n < g_plan_top; n++)
+        if (g_plan[n])
+            plan_graph(n);
 }
 
 char *sup_plan(int id, const int *ids, int n)
