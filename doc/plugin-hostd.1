@@ -14,6 +14,9 @@ plugin\-hostd \- supervisor of plugin host processes behind one mod\-host protoc
 .RB [ \-\-pin\-files =\fIuri\fR]
 .br
 .B plugin\-hostd
+.BR \-\-check =\fIfile\fR
+.br
+.B plugin\-hostd
 .RB [ \-V | \-h ]
 .SH DESCRIPTION
 .B plugin\-hostd
@@ -76,6 +79,13 @@ and the directory, then one
 .B file
 and a name relative to it a line. Exit 1 when the files cannot be collected (the reason on stderr), 2 for a uri of no
 format. A qualifier writes its pins from this list.
+.TP
+.BR \-\-check =\fIfile\fR
+Read the settings file as the daemon reads it at start, check it, and exit: 0 and
+.IB file ": ok"
+on stdout for a file the daemon starts with, 1 for one it refuses, the line and the setting on stderr. A setting the
+daemon does not know is refused, a retired one too: there is no release that reads a retired setting and warns. A
+release runs it over every settings file its package set ships.
 .TP
 .BR \-n ", " \-\-nofork
 Accepted; the daemon never forks.

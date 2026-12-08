@@ -211,6 +211,13 @@ its own folders in `lv2_extra` (a Zynthian image: `/zynthian/zynthian-plugins/lv
 `lv2_path`. A setting is taken from the settings file, else from its variable (`LV2_PATH`; `CLAP_PATH`, searched before
 the CLAP default), else from the default: the file wins.
 
+`plugin-hostd --check=<file>` reads a settings file as the daemon reads it at start, checks it and exits: 0 (`<file>: ok`)
+for a file it starts with, 1 for one it refuses, the line and the setting on stderr. A setting the daemon does not know
+is refused, and so is a retired one: a setting is removed in one release, with no release that reads it and warns (the
+grouping planner, design v2.1, ruled 2026-12-08). A release therefore runs `--check` over every settings file its
+package set ships (`tools/check-confs.sh`), and every deployed file that names a removed setting is fixed before that
+release.
+
 `plugin-hostd --search-path [-c <file>]` prints what the daemon searches with those settings, from the code it searches
 with, and exits: one `<key> TAB <source> TAB <value>` line each for `lv2_path` and `clap_path` (source `file`, `env` or
 `default`) and `lv2_extra` (`file`, or `default` for none), then `lv2` and `clap` with the source `effective`, the lists
