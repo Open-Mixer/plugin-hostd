@@ -33,6 +33,8 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <plugin-hostd/protocol.h>
+
 #include "relay.h"
 
 static int failures, checks;
@@ -173,6 +175,50 @@ static void read_buffer_allocation_fails(void)
     close(sv[1]);
 }
 
+/* `lines`, each with its NUL, from the worker's end, read by the relay within `ms` */
+static int worker_says(int fd, const char *const *lines, int n, int ms)
+{
+    int k;
+
+    for (k = 0; k < n; k++)
+        if (send(fd, lines[k], strlen(lines[k]) + 1, MSG_NOSIGNAL) != (ssize_t)strlen(lines[k]) + 1)
+            return 0;
+    return read_within(fd, ms);
+}
+
+/* the idle tick asks the workers for their reports only when relay_reports_waiting says one waits (plugin-hostd#377):
+ * it must say so for every report kept, and stop once each was taken, dropped with its instance, or dropped with its
+ * socket; a count that stayed up would only cost the walk, one that fell to 0 too soon would lose a report */
+static void reports_are_counted(void)
+{
+    const char *const both[] = { PHD_EVENT_PARAM_SET " 3 gain 0.5", PHD_EVENT_ABI_CLOBBER " 4 rbx" };
+    const char *const moved5[] = { PHD_EVENT_PARAM_SET " 5 gain 0.5" };
+    const char *const other[] = { PHD_EVENT_XRUNS " 2" };
+    int sv[2], ids[4];
+
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) != 0)
+    {
+        check(0, "socketpair");
+        return;
+    }
+    check(!relay_reports_waiting(), "no report waits before a worker wrote one");
+    check(relay_add(sv[0]) == 0, "relay_add follows the socket");
+    check(worker_says(sv[1], other, 1, 2000) && !relay_reports_waiting(), "a line that is no report is not counted");
+    check(worker_says(sv[1], both, 2, 2000) && relay_reports_waiting(), "a value move and an abi_clobber wait");
+    check(relay_param_moves(sv[0], ids, 4) == 1 && ids[0] == 3, "the value move is taken");
+    check(relay_reports_waiting(), "the abi_clobber still waits once the move was taken");
+    check(relay_abi_clobbers(sv[0], ids, 4) == 1 && ids[0] == 4, "the abi_clobber is taken");
+    check(!relay_reports_waiting(), "none waits once both were taken");
+    check(worker_says(sv[1], moved5, 1, 2000) && relay_reports_waiting(), "a move of instance 5 waits");
+    relay_instance_gone(5);
+    check(!relay_reports_waiting(), "the report of a removed instance is not counted");
+    check(relay_param_moves(sv[0], ids, 4) == 0, "and is not given");
+    check(worker_says(sv[1], moved5, 1, 2000) && relay_reports_waiting(), "a move waits again");
+    relay_remove(sv[0]);
+    check(!relay_reports_waiting(), "the reports of a removed socket are not counted");
+    close(sv[1]);
+}
+
 int main(void)
 {
     int kept[2] = { -1, -1 };
@@ -187,6 +233,7 @@ int main(void)
     table_allocation_fails();
     table_allocation_succeeds(kept);
     read_buffer_allocation_fails();
+    reports_are_counted();
     if (kept[0] >= 0)
     {
         relay_remove(kept[0]);
