@@ -78,4 +78,18 @@ int placement_capacities(const char *dir, const cpu_set_t *allowed, long *capaci
 int placement_cores(const cpu_set_t *allowed, const char *audio_cores, const long *capacity, cpu_set_t *audio,
                     cpu_set_t *reserved);
 
+/** @brief whether the reserved cores are lent to the workers (docs/placement.md, Lending the reserved core)
+ *
+ * While the audio threads of the workers the policy pins outnumber the audio cores, two would share a core in every
+ * period: the workers are then pinned to the audio cores and the reserved ones.
+ *
+ * @pre threads >= 0, audio >= 0, reserved >= 0.
+ * @param threads the audio threads counted: one per instance of a worker that is not a chain's, one per chain's worker.
+ * @param audio the audio cores.
+ * @param reserved the reserved cores.
+ * @return 1 when threads > audio > 0 and reserved > 0, else 0.
+ * @post a 1 is never given with no reserved core to lend or no audio core to begin with.
+ */
+int placement_lend(int threads, int audio, int reserved);
+
 #endif
