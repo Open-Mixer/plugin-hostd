@@ -6167,6 +6167,47 @@ def auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling():
 
 
 @test
+def a_crash_in_a_packed_worker_quarantines_its_member_and_the_next_add_of_it_runs_alone():
+    """the planner design v2.1 slice (b): crash attribution per worker. A member that crashes a packed worker is
+    quarantined to a worker of its own; the pack's other chains come back in their packed worker, each told its own
+    order; the next rack chain of that plugin runs alone (its crash history); and a packed worker still running
+    another instance of that plugin takes no new chain (no chain holding it is packed with more: the blast radius)"""
+    p, d = place_daemon()
+    try:
+        for rack, n in ((1, 1), (2, 4), (3, 4)):
+            placed(d.send("add %s %d to %d" % (clap_n(p, n), rack, rack)))
+            d.wait_up(rack)
+        k, w = d.holder(1)
+        check(w["place"].startswith("pack:") and sorted(w["inst"]) == [1, 2, 3], "three racks, one pack: %s" % d.workers())
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(died.endswith(" 1,2,3"), "the packed worker died with all three: " + died)
+        d.wait_event("instance_quarantined 2 %s" % k, since=mark)
+        _, w2 = d.wait_up(2)
+        check(w2["place"] == "own" and w2["inst"] == [2], "the crashed member runs alone: %s" % d.workers())
+        _, w1 = d.wait_up(1)
+        _, w3 = d.wait_up(3)
+        check(w1["place"].startswith("pack:") and w1["pid"] == w3["pid"] and sorted(w1["inst"]) == [1, 3],
+              "racks 1 and 3 run on in their packed worker: %s" % d.workers())
+        chain_lines = [c for pid, c in p.received() if pid == str(w1["pid"]) and c.startswith("chain ")]
+        check("chain 1 1" in chain_lines and "chain 3 3" in chain_lines and not any(c.startswith("chain 2") for c in chain_lines),
+              "each chain's own order to the new process, rack 2 in none: %s" % chain_lines)
+        # the plugin that crashed: its next rack chain runs alone
+        placed(d.send("add %s 6 to 6" % clap_n(p, 4)))
+        _, w6 = d.wait_up(6)
+        check(w6["place"] == "own" and w6["inst"] == [6], "the crashed plugin's next chain runs alone: %s" % d.workers())
+        # the pack still runs 3, an instance of the plugin with crash history: a new chain goes to another pack
+        placed(d.send("add %s 7 to 7" % clap_n(p, 1)))
+        _, w7 = d.wait_up(7)
+        check(w7["place"].startswith("pack:") and w7["pid"] != w1["pid"] and w7["inst"] == [7],
+              "a new chain is never packed beside a plugin with crash history: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
 def a_person_chain_runs_in_a_worker_of_its_own_never_packed():
     """a placement a person named is pinned (the planner design v2.1 section 1): place=chain keeps the rack's chain in
     its own worker, chain:<rack>, and never in a packed one"""
