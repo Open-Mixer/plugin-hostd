@@ -165,7 +165,9 @@ runs the tests of omx-clap-host behind this daemon that came from omx-clap-core,
 it (omx-clap-core#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
 the true layout `clap_layout_pin` computes and with another, an unpinned plugin and a wrong binary digest) and
 `tests/clap-host/hostd_chain_e2e.sh` (`test-clap-host-chain`: a chain of three is one node, its middle member aborts,
-is quarantined into a worker of its own and the other two rejoin in order, bit for bit). Each runs over jack in a
+is quarantined into a worker of its own and the other two rejoin in order, bit for bit) and
+`tests/clap-host/` MPE test (`make test-clap-host-mpe`: per-note expressions through the daemon's worker under a private JACK2
+at 48, 96 and 192 kHz). Each runs over jack in a
 PipeWire of its own against the installed omx-clap-host (default the one on `PATH`) and the fixtures
 omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap-core checkout. A fixture
 that is not there stops the run by name (exit 2).
