@@ -186,6 +186,63 @@ def gen_methods(gen, contract_path):
     return json.loads(p.stdout)["$defs"]["point"]["properties"]["latency"]["properties"]["method"]["enum"]
 
 
+def moved_include(scratch, whole=False, move=True):
+    """a scratch include directory whose omx-dsp ORACLE_FLOOR_RATES are other rates (32000, 88200), searched before the
+    installed headers; whole: with every installed omxcontract/*.h beside it, the layout `make perturb-contract` reads;
+    move False: the installed definitions as they are (that layout's control)"""
+    os.makedirs(os.path.join(scratch, "omxcontract"), exist_ok=True)
+    os.makedirs(os.path.join(scratch, "omxdsp"), exist_ok=True)
+    if whole:
+        inc = os.path.dirname(header())
+        for f in sorted(os.listdir(inc)):
+            if f.endswith(".h"):
+                shutil.copy(os.path.join(inc, f), os.path.join(scratch, "omxcontract", f))
+    dtext = open(dsp_header()).read()
+    if not move:
+        with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+            f.write(dtext)
+        return
+    moved = re.sub(r"(#define OMX_ORACLE_FLOOR_RATES_INIT )\{[^}]*\}", r"\1{ 32000, 88200 }", dtext)
+    check(moved != dtext, "positive control: the scratch omx-dsp header's floor was changed")
+    with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+        f.write(moved.replace("#define OMX_ORACLE_FLOOR_RATES_COUNT 4u", "#define OMX_ORACLE_FLOOR_RATES_COUNT 2u"))
+
+
+def declared_list(path, name):
+    """the values of `#define <name>_INIT { ... }` in the header at path, as the comma list the probe spells"""
+    m = re.search(r"^#define %s_INIT \{([^}]*)\}" % name, open(path).read(), re.M)
+    if m is None:
+        raise SystemExit("%s defines no %s_INIT" % (path, name))
+    return ",".join(v.strip() for v in m.group(1).split(",") if v.strip())
+
+
+def follows(inc, gen):
+    """make perturb-contract: the probe and the generator built with inc before the installed headers carry inc's
+    ORACLE_FLOOR_RATES and STANDARD_QUANTA, the values of omx-dsp and omx-contract this tree reads, and nothing else"""
+    floor = declared_list(os.path.join(inc, "omxdsp", "omxdsp_definitions.h"), "OMX_ORACLE_FLOOR_RATES")
+    quanta = declared_list(os.path.join(inc, "omxcontract", "omx_contract.h"), "OMX_STANDARD_QUANTA")
+    moved = [n for n, h, v in (("ORACLE_FLOOR_RATES", dsp_header(), floor), ("STANDARD_QUANTA", header(), quanta))
+             if declared_list(h, "OMX_" + n) != v]
+    print("perturb-contract: %s moved: %s" % (inc, ", ".join(moved) if moved else
+          "none of the values this tree reads (ORACLE_FLOOR_RATES, STANDARD_QUANTA): nothing here can go red"))
+    tmp = tempfile.mkdtemp(prefix="plugin-hostd-perturb.")
+    try:
+        check(help_rates(PROBE) == floor, "the probe's usage names the declared floor %s: %s" % (floor, help_rates(PROBE)))
+        check(child_rates(PROBE, tmp) == floor, "the runner's child gets the declared floor %s: %s" % (floor, child_rates(PROBE, tmp)))
+        p = subprocess.run([gen, "probe-protocol", os.path.join(ROOT, "protocol", "probe-protocol.json.in")],
+                           capture_output=True, text=True, timeout=30)
+        check(p.returncode == 0, "the generator writes the probe protocol: rc %d %s" % (p.returncode, p.stderr[-200:]))
+        if p.returncode == 0:
+            doc = json.loads(p.stdout)
+            grid = doc["grid"]
+            check(",".join(map(str, grid["rates"])) == floor, "the probe protocol's rates are the declared floor %s: %s" % (floor, grid["rates"]))
+            check(",".join(map(str, grid["quanta"])) == quanta, "the probe protocol's quanta are the declared %s: %s" % (quanta, grid["quanta"]))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    print("perturb-contract: %s" % ("FAILED (%d)" % failures if failures else "ok"))
+    return 1 if failures else 0
+
+
 def main():
     floor = ",".join(str(r) for r in dsp_data("ORACLE_FLOOR_RATES")["values"])
     check(floor == GOLDEN_FLOOR, "(a) omx-dsp's ORACLE_FLOOR_RATES are the golden %s: %s" % (GOLDEN_FLOOR, floor))
@@ -220,13 +277,7 @@ def main():
 
         # (c) a scratch omx-dsp header whose floor is other rates: the runner built against it follows, with no edit of its own
         scratch = os.path.join(tmp, "include")
-        os.makedirs(os.path.join(scratch, "omxcontract"))
-        os.makedirs(os.path.join(scratch, "omxdsp"))
-        dtext = open(dsp_header()).read()
-        moved = re.sub(r"(#define OMX_ORACLE_FLOOR_RATES_INIT )\{[^}]*\}", r"\1{ 32000, 88200 }", dtext)
-        check(moved != dtext, "positive control: the scratch omx-dsp header's floor was changed")
-        with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
-            f.write(moved.replace("#define OMX_ORACLE_FLOOR_RATES_COUNT 4u", "#define OMX_ORACLE_FLOOR_RATES_COUNT 2u"))
+        moved_include(scratch)
         text = open(header()).read()
         built = build_probe(scratch, os.path.join(tmp, "probe"))
         check(built.returncode == 0, "the runner builds against the scratch omx-dsp header: %s" % built.stderr[-400:])
@@ -304,4 +355,12 @@ def main():
     return 1 if failures else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    # --follows <inc> <gen>: make perturb-contract's check; --moved-include / --unmoved-include <dir>: its self-test's
+    # include directories
+    if sys.argv[1:2] == ["--follows"] and len(sys.argv) == 4:
+        sys.exit(follows(sys.argv[2], sys.argv[3]))
+    if sys.argv[1:2] in (["--moved-include"], ["--unmoved-include"]) and len(sys.argv) == 3:
+        moved_include(sys.argv[2], whole=True, move=sys.argv[1] == "--moved-include")
+        sys.exit(1 if failures else 0)
+    sys.exit(main())
