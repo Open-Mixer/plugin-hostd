@@ -18,6 +18,9 @@ BuildRequires: plugin-db-devel
 BuildRequires: cjson-devel
 # the LV2 vocabulary the daemon reads a bundle's properties with: <lv2/patch/patch.h> and its siblings, headers only
 BuildRequires: lv2-devel
+# <jack/jack.h> for the daemon's own JACK client, the observer of the live graph (src/observe.c): libjack is loaded with
+# dlopen, so the package does not require it; with none the daemon plans from the descriptors alone
+BuildRequires: pkgconfig(jack)
 # the protocol library and the declared protocol: <plugin-hostd/protocol.h> and the headers it includes, the protocol's
 # JSON and mod-host's, whose words and texts the docs are generated from
 BuildRequires: plugin-hostd-protocol-devel

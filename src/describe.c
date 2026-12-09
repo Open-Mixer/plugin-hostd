@@ -1102,7 +1102,7 @@ static int put_control(sb_t *b, const entry_t *e, const char *format, const char
     if (lit_true(get(e, "controls[].hidden")))
         sb_printf(b, ", \"hidden\": true");
     v = get(e, "ports[].direction");
-    if (lit_true(get(e, "controls[].readonly")) || (v && !strcmp(v, "\"out\"")))
+    if (lit_true(get(e, "controls[].readonly")) || (v && !strcmp(v, DESCRIBE_LIT(DESCRIBE_PORT_DIRECTION_OUT))))
         sb_printf(b, ", \"readonly\": true");
     if (lit_true(get(e, "controls[].automatable")))
         sb_printf(b, ", \"automatable\": true");
@@ -1134,8 +1134,8 @@ static int put_port(sb_t *b, entry_t *const *run, size_t n, int first)
     }
     else
     {
-        kind = e->kind == 'i' || e->kind == 'o' ? "\"audio\"" : "\"note\"";
-        dir = e->kind == 'i' || e->kind == 'n' ? "\"in\"" : "\"out\"";
+        kind = e->kind == 'i' || e->kind == 'o' ? DESCRIBE_LIT(DESCRIBE_PORT_KIND_AUDIO) : DESCRIBE_LIT(DESCRIBE_PORT_KIND_NOTE);
+        dir = e->kind == 'i' || e->kind == 'n' ? DESCRIBE_LIT(DESCRIBE_PORT_DIRECTION_IN) : DESCRIBE_LIT(DESCRIBE_PORT_DIRECTION_OUT);
     }
     if (id == NULL || dir == NULL)
         return refuse("%s states no %s", e->scope, id ? "direction" : "id");
@@ -1151,7 +1151,7 @@ static int put_port(sb_t *b, entry_t *const *run, size_t n, int first)
     else
         sb_printf(b, "%s", id[0] == '"' ? id : "\"port\"");
     sb_printf(b, ", \"kind\": %s, \"direction\": %s", kind, dir);
-    if (!strcmp(kind, "\"audio\""))
+    if (!strcmp(kind, DESCRIBE_LIT(DESCRIBE_PORT_KIND_AUDIO)))
     {
         if (e->kind == 'l')
         {
@@ -1159,13 +1159,13 @@ static int put_port(sb_t *b, entry_t *const *run, size_t n, int first)
             channels = num;
             layout = n == 1 ? "\"mono\"" : n == 2 ? "\"stereo\"" : NULL;
         }
-        sb_printf(b, ", \"role\": %s", role ? role : e->kind == 'l' ? "\"main\"" : "\"aux\"");
+        sb_printf(b, ", \"role\": %s", role ? role : e->kind == 'l' ? DESCRIBE_LIT(DESCRIBE_PORT_ROLE_MAIN) : DESCRIBE_LIT(DESCRIBE_PORT_ROLE_AUX));
         if (channels)
             sb_printf(b, ", \"channels\": %s", channels);
         if (layout)
             sb_printf(b, ", \"layout\": %s", layout);
     }
-    if (!strcmp(kind, "\"note\"") && has_list(e, "ports[].dialects"))
+    if (!strcmp(kind, DESCRIBE_LIT(DESCRIBE_PORT_KIND_NOTE)) && has_list(e, "ports[].dialects"))
     {
         SBL(b, ", \"dialects\": ");
         put_list(b, e, "ports[].dialects");
@@ -1349,7 +1349,7 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
             size_t n = 1;
             const char *kind = get(ports[i], "ports[].kind");
 
-            while (kind && !strcmp(kind, "\"audio\"") && i + n < np && ports[i + n]->index == ports[i + n - 1]->index + 1
+            while (kind && !strcmp(kind, DESCRIBE_LIT(DESCRIBE_PORT_KIND_AUDIO)) && i + n < np && ports[i + n]->index == ports[i + n - 1]->index + 1
                    && same_run(ports[i], ports[i + n]))
                 n++;
             if (put_port(b, &ports[i], n, first))
@@ -1389,10 +1389,10 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
             return -1;
         SBL(b, "\n  ]");
     }
-    if (list_has(g, "plugin.features", "\"instrument\""))
+    if (list_has(g, "plugin.features", DESCRIBE_LIT(DESCRIBE_KEY_INSTRUMENT)))
     {
         v = get(g, "instrument.voices");
-        SBL(b, ",\n  \"instrument\": {");
+        SBL(b, ",\n  " DESCRIBE_LIT(DESCRIBE_KEY_INSTRUMENT) ": {");
         if (v)
             sb_printf(b, "\"voices\": %s, ", v);
         sb_printf(b, "\"polyphonic\": %s}", v && strtod(v, NULL) > 1 ? "true" : "false");
@@ -1814,4 +1814,30 @@ int describe_pages(const char *table_text, const char *dump_text, const char *ta
     SBL(out, "]}\n");
     cJSON_Delete(doc);
     return 0;
+}
+
+int describe_is_source(const char *text)
+{
+    cJSON *doc = jparse(text), *ports = doc ? jget(doc, DESCRIBE_KEY_PORTS) : NULL;
+    int source = -1;
+    size_t k;
+
+    if (doc && cJSON_IsObject(doc) && cJSON_IsArray(ports))
+    {
+        source = jget(doc, DESCRIBE_KEY_INSTRUMENT) != NULL;
+        for (k = 0; !source && k < jcount(ports); k++)
+        {
+            const cJSON *port = jkid(ports, k);
+            const char *kind = jstr(port, "kind"), *dir = jstr(port, "direction"), *role = jstr(port, "role");
+
+            if (kind && dir && role && !strcmp(kind, DESCRIBE_PORT_KIND_AUDIO) && !strcmp(dir, DESCRIBE_PORT_DIRECTION_IN) &&
+                !strcmp(role, DESCRIBE_PORT_ROLE_MAIN))
+                break;
+        }
+        /* no main audio input found: the walk ran off the end */
+        if (!source)
+            source = k == jcount(ports);
+    }
+    cJSON_Delete(doc);
+    return source;
 }

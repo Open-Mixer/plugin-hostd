@@ -19,7 +19,7 @@ JSON is read with the system cJSON, from `pkg-config libcjson` (`cjson-devel`,
 `libcjson-dev`).
 
 The probe runner and the page generator also read omx-contract's C headers,
-`<omxcontract/omx_contract_limits.h>` and `<omxcontract/omx_vocabulary.h>`, and the
+`<omxcontract/omx_contract.h>` and `<omxcontract/omx_vocabulary.h>`, and the
 daemon and the runner spell their JSON string literals through its one writer,
 `<omxcontract/omx_json_write.h>`, from `pkg-config omx-contract` (`omx-contract-devel`,
 `libomx-contract-dev`, 3.9.0 or later; `CONTRACT_CFLAGS=-I<dir>` for one that is not
@@ -121,6 +121,18 @@ that starts with one, and `tests/perturbation.py` renames a verb in a scratch
 copy of that domain's document and of `mod-host.h` and requires the rebuilt daemon to answer the new name and
 not the old.
 
+The values plugin-hostd reads from omx-dsp and omx-contract (the probe's default rates, omx-dsp's
+`ORACLE_FLOOR_RATES`, and the probe protocol's grid, those rates with omx-contract's `STANDARD_QUANTA`) follow a
+moved declaration:
+
+    make perturb-contract OMX_CONTRACT_INC=<dir>
+
+builds the probe and the generator in a scratch copy of the tree with `<dir>` (holding `omxcontract/*.h` and
+`omxdsp/omxdsp_definitions.h`) before the installed headers, and requires what they write to carry that directory's
+values; it says which of the two the directory moved. The console's nightly perturbation run calls it on the unmoved
+and the moved render of its declaration rule table. `make test-perturb-contract`
+(part of `make test`) runs it on this tree's own moved floor (`tests/contract_derived.py`).
+
     make test-jack OMX_CLAP_HOST=<omx-clap-host> [MOD_HOST=<mod-host> LV2_DIR=<lv2 path> LV2_URI=<a stereo effect> LV2_BUNDLE=<its bundle dir> LV2_PARAM=<a control taking 0.25>]
 
 runs `tests/jack_e2e.sh`: the real workers behind the daemon, over jack inside
@@ -153,7 +165,9 @@ runs the tests of omx-clap-host behind this daemon that came from omx-clap-core,
 it (omx-clap-core#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
 the true layout `clap_layout_pin` computes and with another, an unpinned plugin and a wrong binary digest) and
 `tests/clap-host/hostd_chain_e2e.sh` (`test-clap-host-chain`: a chain of three is one node, its middle member aborts,
-is quarantined into a worker of its own and the other two rejoin in order, bit for bit). Each runs over jack in a
+is quarantined into a worker of its own and the other two rejoin in order, bit for bit) and
+`tests/clap-host/` MPE test (`make test-clap-host-mpe`: per-note expressions through the daemon's worker under a private JACK2
+at 48, 96 and 192 kHz). Each runs over jack in a
 PipeWire of its own against the installed omx-clap-host (default the one on `PATH`) and the fixtures
 omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap-core checkout. A fixture
 that is not there stops the run by name (exit 2).
