@@ -85,6 +85,20 @@ int descriptors_key(const char *uri, descriptors_key_t *k);
  */
 int descriptors_busy(const char *uri);
 
+/**
+ * @brief Whether the plugin is a source by its descriptor: an instrument, or no audio input of the main role.
+ *
+ * The descriptor in place is read now (no cache: a plugin whose file changed has another); a plugin whose scan has not
+ * written one is unknown, which the planner reads as a member in series, its plan of before the edge was read.
+ *
+ * @param uri the plugin as an add names it
+ * @return 1 for a source, 0 for a plugin that takes a main audio input, -1 for none known (no descriptor in place yet,
+ *         an unreadable one, or a plugin whose files cannot be found)
+ * @pre uri is not NULL.
+ * @post nothing is started or written: no scan, no file.
+ */
+int descriptors_source(const char *uri);
+
 /** @brief stops the scans still running and removes what they were writing */
 void descriptors_finish(void);
 

@@ -40,6 +40,8 @@
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
+#include "descriptors.h"
+#include "observe.h"
 #include "history.h"
 #include "pins.h"
 #include "placement.h"
@@ -105,8 +107,22 @@ typedef struct PLAN_T {
     char *reasons;              /* plan_get's second word */
     int replan;                 /* a member was quarantined: the tick plans it again */
     int64_t regroup_ms;         /* when a plan whose group a death split is made again, 0 for never */
+    char *graph_line;           /* the last line the live graph's plan of it logged, malloc'd, NULL for none */
+    char *graph_segments;       /* the segments the live graph's plan of it gave last, malloc'd, NULL for none */
 } plan_t;
 static plan_t *g_plan[MAX_INSTANCE];
+/* one more each time a worker comes up: a JACK server is there then, so the observer tries to open its client again */
+static unsigned g_up_seq;
+static unsigned g_observe_seq;
+/* the daemon's own JACK client (src/observe.h), the observer of the planner design v2.1 slice (a) */
+#define PHD_OBSERVER_CLIENT "plugin-hostd"
+/* what asked for a plan, as plan_line names it: the plan verb, the daemon's own replan (a quarantine, the regroup
+ * timer), the live graph. None is a verb's word: the binary's strings are scanned for the verbs it answers
+ * (tests/verbs_declared.py), and a word that ends in a verb's would hide it (the compiler stores "plan" as the tail of
+ * "replan") */
+#define PHD_PLAN_WHY_PLAN "verb"
+#define PHD_PLAN_WHY_REPLAN "again"
+#define PHD_PLAN_WHY_GRAPH "graph"
 static int g_nplans;
 /* one past the highest plan number in use, as g_chain_top is for the chains */
 static int g_plan_top;
@@ -141,6 +157,7 @@ static int plan_worker_refused(plan_t *p);
 static void plans_replan_for(int id);
 static void plans_regroup(int id, int64_t now, int arm);
 static void plan_again(int id);
+static void observe_tick(void);
 static const char *record_id(const char *uri);
 
 /* a chain as the controller names it: the number chain declared, or <plan>.<k> for segment k of a plan */
@@ -1032,6 +1049,7 @@ static int worker_start(worker_t *w, const char *uri)
         return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
     }
     w->state = W_UP;
+    g_up_seq++;
     return SUCCESS;
 }
 
@@ -1891,6 +1909,7 @@ static void replay(worker_t *w, int64_t started)
         count++;
     }
     w->state = W_UP;
+    g_up_seq++;
     event(PHD_EVENT_WORKER_RESPAWNED_FMT, w->k, (int)w->pid, count, (int)(proc_now_ms() - started));
     for (n = 0; n < w->ninst; n++)
         if (!w->inst[n]->unreplayed)
@@ -2088,6 +2107,7 @@ void sup_tick(void)
     for (n = 0; n < g_plan_top; n++)
         if (g_plan[n])
             plan_worker_refused(g_plan[n]);
+    observe_tick();
 }
 
 /* ---------------------------------------------------------------- init and finish */
@@ -2127,6 +2147,8 @@ const char *sup_root(void)
 void sup_finish(void)
 {
     int n;
+
+    observe_finish();
 
     for (n = g_nworkers - 1; n >= 0; n--)
     {
@@ -4448,6 +4470,9 @@ static void plan_member(const instance_t *i, planner_member_t *m, planner_histor
     m->world_ok = chain_world_found(&m->id, 1);
     m->cost = plan_cost(i->uri);
     m->history = plan_history(i->uri, meta_of(i->id)->quarantined, h);
+    /* the edge before it, from its descriptor: a source takes no output of the member before it; none known yet is a
+     * member in series, the plan of before the edge was read */
+    m->sibling = descriptors_source(i->uri) == 1;
 }
 
 /* the refusal chain would give the members of a segment of two or more, apart from the ones of the numbers: 0 for none */
@@ -4473,6 +4498,8 @@ static void plan_free(plan_t *p)
     free(p->seg);
     free(p->segments);
     free(p->reasons);
+    free(p->graph_line);
+    free(p->graph_segments);
     free(p);
 }
 
@@ -4502,23 +4529,129 @@ static size_t segments_text(const planner_member_t *m, const planner_plan_t *pp,
     return planner_format_segments(m, pp, buf, size);
 }
 
-/* the plan p, made over the ids, is applied: the running segment of the old plan that did not change is kept, wherever
- * it now stands, the others are dissolved, a member that shares with no one gets a worker of its own, and a segment that
- * is new forms in a worker of its own. p->seg holds the segments of two or more, in plan order. */
+/*
+ * Whether a worker runs the instance now: its worker is up or starting. A plan never moves such a member (the planner
+ * design v2.1 §6, slice (a): a plan is applied to members not yet running, a replay after a crash or a restart; moving
+ * a running member is the make-before-break migration of slice (c), and until then a plan's difference from what runs
+ * is only logged, plan_diff_log).
+ *
+ * PRE: none (NULL is no instance).
+ * POST: 1 exactly when i is not NULL and i->w is in W_UP or W_STARTING; nothing is written.
+ */
+static int member_running(const instance_t *i)
+{
+    return i && i->w && (i->w->state == W_UP || i->w->state == W_STARTING);
+}
+
+/* whether any of the n members of ids is running (member_running) */
+static int any_running(const int *ids, int n)
+{
+    int k;
+
+    for (k = 0; k < n; k++)
+        if (member_running(g_inst[ids[k]]))
+            return 1;
+    return 0;
+}
+
+/* whether a member of the chain that is not quarantined runs in a worker other than the chain's (a death split it) */
+static int split_running(const chain_t *c)
+{
+    int k;
+
+    for (k = 0; k < c->n; k++)
+    {
+        const instance_t *i = g_inst[c->ids[k]];
+
+        if (i && !meta_of(i->id)->quarantined && member_running(i) && (!c->w || i->w != c->w))
+            return 1;
+    }
+    return 0;
+}
+
+/*
+ * The placement that runs the n members of ids now, written as a plan's segments are: members in a row that one chain's
+ * worker runs are joined by commas, the others stand apart, segments are joined by semicolons. malloc'd, NULL for no
+ * memory.
+ *
+ * PRE: ids holds n instance ids, each of g_inst.
+ * POST: the result names every id once, in the order of ids; nothing is written.
+ */
+static char *running_segments(const int *ids, int n)
+{
+    size_t used = 0, cap = 64;
+    char *buf = malloc(cap);
+    int k;
+
+    if (!buf)
+        return NULL;
+    buf[0] = '\0';
+    for (k = 0; k < n; k++)
+    {
+        const instance_t *i = g_inst[ids[k]], *prev = k ? g_inst[ids[k - 1]] : NULL;
+        int joined = prev && i && i->w && i->w == prev->w && i->w->chain;
+
+        put(&buf, &used, &cap, "%s%d", k ? (joined ? "," : ";") : "", ids[k]);
+    }
+    return buf;
+}
+
+/*
+ * The line that sets a plan beside what runs: the observer of the planner design v2.1 slice (a) moves nothing, so this
+ * line is the whole of what a plan that would move a running member does. `why` says what asked for the plan
+ * (PHD_PLAN_WHY_*). One line, the same words every time:
+ *   plugin-hostd: plan <id> <why>: plans <segments> reasons <reasons> runs <segments>, moves nothing
+ * malloc'd (without the newline), NULL for no memory; *differ is 1 when the running segments are not the planned ones.
+ *
+ * PRE: planned and reasons are a plan's texts; ids holds the plan's n members.
+ * POST: nothing is written but the result and *differ.
+ */
+static char *plan_line(int id, const char *why, const char *planned, const char *reasons, const int *ids, int n, int *differ)
+{
+    char *runs = running_segments(ids, n), *line = NULL;
+    size_t used = 0, cap = 128;
+
+    *differ = runs && planned && strcmp(runs, planned) != 0;
+    if (runs && planned && reasons && (line = malloc(cap)) != NULL)
+        put(&line, &used, &cap, "plugin-hostd: plan %d %s: plans %s reasons %s runs %s, moves nothing", id, why, planned, reasons, runs);
+    free(runs);
+    return line;
+}
+
+/* the plan's line logged when what runs differs from it: a plan that would move a running member and did not. 1 for a
+ * line, 0 for none */
+static int plan_diff_log(int id, const char *why, const char *planned, const char *reasons, const int *ids, int n)
+{
+    int differ = 0;
+    char *line = plan_line(id, why, planned, reasons, ids, n, &differ);
+
+    if (line && differ)
+        fprintf(stderr, "%s\n", line);
+    free(line);
+    return line && differ;
+}
+
+/* the plan p, made over the ids, is applied to the members that are not running (member_running): the running segment
+ * of the old plan that did not change is kept, wherever it now stands; an old segment no worker runs is dissolved, and
+ * one a worker runs stays as it is; a member that shares with no one and is not running gets a worker of its own; a
+ * segment that is new forms in a worker of its own when none of its members is running. A running member is never
+ * moved. p->seg holds the segments of two or more that run, in plan order, then the old ones kept as they run. */
 static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const int *ids)
 {
     chain_t **at = calloc(pp->nseg, sizeof(chain_t *)), **was = NULL, **fresh = calloc(pp->nseg, sizeof(chain_t *));
     char *kept = NULL, *formed = calloc(pp->nseg, 1);
-    int k, j, first, nwas = old ? old->nseg : 0;
+    chain_t **held = NULL;
+    int k, j, first, nwas = old ? old->nseg : 0, nheld = 0;
 
     if (nwas)
     {
         was = malloc(nwas * sizeof(chain_t *));
         kept = calloc(nwas, 1);
+        held = malloc(nwas * sizeof(chain_t *));
         if (was)
             memcpy(was, old->seg, nwas * sizeof(chain_t *));
     }
-    if (!at || !fresh || !formed || (nwas && (!was || !kept)))
+    if (!at || !fresh || !formed || (nwas && (!was || !kept || !held)))
         goto no_memory;
     /* the memory comes first: nothing has moved. A segment that turns out to be a running one gives its chain back below */
     for (k = 0; k < pp->nseg; k++)
@@ -4554,6 +4687,13 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
                 }
             }
     for (j = 0; j < nwas; j++)
+        if (!kept[j] && any_running(was[j]->ids, was[j]->n))
+        {
+            /* a segment a worker runs is not dissolved: its members would move. It stays as it runs, the plan's */
+            kept[j] = 1;
+            held[nheld++] = was[j];
+        }
+    for (j = 0; j < nwas; j++)
         if (!kept[j])
         {
             chain_t *c = was[j];
@@ -4578,10 +4718,10 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
     free(was);
     free(kept);
     for (k = 0, first = 0; k < pp->nseg; first += pp->seg_len[k++])
-        if (pp->seg_len[k] == 1)
+        if (pp->seg_len[k] == 1 && !member_running(g_inst[ids[first]]))
             make_alone(g_inst[ids[first]]);
     for (k = 0, first = 0; k < pp->nseg; first += pp->seg_len[k++])
-        if (pp->seg_len[k] > 1 && !at[k])
+        if (pp->seg_len[k] > 1 && !at[k] && !any_running(ids + first, pp->seg_len[k]))
         {
             chain_t *c = fresh[k];
 
@@ -4600,10 +4740,12 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
     for (k = 0; k < pp->nseg; k++)
         if (at[k])
             p->seg[p->nseg++] = at[k];
+    for (j = 0; j < nheld; j++)
+        p->seg[p->nseg++] = held[j];
     /* a segment that did not change but whose members a death split is gathered again: that is what a plan made again
-     * after the regroup timer is for */
+     * after the regroup timer is for. A member that runs outside it is not gathered: it would move */
     for (k = 0; k < pp->nseg; k++)
-        if (at[k] && !formed[k] && !chain_whole(at[k]))
+        if (at[k] && !formed[k] && !chain_whole(at[k]) && !split_running(at[k]))
             formed[k] = 1;
     /* the new plan stands before its segments form: a member that leaves one finds it there */
     plan_slot(p->id, p);
@@ -4613,6 +4755,7 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
     free(formed);
     free(at);
     free(fresh);
+    free(held);
     return 0;
 
 no_memory:
@@ -4625,6 +4768,7 @@ no_memory:
     free(fresh);
     free(was);
     free(kept);
+    free(held);
     free(formed);
     free(at);
     return -1;
@@ -4671,16 +4815,16 @@ static void plan_settings(planner_settings_t *s)
 {
     s->require_pins = g_conf.require_pins;
     s->pins_first_use = conf_pins_first_use(&g_conf);
-    s->grouping_on = conf_grouping_on(&g_conf);
     s->group_max = g_conf.group_max;
     s->group_cost_max = g_conf.group_cost_max / 100.0;
     s->history_unavailable = !history_available();
 }
 
-/* the members are planned and the plan is applied, or only kept while grouping is off or a segment cannot be formed; the
- * plan before it is dropped, its segments that did not change are the new plan's. *refused is the code of the refusal, 0
- * for none. The members are checked by the caller. */
-static plan_t *plan_run(int id, const int *ids, int n, int *code)
+/* the members are planned and the plan is applied to the members that are not running (plan_apply), or only kept while
+ * a segment cannot be formed; the plan before it is dropped, its segments that did not change are the new plan's. What
+ * the plan would move and did not is logged (plan_diff_log), `why` naming what asked for it. *refused is the code of
+ * the refusal, 0 for none. The members are checked by the caller. */
+static plan_t *plan_run(int id, const int *ids, int n, const char *why, int *code)
 {
     plan_t *old = g_plan[id], *p;
     planner_member_t m[PLANNER_MEMBERS_MAX];
@@ -4698,7 +4842,7 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
     planner_plan(&s, m, n, &pp);
 
     /* every segment is checked before any is made: a plan that cannot be formed moves nothing */
-    for (k = 0, first = 0; s.grouping_on && !refused && k < pp.nseg; first += pp.seg_len[k++])
+    for (k = 0, first = 0; !refused && k < pp.nseg; first += pp.seg_len[k++])
         if (pp.seg_len[k] > 1)
             refused = segment_refusal(ids + first, pp.seg_len[k]);
 
@@ -4714,19 +4858,19 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
     if (p->ids)
         memcpy(p->ids, ids, n * sizeof(int));
     /* a plan that moves nothing keeps the segments of the one before it, which may be more than its own */
-    p->seg = calloc(old && old->nseg > pp.nseg ? old->nseg : pp.nseg, sizeof(chain_t *));
+    p->seg = calloc((old ? old->nseg : 0) + pp.nseg, sizeof(chain_t *));
     p->segments = plan_text(segments_text, m, &pp, 0);
     p->reasons = plan_text(planner_format_reasons, m, &pp, refused);
 
     /* no memory for the plan: nothing has moved, and the plan before it stands */
     if (!p->ids || !p->seg || !p->segments || !p->reasons ||
-        (s.grouping_on && !refused && plan_apply(old, p, &pp, ids) != 0))
+        (!refused && plan_apply(old, p, &pp, ids) != 0))
     {
         plan_free(p);
         *code = ERR_MEMORY_ALLOCATION;
         return NULL;
     }
-    if (!s.grouping_on || refused)
+    if (refused)
     {
         /* nothing moves: the segments that run stay as they are, and the plan is kept to be read back */
         if (old)
@@ -4738,6 +4882,8 @@ static plan_t *plan_run(int id, const int *ids, int n, int *code)
     }
     if (!old || strcmp(old->segments, p->segments) || strcmp(old->reasons, p->reasons))
         event(PHD_EVENT_PLAN_REASON_FMT, id, p->reasons);
+    if (!refused)
+        plan_diff_log(id, why, p->segments, p->reasons, ids, n);
     if (old)
     {
         /* the old plan's list is dropped, not its chains: they are p's now, or were freed */
@@ -4775,6 +4921,86 @@ static char *plan_cores(const char *segments)
     return buf;
 }
 
+/*
+ * The plan of a chain made again from the live graph, logged and applied to nothing (the planner design v2.1, slice
+ * (a)): each member's edge to the one before it is the graph's where the snapshot knows both clients (a member the
+ * member before it does not feed, while something else feeds it, is a sibling), else the descriptor's (plan_member).
+ * The line (plan_line) is logged when it is not the one the graph logged last for this plan.
+ *
+ * PRE: g_plan[id] is a plan; observe_snapshot ran.
+ * POST: no worker, chain or plan changes; at most one line on stderr; p->graph_line is the line, when one was made.
+ */
+static void plan_graph(int id)
+{
+    plan_t *p = g_plan[id];
+    planner_member_t m[PLANNER_MEMBERS_MAX];
+    planner_history_t h[PLANNER_MEMBERS_MAX];
+    planner_settings_t s;
+    planner_plan_t pp;
+    char *segments, *reasons, *line;
+    int k, differ = 0;
+
+    for (k = 0; k < p->n; k++)
+        if (!g_inst[p->ids[k]])
+            return;
+    g_qual = qualcost_open();
+    for (k = 0; k < p->n; k++)
+    {
+        const instance_t *a = k ? g_inst[p->ids[k - 1]] : NULL, *b = g_inst[p->ids[k]];
+        int fed;
+
+        plan_member(b, &m[k], &h[k]);
+        if (a && a->client && b->client && strcmp(a->client, b->client) != 0 && (fed = observe_feeds(a->client, b->client)) >= 0)
+            m[k].sibling = !fed;
+    }
+    qualcost_close(g_qual);
+    g_qual = NULL;
+    plan_settings(&s);
+    planner_plan(&s, m, p->n, &pp);
+    segments = plan_text(segments_text, m, &pp, 0);
+    reasons = plan_text(planner_format_reasons, m, &pp, 0);
+    line = plan_line(id, PHD_PLAN_WHY_GRAPH, segments, reasons, p->ids, p->n, &differ);
+    if (segments)
+    {
+        free(p->graph_segments);
+        p->graph_segments = strdup(segments);
+    }
+    if (line && (!p->graph_line || strcmp(line, p->graph_line) != 0))
+    {
+        fprintf(stderr, "%s\n", line);
+        free(p->graph_line);
+        p->graph_line = line;
+        line = NULL;
+    }
+    free(line);
+    free(segments);
+    free(reasons);
+}
+
+/*
+ * The observer's part of the tick: the client is opened when a worker came up since the last try (a server is there
+ * then: no timer, no poll of the server), and when a callback marked the graph changed every plan is made again from the
+ * links and logged (plan_graph). Nothing moves.
+ *
+ * PRE: main thread, from sup_tick.
+ * POST: no worker, chain or plan changes.
+ */
+static void observe_tick(void)
+{
+    int n;
+
+    if (!observe_open() && g_observe_seq != g_up_seq)
+    {
+        g_observe_seq = g_up_seq;
+        observe_start(PHD_OBSERVER_CLIENT);
+    }
+    if (!observe_changed() || observe_snapshot() < 0)
+        return;
+    for (n = 0; n < g_plan_top; n++)
+        if (g_plan[n])
+            plan_graph(n);
+}
+
 char *sup_plan(int id, const int *ids, int n)
 {
     plan_t *p;
@@ -4797,7 +5023,7 @@ char *sup_plan(int id, const int *ids, int n)
         if (i->chain && !(i->chain->planned && i->chain->id == id))
             return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP);
     }
-    p = plan_run(id, ids, n, &refused);
+    p = plan_run(id, ids, n, PHD_PLAN_WHY_PLAN, &refused);
     if (refused)
         return sup_resp(refused);
     cores = plan_cores(p->segments);
@@ -4832,7 +5058,7 @@ static void plan_again(int id)
         return;
     }
     memcpy(ids, p->ids, p->n * sizeof(int));
-    plan_run(id, ids, p->n, &refused);
+    plan_run(id, ids, p->n, PHD_PLAN_WHY_REPLAN, &refused);
     free(ids);
 }
 
@@ -4859,6 +5085,50 @@ static void plans_regroup(int id, int64_t now, int arm)
         for (k = 0; g_plan[n] && k < g_plan[n]->n; k++)
             if (g_plan[n]->ids[k] == id && (arm || g_plan[n]->regroup_ms))
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
+}
+
+char *sup_plan_get_all(void)
+{
+    size_t used = 0, cap = 64;
+    char *head = malloc(32), *body = malloc(cap), *reply = NULL;
+    int n, count = 0, failed = 0;
+
+    if (!head || !body)
+    {
+        free(head);
+        free(body);
+        return NULL;
+    }
+    body[0] = '\0';
+    for (n = 0; n < g_plan_top && !failed; n++)
+    {
+        const plan_t *p = g_plan[n];
+        char *runs;
+
+        if (!p)
+            continue;
+        runs = running_segments(p->ids, p->n);
+        if (!runs)
+            failed = 1;
+        else
+            put(&body, &used, &cap, " %d:%s:%s", n, p->graph_segments ? p->graph_segments : p->segments, runs);
+        free(runs);
+        failed |= !body;
+        count++;
+    }
+    if (!failed)
+    {
+        snprintf(head, 32, "resp %d", count);
+        reply = malloc(strlen(head) + used + 1);
+        if (reply)
+        {
+            strcpy(reply, head);
+            strcat(reply, body);
+        }
+    }
+    free(head);
+    free(body);
+    return reply;
 }
 
 char *sup_plan_get(int id)
@@ -5421,9 +5691,16 @@ static double rack_chain_cost(int rack, int fmt)
     return sum;
 }
 
-/* the placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
- * auto decides from the qualification store, its pin, isolation verdict, history and cost, as the planner judges one
- * member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one */
+/*
+ * The placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
+ * auto decides from the qualification store, its pin, isolation verdict, history, cost and edge, as the planner judges
+ * one member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one.
+ *
+ * PRE: fwd and mode are not NULL; d is writable.
+ * POST: under auto in a rack, a sibling (a source by its descriptor: descriptors_source) that no safety or performance
+ * reason keeps own is placed pool:rack<rack> and its reasons carry sibling, never chain; its cost is its own, never
+ * added to the rack's chain's. A plugin whose descriptor is not in place yet is decided as a member in series.
+ */
 static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, decision_t *d)
 {
     planner_settings_t s;
@@ -5432,6 +5709,7 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     char cost_text[32];
     double cost;
     int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    int sibling = rack >= 0 && descriptors_source(fwd) == 1;
     const char *alone_word = NULL;
 
     memset(d, 0, sizeof(*d));
@@ -5443,7 +5721,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     g_qual = qualcost_open();
     m.cost = plan_cost(fwd);
     m.history = plan_history(fwd, 0, &h);
-    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && rack < MAX_INSTANCE && rack_tail(rack))
+    m.sibling = sibling;
+    /* a sibling never joins the chain, so its cost is never added to the chain's */
+    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && rack < MAX_INSTANCE && rack_tail(rack) && !sibling)
         cost = rack_chain_cost(rack, fmt) + m.cost;
     else
         cost = m.cost;
@@ -5500,6 +5780,10 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     {
         if (safety || perf || rack < 0)
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+        /* a sibling runs beside the chain, one client of its own in the rack's pool, so JACK runs it in parallel */
+        else if (sibling)
+            snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR
+                     PHD_RACK_POOL_PREFIX "%d", rack);
         else
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
     }
@@ -5543,6 +5827,8 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_QUALIFIED_SHARED, NULL);
     if (!safety && !perf && rack < 0 && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NO_RACK, NULL);
+    if (!safety && !perf && sibling && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_SIBLING, NULL);
     /* a performance conflict: auto runs it own; a mode a person named stands, and the reasons say what it costs */
     if (perf)
         reason(d, alone_word, NULL);

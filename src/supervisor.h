@@ -617,6 +617,20 @@ char *sup_plan(int id, const int *ids, int n);
  */
 char *sup_plan_get(int id);
 /**
+ * @brief The host-wide plan: plan_get with no chain (owner ruling 2026-12-08, no new word).
+ *
+ * One record per plan, in plan number order, \<chain\>:\<planned\>:\<running\>: the segments the plan gives now
+ * (the live graph's when the observer re-planned it since the last plan, else the plan verb's) and the segments that
+ * run, members one chain's worker runs joined by commas. Where the two differ the daemon would move members; slice (a)
+ * of the planner moves none (the planner design v2.1).
+ *
+ * @return "resp \<n\> \<record\> ...", "resp 0" for no plan; NULL when memory ran out
+ * @pre main thread.
+ * @post nothing changes: no worker, chain or plan.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+char *sup_plan_get_all(void);
+/**
  * @brief Forgets a plan and its segments, each member in a worker of its own.
  *
  * @param id the plan's number

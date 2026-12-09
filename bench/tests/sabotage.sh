@@ -146,8 +146,7 @@ break_unit pins-replace lib/bench.py '[w for w in words if not w.startswith("ver
 break_unit pins-missing lib/bench.py '    if missing:
         raise Failed("the daemon recorded no pin' '    if False:
         raise Failed("the daemon recorded no pin' Pins.test_a_uri_the_daemon_never_learned_is_failed
-break_unit conf-grouping lib/bench.py '"pins_dir", "grouping on")' '"pins_dir")' Pins.test_the_conf_of_a_plan_row_turns_pins_and_grouping_on_and_package_pins_off
-break_unit conf-verdict lib/bench.py '"isolated" if u in alone else "in-process"' '"in-process" if u in alone else "isolated"' Pins.test_the_conf_of_a_plan_row_turns_pins_and_grouping_on_and_package_pins_off
+break_unit conf-verdict lib/bench.py '"isolated" if u in alone else "in-process"' '"in-process" if u in alone else "isolated"' Pins.test_the_conf_of_a_plan_row_turns_pins_on_and_package_pins_off
 break_unit scenario-strip scenarios.json '"count": 8, "unshared": ["drive"]' '"count": 8, "unshared": ["comp", "delay", "drive"]' Scenarios.test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut
 break_unit table-ratio lib/table.py '"%.2fx" % (a[key] / b[key])' '"%.2fx" % (b[key] / a[key])' Table.test_the_ratios_of_individual_over_chain
 break_unit table-stress lib/table.py 'key = (label(r), r.get("stress", "none") != "none")' 'key = (label(r), False)' Table.test_xruns_are_summed_per_mode_with_and_without_stress

@@ -1534,13 +1534,13 @@ class Pins(unittest.TestCase):
         with self.assertRaisesRegex(bench.Failed, "no pin for clap:/nobody#x"):
             bench.set_verdicts(self.store, {"clap:/nobody#x": "in-process"})
 
-    def test_the_conf_of_a_plan_row_turns_pins_and_grouping_on_and_package_pins_off(self):
+    def test_the_conf_of_a_plan_row_turns_pins_on_and_package_pins_off(self):
         import types
         with tempfile.TemporaryDirectory() as wd:
             fake = types.SimpleNamespace(learn_pins=lambda uris: self.store)
             conf = bench.Runner.plan_conf(fake, wd, ["clap:/c#comp", "clap:/x#drive"], {"clap:/x#drive"})
             self.assertEqual(conf, ("require_pins 1", "pin_mode first-use", "pin_store " + os.path.join(wd, "pins"),
-                                    "pins_dir", "grouping on"))
+                                    "pins_dir"))
             with open(os.path.join(wd, "pins")) as f:
                 lines = f.read().splitlines()
             self.assertIn("pin_set clap:/x#drive /x.clap=bb omx-layout/1:22 verdict=isolated", lines)
@@ -2525,7 +2525,7 @@ class InstalledStorePins(unittest.TestCase):
     def test_auto_reads_the_installed_store_and_learns_into_the_rows_own_pin_store(self):
         c = self.conf("auto")
         self.assertIn("require_pins 1", c)
-        self.assertIn("grouping on", c)
+        self.assertNotIn("grouping on", c)
         self.assertIn("pin_store /w/row/pins", c)
 
     def test_own_rows_learn_into_the_rows_own_pin_store_too_positive_control(self):
