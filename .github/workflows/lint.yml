@@ -51,6 +51,43 @@ jobs:
         env:
           DOC_GATE_BASE: origin/${{ github.base_ref || github.event.repository.default_branch }}
 
+  # the contract ratchet: every exported function this pull request touches states its PRE and POST and checks its PRE
+  # (make contract-ratchet; omx-contract's omx-contract-ratchet, from the channel, never a copy here), judged against the
+  # pull request's base
+  contract-ratchet:
+    name: every touched function carries its contract (make contract-ratchet)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: fedora:45  # tool image: one run of omx-contract's ratchet over the diff; not a release cell
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Install the tools
+        run: dnf install -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False make git nodejs26 python3 dnf5-plugins
+
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: The checkout is a git directory this job may read
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+
+      - name: Add the OpenMixer repository
+        uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
+        with:
+          # a pull request into devel reads that wave's devel channel and its base above staging
+          devel-channel: ${{ (startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') && vars.OMX_DEVEL_CHANNEL || '' }}
+          devel-base: ${{ (startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') && vars.OMX_DEVEL_BASE || '' }}
+
+      - name: make contract-ratchet
+        run: |
+          set -euo pipefail
+          dnf install -y --setopt=tsflags=nodocs --setopt=install_weak_deps=False omx-contract omx-contract-devel pkgconf-pkg-config
+          git fetch --no-tags origin "${{ github.base_ref }}"
+          make contract-ratchet CONTRACT_BASE="origin/${{ github.base_ref }}"
+
   # the pull request body closes an issue (Fixes #N): a job of the workflow pull requests run, since ci.yml is dispatch-only
   pr-fixes-issue:
     if: github.event_name == 'pull_request'
