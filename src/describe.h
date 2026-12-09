@@ -109,12 +109,12 @@ int describe_pages(const char *table_text, const char *dump_text, const char *ta
 /** @brief The descriptor's key of the ports. */
 #define DESCRIBE_KEY_PORTS "ports"
 /** @brief A port's kind, direction and role as the descriptor writes them (omx-contract's descriptor schema, $defs.port). */
-#define DESCRIBE_PORT_KIND_AUDIO "audio"
-#define DESCRIBE_PORT_KIND_NOTE "note"
-#define DESCRIBE_PORT_DIRECTION_IN "in"
-#define DESCRIBE_PORT_DIRECTION_OUT "out"
-#define DESCRIBE_PORT_ROLE_MAIN "main"
-#define DESCRIBE_PORT_ROLE_AUX "aux"
+#define DESCRIBE_PORT_KIND_AUDIO "audio" /**< an audio port */
+#define DESCRIBE_PORT_KIND_NOTE "note" /**< a note port */
+#define DESCRIBE_PORT_DIRECTION_IN "in" /**< an input port */
+#define DESCRIBE_PORT_DIRECTION_OUT "out" /**< an output port */
+#define DESCRIBE_PORT_ROLE_MAIN "main" /**< a port of the main role */
+#define DESCRIBE_PORT_ROLE_AUX "aux" /**< a port of an auxiliary role */
 /** @brief A word as a JSON string literal, the form the writer compares and writes. */
 #define DESCRIBE_LIT(word) "\"" word "\""
 
