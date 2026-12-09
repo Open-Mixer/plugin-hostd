@@ -2239,6 +2239,9 @@ static void learn_layout(worker_t *w, int id, const char *uri)
 }
 
 static char *add(const char *uri, int id, const char *placement, const char *client, int row);
+/* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
+ * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap-core#299) */
+static int g_chain_refusal;
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
 
@@ -2307,6 +2310,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
         return 0;
     }
     /* refused: out of the worker and out of the chain, and the order as it was before it */
+    g_chain_refusal = c->refused;
     c->refused = 0;
     c->n--;
     i->chain = NULL;
@@ -2480,6 +2484,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     int chain_id = add_chain_id(placement);
     chain_t *c = chain_id >= 0 ? g_chain[chain_id] : NULL;
 
+    g_chain_refusal = 0;
     /* the format may hand the uri to another row: which worker runs an LV2 plugin is a setting, not the uri's */
     fmt = row >= 0 ? row : format_route(&g_conf, fmt, fwd);
     format = format_at(fmt);
@@ -2676,6 +2681,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
      * the controller adds it own */
     if (expected && resp_code(reply) == ERR_INVALID_OPERATION)
     {
+        g_chain_refusal = ERR_INVALID_OPERATION;
         free(reply);
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
@@ -5705,6 +5711,49 @@ static void add_place(const decision_t *d, int rack, char *out, size_t size)
         snprintf(out, size, "%s", PHD_PLACE_OWN);
 }
 
+/**
+ * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap-core#299).
+ *
+ * A chain's worker refuses a member it cannot run in series: an instrument, which has no audio input for the walk, or a
+ * plugin wider than the walk. That is no safety conflict (those are refused by name before any worker is asked, decide),
+ * so the add is not lost: the plugin runs in a worker of its own, and the reasons say why, chain-refused:<code> with the
+ * worker's own answer.
+ *
+ * @param uri the plugin, as the add named it
+ * @param id its instance
+ * @param client the jack client name the add named, or NULL
+ * @param refused the add's reply into the chain, freed here
+ * @param d the decision: its reasons gain chain-refused:<code>
+ * @return the add's reply own, malloc'd
+ * @pre g_chain_refusal is the worker's code; no instance id exists (the refused add left nothing of it)
+ * @post on success, instance id exists in a worker of place own; g_chain_refusal is 0
+ */
+static char *chain_refused_own(const char *uri, int id, const char *client, char *refused, decision_t *d)
+{
+    char code[16];
+    char *reply;
+
+    snprintf(code, sizeof(code), "%d", g_chain_refusal);
+    free(refused);
+    if (g_inst[id])
+    {
+        /* the precondition does not hold: the refused add left an instance, so a second one is not made */
+        fprintf(stderr, "plugin-hostd: instance %d is still there after its chain refused it; it is not added own\n", id);
+        g_chain_refusal = 0;
+        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+    }
+    fprintf(stderr, "plugin-hostd: the chain's worker refused instance %d as a member (resp %s); it runs own\n", id, code);
+    reply = add(uri, id, PHD_PLACE_OWN, client, -1);
+    if (resp_code(reply) >= 0)
+    {
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_CHAIN_REFUSED, code);
+        if (!g_inst[id] || g_inst[id]->chain)
+            fprintf(stderr, "plugin-hostd: instance %d answered own but is not in a worker of its own\n", id);
+    }
+    g_chain_refusal = 0;
+    return reply;
+}
+
 char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
 {
     const char *fwd, *request = mode ? mode : NULL;
@@ -5737,6 +5786,8 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
         return refusal(request, &d);
     add_place(&d, rack, place, sizeof(place));
     reply = add(uri, id, place, client, -1);
+    if (resp_code(reply) < 0 && g_chain_refusal)
+        reply = chain_refused_own(uri, id, client, reply, &d);
     if (resp_code(reply) < 0)
         return reply;
     /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */

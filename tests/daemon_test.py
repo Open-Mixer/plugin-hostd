@@ -6054,6 +6054,47 @@ def a_safety_conflict_is_refused_by_name_and_moves_nothing():
 
 
 @test
+def a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why():
+    """omx-clap-core#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
+    input; a plugin wider than the walk). That is no safety conflict, so the add is not lost: under place=chain and under
+    auto the plugin runs own, the reply says own with chain-refused:<the worker's code>, and the chain runs on with its
+    other members. Refused as the first member of an empty rack (the order line), and as a member that joins a running
+    chain, at its add (chain_expect) or by the order line (a worker that does not know chain_expect)"""
+    for no_expect in (False, True):
+        env = {"FAKE_REFUSE_CHAIN_MEMBER": "1"}
+        if no_expect:
+            env["FAKE_NO_CHAIN_EXPECT"] = "1"
+        d = daemon(env=env)
+        try:
+            i, where, why = placed(d.send("add clap:fake#synth 1 to 5"))
+            check((i, where) == (1, "own") and why[-1] == "chain-refused:-902", "auto, first member: %s %s" % (where, why))
+            check(place_of(d, 1) == "own", "1 runs own: %s" % d.workers())
+            for n in (2, 3):
+                i, where, why = placed(d.send("add clap:fake#fx%d %d to 5 place=chain" % (n, n)))
+                check(where == "chain" and "chain-refused" not in ",".join(why), "%d joins the chain: %s %s" % (n, where, why))
+            env_k, w = list(chain_of(d, 5).items())[0]
+            check(sorted(w["inst"]) == [2, 3], "the chain holds 2 and 3: %s" % d.workers())
+        finally:
+            d.close()
+        env = {"FAKE_REFUSE_CHAIN_MEMBER": "4"}
+        if no_expect:
+            env["FAKE_NO_CHAIN_EXPECT"] = "1"
+        d = daemon(env=env)
+        try:
+            for n in (2, 3):
+                placed(d.send("add clap:fake#fx%d %d to 5 place=chain" % (n, n)))
+            i, where, why = placed(d.send("add clap:fake#wide 4 to 5 place=chain"))
+            check((i, where) == (4, "own") and why[0] == "person-choice" and why[-1] == "chain-refused:-902",
+                  "chain, a member that joins: %s %s" % (where, why))
+            check(place_of(d, 4) == "own", "4 runs own: %s" % d.workers())
+            _, w = list(chain_of(d, 5).items())[0]
+            check(sorted(w["inst"]) == [2, 3], "the chain runs on with 2 and 3: %s" % d.workers())
+            d.expect("rack_get 5", "resp 0 auto 2/chain/chain,3/chain/chain,4/chain/own")
+        finally:
+            d.close()
+
+
+@test
 def an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load():
     """rack_get gives each member's request, the mode its add asked for: an explicit one as it is, auto as auto. A rack
     loaded again from it keeps the explicit placement and decides auto again: a plugin whose verdict turned isolated
