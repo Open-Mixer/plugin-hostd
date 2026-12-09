@@ -19,15 +19,17 @@
  */
 
 /* LD_PRELOAD into the daemon: every waitid is counted by its idtype, P_PID and P_ALL, and every open of the qualification
- * store (pqdb_open, pqdb_open_at), into the file WAITID_COUNT names (three native longs at its start, the file made and
+ * store, into the file WAITID_COUNT names (three native longs at its start, the file made and
  * sized by the test), so a test can tell how often the daemon asks one child whether it died and how often it opens the
- * store. With WAITID_COUNT unset it changes nothing. */
+ * store (its file, by path). With WAITID_COUNT unset it changes nothing. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
 #include <dlfcn.h>
 #include <fcntl.h>
+#include <stdarg.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -67,29 +69,71 @@ __attribute__((visibility("default"))) int waitid(idtype_t idtype, id_t id, sigi
     return real(idtype, id, info, options);
 }
 
-/* the store's opens, by their signatures in libplugin-qualification-db's pqdb.h (opaque pointers here: the shim is built
- * with no header of the library, and is loaded into processes that do not link it, which never call these) */
-__attribute__((visibility("default"))) int pqdb_open(int scope, void **out, void *err)
+/* the store's opens: the daemon loads the store's reader with dlopen (src/pqdb_load.c, plugin-hostd#454), so its pqdb_open
+ * is no symbol a preload can interpose; the reader's SQLite opens the store's file by path, through libc's open, and
+ * that is counted: every open of the path PLUGIN_HOSTD_TEST_QUALIFICATION_STORE names, by any of the four entries */
+static void count_store(const char *path)
 {
-    static int (*real)(int, void **, void *);
-    long *c = counts();
+    const char *store = getenv("PLUGIN_HOSTD_TEST_QUALIFICATION_STORE");
+    long *c;
 
-    if (!real)
-        real = (int (*)(int, void **, void *))dlsym(RTLD_NEXT, "pqdb_open");
-    if (c)
+    if (path && store && *store && !strcmp(path, store) && (c = counts()))
         __atomic_fetch_add(&c[2], 1, __ATOMIC_RELAXED);
-    return real(scope, out, err);
 }
 
-__attribute__((visibility("default"))) int pqdb_open_at(const char *base, const char *user, const char *contract_dir,
-                                                        void **out, void *err)
-{
-    static int (*real)(const char *, const char *, const char *, void **, void *);
-    long *c = counts();
+#define OPEN_MODE(flags, mode)                                                                                          \
+    do                                                                                                                  \
+    {                                                                                                                   \
+        va_list ap;                                                                                                     \
+        va_start(ap, flags);                                                                                            \
+        mode = (flags & (O_CREAT | O_TMPFILE)) ? va_arg(ap, mode_t) : 0;                                                \
+        va_end(ap);                                                                                                     \
+    } while (0)
 
+__attribute__((visibility("default"))) int open(const char *path, int flags, ...)
+{
+    static int (*real)(const char *, int, ...);
+    mode_t mode;
+
+    OPEN_MODE(flags, mode);
     if (!real)
-        real = (int (*)(const char *, const char *, const char *, void **, void *))dlsym(RTLD_NEXT, "pqdb_open_at");
-    if (c)
-        __atomic_fetch_add(&c[2], 1, __ATOMIC_RELAXED);
-    return real(base, user, contract_dir, out, err);
+        real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open");
+    count_store(path);
+    return real(path, flags, mode);
+}
+
+__attribute__((visibility("default"))) int open64(const char *path, int flags, ...)
+{
+    static int (*real)(const char *, int, ...);
+    mode_t mode;
+
+    OPEN_MODE(flags, mode);
+    if (!real)
+        real = (int (*)(const char *, int, ...))dlsym(RTLD_NEXT, "open64");
+    count_store(path);
+    return real(path, flags, mode);
+}
+
+__attribute__((visibility("default"))) int openat(int dirfd, const char *path, int flags, ...)
+{
+    static int (*real)(int, const char *, int, ...);
+    mode_t mode;
+
+    OPEN_MODE(flags, mode);
+    if (!real)
+        real = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+    count_store(path);
+    return real(dirfd, path, flags, mode);
+}
+
+__attribute__((visibility("default"))) int openat64(int dirfd, const char *path, int flags, ...)
+{
+    static int (*real)(int, const char *, int, ...);
+    mode_t mode;
+
+    OPEN_MODE(flags, mode);
+    if (!real)
+        real = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat64");
+    count_store(path);
+    return real(dirfd, path, flags, mode);
 }
