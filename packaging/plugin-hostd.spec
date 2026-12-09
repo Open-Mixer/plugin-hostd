@@ -33,7 +33,8 @@ BuildRequires: libomx-domain-devel
 # draws with omx_curve.h the curve the real worker must answer with
 BuildRequires: omx-dsp-devel
 # the reader of the qualification store, <plugin-qualification-db/pqdb.h>: the daemon reads what a plugin costs through it and
-# reads no record file; its library opens the store with sqlite
+# reads no record file; its library opens the store with sqlite. The header only: the daemon loads the library at run time
+# (src/pqdb_load.c, plugin-hostd#454) and works without it
 BuildRequires: libplugin-qualification-db-devel
 # the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
 BuildRequires: sqlite-devel >= 3.37.0
@@ -71,6 +72,12 @@ Requires: %{name}-contract = %{version}-%{release}
 # the workers: a format whose worker is not installed refuses its adds (-502, no-backend), the other formats are
 # unaffected. omx-clap-host runs CLAP plugins and, through its LV2 adapter, LV2 plugins.
 Recommends: omx-clap-host
+# the qualification store's reader and its base store, OPTIONAL (plugin-hostd#454; owner 2026-12-06): the daemon loads the
+# reader when it first reads the store (src/pqdb_load.c) and links none of it, so it carries no soname Requires on it;
+# with neither installed no plugin has a verdict from the store and each is qualified when it is added. Neither may hold
+# plugin-hostd's promotion, release or install
+Recommends: libplugin-qualification-db
+Recommends: plugin-qualification-records
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
 # runs a published benchmark installs mod-host (and jalv) itself.
