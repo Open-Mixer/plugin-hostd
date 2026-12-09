@@ -253,7 +253,12 @@ with room. A plugin with crash history on this host class (a crash within `histo
 is never packed: its chain runs alone, and a packed worker still running an instance of it takes no new chain. A
 person's placement (`place=chain`, `own`, a named pool, a rack's `placement=`) is never packed. Running chains are not
 moved between workers; that is slice (c). A member that crashes a packed worker is quarantined to a worker of its own,
-and the other chains come back in their packed worker, each told its own order.
+and the other chains come back in their packed worker, each told its own order. A packed worker that dies with no
+culprit (a kill from outside, no verb in flight) starts again as the same pack, every chain in one new process, nobody
+quarantined, and the log says `pack:<k> w<k> died with no culprit: its members ... start again together`; only a second
+such death within `storm_window_ms` splits it, each member to a worker of its own, so that the next death names its
+culprit. `plan_get` lists every rack `auto` placed beside the plans, and `plan_get <rack>` answers its plan
+(`make test-pack`: real omx-clap-host workers, the stress plugin aborting one of them).
 
 The individual and chain rows run with `require_pins 0`; the plan and pool rows with pins on, the daemon's own pin
 store holding the verdicts and no package pins. Other scenarios (`cvp`, mixed CLAP and LV2; `tp10`, third-party LV2
