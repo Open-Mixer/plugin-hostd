@@ -471,14 +471,15 @@ jobs:
             rpm -qp --suggests "$rpm" | tee suggests.txt
             grep -qx mod-host suggests.txt
           done
-          # the development package: the vocabulary of data/, its pkg-config file, the schemas of the probe
-          # output and of a preset file; the protocol's headers and JSON are plugin-hostd-protocol's and never here
+          # the development package: the vocabulary of data/, its pkg-config file, the schema of the probe output
+          # (a preset file's schema is a contract, plugin-hostd-contract's); the protocol's headers and JSON are
+          # plugin-hostd-protocol's and never here
           for rpm in rpms/plugin-hostd-devel-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
               /usr/include/plugin-hostd/plugin_hostd_vocabulary.h \
-              /usr/share/plugin-hostd/probe-output.schema.json /usr/share/plugin-hostd/preset.schema.json \
+              /usr/share/plugin-hostd/probe-output.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
             rpm -qp --requires "$rpm" | tee requires.txt
@@ -488,7 +489,8 @@ jobs:
             grep -qE '^plugin-hostd-protocol-devel( >= [0-9][^ ]*)?$' requires.txt
             grep -qE '^plugin-db-devel( >= [0-9][^ ]*)?$' requires.txt
           done
-          # the contract package: the contract directory's files, which readers read at run time, noarch
+          # the contract package: the contract directory's files, which readers read at run time, and the schema of a
+          # preset file, which a program writing presets reads without the development package (omx-plugins), noarch
           for rpm in rpms/plugin-hostd-contract-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
@@ -511,6 +513,7 @@ jobs:
               /usr/share/omx-contract/contract.d/qualification/catalogs/fr.json \
               /usr/share/omx-contract/contract.d/qualification/catalogs/it.json \
               /usr/share/omx-contract/contract.d/qualification/catalogs/pt.json \
+              /usr/share/plugin-hostd/preset.schema.json \
               /usr/share/doc/plugin-hostd-contract/README.md /usr/share/licenses/plugin-hostd-contract/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
           done
