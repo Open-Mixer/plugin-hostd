@@ -230,7 +230,7 @@ typedef struct PLANNER_CLIENT_T {
     /** two clients share a worker only when their classes are equal strings: one format, one worker program; never NULL */
     const char *klass;
     double cost;                /**< the sum of its members' costs, a fraction of one core, PLANNER_COST_UNKNOWN for none */
-    /** a placement a person or a controller's policy chose (own, chain, pool:<name>, a rack's placement=): never
+    /** a placement a person or a controller's policy chose (own, chain, pool:\<name\>, a rack's placement=): never
      * packed with another client; the supervisor keeps it where it was put */
     int pinned;
     /** an isolation pin (verdict-isolated, a quarantine, a pool=cores thread-pool grant): a worker of its own */
