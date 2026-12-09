@@ -1,3 +1,10 @@
+plugin-hostd (0.24.0) unstable; urgency=medium
+
+  * Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #455
+    #470 #413 #482 #466 #467
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Wed, 09 Dec 2026 09:02:09 +0000
+
 plugin-hostd (0.23.12) unstable; urgency=medium
 
   * probe: describe and panel give the scan the clap file's own name,
