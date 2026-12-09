@@ -2612,7 +2612,7 @@ class Runner:
     def host_conf(self, wd, uris, alone, mode, var, grouping):
         """the daemon's conf for one row: no pins (the default), or, for the planner's rows (plan, pool and auto of the
         grouping family) and a thread pool forced on or off, the pins a qualification would write with their verdicts
-        and pool= word (the planner's rows with grouping on); --thread-pool pin leaves the pins to the installed store.
+        and pool= word (the planner's rows: plugin-hostd applies a plan with no setting); --thread-pool pin leaves the pins to the installed store.
         Then audio_cores when the row has one"""
         conf = ["require_pins 0"]
         tp = var.get("thread_pool")
@@ -2620,12 +2620,9 @@ class Runner:
         if tp == "pin":
             # the installed qualification store's verdicts; a plugin with no record is learned first-use into the
             # row's own pin store, never into the machine's
-            conf = ["require_pins 1", "pin_mode first-use", "pin_store " + os.path.join(wd, "pins")] \
-                + (["grouping on"] if planner else [])
+            conf = ["require_pins 1", "pin_mode first-use", "pin_store " + os.path.join(wd, "pins")]
         elif planner or tp in ("on", "off"):
             conf = list(self.plan_conf(wd, uris, alone, {"on": "pool=cores", "off": "pool=off"}.get(tp)))
-            if not planner:
-                conf.remove("grouping on")
         if var.get("audio_cores"):
             conf.append("audio_cores " + var["audio_cores"])
         return tuple(conf)
@@ -2641,7 +2638,7 @@ class Runner:
             text = with_pin_words(text, set(uris), pool_word)
         with open(store, "w") as f:
             f.write(text)
-        return ("require_pins 1", "pin_mode first-use", "pin_store " + store, "pins_dir", "grouping on")
+        return ("require_pins 1", "pin_mode first-use", "pin_store " + store, "pins_dir")
 
     def learn_pins(self, uris):
         """the pin store a daemon writes when it first sees each plugin (files hashed, layout learned): the pins a

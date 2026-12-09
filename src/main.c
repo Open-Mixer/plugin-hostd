@@ -55,6 +55,7 @@
 #define OPT_PLACEMENT           256
 #define OPT_PIN_FILES           257
 #define OPT_SEARCH_PATH         258
+#define OPT_CHECK               259
 #define SOCKET_MSG_BUFFER_SIZE  PHD_LINE_MAX
 
 static volatile int running;
@@ -288,6 +289,7 @@ int main(int argc, char **argv)
         {"placement", required_argument, 0, OPT_PLACEMENT},
         {"pin-files", required_argument, 0, OPT_PIN_FILES},
         {"search-path", no_argument, 0, OPT_SEARCH_PATH},
+        {"check", required_argument, 0, OPT_CHECK},
         {"nofork", no_argument, 0, 'n'},
         {"version", no_argument, 0, 'V'},
         {"help", no_argument, 0, 'h'},
@@ -296,6 +298,7 @@ int main(int argc, char **argv)
     int opt, opt_index = 0, socket_port = SOCKET_DEFAULT_PORT, feedback_port = 0, nofork = 0;
     const char *config = getenv("PLUGIN_HOSTD_CONF"), *placement = NULL, *pin_files = NULL, *bind_address = NULL;
     int search_path = 0;
+    const char *check = NULL;
     char lv2_path[sizeof(g_conf.lv2_path)];
     char default_config[4096];
     struct sigaction sig;
@@ -341,6 +344,9 @@ int main(int argc, char **argv)
             case OPT_SEARCH_PATH:
                 search_path = 1;
                 break;
+            case OPT_CHECK:
+                check = optarg;
+                break;
             case 'V':
                 printf("%s version: %s\n", argv[0], VERSION);
                 return EXIT_SUCCESS;
@@ -356,6 +362,9 @@ int main(int argc, char **argv)
                        "      --pin-files=<uri>          print the files a pin of the plugin holds, as an add checks them, and exit\n"
                        "      --search-path              print the LV2 and CLAP directories the daemon searches with these settings, and\n"
                        "                                 where each list comes from (file, env, default), and exit\n"
+                       "      --check=<file>             read the settings file as the daemon would, say whether it starts with it, and\n"
+                       "                                 exit: 0 for a file it takes, 1 (the line and the setting on stderr) for one it\n"
+                       "                                 refuses, such as one naming a setting it does not know\n"
                        "  -n, --nofork                   accepted; the daemon never forks\n"
                        "  -V, --version                  print program version and exit\n"
                        "  -h, --help                     print this help and exit\n",
@@ -365,6 +374,24 @@ int main(int argc, char **argv)
     }
     if (!feedback_port && !nofork)
         feedback_port = socket_port + 1;
+
+    /*
+     * --check: the settings file alone, read and checked as the start reads and checks it, and nothing started. The
+     * release check runs it over every settings file a package set ships (planner design v2.1 §6: a retired setting is
+     * refused at once, so a set whose shipped file names one must not be released).
+     * PRE: check names a file. POST: 0 when conf_load, conf_merge_extra and conf_check take it, 1 otherwise, with the
+     * refusal on stderr; no socket, no worker, no file written.
+     */
+    if (check)
+    {
+        if (conf_load(&g_conf, check, 1) != 0 || conf_merge_extra(&g_conf) != 0 || conf_check(&g_conf) != 0)
+        {
+            fprintf(stderr, "%s: refused\n", check);
+            return EXIT_FAILURE;
+        }
+        printf("%s: ok\n", check);
+        return EXIT_SUCCESS;
+    }
 
     if (config)
     {

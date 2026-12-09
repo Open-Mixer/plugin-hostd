@@ -369,6 +369,8 @@ static char *handle(char *line, char **tok, int ntok)
     {
         int id;
 
+        if (ntok == 1)
+            return sup_plan_get_all();
         return ntok == 2 && number(tok[1], &id) ? sup_plan_get(id) : sup_resp(ERR_INVALID_OPERATION);
     }
     if (!strcmp(verb, OMX_VERB_PLAN_CLEAR))

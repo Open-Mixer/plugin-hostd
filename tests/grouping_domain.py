@@ -27,9 +27,9 @@ DOMAIN = os.path.join(ROOT, "contract.d", "plugin-hostd", "grouping", "grouping.
 HEADER = os.path.join(ROOT, "include", "plugin-hostd", "plugin_hostd_vocabulary.h")
 GOLDEN = [  # data/grouping.json at 2235c68: (word, group)
     ("refused", "final"), ("no-pin", "final"), ("no-verdict", "retry"), ("verdict-isolated", "final"),
-    ("format-world", "final"), ("history-crashed", "final"), ("history-xruns", "final"), ("cost-over", "final"),
+    ("format-world", "final"), ("history-crashed", "final"), ("history-xruns", "final"), ("cost-over", "final"), ("sibling", "final"),
     ("format-mixed", "final"), ("group-full", "final"), ("group-cost", "final"), ("cost-assumed", "final"),
-    ("no-neighbour", "final"), ("grouping-off", "final"), ("history-unavailable", "final"), ("plan-refused", "retry"),
+    ("no-neighbour", "final"), ("history-unavailable", "final"), ("plan-refused", "retry"),
 ]
 fails = 0
 
