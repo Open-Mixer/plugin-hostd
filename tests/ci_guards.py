@@ -121,8 +121,9 @@ def staged_matrix_scan(root):
     return found
 
 # Two tiers (owner ruling 2026-11-09: heavy workflows on tags, pull requests quick): a pull request runs the plain tier
-# and one package arm (fc45 x86_64, trixie arm64); `make sabotage` (36 minutes of the last green run) and the release
-# dry run run on push to main, tags and dispatch. Each is red where a pull request would run it. A suite matrix is never a
+# and one package arm (fc45 x86_64, trixie arm64); the release dry run runs on push to main, tags and dispatch, and is red
+# where a pull request would run it. `make sabotage` is the exception (owner ruling 2026-12-09: sabotage checks run on
+# pull requests): its step carries no condition that excludes a pull request, and is red where one does. A suite matrix is never a
 # literal list: its cells come from check-matrix (Debian is trixie only, owner ruling 2026-11-28).
 OFF_PR = "github.event_name != 'pull_request'"
 
@@ -140,8 +141,8 @@ def tier_scan(root):
             start = n
             while start > 0 and not re.match(r"^\s*- (name|run|uses):", lines[start]):
                 start -= 1
-            if not any(OFF_PR in l for l in lines[start:n]):
-                found.append("ci.yml:%d make sabotage runs on a pull request: it belongs to push, tags and dispatch" % (n + 1))
+            if any(OFF_PR in l for l in lines[start:n]):
+                found.append("ci.yml:%d make sabotage is skipped on a pull request: sabotage runs on pull requests (owner ruling 2026-12-09)" % (n + 1))
     text = "\n".join(lines)
     m = re.search(r"^  release-dry-run:\n((?:    .*\n|\n)*)", text + "\n", re.M)
     if m and not re.search(r"^    if: .*" + re.escape(OFF_PR), m.group(1), re.M):
@@ -437,20 +438,20 @@ def main():
         wf = os.path.join(tiers, ".github", "workflows")
         os.makedirs(wf)
         open(os.path.join(wf, "ci.yml"), "w").write(
-            "jobs:\n  test:\n    steps:\n      - name: s\n        run: make sabotage\n"
+            "jobs:\n  test:\n    steps:\n      - name: s\n        if: %s\n        run: make sabotage\n"
             "  deb:\n    strategy:\n      matrix:\n        suite: [trixie]\n"
-            "  release-dry-run:\n    if: needs.changes.outputs.packages == 'true'\n    uses: ./x.yml\n")
+            "  release-dry-run:\n    if: needs.changes.outputs.packages == 'true'\n    uses: ./x.yml\n" % OFF_PR)
         seen = tier_scan(tiers)
         open(os.path.join(wf, "ci.yml"), "w").write(
-            "jobs:\n  test:\n    steps:\n      - name: s\n        if: %s\n        run: make sabotage\n"
+            "jobs:\n  test:\n    steps:\n      - name: s\n        run: make sabotage\n"
             "  deb:\n    strategy:\n      matrix:\n        cell: ${{ fromJSON(needs.checks.outputs.cells) }}\n"
-            "  release-dry-run:\n    if: needs.changes.outputs.packages == 'true' && %s\n    uses: ./x.yml\n" % (OFF_PR, OFF_PR))
+            "  release-dry-run:\n    if: needs.changes.outputs.packages == 'true' && %s\n    uses: ./x.yml\n" % OFF_PR)
         if len(seen) != 3 or tier_scan(tiers):
             print("FAIL the tier scan misses a planted heavy step on a pull request, or refuses a split one: saw %s" % seen)
             return 1
     finally:
         shutil.rmtree(tiers, ignore_errors=True)
-    print("ok   the tier scan sees a planted sabotage, a literal suite matrix and a dry run on a pull request, and passes them split")
+    print("ok   the tier scan sees a planted sabotage skipped on a pull request, a literal suite matrix and a dry run on a pull request, and passes them split")
     matrix_cases = [
         ("      arch-matrix: ${{ (github.event_name != 'push' && inputs.arm == false) && '[\"amd64\"]' || '[\"arm64\"]' }}\n", 1),
         ("      arch-matrix: '[\"arm64\"]'\n", 1),
@@ -497,7 +498,7 @@ def main():
         print("FAIL %s" % f)
         failed += 1
     if not failed:
-        print("ok   a pull request runs the plain tier and one package arm; sabotage and the dry run on push, tags, dispatch")
+        print("ok   a pull request runs the plain tier and one package arm; sabotage on every one, the dry run on push, tags, dispatch")
     for f in cancel_scan(ROOT):
         print("FAIL %s" % f)
         failed += 1

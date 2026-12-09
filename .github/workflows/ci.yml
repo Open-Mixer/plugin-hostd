@@ -222,10 +222,9 @@ jobs:
             exit 1
           fi
 
-      # every guard broken on purpose (~52 minutes: 545 arms on a 4-core runner): push to main, tags and dispatch, never a
-      # pull request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
+      # every guard broken on purpose (~52 minutes: 545 arms on a 4-core runner), on every run, a pull request included (owner
+      # ruling 2026-12-09, replacing 2026-11-09's "never a pull request"; tests/ci_guards.py holds it ungated)
       - name: Break every guard on purpose
-        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
