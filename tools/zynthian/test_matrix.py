@@ -87,5 +87,23 @@ class ResumePerHost(unittest.TestCase):
         self.assertNotEqual(part, full)
 
 
+class DeclaredRates(unittest.TestCase):
+    def test_the_default_rates_are_the_probe_protocol_s_grid(self):
+        with open(matrix.PROTOCOL_DOCS[0]) as f:
+            grid = json.load(f)["grid"]["rates"]
+        self.assertEqual(matrix.declared_rates(), ",".join(map(str, grid)))
+
+    def test_a_moved_grid_moves_the_default(self):
+        with tempfile.TemporaryDirectory() as work:
+            doc = os.path.join(work, "probe-protocol.json")
+            with open(doc, "w") as f:
+                json.dump({"grid": {"rates": [32000, 88200]}}, f)
+            saved, matrix.PROTOCOL_DOCS = matrix.PROTOCOL_DOCS, (doc,)
+            try:
+                self.assertEqual(matrix.declared_rates(), "32000,88200")
+            finally:
+                matrix.PROTOCOL_DOCS = saved
+
+
 if __name__ == "__main__":
     unittest.main()
