@@ -207,6 +207,20 @@ static void on_a_homogeneous_cpu_or_with_nothing_read_the_lowest_cpu_is_reserved
           "audio_cores decides: %s", text_of(&reserved));
 }
 
+/* plugin-hostd#447: a Pi 5's four cores are three audio cores and one reserved; four audio threads would share three */
+static void the_reserved_core_is_lent_only_while_the_audio_threads_outnumber_the_audio_cores(void)
+{
+    int t;
+
+    for (t = 0; t <= 3; t++)
+        CHECK(!placement_lend(t, 3, 1), "%d threads fit three audio cores: nothing lent", t);
+    CHECK(placement_lend(4, 3, 1), "a fourth thread on three audio cores borrows the reserved one");
+    CHECK(placement_lend(48, 3, 1), "and so do 48");
+    CHECK(!placement_lend(4, 4, 0), "audio_cores naming every cpu leaves nothing to lend");
+    CHECK(!placement_lend(4, 0, 1), "no audio core, nothing pinned, nothing lent");
+    CHECK(placement_lend(3, 2, 2), "two audio cores, two reserved: a third thread borrows them");
+}
+
 /* ---------------------------------------------------------------- the run */
 
 static const struct {
@@ -220,6 +234,7 @@ static const struct {
     T(on_a_hybrid_cpu_the_reserved_core_is_the_one_of_least_capacity),
     T(with_no_cpu_capacity_the_maximum_frequency_decides_and_a_partial_capacity_is_not_read),
     T(on_a_homogeneous_cpu_or_with_nothing_read_the_lowest_cpu_is_reserved_as_before),
+    T(the_reserved_core_is_lent_only_while_the_audio_threads_outnumber_the_audio_cores),
 #undef T
 };
 

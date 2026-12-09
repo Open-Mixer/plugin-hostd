@@ -14,7 +14,7 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 
 # (what is broken, file, text, replacement, the test that must go red[, "jack"]); a "jack" test runs in tests/jack_e2e.sh
 # over the real workers and is skipped when OMX_CLAP_HOST is not set; "meters" is a jack test that also needs
-# omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "lv2" is a jack test that also needs mod-host and
+# omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
 # tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py;
@@ -95,14 +95,28 @@ SABOTAGE = [
      'an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wait_rpc_timeout_ms'),
     # core placement (docs/placement.md)
     ('a new worker is not pinned to the audio cores', 'src/supervisor.c',
-     '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n', '        ;\n',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     '        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());\n', '        ;\n',
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('a new worker is pinned to one audio core of its own, round the cores', 'src/supervisor.c',
-     '        snprintf(env.cpus, sizeof(env.cpus), "%s", g_audio_cpus);\n',
+     '        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());\n',
      '        snprintf(env.cpus, sizeof(env.cpus), "%d", w->k % 3 + 1);\n',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
     ('the daemon is not kept on the reserved core', 'src/supervisor.c', '        pin_self(&reserved);\n', '',
-     'four_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+     'three_workers_on_a_four_core_mask_each_run_on_all_three_audio_cores_and_the_daemon_on_the_reserved_one'),
+    # lending the reserved core while the audio threads outnumber the audio cores (plugin-hostd#447)
+    ('the reserved core is never lent', 'src/placement.c',
+     '    return audio > 0 && reserved > 0 && threads > audio;\n',
+     '    return audio > 0 && reserved > 0 && threads > audio + CPU_SETSIZE;\n',
+     'the_reserved_core_is_lent_only_while_the_audio_threads_outnumber_the_audio_cores', "placement"),
+    ('the running workers are not moved when the reserved core is lent', 'src/supervisor.c',
+     '                proc_repin(g_workers[n]->pid, from, to);\n', '                ;\n',
+     'a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back'),
+    ('the tick never counts again, so the reserved core is never given back', 'src/supervisor.c',
+     '    (void)policy_cpus();\n', '',
+     'a_fourth_audio_thread_on_three_audio_cores_borrows_the_reserved_core_and_gives_it_back'),
+    ('a pool counts one audio thread for all its instances', 'src/supervisor.c',
+     '    return w->ninst > 0 ? w->ninst : 1;\n', '    return 1;\n',
+     'a_pool_counts_one_audio_thread_per_instance'),
     ('worker_env cpus are overridden by the policy', 'src/supervisor.c',
      '    if (g_audio_cpus[0] && !env.cpus[0])\n', '    if (g_audio_cpus[0])\n',
      'a_format_given_cpus_by_worker_env_is_not_moved_by_the_policy'),
@@ -1927,6 +1941,13 @@ SABOTAGE = [
     ("under first-use a store record of other code is the plugin's verdict (plugin-hostd#424)", "src/qualcost.c",
      "        f->same = 0;\n", "        f->same = 1;\n",
      "a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112"),
+    # an instrument's saved state loads back through the daemon (#446): a real LV2 (mda Piano) and a real CLAP (Surge XT)
+    ("preset_save is not relayed to the worker that holds the instance", "src/verbs.c",
+     "    EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE, EFFECT_BYPASS,", "    EFFECT_PRESET_LOAD, EFFECT_BYPASS,",
+     "an_lv2_instrument_saves_and_loads_back_its_values", "presets"),
+    ("preset_load is not relayed to the worker that holds the instance", "src/verbs.c",
+     "    EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE, EFFECT_BYPASS,", "    EFFECT_PRESET_SAVE, EFFECT_BYPASS,",
+     "a_clap_instrument_saves_and_loads_back_its_values", "presets"),
 ]
 
 
@@ -2174,6 +2195,10 @@ def run_test(tree, name, jack=False):
     # a sabotaged timing proof is judged as on a quiet node: on a loaded runner its miss would warn and pass, and the
     # arm would read as decoration (ruling 2026-11-11; the load is faked to 0 for the arm and its control alike)
     env = dict(os.environ, ONLY=name, PLUGIN_HOSTD=os.path.join(tree, DAEMON_TEST), FAKE_HOST=FAKE, HOSTD_TEST_LOADAVG="0")
+    if jack == "presets":
+        # the instruments' round trip runs in the same namespace as the jack tests, its own file of tests/
+        env.update(JACK_E2E_PY="preset_round_trip_e2e.py",
+                   PLUGIN_HOSTD_PROBE=os.environ.get("PLUGIN_HOSTD_PROBE") or os.path.join(ROOT, "plugin-hostd-probe"))
     cmd = [os.path.join(ROOT, "tests", "jack_e2e.sh")] if jack else [sys.executable, os.path.join(ROOT, "tests", "daemon_test.py")]
     p = subprocess.run(cmd, env=env, cwd=ROOT, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stdout
@@ -2199,7 +2224,9 @@ def selected(entry, index):
         return "skip sabotage (no FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE of omx-clap-host): %s" % what
     if jack == "info" and not os.environ.get("FAKE_CLAP"):
         return "skip sabotage (no FAKE_CLAP of omx-clap-host): %s" % what
-    if jack in ("jack", "lv2", "meters", "info") and not os.environ.get("OMX_CLAP_HOST"):
+    if jack == "presets" and not (os.environ.get("SURGE_CLAP") and os.environ.get("MDA_PIANO_URI")):
+        return "skip sabotage (no SURGE_CLAP and MDA_PIANO_URI, make test-preset-round-trip's instruments): %s" % what
+    if jack in ("jack", "lv2", "meters", "info", "presets") and not os.environ.get("OMX_CLAP_HOST"):
         return "skip sabotage (no OMX_CLAP_HOST): %s" % what
     if entry[5:] == ("lv2",) and not all(os.environ.get(v) for v in ("MOD_HOST", "LV2_DIR", "LV2_URI", "LV2_BUNDLE", "LV2_PARAM")):
         return "skip sabotage (no LV2 bundle to drive mod-host with): %s" % what
@@ -2207,7 +2234,7 @@ def selected(entry, index):
 
 
 # the arms that start a jack server of their own: one at a time, whatever the number of jobs
-JACK_KINDS = ("jack", "lv2", "meters", "info")
+JACK_KINDS = ("jack", "lv2", "meters", "info", "presets")
 
 
 def run_arm(job):
