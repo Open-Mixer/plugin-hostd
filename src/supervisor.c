@@ -5193,6 +5193,16 @@ static void plans_regroup(int id, int64_t now, int arm)
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
 }
 
+static int rack_plan(int rack, char **segments, char **reasons, char **running);
+
+/*
+ * The host-wide plan (owner ruling 2026-12-08): one record per chain the planner placed, in the order of their numbers,
+ * <chain>:<planned>:<running>: every plan, and every rack an auto add placed that no plan of the same number holds
+ * (rack_plan; a packed worker's racks among them, the planner design v2.1 slice (b)).
+ *
+ * PRE: none.
+ * POST: "resp <n>" and the n records, malloc'd; NULL for no memory; nothing else is written.
+ */
 char *sup_plan_get_all(void)
 {
     size_t used = 0, cap = 64;
@@ -5206,18 +5216,22 @@ char *sup_plan_get_all(void)
         return NULL;
     }
     body[0] = '\0';
-    for (n = 0; n < g_plan_top && !failed; n++)
+    for (n = 0; n < MAX_INSTANCE && !failed; n++)
     {
         const plan_t *p = g_plan[n];
-        char *runs;
+        char *planned = NULL, *runs = NULL;
+        int got = 1;
 
-        if (!p)
+        if (p)
+            runs = running_segments(p->ids, p->n);
+        else if ((got = rack_plan(n, &planned, NULL, &runs)) == 0)
             continue;
-        runs = running_segments(p->ids, p->n);
-        if (!runs)
+        if (got < 0 || !runs || (!p && !planned))
             failed = 1;
         else
-            put(&body, &used, &cap, " %d:%s:%s", n, p->graph_segments ? p->graph_segments : p->segments, runs);
+            put(&body, &used, &cap, " %d:%s:%s", n, p ? (p->graph_segments ? p->graph_segments : p->segments) : planned,
+                runs);
+        free(planned);
         free(runs);
         failed |= !body;
         count++;
@@ -5237,19 +5251,25 @@ char *sup_plan_get_all(void)
     return reply;
 }
 
+/* the plan of a chain: the last plan's, else the plan of a rack an auto add placed (rack_plan), else -532 */
 char *sup_plan_get(int id)
 {
     plan_t *p = (id >= 0 && id < MAX_INSTANCE) ? g_plan[id] : NULL;
     size_t used = 0, cap = 64;
-    char *buf, *cores;
+    char *buf, *cores, *segments = NULL, *reasons = NULL;
+    int got = 1;
 
-    if (!p)
+    if (!p && (got = rack_plan(id, &segments, &reasons, NULL)) == 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_PLAN_RESP);
-    cores = plan_cores(p->segments);
+    if (got < 0)
+        return NULL;
+    cores = plan_cores(p ? p->segments : segments);
     buf = cores ? malloc(cap) : NULL;
     if (buf)
-        put(&buf, &used, &cap, "resp 0 %s %s %s", p->segments, p->reasons, cores);
+        put(&buf, &used, &cap, "resp 0 %s %s %s", p ? p->segments : segments, p ? p->reasons : reasons, cores);
     free(cores);
+    free(segments);
+    free(reasons);
     return buf;
 }
 
@@ -5637,6 +5657,76 @@ static int rack_join(int rack, int id, const char *request)
     r->n++;
     g_rack_of[id] = rack + 1;
     return 0;
+}
+
+/*
+ * The plan of a rack whose chain the planner placed: an add (or a place) of one of its members asked for auto (the
+ * planner design v2.1 slice (b): such a chain runs in a packed worker, and plan_get answers for it as for a plan).
+ * planned is what the adds decided: the members in signal order, joined by commas where one chain holds them; reasons
+ * are the planner's judgement of the same members (planner_plan, as plan_graph makes it, without the live graph); running
+ * is running_segments. A rack of more than PLANNER_MEMBERS_MAX members is read up to that many.
+ *
+ * PRE: none; any of segments, reasons and running may be NULL for not wanted.
+ * POST: 0 when no member of the rack asked for auto, nothing written; 1 with each wanted text malloc'd; -1 for no memory,
+ *       nothing left allocated. No worker, chain, plan or rack changes.
+ */
+static int rack_plan(int rack, char **segments, char **reasons, char **running)
+{
+    const rack_t *r = rack >= 0 && rack < MAX_INSTANCE ? g_rack[rack] : NULL;
+    int ids[PLANNER_MEMBERS_MAX], n = 0, k, autos = 0;
+    size_t used = 0, cap = 64;
+    char *seg = NULL, *rea = NULL, *run = NULL;
+
+    for (k = 0; r && k < r->n && n < PLANNER_MEMBERS_MAX; k++)
+        if (g_inst[r->m[k].id])
+        {
+            ids[n++] = r->m[k].id;
+            autos |= !strcmp(r->m[k].request, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO);
+        }
+    if (!autos)
+        return 0;
+    if (segments && (seg = malloc(cap)))
+    {
+        seg[0] = '\0';
+        for (k = 0; k < n && seg; k++)
+        {
+            const instance_t *i = g_inst[ids[k]], *prev = k ? g_inst[ids[k - 1]] : NULL;
+
+            put(&seg, &used, &cap, "%s%d", k ? (prev->chain && prev->chain == i->chain ? "," : ";") : "", ids[k]);
+        }
+    }
+    if (reasons)
+    {
+        planner_member_t m[PLANNER_MEMBERS_MAX];
+        planner_history_t h[PLANNER_MEMBERS_MAX];
+        planner_settings_t s;
+        planner_plan_t pp;
+
+        g_qual = qualcost_open();
+        for (k = 0; k < n; k++)
+            plan_member(g_inst[ids[k]], &m[k], &h[k]);
+        qualcost_close(g_qual);
+        g_qual = NULL;
+        plan_settings(&s);
+        if (planner_plan(&s, m, n, &pp) == 0)
+            rea = plan_text(planner_format_reasons, m, &pp, 0);
+    }
+    if (running)
+        run = running_segments(ids, n);
+    if ((segments && !seg) || (reasons && !rea) || (running && !run))
+    {
+        free(seg);
+        free(rea);
+        free(run);
+        return -1;
+    }
+    if (segments)
+        *segments = seg;
+    if (reasons)
+        *reasons = rea;
+    if (running)
+        *running = run;
+    return 1;
 }
 
 /* the placement an instance runs in now, as a reply names it: own, chain or pool:<name> (a full pool's sibling is its pool) */

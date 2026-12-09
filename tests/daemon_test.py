@@ -6208,6 +6208,34 @@ def a_crash_in_a_packed_worker_quarantines_its_member_and_the_next_add_of_it_run
 
 
 @test
+def plan_get_lists_the_racks_auto_placed_and_answers_the_plan_of_one():
+    """owner ruling 2026-12-08: plan_get with no chain is THE host-wide plan. A rack whose chain an auto add placed (a
+    packed worker's included) is a chain the planner placed: a record <rack>:<planned>:<running> beside the plans, and
+    plan_get <rack> answers its plan as for a plan, never -532. A rack only a person placed is the person's, not the
+    planner's, and stays -532"""
+    p, d = place_daemon()
+    try:
+        d.expect("plan_get", "resp 0")
+        for rack in (1, 2, 3):
+            placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+        placed(d.send("add %s 12 to 2" % clap_n(p, 4)))
+        placed(d.send("add %s 9 to 9 place=own" % clap_n(p, 1)))
+        for i in (1, 2, 3, 12, 9):
+            d.wait_up(i)
+        check(d.holder(12)[1]["place"].startswith("pack:"), "the racks run packed: %s" % d.workers())
+        d.expect("plan_get", "resp 3 1:1:1 2:2,12:2,12 3:3:3")
+        r = d.send("plan_get 2")
+        words = without_cores(r).split()
+        check(words[2] == "2,12" and len(words) == 4, "plan_get 2 answers the rack's plan, its segments and reasons: %r" % r)
+        check(r.split()[-1] == "-,-", "and its cores: %r" % r)
+        d.expect("plan_get 9", "resp -532")
+        d.expect("plan_get 4", "resp -532")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
 def a_person_chain_runs_in_a_worker_of_its_own_never_packed():
     """a placement a person named is pinned (the planner design v2.1 section 1): place=chain keeps the rack's chain in
     its own worker, chain:<rack>, and never in a packed one"""
