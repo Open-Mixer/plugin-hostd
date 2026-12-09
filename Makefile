@@ -1132,8 +1132,8 @@ test-contract: $(PROBE)
 # a value typed here instead of read goes red. It says which of those two the directory moved (none: a green proves
 # nothing here). The tree is never written.
 perturb-contract:
-	@test -n "$(OMX_CONTRACT_INC)" && test -f "$(OMX_CONTRACT_INC)/omxcontract/omx_contract_limits.h" \
-	  || { echo "perturb-contract: OMX_CONTRACT_INC must name an include directory holding omxcontract/omx_contract_limits.h" >&2; exit 2; }
+	@test -n "$(OMX_CONTRACT_INC)" && test -f "$(OMX_CONTRACT_INC)/omxcontract/omx_contract.h" \
+	  || { echo "perturb-contract: OMX_CONTRACT_INC must name an include directory holding omxcontract/omx_contract.h" >&2; exit 2; }
 	@set -e; inc=$$(cd '$(OMX_CONTRACT_INC)' && pwd); tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	tar -C '$(CURDIR)' --exclude=.git -cf - . | tar -C "$$tmp" -xf -; rm -f "$$tmp/$(PROBE)" "$$tmp/$(GEN)"; \
 	$(MAKE) -C "$$tmp" --no-print-directory CONTRACT_CFLAGS="-I$$inc $(CONTRACT_CFLAGS)" OMXDSP_CFLAGS="-I$$inc $(OMXDSP_CFLAGS)" $(PROBE) $(GEN); \
@@ -1149,7 +1149,7 @@ test-perturb-contract:
 	$(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/unmoved"; \
 	$(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/moved"; \
 	rc=0; $(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/missing" >/dev/null 2>&1 || rc=$$?; \
-	test "$$rc" = 2 || { echo "test-perturb-contract: a directory without omx_contract_limits.h was not refused with exit 2 (rc $$rc)" >&2; exit 1; }; \
+	test "$$rc" = 2 || { echo "test-perturb-contract: a directory without omx_contract.h was not refused with exit 2 (rc $$rc)" >&2; exit 1; }; \
 	echo "test-perturb-contract: ok"
 
 # the probe output: its three fixtures validate and five broken copies of the first are refused
