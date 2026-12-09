@@ -399,7 +399,7 @@ handed follows its note input's dialect: a CLAP-dialect plugin gets each member 
 and controller 74 as per-note `TUNING`, `PRESSURE` and `BRIGHTNESS` expressions on the note id sounding on that channel
 (Surge XT); a plugin that declares MIDI MPE gets the stream raw and reads the zone itself; one that reads MIDI and
 declares no MPE (every LV2 instrument through the adapter, Pianoteq's included) gets MIDI 1.0's downgrade, every member
-channel merged onto the zone's master. `make test-clap-host-mpe` proves it through the daemon under a private JACK2 on
+channel merged onto the zone's master. The `test-clap-host-mpe` target (BUILDING.md) proves it through the daemon under a private JACK2 on
 the dummy driver at 48, 96 and 192 kHz, reading the worker's note trace (`OMX_CLAP_NOTE_TRACE`, which the daemon's
 environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap-core#322).
 
