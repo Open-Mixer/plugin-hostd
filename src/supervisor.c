@@ -72,6 +72,9 @@ typedef struct POOLCFG_T {
 static conf_t g_conf;
 static worker_t **g_workers;
 static int g_nworkers, g_capworkers, g_next_k = 1;
+/* how many workers worker_free took out of g_workers, ever: a tick that copied the table knows none of the copy went
+ * while this has not moved */
+static unsigned long g_workers_freed;
 static instance_t *g_inst[MAX_INSTANCE];
 /* zero pages until an instance touches its entry, and nothing that can run out */
 static meta_t g_meta[MAX_INSTANCE];
@@ -600,6 +603,7 @@ static void worker_free(worker_t *w)
             g_workers[n] = g_workers[--g_nworkers];
             break;
         }
+    g_workers_freed++;
     if (w->chain && w->chain->w == w)
         w->chain->w = NULL;
     snprintf(path, sizeof(path), "%s/world-w%d", g_root, w->k);
@@ -1978,6 +1982,10 @@ static void abi_isolate(void)
     int ids[MAX_REPORTS], from[MAX_REPORTS];
     int n, k, total = 0;
 
+    /* almost every tick no worker reported anything: one lock-free read instead of a lock and a walk of every socket
+     * for each worker (plugin-hostd#377) */
+    if (!relay_reports_waiting())
+        return;
     for (n = 0; n < g_nworkers && total < MAX_REPORTS; n++)
         if (g_workers[n]->state == W_UP && g_workers[n]->fb_fd >= 0)
         {
@@ -2016,6 +2024,9 @@ static void moved_dirty(void)
     int n, k;
     const int64_t now = proc_now_ms();
 
+    /* as abi_isolate: the workers are asked only when some report waits */
+    if (!relay_reports_waiting())
+        return;
     for (n = 0; n < g_nworkers; n++)
         if (g_workers[n]->state == W_UP && g_workers[n]->fb_fd >= 0)
         {
@@ -2039,6 +2050,7 @@ void sup_tick(void)
     int64_t now = proc_now_ms();
     worker_t *list[1024];
     int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
+    const unsigned long freed = g_workers_freed;
 
     sup_pins_poll();
     proc_term_poll();
@@ -2049,10 +2061,12 @@ void sup_tick(void)
     for (n = 0; n < count; n++)
     {
         worker_t *w = list[n];
-        int i, found = 0;
+        int i, found = g_workers_freed == freed;
 
-        for (i = 0; i < g_nworkers; i++)
-            found |= g_workers[i] == w;
+        /* a worker of the copy is looked for in the table only once some worker was freed since the copy was taken: until
+         * then every one is still there, and the walk of the table for each (plugin-hostd#377) is skipped */
+        for (i = 0; !found && i < g_nworkers; i++)
+            found = g_workers[i] == w;
         if (!found)
             continue;
         if (w->state == W_UP && (exited || w->pid <= 0) && proc_dead(w->pid))

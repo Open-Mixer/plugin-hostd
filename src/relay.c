@@ -84,6 +84,33 @@ static int g_client_broken;
 static int g_wake[2] = { -1, -1 };
 static source_t *g_src;
 static int g_nsrc, g_capsrc;
+/* the abi_clobber and value-move reports kept in every source and not taken yet: the sum of their nabi and nmoved,
+ * written under g_lock and read without it, so the supervisor's idle tick asks each worker only when one waits
+ * (plugin-hostd#377: asking each of 96 workers every tick was most of the daemon's own CPU) */
+static int g_reports;
+
+/* the report count after a change of `delta` reports; g_lock is held */
+static void reports_add(int delta)
+{
+    __atomic_store_n(&g_reports, g_reports + delta, __ATOMIC_RELEASE);
+}
+
+/* the report count checked against the sources and set to what they hold, said on stderr when it was not; g_lock is
+ * held. Called where every source is walked anyway, so the check costs no walk of its own.
+ * post: g_reports == the sum of nabi + nmoved over g_src */
+static void reports_check(void)
+{
+    int i, held = 0;
+
+    for (i = 0; i < g_nsrc; i++)
+        held += g_src[i].nabi + g_src[i].nmoved;
+    if (held != g_reports)
+    {
+        fprintf(stderr, "plugin-hostd: relay: %d reports counted, %d held; the count is set to what is held\n", g_reports,
+                held);
+        __atomic_store_n(&g_reports, held, __ATOMIC_RELEASE);
+    }
+}
 
 static size_t (*g_prefix)(char *buf, size_t size);
 
@@ -219,6 +246,7 @@ static void abi_seen(source_t *s, const char *line)
         s->capabi = cap;
     }
     s->abi[s->nabi++] = (int)id;
+    reports_add(1);
 }
 
 /* a param_set line the worker wrote: its instance is kept for the supervisor until it takes it; past memory, none is kept
@@ -248,6 +276,7 @@ static void moved_seen(source_t *s, const char *line)
         s->capmoved = cap;
     }
     s->moved[s->nmoved++] = (int)id;
+    reports_add(1);
 }
 
 /* a line the watch waits for is kept; g_lock is held */
@@ -618,6 +647,7 @@ int relay_abi_clobbers(int fd, int *ids, int max)
             /* what did not fit waits for the next call */
             memmove(g_src[i].abi, g_src[i].abi + n, (size_t)(g_src[i].nabi - n) * sizeof(int));
             g_src[i].nabi -= n;
+            reports_add(-n);
             break;
         }
     pthread_mutex_unlock(&g_lock);
@@ -636,10 +666,16 @@ int relay_param_moves(int fd, int *ids, int max)
                 ids[n] = g_src[i].moved[n];
             memmove(g_src[i].moved, g_src[i].moved + n, (size_t)(g_src[i].nmoved - n) * sizeof(int));
             g_src[i].nmoved -= n;
+            reports_add(-n);
             break;
         }
     pthread_mutex_unlock(&g_lock);
     return n;
+}
+
+int relay_reports_waiting(void)
+{
+    return __atomic_load_n(&g_reports, __ATOMIC_ACQUIRE) > 0;
 }
 
 static void watch_init(void)
@@ -715,11 +751,16 @@ void relay_instance_gone(int id)
             if (g_src[i].abi[n] == id)
             {
                 g_src[i].abi[n--] = g_src[i].abi[--g_src[i].nabi];
+                reports_add(-1);
             }
         for (int n = 0; n < g_src[i].nmoved; n++)
             if (g_src[i].moved[n] == id)
+            {
                 g_src[i].moved[n--] = g_src[i].moved[--g_src[i].nmoved];
+                reports_add(-1);
+            }
     }
+    reports_check();
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -736,12 +777,14 @@ void relay_remove(int fd)
             if (!g_src[i].eof)
                 drain(&g_src[i]);
             gestures_end(&g_src[i]);
+            reports_add(-(g_src[i].nabi + g_src[i].nmoved));
             free(g_src[i].buf);
             free(g_src[i].abi);
             free(g_src[i].moved);
             g_src[i] = g_src[--g_nsrc];
             break;
         }
+    reports_check();
     close(fd);
     pthread_mutex_unlock(&g_lock);
     wake();
