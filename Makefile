@@ -144,7 +144,7 @@ LDFLAGS += -Wl,--no-undefined
 
 # source and object files
 SRC = src/main.c src/conf.c src/proc.c src/confine.c src/supervisor.c src/verbs.c src/pins.c src/pin_words.c src/relay.c src/formats.c src/lv2.c \
-      src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c
+      src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c
 OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
@@ -565,7 +565,7 @@ test-no-sha256-copy:
 	  echo "FAIL the sabotage arm: a planted SHA-256 is not found"; exit 1; fi
 	@echo "ok   SHA-256 is libcrypto's, and a planted copy is found"
 
-test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path check-no-moved-packages test-no-backcompat
+test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
@@ -875,6 +875,22 @@ test-preset-round-trip: $(PROG_TEST) plugin-hostd-probe tests/stress.clap tests/
 # test-jack against JACK2's jackd (the server Zynthian runs) instead of pipewire's own jack implementation
 test-jack2:
 	$(MAKE) test-jack JACK_SERVER=jackd
+
+# the daemon's own JACK client, the observer of the grouping planner (design v2.1, slice (a); tests/observe_e2e.py): a
+# branch wired live is logged as a sibling and no worker moves; on PipeWire's jack (default) or JACK2's jackd
+test-observe: $(PROG_TEST) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=observe_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
+
+test-observe-jack2:
+	$(MAKE) test-observe JACK_SERVER=jackd
+
+# whether the jack server runs separate clients in parallel (the grouping planner, design v2.1 §5 2c; owner ruling Q6:
+# measured first, published either way; docs/groupings.md, Parallel clients by server): PAR_N stress instances spinning
+# PAR_HOG_US each, as own, pool and chain, the server's DSP load over the floor; prints PARALLELISM-ROW <json>
+bench-parallelism: $(PROG_TEST) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=parallelism_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
 
 # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: a lower layer tests
 # against nothing above it, so the tests that need this daemon live here): layout pinning with require_pins 1
@@ -1201,6 +1217,11 @@ test-bundle-rule: $(PROG_TEST) $(SCANDIR_LISTING)
 # (plugin-qualify#9)
 test-search-path: $(PROG_TEST)
 	sh tests/search_path_test.sh ./$(PROG_TEST)
+
+# plugin-hostd --check=<file> and the release check of shipped settings files, tools/check-confs.sh (the grouping
+# planner, design v2.1 §6): a file naming a retired setting is refused, and so is a set that ships one
+test-check-conf: $(PROG_TEST)
+	sh tests/check_conf_test.sh ./$(PROG_TEST)
 
 # the backward-compatibility paths the owner rule removed stay gone (tests/no-backcompat.sh)
 .PHONY: test-no-backcompat

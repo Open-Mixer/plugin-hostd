@@ -30,7 +30,11 @@ chip.
   `chain` or a `plan` says which plugins a worker holds.
 - **Chain.** Plugins in series inside one worker, declared by `chain` or by a segment of a `plan`. A worker that runs a
   chain in one JACK client (omx-clap-host) passes the sound from one plugin to the next in memory; one that does not
-  (mod-host) keeps a client per plugin. One crash stops the whole chain.
+  (mod-host) keeps a client per plugin. One crash stops the whole chain. A chain in one client is one thread, so its
+  block costs the sum of its members: only plugins in series belong in it.
+- **Sibling.** A plugin that takes no output of the one before it: an instrument, or a plugin with no main audio input.
+  Siblings run side by side, so the planner never chains them; under `auto` a sibling in a rack runs in the rack's pool,
+  where JACK runs each client in parallel and the block costs the largest of them, not the sum.
 - **Pool.** A shared worker named by the placement `pool:<name>`. It takes plugins that may share a worker wherever they
   sit in the signal path, so each does not need a worker of its own. A full pool, `pool_max` instances (8 by default),
   opens a sibling, `<name>#2`.
@@ -119,13 +123,17 @@ refuses (a width its head does not take) is added `own` instead, as Zynthian add
 
 ### Plan
 
-H2, `grouping on`, pins checked, a verdict per plugin, then `plan 1 <instances>`.
+H2, pins checked, a verdict per plugin, then `plan 1 <instances>`.
 
 plugin-hostd's planner reads each plugin's pin and cost, and its running history on this machine, and decides which
 runs of consecutive plugins share a worker. A run of two or more becomes a chain of place `chain:1.<k>`, `k` counting
 the segments from 0. A plugin that shares with no neighbour, an isolated one among them, is placed `own`. `plan_get`
-says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). With the setting
-`grouping` off, the default, the plan is only answered and nothing moves.
+says why each plugin was left alone ([the domain plugin-hostd/grouping](../contract.d/plugin-hostd/grouping/grouping.json) lists the reasons). A plan places
+the plugins that are not running and never moves one that runs (the grouping planner, design v2.1, slice (a)); the plan
+row adds its plugins before it plans them, so it runs them as the individual row does until a later slice moves running
+plugins, and the daemon logs the plan beside what runs ([the guide](guide.md) gives the line). A sibling, a plugin that takes no output of the one before it by its descriptor, starts a segment of its own
+and says `sibling`; the plugins in series after it join it, so an instrument heads the chain of its effects, and two
+instruments are two segments, never one chain ([the guide](guide.md#the-running-history)).
 
 `grp8` runs comp, drive, delay, drive, comp, comp, drive, delay, with every drive pinned isolated and the rest
 in-process. By the rules above that is seven segments: the two comps that sit next to each other share a worker, each
@@ -175,7 +183,9 @@ zynthian-ui#187 (the plugin card).
     add <plugin> to <rack> [place=auto|own|chain|pool[:<name>]]
 
 - **`auto` is the default.** plugin-hostd decides from the qualification store: the plugin's cost, its pin and its
-  isolation verdict, as the planner does today.
+  isolation verdict, as the planner does today. A sibling (owner ruling 2026-12-08: an instrument, or a plugin with no
+  main audio input, by its descriptor) goes to the rack's pool, `pool:rack<rack>`, never its chain, and says `sibling`;
+  its cost is never added to the chain's.
 - **Every reply names the placement chosen and its reason**, under `auto` too, for example
   `placed own: pinned, needs isolation (verdict <date>)`.
 - **A conflict decided by performance:** the person's choice wins, and the reply notes the measured cost.
@@ -230,9 +240,44 @@ The two families, from the `modes` table of [bench/scenarios.json](../bench/scen
   omx-drive, omx-comp, every drive pinned isolated, under plugin-hostd only. Rows: individual, chain, plan and pool. It
   asks whether the planner keeps the isolation the pins ask for while costing close to a full chain.
 
+A plan places only plugins that are not running (the grouping planner, design v2.1, slice (a)), so a grouped row must
+plan BEFORE it adds: the fair benchmark declares the rack (`add … to <rack> place=auto`, or a plan made before the
+adds) and its rows are measured that way; a row that adds its plugins and then plans them waits for slice (b), which
+applies a plan to new adds, and until then runs them as the individual row does (owner ruling 2026-12-08). `plan_get`
+with no chain answers each plan beside what runs, so a row can show that its plan was applied.
+
 The individual and chain rows run with `require_pins 0`; the plan and pool rows with pins on, the daemon's own pin
 store holding the verdicts and no package pins. Other scenarios (`cvp`, mixed CLAP and LV2; `tp10`, third-party LV2
 effects) are listed in [bench/README.md](../bench/README.md#scenarios).
+
+Parallel clients by server
+--------------------------
+
+A chain is one JACK client, one thread, its members in series: its cost is the sum of theirs. Separate clients are
+woken by the server on as many cores as are ready, so their cost is the largest of theirs, when the server runs them in
+parallel. The grouping planner prices them so (design v2.1 §5); the console runs its workers on PipeWire's jack
+(`pipewire-jack`) and Zynthian and the benchmark on JACK2, so the premise is measured on both
+(`make bench-parallelism [JACK_SERVER=jackd]`, [tests/parallelism_e2e.py](../tests/parallelism_e2e.py)): 8 instances of
+the test plugin `tests/stress.clap`, each spinning 400 µs in every process call, at 48000 Hz and 256 frames (a
+5333 µs period: one instance is 7.5 % of it, eight in series 60.0 %), as 8 workers (`own`), one worker of 8 clients
+(`pool:p`) and one chain (`chain:1`), none linked, in a private server. The figure is the rise of the server's DSP load
+(`jack_cpu_load`) over the same arrangement with the spin at 0, the median of 0.25 s readings over 6 s. The run proves
+its injection: a chain that does not rise to half of the serial 60 % prints no row (sabotage: the spin written to
+another parameter, a rise of -0.5 %, refused).
+
+| Server | CPU, threads | own | pool | chain | Separate clients |
+|---|---|---|---|---|---|
+| PipeWire 1.6.12 | AMD Ryzen 7 PRO 8700GE, 16 (other jobs running) | 7.9, 8.7 % | 8.0, 8.2 % | 60.0, 60.1 % | in parallel |
+| JACK2 1.9.22 | AMD Ryzen 7 PRO 8700GE, 16 (other jobs running) | 7.5, 7.7, 7.5 % | 7.7, 7.6, 7.6 % | 60.0, 60.0, 60.0 % | in parallel |
+| PipeWire 1.6.12 | Intel Pentium Gold 8505, 6 (idle) | 14.1, 13.6 % | 13.7, 13.4 % | 59.2, 58.8 % | in parallel |
+| JACK2 1.9.22 | Intel Pentium Gold 8505, 6 (idle) | 14.3, 14.3 % | 14.3, 14.3 % | 60.2, 60.1 % | in parallel |
+
+Measured 2026-12-08, each figure one run. PipeWire runs separate pipewire-jack clients in parallel as JACK2 does: 8
+clients cost one to two instances' time (two on 6 threads, one P-core and four E-cores), the chain the sum of eight, on
+both servers alike. So the planner's "parallel = max" holds on the console's server too, and its cost model needs no
+chains-only fallback there. Not measured: clients linked in series and joins (the order the graph imposes), the console's
+own node group and quantum, real instruments (the fair benchmark's rows, on both servers, are a later slice), and the
+Pi.
 
 What each row measures
 ----------------------

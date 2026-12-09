@@ -95,10 +95,21 @@ static int alone_reason(const planner_settings_t *s, const planner_member_t *m)
     return PLANNER_REASON_NONE;
 }
 
+/* whether a reason is one of the rules that leave a member alone whatever its neighbours */
+static int is_alone_reason(int r)
+{
+    return r >= PLANNER_REASON_REFUSED && r <= PLANNER_REASON_COST_OVER;
+}
+
 /* the median of the costs the segment holds that are known; 0 when none is: a member of unknown cost counts as that */
 int planner_alone_reason(const planner_settings_t *s, const planner_member_t *m)
 {
     return alone_reason(s, m);
+}
+
+int planner_sibling(const planner_member_t *m)
+{
+    return m->sibling != 0;
 }
 
 double planner_member_cost(const planner_member_t *m)
@@ -121,6 +132,25 @@ static double assumed_cost(const planner_member_t *m, int first, int count)
     if (!n)
         return 0;
     return n % 2 ? known[n / 2] : (known[n / 2 - 1] + known[n / 2]) / 2;
+}
+
+/* planner_plan's postcondition, checked on every plan it answers: the lengths add to n, no member but a segment's first
+ * is a sibling, and every sibling after the first member that no rule leaves alone says sibling. A plan that breaks it
+ * is a defect of the rules above; it is answered as -1, never applied. */
+static int plan_post(const planner_member_t *m, int n, const planner_plan_t *out)
+{
+    int k, j, at = 0;
+
+    for (k = 0; k < out->nseg; at += out->seg_len[k++])
+        for (j = at + 1; j < at + out->seg_len[k] && j < n; j++)
+            if (planner_sibling(&m[j]))
+                return -1;
+    if (at != n)
+        return -1;
+    for (k = 1; k < n; k++)
+        if (planner_sibling(&m[k]) && out->reason[k] != PLANNER_REASON_SIBLING && !is_alone_reason(out->reason[k]))
+            return -1;
+    return 0;
 }
 
 int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, planner_plan_t *out)
@@ -151,7 +181,16 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
             sum = 0;
             continue;
         }
-        if (open)
+        /* a sibling takes no output of the member before it: it starts a segment of its own, whatever follows, and
+         * says so; the first member has nothing before it (the precondition) */
+        if (k > 0 && planner_sibling(&m[k]))
+        {
+            if (open)
+                out->seg_len[out->nseg++] = open;
+            out->reason[k] = PLANNER_REASON_SIBLING;
+            open = 0;
+        }
+        else if (open)
         {
             double own = cost == PLANNER_COST_UNKNOWN ? assumed_cost(m, first, open) : cost;
 
@@ -198,14 +237,12 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
                 out->reason[j] = PLANNER_REASON_HISTORY_UNAVAILABLE;
             else if (len == 1)
                 out->reason[j] = PLANNER_REASON_NO_NEIGHBOUR;
-            else if (!s->grouping_on)
-                out->reason[j] = PLANNER_REASON_GROUPING_OFF;
             else if (member_cost(&m[j]) == PLANNER_COST_UNKNOWN)
                 out->reason[j] = PLANNER_REASON_COST_ASSUMED;
         }
         k += len;
     }
-    return 0;
+    return plan_post(m, n, out);
 }
 
 /* ---------------------------------------------------------------- the text of a plan */
