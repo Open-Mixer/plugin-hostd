@@ -231,7 +231,9 @@ static const format_t g_builtin[] = {
      * error of its add is the adapter's refusal. What does not: the adapter opens the bundle through the LV2 world, so the pin
      * holds only in a world narrowed to the plugin's bundle (pinned_own_only, narrow_world, world_env, pin_collect), and the
      * layout is not checked: the pin of an LV2 plugin is the layout of its ports, which is not the layout of the CLAP
-     * parameters the adapter presents, so a pin_expect would refuse every pin plugin-qualify wrote. */
+     * parameters the adapter presents, so a pin_expect would refuse every pin plugin-qualify wrote. The adapter walks
+     * LV2_PATH at every add, so a chain's or a pool's world grows by the member that joins (world_grows), where mod-host
+     * loads its world once at its start. */
     {
         .name = PHD_FORMAT_LV2_CLAP,
         .routed = 1,
@@ -246,6 +248,7 @@ static const format_t g_builtin[] = {
         .binary = lv2_binary,
         .layout_check = 0,
         .pinned_own_only = 1,
+        .world_grows = 1,
         .native_instance_verbs = 1,
         .adapter = 1,
         .native_chain = 1,
@@ -296,6 +299,8 @@ int formats_register(const format_t *f)
         return reject(f, "has an empty prefix");
     if (f->narrow_world && !f->world_env)
         return reject(f, "narrows its world but names no world_env to carry it");
+    if (f->world_grows && (!f->pinned_own_only || !f->narrow_world))
+        return reject(f, "grows a shared worker's world but narrows no world to the plugins of its worker");
     if (!f->native_instance_verbs && !f->param_info)
         return reject(f, "does not answer the instance verbs and has no param_info for the daemon to answer with");
     for (n = 0; n < g_count; n++)

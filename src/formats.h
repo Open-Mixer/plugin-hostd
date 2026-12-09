@@ -76,8 +76,12 @@ typedef struct FORMAT_T {
      * 0, or -1 when it cannot be told; NULL for a format whose plugins get no descriptor */
     int (*binary)(const char *uri, const char *search, char *path, size_t size);
     int layout_check;               /**< the worker takes pin_expect before the add and pin_layout after it */
-    /** a pinned plugin runs in a worker of its own: the pin holds in no shared world */
+    /** a pinned plugin's pin holds only in a world narrowed to the plugins of its worker (narrow_world) */
     int pinned_own_only;
+    /** the worker finds each plugin by walking its world at that plugin's add, so a shared worker's narrowed world grows
+     * by the member that joins with no restart, and a pinned plugin of the row may share a chain or a pool
+     * (docs/placement.md, Pinned LV2 plugins in a shared worker); 0: a pinned plugin of the row runs alone */
+    int world_grows;
 
     /** the worker is omx-clap-host, which takes --thread-pool: a plugin whose pin grants the pool gets it, in a worker
      * of its own */

@@ -1527,15 +1527,22 @@ class Catalog:
 # ---------------------------------------------------------------- pins for the plan and pool modes
 
 
+def pin_key(uri):
+    """the uri a pin line of the daemon's pin store names: an LV2 plugin's bare URI, any other as the add names it"""
+    return uri[len("lv2:"):] if uri.startswith("lv2:") else uri
+
+
 def set_verdicts(store, verdicts):
     """the daemon's pin store with a verdict on the line of each uri in verdicts ({uri: word}), replacing any it had;
     the other lines as they were. Failed when a uri has no line: the daemon never learned it"""
     out, seen = [], set()
+    # the daemon keeps an LV2 plugin's pin under its bare URI, the uri an add names with lv2: before it
+    by_pin = {pin_key(u): u for u in verdicts}
     for line in store.splitlines():
         words = line.split()
-        if len(words) >= 4 and words[0] == "pin_set" and words[1] in verdicts:
-            seen.add(words[1])
-            line = " ".join([w for w in words if not w.startswith("verdict=")] + ["verdict=" + verdicts[words[1]]])
+        if len(words) >= 4 and words[0] == "pin_set" and words[1] in by_pin:
+            seen.add(by_pin[words[1]])
+            line = " ".join([w for w in words if not w.startswith("verdict=")] + ["verdict=" + verdicts[by_pin[words[1]]]])
         out.append(line)
     missing = sorted(set(verdicts) - seen)
     if missing:
@@ -1953,7 +1960,7 @@ def with_pin_words(store, uris, word):
     out = []
     for line in store.splitlines():
         words = line.split()
-        if len(words) >= 4 and words[0] == "pin_set" and words[1] in uris:
+        if len(words) >= 4 and words[0] == "pin_set" and words[1] in {pin_key(u) for u in uris}:
             line = " ".join([w for w in words if not w.startswith("pool=")] + [word])
         out.append(line)
     return "\n".join(out) + "\n"
