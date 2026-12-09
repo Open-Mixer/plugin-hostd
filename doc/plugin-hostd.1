@@ -14,6 +14,9 @@ plugin\-hostd \- supervisor of plugin host processes behind one mod\-host protoc
 .RB [ \-\-pin\-files =\fIuri\fR]
 .br
 .B plugin\-hostd
+.BR \-\-check =\fIfile\fR
+.br
+.B plugin\-hostd
 .RB [ \-V | \-h ]
 .SH DESCRIPTION
 .B plugin\-hostd
@@ -77,6 +80,13 @@ and the directory, then one
 and a name relative to it a line. Exit 1 when the files cannot be collected (the reason on stderr), 2 for a uri of no
 format. A qualifier writes its pins from this list.
 .TP
+.BR \-\-check =\fIfile\fR
+Read the settings file as the daemon reads it at start, check it, and exit: 0 and
+.IB file ": ok"
+on stdout for a file the daemon starts with, 1 for one it refuses, the line and the setting on stderr. A setting the
+daemon does not know is refused, a retired one too: there is no release that reads a retired setting and warns. A
+release runs it over every settings file its package set ships.
+.TP
 .BR \-n ", " \-\-nofork
 Accepted; the daemon never forks.
 .TP
@@ -95,7 +105,7 @@ or in
 one
 .\" BEGIN GENERATED protocol:man-keys
 .RI \(dq key " value" \(dq
-per line: mod_host, clap_host, lv2_worker, lv2_path, lv2_extra, clap_path, state_root, pin_mode, grouping, bind_address, placement, audio_cores, pin_store, pins_dir, descriptor_dir, probe, history_file, host_class, ask_unknown, ready_timeout_ms, rpc_timeout_ms, add_timeout_ms, backoff_base_ms, backoff_max_ms, storm_deaths, storm_window_ms, suspect_window_ms, checkpoint_ms, chain_form_timeout_ms, idle_ms, pool_max, history_window_s, history_save_s, history_regroup_s, ram_budget_mb, group_max, group_cost_max, group_rate, group_quantum, require_pins.
+per line: mod_host, clap_host, lv2_worker, lv2_path, lv2_extra, clap_path, state_root, pin_mode, bind_address, placement, audio_cores, pin_store, pins_dir, descriptor_dir, probe, history_file, host_class, ask_unknown, ready_timeout_ms, rpc_timeout_ms, add_timeout_ms, backoff_base_ms, backoff_max_ms, storm_deaths, storm_window_ms, suspect_window_ms, checkpoint_ms, chain_form_timeout_ms, idle_ms, pool_max, history_window_s, history_save_s, history_regroup_s, ram_budget_mb, group_max, group_cost_max, group_rate, group_quantum, require_pins.
 .\" END GENERATED protocol:man-keys
 .PP
 The protocol itself, its JSON and the schema of it are plugin\-hostd\-protocol's, in
