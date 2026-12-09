@@ -6208,6 +6208,50 @@ def a_crash_in_a_packed_worker_quarantines_its_member_and_the_next_add_of_it_run
 
 
 @test
+def an_unattributed_crash_of_a_packed_worker_starts_the_pack_again_as_a_pack():
+    """the planner design v2.1 slice (b), crash attribution per worker: a packed worker that dies with no culprit (a
+    kill from outside, no verb in flight) starts again as the pack it was, the same chains in ONE new process, each told
+    its own order, nobody quarantined, and the daemon logs why; plan_get still lists every rack. Only a second death of
+    the pack within storm_window_ms with no culprit splits it, each chain to a worker of its own, so that the next death
+    names its culprit"""
+    p, d = place_daemon()
+    try:
+        for rack in (1, 2, 3):
+            placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+        for rack in (1, 2, 3):
+            d.wait_up(rack)
+        k, w = d.holder(1)
+        check(w["place"].startswith("pack:") and sorted(w["inst"]) == [1, 2, 3], "three racks, one pack: %s" % d.workers())
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(died.endswith(" 1,2,3"), "the packed worker died with all three: " + died)
+        _, w1 = d.wait_up(1)
+        _, w2 = d.wait_up(2)
+        _, w3 = d.wait_up(3)
+        check(w1["place"] == w["place"] and w1["pid"] == w2["pid"] == w3["pid"] != w["pid"] and sorted(w1["inst"]) == [1, 2, 3],
+              "the pack started again as one worker, all three in it: %s" % d.workers())
+        check(len([x for x in d.workers().values() if x["state"] == "up"]) == 1, "and no other worker: %s" % d.workers())
+        check(not any(e.startswith("instance_quarantined") for e in d.events[mark:]), "nobody quarantined: %s" % d.events[mark:])
+        chain_lines = sorted(c for pid, c in p.received() if pid == str(w1["pid"]) and c.startswith("chain "))
+        check(chain_lines == ["chain 1 1", "chain 2 2", "chain 3 3"], "each chain's own order to the new process: %s" % chain_lines)
+        check(re.search(r"^plugin-hostd: %s %s died with no culprit: its members 1,2,3 start again together$" % (w["place"], k),
+                        d.log(), re.M), "the daemon says why the pack is a pack again: %s" % d.log()[-600:])
+        d.expect("plan_get", "resp 3 1:1:1 2:2:2 3:3:3")
+        # a second death of the pack with no culprit inside the storm window: each chain to a worker of its own
+        mark = d.mark()
+        os.kill(w1["pid"], signal.SIGKILL)
+        d.wait_event("worker_died %s " % k, since=mark)
+        owns = [runs_in(d, i, "own") for i in (1, 2, 3)]
+        check(len({x["pid"] for x in owns}) == 3, "the pack split, each chain alone: %s" % d.workers())
+        check(re.search(r"^plugin-hostd: %s %s died again with no culprit: each of its members 1,2,3 to a worker of its own$" %
+                        (w["place"], k), d.log(), re.M), "the daemon says why the pack split: %s" % d.log()[-600:])
+    finally:
+        d.close()
+        p.close()
+
+
+@test
 def plan_get_lists_the_racks_auto_placed_and_answers_the_plan_of_one():
     """owner ruling 2026-12-08: plan_get with no chain is THE host-wide plan. A rack whose chain an auto add placed (a
     packed worker's included) is a chain the planner placed: a record <rack>:<planned>:<running> beside the plans, and

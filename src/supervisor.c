@@ -255,6 +255,13 @@ static void note_death(int64_t *deaths, int *n, int64_t now)
     deaths[(*n)++] = now;
 }
 
+/* whether the worker is a packed one, pack:<k>: the chains of several racks that auto placed (the planner design v2.1
+ * slice (b)) */
+static int pack_place(const worker_t *w)
+{
+    return !strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX));
+}
+
 static int valid_place(const char *place)
 {
     return !strcmp(place, PHD_PLACE_OWN) ||
@@ -1568,10 +1575,22 @@ static void death_finish(worker_t *w, int in_flight)
                 quarantine(culprit, w);
                 move_to_own(culprit, now, 0);
             }
+            else if (w->ninst > 1 && pack_place(w) && recent(w->deaths, &w->ndeaths, now) == 1)
+            {
+                /* a packed worker that died with no culprit (a kill from outside, no verb in flight) starts again as
+                 * the pack it was, the same chains in one process: only an attributed crash moves a member out (the
+                 * planner design v2.1 slice (b), crash attribution per worker); schedule respawns it */
+                fprintf(stderr, "plugin-hostd: %s w%d died with no culprit: its members %s start again together\n",
+                        w->place, w->k, ids);
+            }
             else if (w->ninst > 1)
             {
                 /* the group is split, and the plan that holds it gathers it again after history_regroup_s of steady
-                 * running */
+                 * running. A pack is split only when it died again with no culprit inside storm_window_ms: alone, the
+                 * next death names its culprit */
+                if (pack_place(w))
+                    fprintf(stderr, "plugin-hostd: %s w%d died again with no culprit: each of its members %s to a "
+                            "worker of its own\n", w->place, w->k, ids);
                 for (n = 0; n < w->ninst; n++)
                     plans_regroup(w->inst[n]->id, now, 1);
                 while (w->ninst && move_to_own(w->inst[0], now, 1))
@@ -2591,7 +2610,7 @@ static worker_t *pack_worker(int fmt, const char *uri)
         {
             worker_t *w = g_workers[n];
 
-            if (w->fmt != fmt || strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX)) ||
+            if (w->fmt != fmt || !pack_place(w) ||
                 (w->state != W_UP && w->state != W_STARTING))
                 continue;
             pack_client_of(w, &f);
