@@ -2,7 +2,7 @@
 
 Name: plugin-hostd
 Version: 0.23.12
-Release: 1%{?dist}
+Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
 URL: https://github.com/Open-Mixer/plugin-hostd
