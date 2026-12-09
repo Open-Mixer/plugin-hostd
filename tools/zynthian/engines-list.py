@@ -4,6 +4,7 @@
 """Every engine and effect of https://zynthian.org/engines, as rows of the bench's `zynthian` family.
 
     engines-list.py (--fetch | --from FILE) [--resolve] [--out bench/scenarios.zynthian.json] [--engines FILE]
+        [--inventory FILE]
 
 Standing rule (owner 2026-12-02): every item of that page is measured on the Pi 5, natively where Zynthian runs it
 natively and hosted where it is a plugin. The page is read AT RUN TIME: --fetch reads it now, --from reads a saved
@@ -39,66 +40,15 @@ import urllib.request
 
 SOURCE = "https://zynthian.org/engines"
 
-# The page of 2026-12-02, by the slug of each item's link (/engines/_engine-list/engine-<slug>): group, and the pattern
-# an LV2 URI (or CLAP file) of its build matches; a list of patterns is an order of preference, the first that matches
-# any URI wins (FluidPlug before Calf's Fluidsynth; setBfree's synth, never its controller). `collection` items are
-# one row per plugin they install; `exclude`
-# drops the URIs of a collection that are not its kind (an instrument inside an effects collection).
-PINNED = {
-    # native engines: Zynthian starts them as programs of their own
-    "zynaddsubfx": {"group": "native", "name": "ZynAddSubFX", "lv2": r"zynaddsubfx"},
-    "fluidsynth": {"group": "native", "name": "FluidSynth", "lv2": [r"fluidplug_fluidgm", r"fluidplug", r"fluidsynth"]},
-    "setbfree": {"group": "native", "name": "setBfree",
-                 "lv2": [r"gareus\.org/oss/lv2/b_synth", r"setbfree(?!-controller)"]},
-    "linuxsampler": {"group": "native", "name": "LinuxSampler", "lv2": r"linuxsampler"},
-    "aeolus": {"group": "native", "name": "Aeolus", "lv2": r"aeolus"},
-    # plugin synths
-    "dexed": {"group": "synth", "name": "Dexed", "lv2": r"dexed"},
-    "obxd": {"group": "synth", "name": "OBX-D", "lv2": r"obxd"},
-    "epiano": {"group": "synth", "name": "MDA ePiano", "lv2": r"mda.*e-?piano"},
-    "noizemaker": {"group": "synth", "name": "TAL NoizeMaker", "lv2": r"noi[sz]e-?maker"},
-    "helm": {"group": "synth", "name": "Helm", "lv2": r"tytel\.org/helm|/helm$"},
-    "pianoteq": {"group": "synth", "name": "Pianoteq", "lv2": r"modartt\.com/lv2/pianoteq"},
-    "raffo": {"group": "synth", "name": "Raffo", "lv2": r"raffo"},
-    "amsynth": {"group": "synth", "name": "AMSynth", "lv2": r"amsynth"},
-    "synthv1": {"group": "synth", "name": "SynthV1", "lv2": r"synthv1"},
-    "jx10": {"group": "synth", "name": "MDA JX-10", "lv2": r"mda.*jx-?10"},
-    "calfmonosynth": {"group": "synth", "name": "Calf Monosynth", "lv2": r"calf\.sourceforge\.net/plugins/Monosynth"},
-    "surge": {"group": "synth", "name": "Surge XT", "lv2": r"surge-?xt|surge-synth-team",
-              "clap": "SurgeXT.clap#org.surge-synth-team.surge-xt"},
-    "sfizz": {"group": "synth", "name": "Sfizz", "lv2": r"sfztools\.github\.io/sfizz"},
-    "odin2": {"group": "synth", "name": "Odin2", "lv2": r"odin2|thewavewarden"},
-    "jc303": {"group": "synth", "name": "JC303", "lv2": r"jc-?303"},
-    "monique": {"group": "synth", "name": "Monique", "lv2": r"monique"},
-    "tal-u-no-lx": {"group": "synth", "name": "TAL-U-NO-LX", "lv2": r"tal-?u-?no"},
-    # MIDI: measured in front of a synth, MIDI only
-    "arpeggiator": {"group": "midi", "name": "Arpeggiator", "lv2": r"arpeggiator"},
-    "x42-midifilters": {"group": "midi", "name": "x42 MIDI-filters", "lv2": r"gareus\.org/oss/lv2/midifilter",
-                        "collection": True},
-    # effects
-    "argotlunar": {"group": "effect", "name": "Argotlunar", "lv2": r"argotlunar"},
-    "calf": {"group": "effect", "name": "Calf Studio Gear", "lv2": r"calf\.sourceforge\.net/plugins/",
-             "collection": True, "exclude": r"/(Monosynth|Organ|Fluidsynth|Wavetable)$"},
-    "guitarix": {"group": "effect", "name": "Guitarix", "lv2": r"guitarix\.sourceforge\.net/plugins/",
-                 "collection": True},
-    "artyfx": {"group": "effect", "name": "ArtyFX", "lv2": r"openavproductions\.com/artyfx", "collection": True},
-    "zam": {"group": "effect", "name": "ZAM Plugins", "lv2": r"urn:zamaudio:", "collection": True,
-            "exclude": r"ZamSynth"},
-    "mverb": {"group": "effect", "name": "MVerb", "lv2": r"distrho\.sf\.net/plugins/MVerb"},
-    "drow": {"group": "effect", "name": "dRowAudio", "lv2": r"drowaudio", "collection": True},
-    "x42-whirl": {"group": "effect", "name": "X42 Whirl Speaker", "lv2": r"gareus\.org/oss/lv2/b_whirl"},
-    "x42-fat1": {"group": "effect", "name": "X42 Autotune", "lv2": r"gareus\.org/oss/lv2/fat1"},
-    "x42-darc": {"group": "effect", "name": "X42 Compressor", "lv2": r"gareus\.org/oss/lv2/darc"},
-    "abgate": {"group": "effect", "name": "abGate", "lv2": r"hippie\.lt/lv2/gate|abgate"},
-    "x42-fil4": {"group": "effect", "name": "X42 Equalizer", "lv2": r"gareus\.org/oss/lv2/fil4"},
-    "dragonfly": {"group": "effect", "name": "Dragonfly", "lv2": r"dragonfly", "collection": True},
-    "ykchorus": {"group": "effect", "name": "YK Chorus", "lv2": r"ykchorus"},
-    "lsp": {"group": "effect", "name": "LSP - Linux Studio Plugins", "lv2": r"lsp-plug\.in/plugins/lv2/",
-            "collection": True},
-    "aidax": {"group": "effect", "name": "AIDA-X", "lv2": r"aidadsp|aida-?x"},
-    "nam": {"group": "effect", "name": "NAM - Neural Amp Modeler", "lv2": r"neural.?amp.?modeler"},
-    "ratatouille": {"group": "effect", "name": "Ratatouille - Dual Neural Modeler", "lv2": r"ratatouille"},
-}
+# The pinned list is the page of 2026-12-02 as the one bench plugin inventory holds it (plugin-qualification-db's
+# bench-plugins.json, its `zynthian` rows), never a table of its own here: by the slug of each item's link
+# (/engines/_engine-list/engine-<slug>), its group, its name and the patterns an LV2 URI (or CLAP file) of its build
+# matches; a list of patterns is an order of preference, the first that matches any URI wins (FluidPlug before Calf's
+# Fluidsynth; setBfree's synth, never its controller). `collection` items are one row per plugin they install;
+# `exclude` drops the URIs of a collection that are not its kind (an instrument inside an effects collection); `needs`
+# names what a row needs installed beyond its package (Pianoteq's demo bundle).
+INVENTORY = "/usr/share/plugin-qualification-db/bench-plugins.json"
+_PINNED = {}
 
 # How Zynthian starts each native engine (zyngine/zynthian_engine_<name>.py), {rate} and {frames} filled by the bench
 # per cell, {var} from `vars` (the Pi's own paths: the playbook overrides them). `lscp`: lines sent to LinuxSampler's
@@ -160,10 +110,44 @@ class Refused(Exception):
     """the page or the host gave nothing this can stand on"""
 
 
-def parse(page):
+def pinned_from(doc):
+    """the pinned list of an inventory document: {slug: {group, name, lv2, [clap], [collection], [exclude], [needs]}}
+    for each plugin with a `zynthian` row. Pre: doc is a parsed plugin-qualification-bench-plugins/1 document. Post:
+    `lv2` is the one pattern, or the list of them in order of preference"""
+    out = {}
+    for p in doc["plugins"].values():
+        z = p.get("benches", {}).get("zynthian")
+        if not z:
+            continue
+        e = {"group": z["group"], "name": z.get("name", p["name"])}
+        match = p.get("match") or []
+        if match:
+            e["lv2"] = match[0] if len(match) == 1 else list(match)
+        for k in ("clap", "collection", "exclude", "needs"):
+            if p.get(k):
+                e[k] = p[k]
+        out[z["slug"]] = e
+    return out
+
+
+def load_pinned(path=INVENTORY):
+    """the pinned list of the inventory at `path`, read once; Refused when it cannot be read (the package
+    plugin-qualification-db-schema installs it)"""
+    if path not in _PINNED:
+        try:
+            with open(path, encoding="utf-8") as f:
+                _PINNED[path] = pinned_from(json.load(f))
+        except (OSError, ValueError, KeyError) as e:
+            raise Refused("the bench plugin inventory %s cannot be read (%s): install plugin-qualification-db-schema"
+                          " or name it with --inventory" % (path, e))
+    return _PINNED[path]
+
+
+def parse(page, pinned=None):
     """the items of the engines page: [{slug, name, group}], in page order. The group is the page's own: data-cat
     synthesizer or effect, an effect tagged fx-midi is MIDI; a synthesizer the pinned list knows as native stays native.
     Pre: page is the page's HTML text. Post: every slug once; Refused when the page holds no item"""
+    pinned = load_pinned() if pinned is None else pinned
     items, seen = [], set()
     for cat, tags, body in ARTICLE.findall(page):
         slug, title = SLUG.search(body), TITLE.search(body)
@@ -175,7 +159,7 @@ def parse(page):
         seen.add(slug)
         tags = tags.split(",")
         if cat == "synthesizer":
-            group = "native" if PINNED.get(slug, {}).get("group") == "native" else "synth"
+            group = "native" if pinned.get(slug, {}).get("group") == "native" else "synth"
         elif "fx-midi" in tags:
             group = "midi"
         else:
@@ -187,9 +171,10 @@ def parse(page):
     return items
 
 
-def diff(items, pinned=PINNED):
+def diff(items, pinned=None):
     """items with their status against the pinned list: listed, new (the page has it, the pin does not) and removed
     (the pin has it, the page dropped it; kept). Post: every pinned slug and every page slug exactly once"""
+    pinned = load_pinned() if pinned is None else pinned
     out, page = [], {i["slug"] for i in items}
     for i in items:
         out.append(dict(i, status="listed" if i["slug"] in pinned else "new"))
@@ -262,8 +247,9 @@ def package_of(path, run=subprocess.run):
     return pkg, (v.stdout.strip() or None)
 
 
-def matches(slug, uris, pinned=PINNED):
+def matches(slug, uris, pinned=None):
     """the URIs of `uris` the pinned pattern of `slug` matches, its exclusions dropped; a single item takes the first"""
+    pinned = load_pinned() if pinned is None else pinned
     p = pinned.get(slug) or {}
     if not p.get("lv2"):
         return []
@@ -277,9 +263,10 @@ def matches(slug, uris, pinned=PINNED):
     return got if p.get("collection") else got[:1]
 
 
-def resolve(items, uris, dirs, run=subprocess.run, pinned=PINNED):
+def resolve(items, uris, dirs, run=subprocess.run, pinned=None):
     """each item with `builds` [{format, uri, package, version}] found on this host; a native engine also with
     `hosted` (its first build, or "no LV2/CLAP build") and `evidence` (what was asked and answered)"""
+    pinned = load_pinned() if pinned is None else pinned
     out = []
     for i in items:
         i = dict(i)
@@ -311,7 +298,8 @@ def resolve(items, uris, dirs, run=subprocess.run, pinned=PINNED):
 # ---- the scenarios file
 
 
-def plugin_entry(slug, build, pinned=PINNED):
+def plugin_entry(slug, build, pinned=None):
+    pinned = load_pinned() if pinned is None else pinned
     p = pinned.get(slug) or {}
     e = {"name": p.get("name", slug) if build is None else "%s (%s)" % (p.get("name", slug), build["uri"])}
     if build:
@@ -324,14 +312,15 @@ def plugin_entry(slug, build, pinned=PINNED):
         e["instrument"] = True
     if p.get("group") == "midi":
         e["midi_only"] = True
-    if slug == "pianoteq":
-        e["needs"] = "pianoteq"
+    if p.get("needs"):
+        e["needs"] = p["needs"]
     return e
 
 
-def scenarios(items, pinned=PINNED, native=NATIVE):
+def scenarios(items, pinned=None, native=NATIVE):
     """the `zynthian` family: plugins, scenarios and modes to merge into bench/scenarios.json's table. An item with
     no build found has one row whose plugin is unresolved (the bench refuses it as unsupported, naming why)"""
+    pinned = load_pinned() if pinned is None else pinned
     plugins, rows = {}, []
     keys_of = {}
     for i in items:
@@ -414,6 +403,7 @@ def main(argv=None):
     ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "bench",
                                                   "scenarios.zynthian.json"))
     ap.add_argument("--engines", help="also write the zynthian_engines object to this file")
+    ap.add_argument("--inventory", default=INVENTORY, help="the bench plugin inventory (default %(default)s)")
     a = ap.parse_args(argv)
     try:
         if a.fetch:
@@ -423,14 +413,15 @@ def main(argv=None):
             with open(a.path, encoding="utf-8", errors="replace") as f:
                 page = f.read()
             fetched = "from " + os.path.basename(a.path)
-        items = diff(parse(page))
+        pinned = load_pinned(a.inventory)
+        items = diff(parse(page, pinned), pinned)
         if a.resolve:
-            items = resolve(items, lv2_uris(), lv2_dirs())
+            items = resolve(items, lv2_uris(), lv2_dirs(), pinned=pinned)
     except (Refused, OSError) as e:
         print("engines-list: %s" % e, file=sys.stderr)
         return 2
     with open(a.out + ".tmp", "w") as f:
-        json.dump(scenarios(items), f, indent=1)
+        json.dump(scenarios(items, pinned), f, indent=1)
         f.write("\n")
     os.rename(a.out + ".tmp", a.out)
     eng = engines_object(items, page, fetched)
@@ -441,7 +432,7 @@ def main(argv=None):
     print(json.dumps(eng, indent=1))
     counts = {s: sum(1 for i in items if i.get("status") == s) for s in ("listed", "new", "removed")}
     print("engines-list: %d items (%s), %d scenarios written to %s" % (
-        len(items), ", ".join("%s %d" % kv for kv in counts.items()), len(scenarios(items)["scenarios"]), a.out),
+        len(items), ", ".join("%s %d" % kv for kv in counts.items()), len(scenarios(items, pinned)["scenarios"]), a.out),
         file=sys.stderr)
     return 0
 

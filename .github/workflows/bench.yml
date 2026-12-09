@@ -176,6 +176,9 @@ jobs:
       - name: Unit tests of the Zynthian benchmark matrix
         run: python3 -I tools/zynthian/test_matrix.py
 
+      - name: engines-list.py reads the one bench plugin inventory, no plugin table of its own
+        run: python3 -I tools/zynthian/test_engines_list.py
+
       - name: Unit tests of the report writer
         run: python3 -I -m unittest discover -v -s bench/report
 
