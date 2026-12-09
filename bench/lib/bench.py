@@ -507,6 +507,32 @@ def run(argv, env, timeout=None):
         raise JackUnanswered("JACK did not answer: %s could not run (%s)" % (argv[0], e.strerror))
 
 
+# the states plugin-hostd's instance_info answers for an instance it holds bypassed with no worker (R-112): no verdict
+# yet, or a refused one the person has not accepted (src/supervisor.c held_state)
+HELD_STATES = ("no-verdict", "refused")
+
+
+def missing_clients(host, added):
+    """why the clients `added` (effect_<id>) are not in the graph after the add. Under plugin-hostd an instance held
+    for qualification (R-112) has no worker by design: its row names it held, with the state instance_info answers,
+    so a plugin whose store record is missing or refused reads as that, never as "no JACK client" (Dexed, 2026-12-04).
+    Any other host, or an instance a worker holds: "no JACK client of ... is in the graph after the add".
+    pre: host.key names the host; for H2, host.ctl is connected. post: one sentence, never empty"""
+    held = []
+    if host.key == "H2" and getattr(host, "ctl", None) is not None:
+        for c in added:
+            m = re.match(r"effect_(\d+)$", str(c))
+            if not m:
+                continue
+            words = host.ctl.cmd("instance_info %s" % m.group(1)).split()
+            # held: "resp 0 - 0 <state> <crashes> <quarantined>", no worker ("-", PHD_WORD_NONE) and a held state
+            if words[:2] == ["resp", "0"] and len(words) > 4 and not words[2].startswith("w") and words[4] in HELD_STATES:
+                held.append("%s %s" % (c, words[4]))
+    if held:
+        return "held for qualification (R-112), no worker by design: %s" % ", ".join(held)
+    return "no JACK client of %s is in the graph after the add" % ", ".join(map(str, added))
+
+
 def ports(env):
     """{client: {"audio_in": [...], "audio_out": [...], "midi_in": [...]}} from jack_lsp, in port order"""
     out, port = {}, None
@@ -1795,12 +1821,36 @@ def fan(outs, ins):
     return pairs
 
 
-def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine"):
+def chain_add_supported(reply):
+    """whether the daemon's answer to `chain_get 1` says it adds into a chain (plugin-hostd#348): resp 0 (the chain
+    the adds formed) or -522 (no chain 1 declared yet: plugin-hostd 0.23.9 answers so before the first add says
+    place=chain). A daemon before #348 has no chain_get, or reads chain:1 as a client name"""
+    w = reply.split()
+    return w[:1] == ["resp"] and w[1:2] in (["0"], ["-522"])
+
+
+def wire(host, env, clients, instrument, side_chains=frozenset(), source="sine", parallel=False):
     """sine (or the chords) into the first client, each client into the next, the last into the playback ports, each
     step as fan() wires it. An input side_chain_port() names of `side_chains` (the plugins' side-chain symbols) is left
     unwired, as Zynthian leaves it and as a chain's worker keeps it out of the member's main input: wired, it took the
-    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R"""
+    right side of a stereo plugin before ZamComp, whose main input then heard L alone, 6 dB under the chain's L+R.
+
+    parallel (instruments only): every client is a channel of its own, as Zynthian runs the same instrument on many
+    channels: the chords into each one's MIDI input, each one's outputs into the playback ports (JACK sums them).
+    Pre: parallel implies instrument. Post: returns the last client's audio outputs (the capture's source)"""
     graph = ports(env)
+    if parallel:
+        if not instrument:
+            raise ValueError("wire: parallel channels are instruments")
+        src = []
+        for c in clients:
+            if c not in graph:
+                raise Failed("%s is gone from the graph (JACK dropped the client)" % c)
+            host.connect("seq:out", client_ports(graph, c, "midi_in")[0])
+            src = client_ports(graph, c, "audio_out")
+            for a, b in fan(src, client_ports(graph, "system", "audio_in")[:2]):
+                host.connect(a, b)
+        return src
     if instrument:
         host.connect("seq:out", client_ports(graph, clients[0], "midi_in")[0])
         src = []
@@ -2343,7 +2393,7 @@ class Runner:
             pm = var.get("pool_max") or POOL_MAX
             if mode == "chain-add" and insts:
                 # a daemon before plugin-hostd#348 reads chain:1 as a client name and gives each add a worker of its own
-                if host.ctl.cmd("chain_get 1").split()[1:2] != ["0"]:
+                if not chain_add_supported(host.ctl.cmd("chain_get 1")):
                     raise Refused("this plugin-hostd has no add into a chain (plugin-hostd#348)")
                 members = [i for i in insts if i not in host.own_fallback]
                 if members:
@@ -2397,14 +2447,15 @@ class Runner:
                 added = clients
                 clients = [c for c in clients if c in graph]
                 if not clients:
-                    raise Failed("no JACK client of %s is in the graph after the add" % ", ".join(map(str, added)))
+                    raise Failed(missing_clients(host, added))
                 # the side chains of the plugins run as LV2 (a CLAP one's is a port that is not main, off the flow)
                 side = frozenset().union(*(self.cat.side_chains(k) for (u, _, _), k in zip(picks, keys)
                                            if hkey in ("H3", "H4") or u.startswith("lv2:")))
                 if s.get("midi_only"):
                     last_out = native.wire_midi_only(host, self.env, sys.modules[__name__], clients)
                 else:
-                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine")
+                    last_out = wire(host, self.env, clients, instrument, side, want if upstream else "sine",
+                                    parallel=bool(s.get("parallel")))
             if hkey == "H2" and insts:
                 ws = host.workers()
                 if mode is None:
@@ -2513,6 +2564,10 @@ class Runner:
             # the source and the bench's cycle probe excepted
             r["jack_clients"] = len(set(ports(self.env)) - graph_before - {want, CycleProbe.CLIENT})
             if insts and clients and not s.get("kill"):
+                self.capture_seq = getattr(self, "capture_seq", 0) + 1
+                self.capture_tag = "%s-%s-%s-%d-%d-p%s-pm%s-n%d" % (
+                    s["id"], hkey, mode or "none", rate, frames, var.get("polyphony") or 0, var.get("pool_max") or 0,
+                    self.capture_seq)
                 level = self.capture_output(last_out, notes)
                 if level:
                     r["output"] = level
@@ -2557,17 +2612,17 @@ class Runner:
     def host_conf(self, wd, uris, alone, mode, var, grouping):
         """the daemon's conf for one row: no pins (the default), or, for the planner's rows (plan, pool and auto of the
         grouping family) and a thread pool forced on or off, the pins a qualification would write with their verdicts
-        and pool= word (the planner's rows with grouping on); --thread-pool pin leaves the pins to the installed store.
+        and pool= word (the planner's rows: plugin-hostd applies a plan with no setting); --thread-pool pin leaves the pins to the installed store.
         Then audio_cores when the row has one"""
         conf = ["require_pins 0"]
         tp = var.get("thread_pool")
         planner = mode in ("plan", "auto") or (grouping and mode == "pool")
         if tp == "pin":
-            conf = ["require_pins 1", "pin_mode first-use"] + (["grouping on"] if planner else [])
+            # the installed qualification store's verdicts; a plugin with no record is learned first-use into the
+            # row's own pin store, never into the machine's
+            conf = ["require_pins 1", "pin_mode first-use", "pin_store " + os.path.join(wd, "pins")]
         elif planner or tp in ("on", "off"):
             conf = list(self.plan_conf(wd, uris, alone, {"on": "pool=cores", "off": "pool=off"}.get(tp)))
-            if not planner:
-                conf.remove("grouping on")
         if var.get("audio_cores"):
             conf.append("audio_cores " + var["audio_cores"])
         return tuple(conf)
@@ -2583,7 +2638,7 @@ class Runner:
             text = with_pin_words(text, set(uris), pool_word)
         with open(store, "w") as f:
             f.write(text)
-        return ("require_pins 1", "pin_mode first-use", "pin_store " + store, "pins_dir", "grouping on")
+        return ("require_pins 1", "pin_mode first-use", "pin_store " + store, "pins_dir")
 
     def learn_pins(self, uris):
         """the pin store a daemon writes when it first sees each plugin (files hashed, layout learned): the pins a
@@ -2619,8 +2674,14 @@ class Runner:
                    timeout=CAPTURE_S + 10)
         if not os.path.exists(path):
             raise Failed("the output capture left no file: " + said.strip()[:200])
+        keep = os.environ.get("OMX_BENCH_KEEP_CAPTURES")
         try:
-            return wav_level(path)
+            level = wav_level(path)
+            if keep and getattr(self, "capture_tag", None):
+                name = self.capture_tag + ".wav"
+                shutil.copyfile(path, os.path.join(keep, name))
+                level["capture"] = name
+            return level
         finally:
             os.unlink(path)
 

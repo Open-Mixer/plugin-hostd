@@ -161,3 +161,8 @@ int placement_cores(const cpu_set_t *allowed, const char *audio_cores, const lon
     CPU_XOR(reserved, allowed, audio);
     return 0;
 }
+
+int placement_lend(int threads, int audio, int reserved)
+{
+    return audio > 0 && reserved > 0 && threads > audio;
+}

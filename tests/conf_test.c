@@ -2,7 +2,7 @@
 /* The search settings (#212): lv2_path defaults to Zynthian's own LV2_PATH and then the lib64 folders, $LV2_PATH stands
  * in for it, lv2_extra is searched after it, and $CLAP_PATH is searched before the CLAP default, not instead of it.
  * The descriptions store's ask (#246): ask_unknown is auto by default, 1 and 0 are its other words, and conf_check refuses
- * any other, as it refuses a grouping or a placement it does not know. */
+ * any other, as it refuses a placement it does not know. */
 
 #include <stdio.h>
 #include <stdlib.h>

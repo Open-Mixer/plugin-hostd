@@ -186,19 +186,6 @@ int conf_check(const conf_t *conf)
         return -1;
     }
     ok = 0;
-#define X(id, name, meaning) ok |= !strcmp(conf->grouping, name);
-    PHD_GROUPING_MODES(X)
-#undef X
-    if (!ok)
-    {
-        fprintf(stderr, "grouping '%s' is not one of:", conf->grouping);
-#define X(id, name, meaning) fprintf(stderr, " %s", name);
-        PHD_GROUPING_MODES(X)
-#undef X
-        fprintf(stderr, "\n");
-        return -1;
-    }
-    ok = 0;
 #define X(id, name, meaning) ok |= !strcmp(conf->ask_unknown, name);
     PHD_ASK_UNKNOWN_MODES(X)
 #undef X
@@ -264,7 +251,3 @@ int conf_spread(const conf_t *conf)
     return !strcmp(conf->placement, PHD_CORE_PLACEMENT_SPREAD);
 }
 
-int conf_grouping_on(const conf_t *conf)
-{
-    return !strcmp(conf->grouping, PHD_GROUPING_ON);
-}

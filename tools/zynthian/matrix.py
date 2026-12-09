@@ -4,7 +4,7 @@
 """The Zynthian benchmark matrix: every rate and quantum, under jalv, mod-host, omx-clap-host (CLAP, and LV2 through
 its adapter), plugin-hostd single and grouped.
 
-    tools/zynthian/matrix.py --out DIR [--rates 44100,48000,96000,192000] [--frames 128,256,512,1024]
+    tools/zynthian/matrix.py --out DIR [--rates R,R,...] [--frames 128,256,512,1024]
         [--window 60] [--only chains|singles|all] [--wait-idle] [--wait-update] [--after-stress] [--dry-run]
 
 Runs bench/lib/bench.py (bench/README.md) once per cell, a cell being one scenario at one rate and one quantum on a
@@ -51,6 +51,18 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# the probe protocol's grid (protocol/probe-protocol.json, written from omx-dsp's ORACLE_FLOOR_RATES at build; the
+# installed copy beside a packaged tree): the rates a matrix runs when it is given none, never typed here
+PROTOCOL_DOCS = (os.path.join(HERE, "..", "..", "protocol", "probe-protocol.json"), "/usr/share/plugin-hostd/probe-protocol.json")
+
+
+def declared_rates():
+    """omx-dsp's ORACLE_FLOOR_RATES as the probe protocol document carries them, as the --rates spelling"""
+    for doc in PROTOCOL_DOCS:
+        if os.path.isfile(doc):
+            with open(doc) as f:
+                return ",".join(str(r) for r in json.load(f)["grid"]["rates"])
+    raise SystemExit("matrix.py: no probe protocol document (%s): give --rates" % " or ".join(PROTOCOL_DOCS))
 REPO = os.path.dirname(os.path.dirname(HERE))
 BENCH = os.path.join(REPO, "bench")
 COLUMNS = ["cell", "scenario", "kind", "host", "mode", "host_mode", "rate", "frames", "window_s", "status", "plugins",
@@ -240,7 +252,7 @@ def rows_of(doc_path, s, rate, fr, window, cat):
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
-    ap.add_argument("--rates", default="44100,48000,96000,192000")
+    ap.add_argument("--rates", help="default: omx-dsp's ORACLE_FLOOR_RATES, the probe protocol's grid")
     ap.add_argument("--frames", default="128,256,512,1024")
     ap.add_argument("--window", type=int, default=60, help="seconds each cell holds the plugins running (60)")
     ap.add_argument("--only", choices=["chains", "singles", "all"], default="all")
@@ -254,7 +266,7 @@ def main(argv=None):
                     help="polls in a row, 5 minutes apart, the device must be quiet before the first cell (4)")
     ap.add_argument("--dry-run", action="store_true", help="list the cells left to run and exit")
     a = ap.parse_args(argv)
-    rates = [int(x) for x in a.rates.split(",")]
+    rates = [int(x) for x in (a.rates or declared_rates()).split(",")]
     frames = [int(x) for x in a.frames.split(",")]
     tbl = table(json.load(open(a.plugins)))
     os.makedirs(a.out, exist_ok=True)

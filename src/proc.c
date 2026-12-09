@@ -114,6 +114,34 @@ void proc_apply_env(pid_t pid, const worker_env_t *env)
     closedir(dir);
 }
 
+int proc_repin(pid_t pid, const char *from, const char *to)
+{
+    char path[64];
+    DIR *dir;
+    struct dirent *entry;
+    cpu_set_t old, new, have;
+    int moved = 0;
+
+    if (pid <= 0 || parse_cpus(from, &old) != 0 || parse_cpus(to, &new) != 0)
+        return -1;
+    snprintf(path, sizeof(path), "/proc/%d/task", (int)pid);
+    if (!(dir = opendir(path)))
+        return -1;
+    while ((entry = readdir(dir)))
+    {
+        pid_t tid;
+
+        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
+            continue;
+        tid = (pid_t)atoi(entry->d_name);
+        if (sched_getaffinity(tid, sizeof(have), &have) == 0 && CPU_EQUAL(&have, &old) &&
+            sched_setaffinity(tid, sizeof(new), &new) == 0)
+            moved++;
+    }
+    closedir(dir);
+    return moved;
+}
+
 void proc_env_report(pid_t pid, const worker_env_t *env)
 {
     int have;
@@ -713,6 +741,29 @@ static int linked_binary(const char *bundle, const char *text)
     return 0;
 }
 
+/* whether Turtle `text` types a subject lv2:Plugin (a prefixed name ending ":Plugin", or the class's full IRI): lilv
+ * finds a plugin only where a manifest says so, and reads that plugin's linked files. A data bundle's manifest (a
+ * pset:Preset that lv2:appliesTo the plugin) types none, so no file it links can hold the plugin's binary */
+static int declares_plugin(const char *text)
+{
+    const char *at;
+
+    for (at = text; (at = strstr(at, "Plugin")) != NULL; at += 6)
+    {
+        size_t before = (size_t)(at - text);
+        int after = (unsigned char)at[6];
+
+        if (before == 0 || (at[-1] != ':' && at[-1] != '#'))
+            continue;
+        if (at[-1] == ':' ? name_char(after) && after != '.' : after != '>')
+            continue;
+        if (at[-1] == '#' && (before < 8 || strncmp(at - 8, "lv2core#", 8)))
+            continue;
+        return 1;
+    }
+    return 0;
+}
+
 static int manifest_names(const char *bundle, const char *uri)
 {
     char path[PATH_MAX], *text, needle[2048];
@@ -746,7 +797,8 @@ static int manifest_names(const char *bundle, const char *uri)
     snprintf(needle, sizeof(needle), "<%s>", uri);
     found = MANIFEST_NOT;
     if (strstr(text, needle) != NULL || manifest_prefixed(text, uri))
-        found = holds_plugin_binary(text) || linked_binary(bundle, text) ? MANIFEST_REALISES : MANIFEST_NAMES;
+        found = holds_plugin_binary(text) || (declares_plugin(text) && linked_binary(bundle, text)) ? MANIFEST_REALISES
+                                                                                          : MANIFEST_NAMES;
     free(text);
     return found;
 }
