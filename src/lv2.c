@@ -641,7 +641,7 @@ int lv2_binary(const char *uri, const char *search, char *path, size_t size)
     names_t names = { NULL, 0 };
     char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version), *manifest = NULL, decoded[PATH_MAX];
     size_t manifest_size = 0;
-    int rc = -1, ok;
+    int rc = -1;
 
     if (!bundle)
         return -1;
