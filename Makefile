@@ -1054,6 +1054,18 @@ test-install-schemas: all
 	done; \
 	echo "install carries the two schemas"
 
+# The contract ratchet (omx-contract's omx-contract-ratchet, docs/contract-ratchet.md there; never a copy here): every
+# exported C function a change touches carries a doc comment with PRE: and POST: lines and checks its PRE (assert, or
+# <omxcontract/omx_check.h>'s OMXC_PRE; OMXC_RT_PRE on the audio thread, compiled out under NDEBUG), and every public
+# Python function its docstring with both lines. Judged against the merge base with origin/devel (CONTRACT_BASE names
+# another); only touched functions, never old code.
+OMX_CONTRACT_RATCHET ?= omx-contract-ratchet
+.PHONY: contract-ratchet
+contract-ratchet:
+	$(OMX_CONTRACT_RATCHET) --self-test c py
+	$(OMX_CONTRACT_RATCHET) c . --src src --src include
+	$(OMX_CONTRACT_RATCHET) py . --src tools
+
 # the C documentation gate is doxygen (tools/Doxyfile over the headers): a warning that tools/doxygen.baseline does not
 # list fails, and so does a listed one that is gone; the baseline only shrinks. Needs doxygen.
 .PHONY: check-doxygen
