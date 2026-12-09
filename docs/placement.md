@@ -7,7 +7,9 @@ them. A plugin's own threads do not help: Surge XT 1.4.0 and the other plugins m
 thread-pool extension, so one instrument is one audio thread. Several instruments use several cores only when each
 runs in a worker of its own on cores the daemon, the UI and the system are kept off.
 
-The setting `placement` does that.
+The setting `placement` does that. This page is about cores. Which plugins share a client and which clients share a
+worker is the planner's decision, [planner.md](planner.md); the words a placement takes are in
+[groupings.md](groupings.md#placement-one-add-command-owner-ruling-2026-11-30).
 
 The policy
 ----------
