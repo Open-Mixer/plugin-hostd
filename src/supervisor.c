@@ -568,8 +568,53 @@ static int worker_join(worker_t *w)
 
 static void worker_unused(worker_t *w)
 {
+    free(w->chains);
     free(w->inst);
     free(w);
+}
+
+/* whether the worker runs the chain c */
+static int worker_runs(const worker_t *w, const struct CHAIN_T *c)
+{
+    int n;
+
+    for (n = 0; w && c && n < w->nchains; n++)
+        if (w->chains[n] == c)
+            return 1;
+    return 0;
+}
+
+/* the worker runs the chain c too, at the end of its chains: 0, or -1 when memory runs out and nothing changed */
+static int worker_take_chain(worker_t *w, struct CHAIN_T *c)
+{
+    if (worker_runs(w, c))
+        return 0;
+    if (w->nchains == w->capchains)
+    {
+        int cap = w->capchains ? w->capchains * 2 : 2;
+        struct CHAIN_T **grown = realloc(w->chains, cap * sizeof(*grown));
+
+        if (!grown)
+            return -1;
+        w->chains = grown;
+        w->capchains = cap;
+    }
+    w->chains[w->nchains++] = c;
+    return 0;
+}
+
+/* the worker runs the chain c no more; the order of the others is kept */
+static void worker_drop_chain(worker_t *w, const struct CHAIN_T *c)
+{
+    int n;
+
+    for (n = 0; w && n < w->nchains; n++)
+        if (w->chains[n] == c)
+        {
+            memmove(&w->chains[n], &w->chains[n + 1], (w->nchains - n - 1) * sizeof(*w->chains));
+            w->nchains--;
+            return;
+        }
 }
 
 static worker_t *worker_new(int fmt, const char *place)
@@ -617,8 +662,12 @@ static void worker_free(worker_t *w)
             g_workers[n] = g_workers[--g_nworkers];
             break;
         }
-    if (w->chain && w->chain->w == w)
-        w->chain->w = NULL;
+    for (n = 0; n < w->nchains; n++)
+        if (w->chains[n]->w == w)
+            w->chains[n]->w = NULL;
+    free(w->chains);
+    w->chains = NULL;
+    w->nchains = 0;
     snprintf(path, sizeof(path), "%s/world-w%d", g_root, w->k);
     rm_tree(path);
     snprintf(path, sizeof(path), "%s/w%d.log", g_root, w->k);
@@ -710,7 +759,7 @@ static char *narrow_world(worker_t *w, const char *uri)
     if (!f->narrow_world)
         return NULL;
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
-    if (w->chain && w->ninst)
+    if (w->nchains && w->ninst)
     {
         uris = chain_uris(w, &n);
         if (!uris)
@@ -862,7 +911,8 @@ int sup_placement_init(void)
 /* whether a worker's place is a chain's, chain:<chain> or a plan's segment chain:<plan>.<k> */
 static int chain_place(const worker_t *w)
 {
-    return w->chain || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX));
+    return w->nchains || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)) ||
+           !strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX));
 }
 
 /* the audio threads of a worker: one per JACK client it opens, so one for a chain's worker whose program runs the chain
@@ -870,7 +920,7 @@ static int chain_place(const worker_t *w)
 static int worker_threads(const worker_t *w)
 {
     if (chain_place(w) && format_at(w->fmt)->native_chain)
-        return 1;
+        return w->nchains > 1 ? w->nchains : 1;
     return w->ninst > 0 ? w->ninst : 1;
 }
 
@@ -1685,7 +1735,7 @@ static void replay_refused(worker_t *w, instance_t *i, const char *step, int cod
     event(PHD_EVENT_REPLAY_REFUSED_FMT, i->id, code);
     pin_changed_event(i->uri, code);
     i->unreplayed = 1;
-    chain_stall_note(w->chain, i->id, step, code);
+    chain_stall_note(i->chain, i->id, step, code);
 }
 
 /* the pin of a replayed add, checked again: a binary swapped while its worker was down is refused on respawn.
@@ -1718,14 +1768,14 @@ static int replay_pin(worker_t *w, instance_t *i)
     return RPC_OK;
 }
 
-/* "chain <chain> <instance> ...": the members a chain's worker holds and replayed, in order; 0 when it holds none */
-static int chain_line(worker_t *w, char *line, size_t size)
+/* "chain <chain> <instance> ...": the members of the chain c its worker holds and replayed, in order; 0 when it holds none */
+static int chain_line(const worker_t *w, const struct CHAIN_T *c, char *line, size_t size)
 {
-    size_t used = snprintf(line, size, OMX_VERB_CHAIN " %d", w->chain->id);
+    size_t used = snprintf(line, size, OMX_VERB_CHAIN " %d", c->id);
     int n, count = 0;
 
     for (n = 0; n < w->ninst && used + 12 < size; n++)
-        if (!w->inst[n]->unreplayed)
+        if (!w->inst[n]->unreplayed && w->inst[n]->chain == c)
         {
             used += snprintf(line + used, size - used, " %d", w->inst[n]->id);
             count++;
@@ -1834,23 +1884,31 @@ static int replay_conns(worker_t *w, instance_t *i)
     return 0;
 }
 
-/* the order of a chain, to a worker that runs one in one client: the members it holds. Its refusal is kept on the chain,
- * which ends as soon as nothing is being replayed. RPC_OK, or the worker's death for the caller to handle */
+/* the order of each chain, to a worker that runs one in one client: the members it holds, one line per chain. A refusal
+ * is kept on its chain, which ends as soon as nothing is being replayed. RPC_OK, or the worker's death for the caller to
+ * handle */
 static int chain_order_send(worker_t *w)
 {
     char line[PATH_MAX + 16];
-    int rc, code;
+    int rc, code, k;
 
-    if (!format_at(w->fmt)->native_chain || !chain_line(w, line, sizeof(line)))
+    if (!format_at(w->fmt)->native_chain)
         return RPC_OK;
-    rc = replay_line_code(w, line, &code);
-    if (rc == RPC_OK && code < 0)
-        w->chain->refused = code;
-    return rc;
+    for (k = 0; k < w->nchains; k++)
+    {
+        if (!chain_line(w, w->chains[k], line, sizeof(line)))
+            continue;
+        rc = replay_line_code(w, line, &code);
+        if (rc != RPC_OK)
+            return rc;
+        if (code < 0)
+            w->chains[k]->refused = code;
+    }
+    return RPC_OK;
 }
 
-/* chain_formed: the order a chain's worker runs now, the members it holds and replayed */
-static void chain_formed(worker_t *w)
+/* chain_formed: the order the worker runs the chain c in now, the members of it it holds and replayed */
+static void chain_formed_one(worker_t *w, struct CHAIN_T *c)
 {
     char ids[1024], word[24];
     size_t used = 0;
@@ -1858,12 +1916,22 @@ static void chain_formed(worker_t *w)
 
     ids[0] = '\0';
     for (n = 0; n < w->ninst && used + 8 < sizeof(ids); n++)
-        if (!w->inst[n]->unreplayed)
+        if (!w->inst[n]->unreplayed && w->inst[n]->chain == c)
             used += snprintf(ids + used, sizeof(ids) - used, "%s%d", used ? "," : "", w->inst[n]->id);
-    chain_word(w->chain, word, sizeof(word));
+    chain_word(c, word, sizeof(word));
     event(PHD_EVENT_CHAIN_FORMED_FMT, word, w->k, used ? ids : PHD_WORD_NONE);
-    if (chain_running(w->chain))
-        w->chain->forming_ms = 0;
+    if (chain_running(c))
+        c->forming_ms = 0;
+}
+
+/* chain_formed of every chain of the worker that its worker did not refuse */
+static void chain_formed(worker_t *w)
+{
+    int k;
+
+    for (k = 0; k < w->nchains; k++)
+        if (!w->chains[k]->refused)
+            chain_formed_one(w, w->chains[k]);
 }
 
 static void replay(worker_t *w, int64_t started)
@@ -1879,7 +1947,7 @@ static void replay(worker_t *w, int64_t started)
         any_ckpt |= added && w->inst[n]->has_ckpt;
     }
     /* the order of a chain, to a worker that runs one in one client, before the state: the members it holds */
-    if (w->chain && chain_order_send(w) != RPC_OK)
+    if (w->nchains && chain_order_send(w) != RPC_OK)
     {
         on_death(w, -1);
         return;
@@ -1910,7 +1978,7 @@ static void replay(worker_t *w, int64_t started)
     for (n = 0; n < w->ninst; n++)
         if (!w->inst[n]->unreplayed)
             event(PHD_EVENT_INSTANCE_RESTORED_FMT, w->inst[n]->id, w->k);
-    if (w->chain && !w->chain->refused)
+    if (w->nchains)
         chain_formed(w);
 }
 
@@ -1921,7 +1989,10 @@ static void respawn(worker_t *w)
 
     if (rc != SUCCESS)
     {
-        chain_stall_note(w->chain, -1, "spawn", rc);
+        int k;
+
+        for (k = 0; k < w->nchains; k++)
+            chain_stall_note(w->chains[k], -1, "spawn", rc);
         note_death(w->deaths, &w->ndeaths, started);
         schedule(w, started);
         return;
@@ -2292,8 +2363,13 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     c->ids = ids;
     c->ids[c->n++] = i->id;
     i->chain = c;
+    if (worker_take_chain(w, c) != 0)
+    {
+        c->n--;
+        i->chain = NULL;
+        goto out_of_memory;
+    }
     c->w = w;
-    w->chain = c;
     c->refused = 0;
     rc = chain_order_send(w);
     if (rc != RPC_OK)
@@ -2303,7 +2379,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     }
     if (!c->refused)
     {
-        chain_formed(w);
+        chain_formed_one(w, c);
         return 0;
     }
     /* refused: out of the worker and out of the chain, and the order as it was before it */
@@ -2330,7 +2406,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     }
     else
     {
-        w->chain = NULL;
+        worker_drop_chain(w, c);
         chain_slot(chain_id, NULL);
         g_nchains--;
         free(c->ids);
@@ -2760,7 +2836,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     }
     /* a member that changes the chain's CLAP thread pool (a grant joins a worker started without it, or a pool=off
      * joins one started with it) forms the chain again, in a worker started as its members now say (#355) */
-    if (chain_id >= 0 && g_chain[chain_id] && w->chain == g_chain[chain_id] && w->state == W_UP &&
+    if (chain_id >= 0 && g_chain[chain_id] && worker_runs(w, g_chain[chain_id]) && w->state == W_UP &&
         chain_wants_pool(g_chain[chain_id]) != w->thread_pool)
         chain_form(g_chain[chain_id]);
     return reply;
@@ -2774,7 +2850,7 @@ static void chain_free(chain_t *c)
         if (g_inst[c->ids[n]] && g_inst[c->ids[n]]->chain == c)
             g_inst[c->ids[n]]->chain = NULL;
     if (c->w)
-        c->w->chain = NULL;
+        worker_drop_chain(c->w, c);
     if (c->planned)
     {
         plan_t *p = g_plan[c->id];
@@ -3222,7 +3298,7 @@ char *sup_remove(int id)
     rack_forget(id);
     if (w->ninst == 0)
         worker_retire(w);
-    else if (w->chain)
+    else if (w->nchains)
         chain_tell(w);
     return sup_resp(SUCCESS);
 }
@@ -3989,7 +4065,13 @@ static int chain_form(chain_t *c)
             return -1;
         }
         w->pool = 1;
-        w->chain = c;
+        if (worker_take_chain(w, c) != 0)
+        {
+            worker_free(w);
+            chain_stall_note(c, -1, "memory", ERR_MEMORY_ALLOCATION);
+            c->rejoin = 1;
+            return -1;
+        }
     }
     for (n = 0; n < c->n; n++)
     {
@@ -4016,11 +4098,11 @@ static int chain_form(chain_t *c)
         worker_attach(w, i);
     }
     if (c->w && c->w != w)
-        c->w->chain = NULL;
+        worker_drop_chain(c->w, c);
     /* every member was found quarantined on its way, or had no memory to move */
     if (w && !w->ninst)
     {
-        w->chain = NULL;
+        worker_drop_chain(w, c);
         worker_free(w);
         w = NULL;
     }
@@ -4461,7 +4543,7 @@ static void plan_free(plan_t *p)
 /* a member is alone in a worker of its own, or is made so */
 static void make_alone(instance_t *i)
 {
-    if (i->w && i->w->ninst == 1 && !i->w->pool && !i->w->chain)
+    if (i->w && i->w->ninst == 1 && !i->w->pool && !i->w->nchains)
         return;
     to_own(i);
 }
@@ -4544,7 +4626,7 @@ static char *running_segments(const int *ids, int n)
     for (k = 0; k < n; k++)
     {
         const instance_t *i = g_inst[ids[k]], *prev = k ? g_inst[ids[k - 1]] : NULL;
-        int joined = prev && i && i->w && i->w == prev->w && i->w->chain;
+        int joined = prev && i && i->w && i->w == prev->w && i->chain && i->chain == prev->chain;
 
         put(&buf, &used, &cap, "%s%d", k ? (joined ? "," : ";") : "", ids[k]);
     }
