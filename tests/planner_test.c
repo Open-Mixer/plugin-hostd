@@ -969,6 +969,241 @@ static void the_same_members_with_a_history_give_the_same_bytes(void)
           "and the plan is the worked one: %s (%s)", seg, why);
 }
 
+/* ---------------------------------------------------------------- the packer (slice (b)) */
+
+/* a client of the CLAP program's class, type set "strip", a small known cost */
+static planner_client_t client(int id)
+{
+    planner_client_t c = { id, "omx-clap-host", 0.01, 0, 0, 0, "strip" };
+
+    return c;
+}
+
+static planner_pack_settings_t pack_settings(void)
+{
+    planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
+
+    return s;
+}
+
+/* the clients of worker w, as a bit set over the first 64 clients */
+static unsigned long long held(const planner_pack_t *p, int n, int w)
+{
+    unsigned long long set = 0;
+    int k;
+
+    for (k = 0; k < n && k < 64; k++)
+        if (p->worker[k] == w)
+            set |= 1ULL << k;
+    return set;
+}
+
+static int count_in(const planner_pack_t *p, int n, int w)
+{
+    int k, c = 0;
+
+    for (k = 0; k < n; k++)
+        c += p->worker[k] == w;
+    return c;
+}
+
+static void pack_24_strip_channels_take_3_workers_never_1(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[24];
+    planner_pack_t p;
+    int k;
+
+    for (k = 0; k < 24; k++)
+        c[k] = client(k + 1);
+    CHECK(planner_pack(&s, c, 24, &p) == 0, "pack refused");
+    CHECK(p.nworker == 3, "24 chains under a ceiling of %d: %d workers, want 3", PHD_WORKER_CHAINS_CEILING, p.nworker);
+    for (k = 0; k < 3; k++)
+        CHECK(count_in(&p, 24, k) == PHD_WORKER_CHAINS_CEILING, "worker %d holds %d", k, count_in(&p, 24, k));
+}
+
+static void pack_a_client_with_crash_history_is_alone(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[4] = { client(1), client(2), client(3), client(4) };
+    planner_pack_t p;
+
+    c[2].crashed = 1;
+    CHECK(planner_pack(&s, c, 4, &p) == 0, "pack refused");
+    CHECK(p.nworker == 2, "%d workers, want 2: the crashed one alone, the three others together", p.nworker);
+    CHECK(count_in(&p, 4, p.worker[2]) == 1, "the crashed client shares its worker");
+    CHECK(p.worker[0] == p.worker[1] && p.worker[1] == p.worker[3], "the three others are split");
+}
+
+static void pack_pinned_and_isolated_clients_are_alone(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[4] = { client(1), client(2), client(3), client(4) };
+    planner_pack_t p;
+
+    c[0].pinned = 1;
+    c[3].isolated = 1;
+    CHECK(planner_pack(&s, c, 4, &p) == 0, "pack refused");
+    CHECK(p.nworker == 3, "%d workers, want 3", p.nworker);
+    CHECK(count_in(&p, 4, p.worker[0]) == 1, "the pinned client shares its worker");
+    CHECK(count_in(&p, 4, p.worker[3]) == 1, "the isolated client shares its worker");
+    CHECK(p.worker[1] == p.worker[2], "the two movable clients are split");
+}
+
+static void pack_never_mixes_classes(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[4] = { client(1), client(2), client(3), client(4) };
+    planner_pack_t p;
+
+    c[1].klass = "mod-host";
+    c[3].klass = "mod-host";
+    CHECK(planner_pack(&s, c, 4, &p) == 0, "pack refused");
+    CHECK(p.nworker == 2, "%d workers, want 2", p.nworker);
+    CHECK(p.worker[0] == p.worker[2] && p.worker[1] == p.worker[3] && p.worker[0] != p.worker[1],
+          "the classes are mixed");
+}
+
+static void pack_one_type_set_per_worker_when_each_fills_one(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[16];
+    planner_pack_t p;
+    int k;
+
+    for (k = 0; k < 16; k++)
+    {
+        c[k] = client(k + 1);
+        c[k].types = k % 2 ? "reverb" : "strip";
+    }
+    CHECK(planner_pack(&s, c, 16, &p) == 0, "pack refused");
+    CHECK(p.nworker == 2, "%d workers, want 2", p.nworker);
+    for (k = 2; k < 16; k++)
+        CHECK(p.worker[k] == p.worker[k % 2], "client %d is not with its type set", k);
+}
+
+static void pack_the_cost_limit_opens_a_worker(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[4] = { client(1), client(2), client(3), client(4) };
+    planner_pack_t p;
+    int k;
+
+    s.worker_cost_max = 0.5;
+    for (k = 0; k < 4; k++)
+        c[k].cost = 0.3;
+    CHECK(planner_pack(&s, c, 4, &p) == 0, "pack refused");
+    CHECK(p.nworker == 4, "four clients of 0.3 under 0.5: %d workers, want 4", p.nworker);
+    for (k = 0; k < 4; k++)
+        c[k].cost = k < 2 ? 0.2 : PLANNER_COST_UNKNOWN;
+    CHECK(planner_pack(&s, c, 4, &p) == 0, "pack refused");
+    CHECK(p.nworker == 1, "0.2 + 0.2 and two unknown under 0.5: %d workers, want 1", p.nworker);
+}
+
+static void pack_refuses_what_it_cannot_pack(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t c[1] = { client(1) };
+    planner_pack_t p;
+
+    CHECK(planner_pack(&s, c, 0, &p) == -1, "no clients is packed");
+    CHECK(planner_pack(&s, c, PLANNER_CLIENTS_MAX + 1, &p) == -1, "too many clients are packed");
+    s.chains_ceiling = 0;
+    CHECK(planner_pack(&s, c, 1, &p) == -1, "a ceiling of 0 is packed");
+}
+
+/* a tiny generator of its own: the property test must give the same cases on every libc */
+static unsigned long long g_pack_seed;
+
+static unsigned pack_rand(void)
+{
+    g_pack_seed = g_pack_seed * 6364136223846793005ULL + 1442695040888963407ULL;
+    return (unsigned)(g_pack_seed >> 33);
+}
+
+/* the grouping of a pack written as, per client, the smallest index of a client in its worker: equal for equal groups */
+static void grouping_of(const planner_pack_t *p, int n, int *g)
+{
+    int k, j;
+
+    for (k = 0; k < n; k++)
+        for (j = 0; j <= k; j++)
+            if (p->worker[j] == p->worker[k])
+            {
+                g[k] = j;
+                break;
+            }
+}
+
+static void pack_invariants_property(void)
+{
+    static const char *klass[] = { "omx-clap-host", "mod-host" };
+    static const char *types[] = { "strip", "reverb", "delay", NULL };
+    int seed;
+
+    for (seed = 1; seed <= 10000; seed++)
+    {
+        planner_pack_settings_t s = pack_settings();
+        planner_client_t c[40], r[40];
+        planner_pack_t p, q;
+        int n, k, j, w, g1[40], g2[40], map[40];
+        double sum;
+
+        g_pack_seed = (unsigned long long)seed;
+        n = 1 + (int)(pack_rand() % 40);
+        s.chains_ceiling = 1 + (int)(pack_rand() % 9);
+        s.worker_cost_max = pack_rand() % 3 ? 0 : 0.2 + (pack_rand() % 80) / 100.0;
+        for (k = 0; k < n; k++)
+        {
+            c[k] = client(k + 1);
+            c[k].klass = klass[pack_rand() % 2];
+            c[k].types = types[pack_rand() % 4];
+            c[k].cost = pack_rand() % 5 ? (pack_rand() % 30) / 100.0 : PLANNER_COST_UNKNOWN;
+            c[k].crashed = pack_rand() % 10 == 0;
+            c[k].pinned = pack_rand() % 15 == 0;
+            c[k].isolated = pack_rand() % 15 == 0;
+        }
+        CHECK(planner_pack(&s, c, n, &p) == 0, "seed %d: pack refused", seed);
+        for (w = 0; w < p.nworker; w++)
+        {
+            int in = count_in(&p, n, w), first = -1;
+
+            CHECK(in > 0, "seed %d: worker %d is empty", seed, w);
+            CHECK(in <= s.chains_ceiling, "seed %d: worker %d holds %d over the ceiling %d", seed, w, in,
+                  s.chains_ceiling);
+            sum = 0;
+            for (k = 0; k < n; k++)
+            {
+                if (p.worker[k] != w)
+                    continue;
+                if (first < 0)
+                    first = k;
+                CHECK(!strcmp(c[k].klass, c[first].klass), "seed %d: worker %d mixes classes", seed, w);
+                CHECK(!(c[k].crashed || c[k].pinned || c[k].isolated) || in == 1,
+                      "seed %d: client %d (crashed %d pinned %d isolated %d) shares worker %d", seed, c[k].id,
+                      c[k].crashed, c[k].pinned, c[k].isolated, w);
+                if (c[k].cost > 0)
+                    sum += c[k].cost;
+            }
+            CHECK(!s.worker_cost_max || in == 1 || sum <= s.worker_cost_max + 1e-9,
+                  "seed %d: worker %d costs %.2f over %.2f", seed, w, sum, s.worker_cost_max);
+        }
+        /* the same clients in reverse give the same grouping */
+        for (k = 0; k < n; k++)
+            r[k] = c[n - 1 - k];
+        CHECK(planner_pack(&s, r, n, &q) == 0, "seed %d: reversed pack refused", seed);
+        for (k = 0; k < n; k++)
+            map[k] = q.worker[n - 1 - k];
+        memcpy(q.worker, map, sizeof(int) * n);
+        grouping_of(&p, n, g1);
+        grouping_of(&q, n, g2);
+        for (k = 0; k < n; k++)
+            CHECK(g1[k] == g2[k], "seed %d: client %d is grouped otherwise in reverse", seed, c[k].id);
+        (void)j;
+        (void)held;
+    }
+}
+
 static const struct { const char *name; void (*fn)(void); } g_tests[] = {
 #define T(f) { #f, f }
     T(the_reasons_are_the_words_of_the_declaration),
@@ -1027,6 +1262,14 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(the_alone_rules_come_before_sibling),
     T(sibling_comes_before_format_mixed),
     T(siblings_never_share_a_segment_property),
+    T(pack_24_strip_channels_take_3_workers_never_1),
+    T(pack_a_client_with_crash_history_is_alone),
+    T(pack_pinned_and_isolated_clients_are_alone),
+    T(pack_never_mixes_classes),
+    T(pack_one_type_set_per_worker_when_each_fills_one),
+    T(pack_the_cost_limit_opens_a_worker),
+    T(pack_refuses_what_it_cannot_pack),
+    T(pack_invariants_property),
 #undef T
 };
 

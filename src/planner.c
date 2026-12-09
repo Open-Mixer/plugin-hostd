@@ -293,3 +293,118 @@ size_t planner_format_reasons(const planner_member_t *m, const planner_plan_t *p
         put(buf, size, &used, PHD_WORD_NONE);
     return used;
 }
+
+/* ---------------------------------------------------------------- the packer (planner design v2.1, slice (b)) */
+
+/* a client that must have a worker of its own: a person's placement, an isolation pin, crash history */
+static int pack_alone(const planner_client_t *c)
+{
+    return c->pinned || c->isolated || c->crashed;
+}
+
+static double pack_cost(const planner_client_t *c)
+{
+    return c->cost > 0 ? c->cost : 0;
+}
+
+static int same_types(const char *a, const char *b)
+{
+    return a == b || (a && b && !strcmp(a, b));
+}
+
+/* whether client a is packed before client b: by type set (the set holding the costliest client first), then by
+ * cost, larger first, then by id; a total order, so any order of the same clients packs the same. set_cost[k] is the
+ * largest cost of client k's type set */
+static int pack_before(const planner_client_t *c, const double *set_cost, int a, int b)
+{
+    const planner_client_t *x = &c[a], *y = &c[b];
+    int t;
+
+    if (set_cost[a] != set_cost[b])
+        return set_cost[a] > set_cost[b];
+    t = strcmp(x->types ? x->types : "", y->types ? y->types : "");
+    if (t)
+        return t < 0;
+    if (pack_cost(x) != pack_cost(y))
+        return pack_cost(x) > pack_cost(y);
+    return x->id < y->id;
+}
+
+/* sorts the n indices of idx by pack_before, or by id when by_id: an insertion sort, n is at most
+ * PLANNER_CLIENTS_MAX, and no qsort, whose comparator would need the clients in a global */
+static void pack_sort(const planner_client_t *c, const double *set_cost, int *idx, int n, int by_id)
+{
+    int k, j, v;
+
+    for (k = 1; k < n; k++)
+    {
+        v = idx[k];
+        for (j = k; j > 0 && (by_id ? c[v].id < c[idx[j - 1]].id : pack_before(c, set_cost, v, idx[j - 1])); j--)
+            idx[j] = idx[j - 1];
+        idx[j] = v;
+    }
+}
+
+int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, int n, planner_pack_t *out)
+{
+    int order[PLANNER_CLIENTS_MAX], alone[PLANNER_CLIENTS_MAX];
+    int held[PLANNER_CLIENTS_MAX], first[PLANNER_CLIENTS_MAX];
+    double cost[PLANNER_CLIENTS_MAX], set_cost[PLANNER_CLIENTS_MAX];
+    int nmov = 0, nalone = 0, k, j, w, nw = 0;
+
+    if (n < 1 || n > PLANNER_CLIENTS_MAX || s->chains_ceiling < 1)
+        return -1;
+    for (k = 0; k < n; k++)
+    {
+        set_cost[k] = 0;
+        for (j = 0; j < n; j++)
+            if (!pack_alone(&c[j]) && same_types(c[j].types, c[k].types) && pack_cost(&c[j]) > set_cost[k])
+                set_cost[k] = pack_cost(&c[j]);
+        if (pack_alone(&c[k]))
+            alone[nalone++] = k;
+        else
+            order[nmov++] = k;
+    }
+    pack_sort(c, set_cost, alone, nalone, 1);
+    pack_sort(c, set_cost, order, nmov, 0);
+    /* the clients that may share no worker, each in one of its own, opened first */
+    for (j = 0; j < nalone; j++)
+    {
+        out->worker[alone[j]] = nw;
+        held[nw] = 1;
+        first[nw] = alone[j];
+        cost[nw++] = pack_cost(&c[alone[j]]);
+    }
+    for (j = 0; j < nmov; j++)
+    {
+        const planner_client_t *x = &c[order[j]];
+        int pick = -1, pass;
+
+        /* pass 0: a worker of the same type set; pass 1: any worker that admits it */
+        for (pass = 0; pass < 2 && pick < 0; pass++)
+            for (w = nalone; w < nw && pick < 0; w++)
+            {
+                const planner_client_t *f = &c[first[w]];
+
+                if (strcmp(f->klass, x->klass) || held[w] >= s->chains_ceiling)
+                    continue;
+                if (s->worker_cost_max > 0 && cost[w] + pack_cost(x) > s->worker_cost_max)
+                    continue;
+                if (pass == 0 && !same_types(f->types, x->types))
+                    continue;
+                pick = w;
+            }
+        if (pick < 0)
+        {
+            pick = nw++;
+            held[pick] = 0;
+            first[pick] = order[j];
+            cost[pick] = 0;
+        }
+        out->worker[order[j]] = pick;
+        held[pick]++;
+        cost[pick] += pack_cost(x);
+    }
+    out->nworker = nw;
+    return 0;
+}
