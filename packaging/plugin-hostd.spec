@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.12
+Version: 0.24.0
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -225,6 +225,10 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_datadir}/plugin-hostd/preset.schema.json
 
 %changelog
+* Wed Dec 09 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
+- Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
+  #391 #395 #408 #409 #413 #450 #455 #470 #482
+
 * Sat Dec 05 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.12-1
 - probe: describe and panel give the scan the clap file's own name, decoded
   once; a confined child's HOME is set before its descriptors close (#414)
