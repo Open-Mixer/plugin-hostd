@@ -345,6 +345,18 @@ static void pack_sort(const planner_client_t *c, const double *set_cost, int *id
     }
 }
 
+int planner_pack_admits(const planner_pack_settings_t *s, const planner_client_t *first, int held, double cost,
+                        const planner_client_t *x)
+{
+    if (pack_alone(first) || pack_alone(x))
+        return 0;
+    if (strcmp(first->klass, x->klass) || held >= s->chains_ceiling)
+        return 0;
+    if (s->worker_cost_max > 0 && cost + pack_cost(x) > s->worker_cost_max)
+        return 0;
+    return 1;
+}
+
 int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, int n, planner_pack_t *out)
 {
     int order[PLANNER_CLIENTS_MAX], alone[PLANNER_CLIENTS_MAX];
@@ -386,9 +398,7 @@ int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, in
             {
                 const planner_client_t *f = &c[first[w]];
 
-                if (strcmp(f->klass, x->klass) || held[w] >= s->chains_ceiling)
-                    continue;
-                if (s->worker_cost_max > 0 && cost[w] + pack_cost(x) > s->worker_cost_max)
+                if (!planner_pack_admits(s, f, held[w], cost[w], x))
                     continue;
                 if (pass == 0 && !same_types(f->types, x->types))
                     continue;

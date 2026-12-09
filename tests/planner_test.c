@@ -1204,6 +1204,21 @@ static void pack_invariants_property(void)
     }
 }
 
+static void pack_admits_never_joins_a_worker_with_crash_history(void)
+{
+    planner_pack_settings_t s = pack_settings();
+    planner_client_t w = client(1), x = client(2);
+
+    CHECK(planner_pack_admits(&s, &w, 1, 0, &x), "a worker with room refuses a client like it");
+    w.crashed = 1;
+    CHECK(!planner_pack_admits(&s, &w, 1, 0, &x), "a worker running a plugin with crash history admits another chain");
+    w.crashed = 0;
+    x.crashed = 1;
+    CHECK(!planner_pack_admits(&s, &w, 1, 0, &x), "a client with crash history joins a worker");
+    x.crashed = 0;
+    CHECK(!planner_pack_admits(&s, &w, s.chains_ceiling, 0, &x), "a full worker admits one more");
+}
+
 static const struct { const char *name; void (*fn)(void); } g_tests[] = {
 #define T(f) { #f, f }
     T(the_reasons_are_the_words_of_the_declaration),
@@ -1270,6 +1285,7 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(pack_the_cost_limit_opens_a_worker),
     T(pack_refuses_what_it_cannot_pack),
     T(pack_invariants_property),
+    T(pack_admits_never_joins_a_worker_with_crash_history),
 #undef T
 };
 

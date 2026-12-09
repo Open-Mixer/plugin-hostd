@@ -5999,7 +5999,8 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
         check((i, where) == (1, "chain") and why[:2] == ["pinned", "qualified-shared"] and "measured-cost:0.240" in why,
               "1: %s %s" % (where, why))
-        check(place_of(d, 1) == "chain:5", "1 runs in the rack's chain: %s" % d.workers())
+        # the rack's chain auto placed runs in a packed worker (the planner design v2.1 slice (b))
+        check(place_of(d, 1).startswith("pack:"), "1 runs in the rack's chain, in a packed worker: %s" % d.workers())
         i, where, why = placed(d.send("add %s 2 to 5" % clap_n(p, 2)))
         check(where == "own" and why[:2] == ["pinned", "needs-isolation"], "2: %s %s" % (where, why))
         check(place_of(d, 2) == "own", "2 runs own: %s" % d.workers())
@@ -6023,7 +6024,7 @@ def a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost():
         i, where, why = placed(d.send("add %s 3 to 5 place=chain" % clap_n(p, 3)))
         check(where == "chain" and why[0] == "person-choice" and "cost-over" in why and "measured-cost:0.600" in why,
               "3: %s %s" % (where, why))
-        check(place_of(d, 3) == "chain:5" and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
+        check(place_of(d, 3) == place_of(d, 1) and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6123,11 +6124,60 @@ def an_auto_add_puts_a_sibling_in_the_racks_pool_never_in_its_chain():
         check(where == "pool:rack5" and "sibling" in why, "5 too: %s %s" % (where, why))
         w4, w5 = runs_in(d, 4, "pool:rack5"), runs_in(d, 5, "pool:rack5")
         check(w4 is w5 or w4 == w5, "4 and 5 share one pool worker: %s" % d.workers())
-        check(place_of(d, 1) == "chain:5", "1 stays in the chain: %s" % d.workers())
+        check(place_of(d, 1).startswith("pack:"), "1 stays in the chain, in its packed worker: %s" % d.workers())
         d.expect("rack_get 5", "resp 0 auto 1/auto/chain,4/auto/pool:rack5,5/auto/pool:rack5")
         # a person's chain stands: a layer is a chain of siblings someone asked for
         i, where, why = placed(d.send("add %s 6 to 5 place=chain" % clap_n(p, 5)))
         check(where == "chain" and why[0] == "person-choice" and "sibling" not in why, "6: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling():
+    """the planner design v2.1 slice (b), section 2.1: the chain of each rack auto placed is one client, and the chains
+    of racks share a packed worker, pack:<k>, up to worker_chains_ceiling (8) of them; the ninth starts a second one.
+    Each chain's worker is told its own order, one chain line per chain, and a member after a chain's head joins that
+    chain's walk, never another rack's"""
+    p, d = place_daemon()
+    try:
+        for rack in range(1, 10):
+            i, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+            check(where == "chain", "rack %d: %s %s" % (rack, where, why))
+        for rack in range(1, 10):
+            d.wait_up(rack)
+        packs = {k: w for k, w in d.workers().items() if w["place"].startswith("pack:")}
+        check(sorted(len(w["inst"]) for w in packs.values()) == [1, 8],
+              "9 racks: one packed worker of 8 chains and one of 1: %s" % d.workers())
+        first = next(w for w in packs.values() if len(w["inst"]) == 8)
+        check(sorted(first["inst"]) == list(range(1, 9)), "racks 1-8 in the first: %s" % d.workers())
+        # a second member of rack 2 joins rack 2's chain, in the same worker, and its chain line names 2 and 12 only
+        placed(d.send("add %s 12 to 2" % clap_n(p, 4)))
+        d.wait_up(12)
+        check(d.holder(12)[1]["pid"] == first["pid"], "12 joins rack 2's chain in its packed worker: %s" % d.workers())
+        chain_lines = [c for pid, c in p.received() if pid == str(first["pid"]) and c.startswith("chain ")]
+        check("chain 2 2 12" in chain_lines and "chain 1 1" in chain_lines,
+              "each chain's own order to the packed worker: %s" % chain_lines)
+        check(not any("12" in c.split()[2:] for c in chain_lines if not c.startswith("chain 2 ")),
+              "12 is in no other rack's chain line: %s" % chain_lines)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_person_chain_runs_in_a_worker_of_its_own_never_packed():
+    """a placement a person named is pinned (the planner design v2.1 section 1): place=chain keeps the rack's chain in
+    its own worker, chain:<rack>, and never in a packed one"""
+    p, d = place_daemon()
+    try:
+        placed(d.send("add %s 1 to 1" % clap_n(p, 1)))
+        i, where, why = placed(d.send("add %s 2 to 2 place=chain" % clap_n(p, 1)))
+        check(where == "chain" and why[0] == "person-choice", "2: %s %s" % (where, why))
+        d.wait_up(2)
+        check(place_of(d, 2) == "chain:2" and place_of(d, 1).startswith("pack:"),
+              "the person's chain alone, the auto one packed: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6176,6 +6226,7 @@ def place_moves_a_running_plugin_and_says_the_restart():
     p, d = place_daemon()
     try:
         d.expect("add %s 1 to 9" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        rack9 = place_of(d, 1)
         placed(d.send("add %s 4 to 9" % clap_n(p, 4)))
         placed(d.send("add %s 2 to 9" % clap_n(p, 2)))
         d.expect("param_set 4 gain 0.4000", "resp 0")
@@ -6189,7 +6240,7 @@ def place_moves_a_running_plugin_and_says_the_restart():
         check(r[2] == "own" and r[4] == "unchanged", "place 4 own again: %s" % r)
         r = d.send("place 4 chain").split()
         check(r[2] == "chain" and r[4] == "restart", "place 4 chain: %s" % r)
-        runs_in(d, 4, "chain:9")
+        runs_in(d, 4, rack9)
         d.expect("param_get 4 gain", "resp 0 0.4000")
         r = d.send("place 4 pool:fx").split()
         check(r[2] == "pool:fx" and r[4] == "restart", "place 4 pool:fx: %s" % r)

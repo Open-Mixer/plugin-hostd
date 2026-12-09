@@ -2309,7 +2309,9 @@ static void learn_layout(worker_t *w, int id, const char *uri)
     free(reply);
 }
 
-static char *add(const char *uri, int id, const char *placement, const char *client, int row);
+static char *add(const char *uri, int id, const char *placement, const char *client, int row, int pack);
+static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
+static const char *plan_class(int fmt);
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
 
@@ -2521,7 +2523,7 @@ static void bypassed_promote(void)
         if (unqualified(i->uri) || pins_check(format_at(i->fmt), i->uri, search_of(i->fmt), &layout) != SUCCESS)
             continue;
         g_inst[id] = NULL;
-        reply = add(i->byp_uri, id, i->byp_place, i->byp_client, i->fmt);
+        reply = add(i->byp_uri, id, i->byp_place, i->byp_client, i->fmt, 0);
         if (g_inst[id] && !g_inst[id]->bypassed)
         {
             instance_free(i);
@@ -2537,11 +2539,73 @@ static void bypassed_promote(void)
 
 char *sup_add(const char *uri, int id, const char *placement, const char *client)
 {
-    return add(uri, id, placement, client, -1);
+    return add(uri, id, placement, client, -1, 0);
+}
+
+/* whether a plugin may share no worker with another chain: its crash history on this host class, or a quarantine of an
+ * instance of it (the blast radius, the planner design v2.1 section 1); 1 for such a plugin, else 0 */
+static int pack_alone_uri(const char *uri)
+{
+    planner_history_t h;
+    int id;
+
+    if (plan_history(uri, 0, &h) && h.crashed)
+        return 1;
+    for (id = 0; id < MAX_INSTANCE; id++)
+        if (g_inst[id] && meta_of(id)->quarantined && !strcmp(g_inst[id]->uri, uri))
+            return 1;
+    return 0;
+}
+
+/* the client a worker stands for in planner_pack_admits: its class, crashed when any plugin it runs may share with no
+ * one, and the type set of its first chain's head */
+static void pack_client_of(const worker_t *w, planner_client_t *c)
+{
+    int n;
+
+    memset(c, 0, sizeof(*c));
+    c->id = w->k;
+    c->klass = plan_class(w->fmt);
+    c->cost = PLANNER_COST_UNKNOWN;
+    c->types = w->ninst ? w->inst[0]->uri : NULL;
+    for (n = 0; n < w->ninst && !c->crashed; n++)
+        c->crashed = pack_alone_uri(w->inst[n]->uri) || meta_of(w->inst[n]->id)->quarantined;
+}
+
+/* the packed worker a new chain headed by the plugin uri of the row fmt joins: first one whose chains have the same head
+ * plugin (homogeneous workers), else the first that admits it; NULL for none, and then a new one is started */
+static worker_t *pack_worker(int fmt, const char *uri)
+{
+    planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
+    planner_client_t x, f;
+    int n, pass;
+
+    memset(&x, 0, sizeof(x));
+    x.id = -1;
+    x.klass = plan_class(fmt);
+    x.cost = PLANNER_COST_UNKNOWN;
+    x.types = uri;
+    x.crashed = pack_alone_uri(uri);
+    for (pass = 0; pass < 2; pass++)
+        for (n = 0; n < g_nworkers; n++)
+        {
+            worker_t *w = g_workers[n];
+
+            if (w->fmt != fmt || strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX)) ||
+                (w->state != W_UP && w->state != W_STARTING))
+                continue;
+            pack_client_of(w, &f);
+            if (!planner_pack_admits(&s, &f, w->nchains, 0, &x))
+                continue;
+            if (pass == 0 && !(f.types && !strcmp(f.types, uri)))
+                continue;
+            return w;
+        }
+    return NULL;
 }
 
 /* the add on the row `row`, or on the row the uri is routed to when it is -1 */
-static char *add(const char *uri, int id, const char *placement, const char *client, int row)
+static char *add(const char *uri, int id, const char *placement, const char *client, int row, int pack)
 {
     const char *fwd;
     int fmt = format_of_uri(uri, &fwd);
@@ -2637,14 +2701,19 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
 
     if (chain_id >= 0 && c && c->w)
         w = c->w;
+    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd)) != NULL)
+        ;   /* a rack's new chain auto placed joins a packed worker that admits it, as one more client (section 2.1) */
     else if (chain_id >= 0)
     {
         /* the chain's first member starts its worker: a pool's, so its world is the whole search path until it has
-         * members (narrow_world), and the next members are found in it without a start */
+         * members (narrow_world), and the next members are found in it without a start. A packed one is pack:<k>, k
+         * its own number, and takes the chains of other racks too */
         snprintf(place, sizeof(place), PHD_PLACE_CHAIN_PREFIX "%d", chain_id);
         w = worker_new(fmt, place);
         if (!w)
             return sup_resp(ERR_MEMORY_ALLOCATION);
+        if (pack && pack_alone_uri(fwd) == 0)
+            snprintf(w->place, sizeof(w->place), PHD_PLACE_PACK_PREFIX "%d", w->k);
         w->pool = 1;
         is_new = 1;
     }
@@ -5818,7 +5887,8 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     if (d.why[0])
         return refusal(request, &d);
     add_place(&d, rack, place, sizeof(place));
-    reply = add(uri, id, place, client, -1);
+    /* the planner design v2.1 slice (b): a rack's chain that auto placed, and no person, starts in a packed worker */
+    reply = add(uri, id, place, client, -1, by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN));
     if (resp_code(reply) < 0)
         return reply;
     /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */

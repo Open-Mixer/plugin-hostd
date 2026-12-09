@@ -276,4 +276,22 @@ typedef struct PLANNER_PACK_T {
  */
 int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, int n, planner_pack_t *out);
 
+/**
+ * @brief Whether a worker admits one more client under the hard limits of planner_pack: the rule planner_pack packs by,
+ * and the one the supervisor places a new add by (the planner design v2.1 section 2.1: a new chain goes to the first
+ * open worker with room under the hard limits, else a new one).
+ * @param s the limits
+ * @param first a client of the worker, standing for its class and its isolation: a worker any of whose clients is
+ *        pinned, isolated or crashed is passed with that one
+ * @param held the clients the worker runs
+ * @param cost the known costs of its clients, added
+ * @param x the client to place
+ * @return 1 when x may join the worker, else 0
+ * @pre s, first and x are not NULL and have a klass.
+ * @post 1 exactly when neither first nor x is pinned, isolated or crashed, their classes are equal, held is below
+ *       chains_ceiling and, with worker_cost_max, cost plus the known cost of x stays within it.
+ */
+int planner_pack_admits(const planner_pack_settings_t *s, const planner_client_t *first, int held, double cost,
+                        const planner_client_t *x);
+
 #endif
