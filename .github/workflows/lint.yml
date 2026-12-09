@@ -19,7 +19,7 @@ jobs:
   # pull request; this file is the one it allows
   trigger-gate:
     name: trigger gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
