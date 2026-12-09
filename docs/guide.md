@@ -400,6 +400,17 @@ worker unchanged once the daemon has checked their words. A worker answers them 
 takes no notes on its socket, so for an LV2 instance on mod-host the daemon answers all four `-514`, and the plugin is
 played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap-core#122).
 
+MPE reaches an instrument through its worker's jack MIDI input as it is played: no verb sets a zone. A controller (or
+Zynthian's channel-ALL switch) sends MPE's configuration message, RPN 6 on channel 1 or 16, and omx-clap-host's one
+translation layer reads it, the same layer the console's engine runs, so the two never disagree. What the plugin is
+handed follows its note input's dialect: a CLAP-dialect plugin gets each member channel's pitch bend, channel pressure
+and controller 74 as per-note `TUNING`, `PRESSURE` and `BRIGHTNESS` expressions on the note id sounding on that channel
+(Surge XT); a plugin that declares MIDI MPE gets the stream raw and reads the zone itself; one that reads MIDI and
+declares no MPE (every LV2 instrument through the adapter, Pianoteq's included) gets MIDI 1.0's downgrade, every member
+channel merged onto the zone's master. The `test-clap-host-mpe` target (BUILDING.md) proves it through the daemon under a private JACK2 on
+the dummy driver at 48, 96 and 192 kHz, reading the worker's note trace (`OMX_CLAP_NOTE_TRACE`, which the daemon's
+environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap-core#322).
+
 `preset_list` and `preset_get` list a plugin's presets the way `remote_pages` and `remote_page_get` list its pages; the
 key `preset_get` gives is the one `preset_load` takes. mod-host cannot list presets, so for an LV2 instance on mod-host
 the daemon answers both `-515`. omx-clap-host lists them with `preset_list` and `preset_get`.
