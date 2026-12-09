@@ -25,7 +25,7 @@ jobs:
   # protocol and the pages the seed corpus is cut from); main runs it always.
   changes:
     name: what the pull request changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       fuzz: ${{ steps.diff.outputs.fuzz }}
