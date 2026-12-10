@@ -172,6 +172,13 @@ PipeWire of its own against the installed omx-clap-host (default the one on `PAT
 omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap-core checkout. A fixture
 that is not there stops the run by name (exit 2).
 
+    make test-clap-host-ump [JACK2_LIBDIR=<libjack of JACK2>]
+
+runs MIDI 2.0 input through this daemon on a desk (plugin-hostd#363, `tests/clap-host/hostd_ump_e2e.sh`): jackd's
+dummy driver, the daemon with `OMX_CLAP_UMP_INPUT=alsa`, which its omx-clap-host workers inherit, and a virtual UMP
+device on the machine's ALSA sequencer. It needs `/dev/snd/seq` on a kernel that takes UMP clients, jackd, and an
+omx-clap-host and omx-clap-host-tests with the MIDI 2.0 input.
+
     make test-lv2-adapter OMX_CLAP_HOST_SRC=<omx-clap-core checkout> [MOD_HOST=<mod-host>]
 
 runs `tests/lv2_adapter_e2e.py` in the same private namespace: the daemon in front of a real omx-clap-host and a real

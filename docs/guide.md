@@ -451,7 +451,7 @@ it in the note dialect it asks for: per-note pitch, per-note controllers and per
 on the right note, 16-bit velocity and 32-bit controllers whole; MIDI 2.0 unchanged to a plugin that reads MIDI 2.0;
 the standard MIDI 1.0 downgrade to one that reads MIDI or MPE. Under PipeWire's JACK, `OMX_CLAP_UMP_INPUT=jack` makes
 `midi_in` a port of PipeWire's raw UMP type instead. omx-clap-core's doc/reference.md has the details;
-`make test-clap-host-ump` runs it through this daemon on a desk. In a chain every instrument after the head hears the
+BUILDING.md names the desk test that runs it through this daemon. In a chain every instrument after the head hears the
 head's packets, as with JACK MIDI it hears the head's `midi_in`. `tools/zynthian/ump-instrument-proof.sh` plays real
 instruments through the daemon, one scenario as UMP into the sequencer port and as its MIDI 1.0 bytes into `midi_in`,
 at 48, 96 and 192 kHz, and judges what comes out (`ump-instrument-check.py`): a per-note pitch bend moves only its note
