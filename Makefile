@@ -565,7 +565,7 @@ test-no-sha256-copy:
 	  echo "FAIL the sabotage arm: a planted SHA-256 is not found"; exit 1; fi
 	@echo "ok   SHA-256 is libcrypto's, and a planted copy is found"
 
-test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
+test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards check-sabotage-fixtures test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
@@ -823,7 +823,8 @@ tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
-sabotage: $(PROG_TEST) $(FAKE) $(OPEN_COUNT) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
+# its prerequisites are SABOTAGE_FIXTURES, at the end of this file, below every variable they name
+sabotage:
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
@@ -1107,6 +1108,12 @@ test-doc-gates:
 check-ci-guards:
 	python3 tests/ci_guards.py
 
+# make sabotage builds every fixture of the targets that run its arms' tests (tests/sabotage_fixtures.py): a shard cell of
+# CI runs it with no test before it
+.PHONY: check-sabotage-fixtures
+check-sabotage-fixtures:
+	python3 tests/sabotage_fixtures.py
+
 # the probe output's words shared with omx-contract are the contract's: each enum the template takes from it matches the
 # installed omx-vocabulary.schema.json, and the template types none of the contract's lists by hand
 test-vocabulary:
@@ -1255,3 +1262,12 @@ test-reader-optional: $(PROG)
 	$(CC) -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(PQDB_CFLAGS) $(CFLAGS) -Werror -DPQDB_SONAME='"libplugin-qualification-db-absent.so.0"' \
 	    -o tests/reader_absent_test tests/reader_absent_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(PROTOCOL_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 	./tests/reader_absent_test
+
+# Every fixture the arms of make sabotage read from the checkout: what each target that runs one of their tests builds
+# first (tests/sabotage_fixtures.py reads make's database and is red on one missing). Last in the file, because a rule's
+# prerequisites are expanded where the rule stands: $(LV2_FIXTURE), named on the sabotage rule above its definition, was
+# empty there, and the LV2 fixture was built only by the tests that ran before it in one job.
+SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) \
+	$(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so \
+	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
+sabotage: $(SABOTAGE_FIXTURES)

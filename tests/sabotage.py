@@ -17,7 +17,7 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
-# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py;
+# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
 # "vocabulary" breaks the probe schema, its template or a copy of omx-contract's omx-vocabulary.schema.json and runs
 # tests/vocabulary_derived.py; "presetschema" breaks
 # protocol/preset.schema.json and runs tests/preset_format.py; "pool" breaks tests/sabotage_pool.py or the port range of
@@ -199,6 +199,9 @@ SABOTAGE = [
     ("a runner that refuses unshare passes build-and-test with a warning", ".github/workflows/ci.yml",
      '            echo "::error::test-jack did not run: this runner refuses a private user and pid namespace with its own /proc"\n            exit 1\n',
      '            echo "::warning::test-jack SKIPPED"\n', "every if unshare in the workflows fails", "ciguards"),
+    ("make sabotage no longer builds the slow-fsync shim its daemon tests read", "Makefile",
+     "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) ",
+     "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) ", "make sabotage builds every fixture", "fixtures"),
     ("the guards' matrix drops its last shard", ".github/workflows/ci.yml", "'[0, 1, 2, 3, 4]'", "'[0, 1, 2, 3]'",
      "the sabotage shards off a pull request are cells 1 .. n", "ciguards"),
     ("the ready marker is looked for in the first page of the worker's log only", "src/proc.c",
@@ -2248,8 +2251,8 @@ def run_test(tree, name, jack=False):
         p = subprocess.run([sys.executable, os.path.join(tree, "tests", "timing_load_test.py")], capture_output=True,
                            text=True, timeout=120)
         return p.returncode, p.stdout
-    if jack in ("nopins", "ciguards"):
-        script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py"}[jack]
+    if jack in ("nopins", "ciguards", "fixtures"):
+        script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py", "fixtures": "sabotage_fixtures.py"}[jack]
         p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", script), tree], capture_output=True,
                            text=True, timeout=60)
         return p.returncode, p.stdout
@@ -2400,6 +2403,11 @@ def arm(entry, tree):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
     elif jack == "ciguards":
         shutil.copytree(os.path.join(ROOT, ".github", "workflows"), os.path.join(tree, ".github", "workflows"))
+    elif jack == "fixtures":
+        # the Makefile make's database is read from, and the table whose scripts name the targets it holds to it
+        os.makedirs(os.path.join(tree, "tests"))
+        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        shutil.copy(os.path.join(ROOT, "tests", "sabotage.py"), os.path.join(tree, "tests"))
     elif jack == "verbs":
         # the declaration, what renders and builds from it, and the tests that read it
         for d in ("contract.d", "src", "include", "tools", "protocol", "tests", "packaging", "fuzz"):
@@ -2430,7 +2438,7 @@ def arm(entry, tree):
         declared.render_overlay(tree, os.path.join(tree, PROTOCOL_VERBS))
     if jack in ("probe", "qualdomain"):
         build_probe(tree)
-    elif jack not in ("readme", "nopins", "ciguards", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "presetschema", "vocabulary", "alloc",
+    elif jack not in ("readme", "nopins", "ciguards", "fixtures", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "presetschema", "vocabulary", "alloc",
                       "verbtable", "planner", "qualcost", "placement", "pool", "timing", "seam"):
         for f in os.listdir(os.path.join(tree, "src")):
             if f.endswith(".o"):

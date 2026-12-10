@@ -262,6 +262,8 @@ jobs:
           export FAKE_CLAP=/usr/libexec/omx-clap-host/tests/fake.clap
           export MOD_HOST=/usr/bin/mod-host LV2_DIR=$PWD/tests LV2_URI=urn:plugin-hostd:test:stereo
           export LV2_BUNDLE=plugin-hostd-fixture.lv2 LV2_PARAM=gain
+          # the cell runs no test before it: make sabotage builds every fixture its arms read, and this says so first
+          make check-sabotage-fixtures
           if unshare --user --map-root-user --net --pid --fork --mount-proc true; then
             OMX_CLAP_HOST=/usr/bin/omx-clap-host make sabotage 2>&1 | tee sabotage.log
             if grep -q 'skip sabotage (no LV2 bundle' sabotage.log; then echo 'an LV2 sabotage was skipped'; exit 1; fi
