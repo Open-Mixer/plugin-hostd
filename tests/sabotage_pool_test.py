@@ -170,6 +170,64 @@ def the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked():
         check(bad == "" and n == 4, "'%s' gave %s" % (bad, n))
 
 
+def the_shards_together_are_every_arm_once():
+    """the cut of CI's sabotage matrix: for every count of shards, every arm of a table lands in one shard of 1 .. n, so
+    the shards together run the whole table and no arm twice; each kind spreads evenly (its counts differ by one at
+    most), so the jack arms and the heavy rebuilds are not all one shard's"""
+    tables = [[], ["a"], [False] * 7, ([False] * 352 + ["probe"] * 50 + ["jack"] * 2 + ["lv2"] * 3 + ["pool"] * 6)]
+    tables.append([("k%d" % (i % 13)) if i % 5 else False for i in range(602)])
+    for kinds in tables:
+        for n in range(1, 9):
+            cut = sabotage_pool.shards(kinds, n)
+            check(len(cut) == len(kinds), "%d shards of %d arms gave %d places" % (n, len(kinds), len(cut)))
+            union = sorted(i for k in range(1, n + 1) for i, s in enumerate(cut) if s == k)
+            check(union == list(range(len(kinds))), "%d shards of %d arms: together they run %d, not every arm once"
+                  % (n, len(kinds), len(union)))
+            for kind in set(kinds):
+                per = [sum(1 for s, k2 in zip(cut, kinds) if s == k and k2 == kind) for k in range(1, n + 1)]
+                check(max(per) - min(per) <= 1, "%d shards: kind %s spreads %s" % (n, kind, per))
+            check(cut == sabotage_pool.shards(list(kinds), n), "the same table cut twice differs")
+
+
+def a_shard_is_k_of_n_or_refused():
+    check(sabotage_pool.shard_from({}) == (1, 1), "unset is the whole table")
+    check(sabotage_pool.shard_from({"SABOTAGE_SHARD": "3/4"}) == (3, 4), "3/4")
+    for bad in ("0/4", "5/4", "4", "a/4", "1/0", "-1/4", "1/4/2"):
+        try:
+            got = sabotage_pool.shard_from({"SABOTAGE_SHARD": bad})
+        except SystemExit:
+            continue
+        check(False, "'%s' gave %s" % (bad, got))
+
+
+def the_shards_of_the_real_table_are_the_table():
+    """tests/sabotage.py itself, listing each shard of four (SABOTAGE_LIST=1, nothing run): together they are the list
+    of the whole table, each place once"""
+    if not os.path.exists(os.path.join(HERE, "sabotage.py")):
+        print("skip the_shards_of_the_real_table_are_the_table: no sabotage.py beside this file")
+        return
+
+    def listed(shard):
+        env = dict(os.environ, SABOTAGE_LIST="1")
+        env.pop("SABOTAGE_SHARD", None)
+        if shard:
+            env["SABOTAGE_SHARD"] = shard
+        p = subprocess.run([sys.executable, os.path.join(HERE, "sabotage.py")], env=env, capture_output=True, text=True,
+                           timeout=120)
+        check(p.returncode == 0, "SABOTAGE_SHARD=%s exited %d: %s" % (shard, p.returncode, p.stderr))
+        lines = p.stdout.splitlines()
+        check(lines and lines[0].startswith("of "), "SABOTAGE_SHARD=%s: no table size first: %s" % (shard, lines[:1]))
+        return int(lines[0][3:]), [int(line) for line in lines[1:]]
+
+    size, whole = listed(None)
+    check(size > 1 and whole == list(range(size)), "the whole table lists %d of its %d places" % (len(whole), size))
+    for n in (2, 4):
+        parts = [listed("%d/%d" % (k, n))[1] for k in range(1, n + 1)]
+        check(all(parts), "%d shards: an empty shard %s" % (n, [len(p) for p in parts]))
+        check(sorted(i for p in parts for i in p) == whole, "%d shards together are not the table: %d of %d places"
+              % (n, sum(len(p) for p in parts), len(whole)))
+
+
 def side_by_side_prints_what_one_after_the_other_prints():
     """tests/sabotage.py itself, over the arms that need no build: the same lines, in the same order, either way"""
     if not os.path.exists(os.path.join(HERE, "sabotage.py")):
@@ -206,7 +264,8 @@ TESTS = [a_slow_arm_does_not_reorder_the_output, one_job_runs_one_after_the_othe
          an_exclusive_arm_never_runs_beside_another_exclusive_arm, an_arm_that_raises_ends_the_run_with_its_error,
          an_arm_whose_command_fails_is_a_named_fail_and_the_pool_goes_on,
          the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked, side_by_side_prints_what_one_after_the_other_prints,
-         a_port_pair_inside_a_range_comes_from_that_range]
+         a_port_pair_inside_a_range_comes_from_that_range, the_shards_together_are_every_arm_once,
+         a_shard_is_k_of_n_or_refused, the_shards_of_the_real_table_are_the_table]
 WORK = None
 
 if __name__ == "__main__":

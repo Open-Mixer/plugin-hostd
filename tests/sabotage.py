@@ -199,6 +199,8 @@ SABOTAGE = [
     ("a runner that refuses unshare passes build-and-test with a warning", ".github/workflows/ci.yml",
      '            echo "::error::test-jack did not run: this runner refuses a private user and pid namespace with its own /proc"\n            exit 1\n',
      '            echo "::warning::test-jack SKIPPED"\n', "every if unshare in the workflows fails", "ciguards"),
+    ("the guards' matrix drops its last shard", ".github/workflows/ci.yml", "'[0, 1, 2, 3, 4]'", "'[0, 1, 2, 3]'",
+     "the sabotage shards off a pull request are cells 1 .. n", "ciguards"),
     ("the ready marker is looked for in the first page of the worker's log only", "src/proc.c",
      "while (!found && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
      "while (!found && held == 0 && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
@@ -1940,6 +1942,14 @@ SABOTAGE = [
      "the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked", "pool"),
     ("a range of ports is ignored", "tests/harness.py", 'base = os.environ.get("PLUGIN_HOSTD_TEST_PORT_BASE")',
      'base = None', "a_port_pair_inside_a_range_comes_from_that_range", "pool"),
+    ("a shard drops the arms dealt past the last one", "tests/sabotage_pool.py", "% n + 1)", "% (n + 1) + 1)",
+     "the_shards_together_are_every_arm_once", "pool"),
+    ("a malformed shard runs as a shard", "tests/sabotage_pool.py",
+     "if not sep or not k.isdigit() or not n.isdigit() or not 1 <= int(k) <= int(n):", "if not sep:",
+     "a_shard_is_k_of_n_or_refused", "pool"),
+    # (the text is joined here, so that this line is not a second place it occurs)
+    ("the last arm of the table is in no shard", "tests/sabotage.py", "if s " + "== k]",
+     "if s == k and index != len(SABOTAGE) - 1]", "the_shards_of_the_real_table_are_the_table", "pool"),
     # a timing proof reads the load (ruling 2026-11-11): tests/timing_load_test.py, with a fake load
     ("a loaded node is never seen: a timing miss fails there too", "tests/harness.py",
      "            if load > cores:\n", "            if False:\n", "on a loaded node a missed bound and a wait past its bound do not fail the run", "timing"),
@@ -2379,7 +2389,7 @@ def arm(entry, tree):
             shutil.copy(os.path.join(ROOT, f), os.path.join(tree, f))
     elif jack == "pool":
         shutil.copytree(os.path.join(ROOT, "tests", "lib"), os.path.join(tree, "tests", "lib"))
-        for f in ("sabotage_pool.py", "sabotage_pool_test.py", "harness.py", "declared.py"):
+        for f in ("sabotage_pool.py", "sabotage_pool_test.py", "harness.py", "declared.py", "sabotage.py"):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
     elif jack == "timing":
         shutil.copytree(os.path.join(ROOT, "tests", "lib"), os.path.join(tree, "tests", "lib"))
@@ -2450,11 +2460,28 @@ ROOT_WRITES_READ_ONLY = ("a_read_only_directory_stops_the_daemon_with_its_code_a
                          "a_directory_that_turns_read_only_makes_the_scan_answer_its_code")
 work = None
 
+def kind(entry):
+    return entry[5] if len(entry) > 5 else False
+
+
+def in_shard(env):
+    """the places in the table of the arms SABOTAGE_SHARD=<k>/<n> runs (CI's sabotage matrix: one job per shard); the
+    cut reads the table alone, so the n shards together are every arm once (tests/sabotage_pool_test.py)"""
+    k, n = sabotage_pool.shard_from(env)
+    return [index for index, s in enumerate(sabotage_pool.shards([kind(e) for e in SABOTAGE], n)) if s == k]
+
+
 if __name__ == "__main__":
-    # every arm in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at most 8; 1 is one
-    # after the other) and print in that order whichever finishes first
+    shard = in_shard(os.environ)
+    # SABOTAGE_LIST=1: the size of the table, then the places of the shard's arms, one a line, and nothing run
+    if os.environ.get("SABOTAGE_LIST"):
+        print("\n".join(["of %d" % len(SABOTAGE)] + [str(index) for index in shard]))
+        sys.exit(0)
+    # every arm of the shard in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at
+    # most 8; 1 is one after the other) and print in that order whichever finishes first
     plan = []
-    for index, entry in enumerate(SABOTAGE):
+    for index in shard:
+        entry = SABOTAGE[index]
         why = selected(entry, index)
         if why is None:
             plan.append((index, entry, None))
@@ -2467,5 +2494,8 @@ if __name__ == "__main__":
                           label=table_name)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    k, n = sabotage_pool.shard_from(os.environ)
+    if n > 1:
+        print("sabotage shard %d/%d: %d of the table's %d arms" % (k, n, len(shard), len(SABOTAGE)))
     print("sabotage FAILED (%d)" % failed if failed else "sabotage ok")
     sys.exit(1 if failed else 0)
