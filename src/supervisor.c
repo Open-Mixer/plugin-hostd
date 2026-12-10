@@ -662,19 +662,25 @@ static const char *search_of(int fmt)
     return f->search ? f->search(&g_conf) : NULL;
 }
 
-/* the uris of a chain's members of the worker's own row that run in it, in order (a CLAP member of an adapter-row
- * chain is found by its path, not in the world); malloc'd, *n of them */
-static const char **chain_uris(const worker_t *w, int *n)
+/* the uris of the worker's members of its own row, in order (a CLAP member of an adapter-row chain is found by its
+ * path, not in the world), then uri when it is one of that row not among them yet: the one list every narrowed world
+ * of a shared worker is built from (a chain's, and a growing pool's or chain's, world_union); malloc'd, *n of them */
+static const char **member_uris(const worker_t *w, const char *uri, int *n)
 {
-    const char **uris = malloc((w->ninst ? w->ninst : 1) * sizeof(char *));
-    int k;
+    const char **uris = malloc((w->ninst + 1) * sizeof(char *));
+    int k, in = 0;
 
     *n = 0;
     if (!uris)
         return NULL;
     for (k = 0; k < w->ninst; k++)
         if (w->inst[k]->fmt == w->fmt)
+        {
             uris[(*n)++] = w->inst[k]->uri;
+            in |= uri && !strcmp(w->inst[k]->uri, uri);
+        }
+    if (uri && !in)
+        uris[(*n)++] = uri;
     return uris;
 }
 
@@ -717,19 +723,11 @@ static char *world_union(worker_t *w, const char *uri)
 {
     const format_t *f = format_at(w->fmt);
     char dir[PATH_MAX], *world;
-    const char **uris = malloc((w->ninst + 1) * sizeof(char *));
-    int k, n = 0, in = 0;
+    int n;
+    const char **uris = member_uris(w, uri, &n);
 
     if (!uris)
         return NULL;
-    for (k = 0; k < w->ninst; k++)
-        if (w->inst[k]->fmt == w->fmt)
-        {
-            uris[n++] = w->inst[k]->uri;
-            in |= uri && !strcmp(w->inst[k]->uri, uri);
-        }
-    if (uri && !in)
-        uris[n++] = uri;
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
     world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;
     free(uris);
@@ -753,7 +751,7 @@ static char *narrow_world(worker_t *w, const char *uri)
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
     if (w->chain && w->ninst)
     {
-        uris = chain_uris(w, &n);
+        uris = member_uris(w, NULL, &n);
         if (!uris)
             return NULL;
         world = f->narrow_world(&g_conf, dir, uris, n);

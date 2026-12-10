@@ -5091,7 +5091,9 @@ def the_adapter_row_keeps_the_pin_rules_of_the_lv2_row_and_checks_no_layout():
         d.expect("add %s 0 pool:fx" % LV2_URI, "resp 0")
         _, w = d.holder(0)
         check(w["place"] == "pool:fx" and w["fmt"] == "lv2-clap", "a pool, on the adapter row: %s" % d.workers())
-        check(os.listdir(programs.of(w["pid"])[1]) == ["pinned.lv2"], "its world is its member's bundle")
+        world = programs.of(w["pid"])[1]
+        # narrowed: a directory of its own, never the search path (which holds that one bundle too at this point)
+        check(world != p.lv2_dir and os.listdir(world) == ["pinned.lv2"], "its world is its member's bundle: %s" % world)
         d.expect("remove 0", "resp 0")
         d.expect("add %s 1 own" % LV2_URI, "resp 1")
         d.expect("add %s 2 own" % LV2_URI, "resp 2")
