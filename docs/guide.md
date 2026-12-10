@@ -811,7 +811,7 @@ per plugin, written whole by a temporary file renamed over its name, the lines `
 each file hashed) and says `qualify_requested <uri>` once the file is on disk, at most once for a plugin until a verdict
 lands. The daemon runs no check: the service that watches the spool does (plugin-qualify-spool, which qualifies the
 plugin as plugin-qualify-sync does), and its verdict arrives as a record of the plugin's files in the qualification
-store, never as a pin file. A verdict other than `refused`, read at the next tick or `pin_reload`, answers the request
+store, never as a pin file. A verdict other than `refused`, read at the next `add` or plan, `pin_reload` or `pin_changed` (never by the idle tick), answers the request
 and makes
 the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
 bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its

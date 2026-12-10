@@ -64,7 +64,9 @@ void pins_reload(void);
 /** @brief whether the qualification store or a pins_dir file is not the one the pins were last read from
  *
  * The store by pqdb_changed (a layer that is another file than the one opened, or a store that could not be opened and
- * now can), the files by inode, size or mtime.
+ * now can), the files by inode, size or mtime. The handle pins_init and pins_reload leave open is what is asked: an
+ * unchanged store opens nothing. A store that could not be opened is tried again by each call, so it is called when a
+ * plugin loads, never per tick.
  *
  * @return 1 when one changed, 0 otherwise.
  */

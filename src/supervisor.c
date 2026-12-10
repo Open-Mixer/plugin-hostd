@@ -2163,7 +2163,8 @@ void sup_tick(void)
     int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
     const unsigned long freed = g_workers_freed;
 
-    sup_pins_poll();
+    /* no pins and no store here (the owner's ruling of 2026-12-03): they are read when a plugin loads (an add, a plan),
+     * on pin_reload and on the sync's notice, never by the idle tick, which reopened the store at every turn */
     proc_term_poll();
     moved_dirty();
     /* one waitid for every child: a worker is asked whether it died only when some child did (#368) */
