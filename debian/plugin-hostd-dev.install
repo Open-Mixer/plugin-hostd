@@ -1,4 +1,3 @@
 usr/include/plugin-hostd/plugin_hostd_vocabulary.h
 usr/share/pkgconfig/plugin-hostd.pc
 usr/share/plugin-hostd/probe-output.schema.json
-usr/share/plugin-hostd/preset.schema.json
