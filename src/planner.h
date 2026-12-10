@@ -216,4 +216,82 @@ size_t planner_format_segments(const planner_member_t *m, const planner_plan_t *
  */
 size_t planner_format_reasons(const planner_member_t *m, const planner_plan_t *p, int refused_code, char *buf, size_t size);
 
+/* ---------------------------------------------------------------- the packer (planner design v2.1, slice (b)) */
+
+/** @brief The most clients (chains) one pack takes: a chain per instance at most. */
+#define PLANNER_CLIENTS_MAX 256
+
+/**
+ * @brief One client to pack: a chain of one or more members that runs as one JACK client (the planner design v2.1
+ * section 1). The packer decides only which clients share a worker process; it never changes what a client computes.
+ */
+typedef struct PLANNER_CLIENT_T {
+    int id;                     /**< the client (its chain), unique in one call */
+    /** two clients share a worker only when their classes are equal strings: one format, one worker program; never NULL */
+    const char *klass;
+    double cost;                /**< the sum of its members' costs, a fraction of one core, PLANNER_COST_UNKNOWN for none */
+    /** a placement a person or a controller's policy chose (own, chain, pool:\<name\>, a rack's placement=): never
+     * packed with another client; the supervisor keeps it where it was put */
+    int pinned;
+    /** an isolation pin (verdict-isolated, a quarantine, a pool=cores thread-pool grant): a worker of its own */
+    int isolated;
+    /** a member with crash history on this host class and server (crashes_solo + crashes_grouped + quarantines > 0
+     * within history_keep_days): a worker of its own and no client beside it (the blast radius, ruled 2026-12-08) */
+    int crashed;
+    /** the type set of its members, a key equal for equal sets (the vocabulary, section 3); NULL for none. Clients of
+     * one type set prefer one worker (homogeneous workers), a soft preference */
+    const char *types;
+} planner_client_t;
+
+/** @brief The hard limits a pack is made under. */
+typedef struct PLANNER_PACK_SETTINGS_T {
+    int chains_ceiling;         /**< most clients of one worker (PHD_WORKER_CHAINS_CEILING), at least 1 */
+    /** most the known costs of one worker's clients add to, a fraction of one core; 0 for no limit (slice (e) gives it
+     * from the deadline). A client of unknown cost counts 0: admitted provisionally (cost-assumed, section 2.1) */
+    double worker_cost_max;
+} planner_pack_settings_t;
+
+/** @brief A pack: the worker of each client, numbered from 0 in the order the packer opened them. */
+typedef struct PLANNER_PACK_T {
+    int nworker;                        /**< the number of workers */
+    int worker[PLANNER_CLIENTS_MAX];    /**< worker[k] is the worker of client k, 0 to nworker - 1 */
+} planner_pack_t;
+
+/**
+ * @brief Packs n clients into workers: bin-packing under the hard constraints, the soft preference after them.
+ * A pinned, isolated or crashed client gets a worker of its own, opened first, in the order given. The others go
+ * first-fit decreasing by cost (unknown as 0, ties by id): into the first open worker of the same type set that
+ * admits it, else the first open worker that admits it, else a new one. A worker admits a client when its class is
+ * the worker's, it holds fewer than chains_ceiling clients, and, with worker_cost_max, the known costs stay within it.
+ * @param s the limits
+ * @param c the clients
+ * @param n the number of clients, 1 to PLANNER_CLIENTS_MAX
+ * @param[out] out the pack, written on 0 only
+ * @return 0, or -1 for n outside that or a chains_ceiling below 1
+ * @pre s, c and out are not NULL; every client has a klass; the ids are distinct.
+ * @post on 0: every worker holds clients of one class only, at most chains_ceiling of them, their known costs within
+ *       worker_cost_max when it is set; a pinned, isolated or crashed client is alone in its worker; the same clients
+ *       in any order give the same grouping (which clients share a worker); no two workers could be merged under the
+ *       limits when both hold only clients of one type set.
+ */
+int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, int n, planner_pack_t *out);
+
+/**
+ * @brief Whether a worker admits one more client under the hard limits of planner_pack: the rule planner_pack packs by,
+ * and the one the supervisor places a new add by (the planner design v2.1 section 2.1: a new chain goes to the first
+ * open worker with room under the hard limits, else a new one).
+ * @param s the limits
+ * @param first a client of the worker, standing for its class and its isolation: a worker any of whose clients is
+ *        pinned, isolated or crashed is passed with that one
+ * @param held the clients the worker runs
+ * @param cost the known costs of its clients, added
+ * @param x the client to place
+ * @return 1 when x may join the worker, else 0
+ * @pre s, first and x are not NULL and have a klass.
+ * @post 1 exactly when neither first nor x is pinned, isolated or crashed, their classes are equal, held is below
+ *       chains_ceiling and, with worker_cost_max, cost plus the known cost of x stays within it.
+ */
+int planner_pack_admits(const planner_pack_settings_t *s, const planner_client_t *first, int held, double cost,
+                        const planner_client_t *x);
+
 #endif

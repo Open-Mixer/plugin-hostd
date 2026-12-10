@@ -254,6 +254,20 @@ adds) and its rows are measured that way; a row that adds its plugins and then p
 applies a plan to new adds, and until then runs them as the individual row does (owner ruling 2026-12-08). `plan_get`
 with no chain answers each plan beside what runs, so a row can show that its plan was applied.
 
+Packed workers (design v2.1, slice (b)). A rack's chain that `auto` placed is one JACK client, and the chains of
+several racks share one worker process, `pack:<k>` in `worker_list`, up to `worker_chains_ceiling` (8) of them; the
+ninth opens a second. A new chain prefers a packed worker whose chains have the same head plugin, else the first one
+with room. A plugin with crash history on this host class (a crash within `history_keep_days`, or a quarantine now)
+is never packed: its chain runs alone, and a packed worker still running an instance of it takes no new chain. A
+person's placement (`place=chain`, `own`, a named pool, a rack's `placement=`) is never packed. Running chains are not
+moved between workers; that is slice (c). A member that crashes a packed worker is quarantined to a worker of its own,
+and the other chains come back in their packed worker, each told its own order. A packed worker that dies with no
+culprit (a kill from outside, no verb in flight) starts again as the same pack, every chain in one new process, nobody
+quarantined, and the log says `pack:<k> w<k> died with no culprit: its members ... start again together`; only a second
+such death within `storm_window_ms` splits it, each member to a worker of its own, so that the next death names its
+culprit. `plan_get` lists every rack `auto` placed beside the plans, and `plan_get <rack>` answers its plan
+(`make test-pack`: real omx-clap-host workers, the stress plugin aborting one of them).
+
 The individual and chain rows run with `require_pins 0`; the plan and pool rows with pins on, the daemon's own pin
 store holding the verdicts and no package pins. Other scenarios (`cvp`, mixed CLAP and LV2; `tp10`, third-party LV2
 effects) are listed in [bench/README.md](../bench/README.md#scenarios).

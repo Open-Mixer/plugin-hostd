@@ -143,7 +143,11 @@ typedef struct WORKER_T {
     char **pend;
     int npend;                  /**< the lines in pend */
     int64_t pend_until_ms;      /**< when the tick gives up retrying pend */
-    struct CHAIN_T *chain;      /**< the chain this worker runs, its members in w->inst in the chain's order */
+    /** the chains this worker runs, one JACK client each: one for a chain's worker, up to PHD_WORKER_CHAINS_CEILING for
+     * a packed one (pack:\<k\>, the planner design v2.1 slice (b)); a chain's members stand in w->inst in its order */
+    struct CHAIN_T **chains;
+    int nchains,                /**< the entries in chains */
+        capchains;              /**< the room allocated for chains, in entries */
     pid_t hist_pid;             /**< the process the running history's window belongs to, 0 for none (src/history.c) */
     int64_t hist_start_ms;      /**< when the window began, on the clock of proc_now_ms */
     double hist_cpu0;           /**< its CPU seconds when the window began */

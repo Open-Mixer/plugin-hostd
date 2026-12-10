@@ -258,6 +258,13 @@ static void note_death(int64_t *deaths, int *n, int64_t now)
     deaths[(*n)++] = now;
 }
 
+/* whether the worker is a packed one, pack:<k>: the chains of several racks that auto placed (the planner design v2.1
+ * slice (b)) */
+static int pack_place(const worker_t *w)
+{
+    return !strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX));
+}
+
 static int valid_place(const char *place)
 {
     return !strcmp(place, PHD_PLACE_OWN) ||
@@ -571,8 +578,53 @@ static int worker_join(worker_t *w)
 
 static void worker_unused(worker_t *w)
 {
+    free(w->chains);
     free(w->inst);
     free(w);
+}
+
+/* whether the worker runs the chain c */
+static int worker_runs(const worker_t *w, const struct CHAIN_T *c)
+{
+    int n;
+
+    for (n = 0; w && c && n < w->nchains; n++)
+        if (w->chains[n] == c)
+            return 1;
+    return 0;
+}
+
+/* the worker runs the chain c too, at the end of its chains: 0, or -1 when memory runs out and nothing changed */
+static int worker_take_chain(worker_t *w, struct CHAIN_T *c)
+{
+    if (worker_runs(w, c))
+        return 0;
+    if (w->nchains == w->capchains)
+    {
+        int cap = w->capchains ? w->capchains * 2 : 2;
+        struct CHAIN_T **grown = realloc(w->chains, cap * sizeof(*grown));
+
+        if (!grown)
+            return -1;
+        w->chains = grown;
+        w->capchains = cap;
+    }
+    w->chains[w->nchains++] = c;
+    return 0;
+}
+
+/* the worker runs the chain c no more; the order of the others is kept */
+static void worker_drop_chain(worker_t *w, const struct CHAIN_T *c)
+{
+    int n;
+
+    for (n = 0; w && n < w->nchains; n++)
+        if (w->chains[n] == c)
+        {
+            memmove(&w->chains[n], &w->chains[n + 1], (w->nchains - n - 1) * sizeof(*w->chains));
+            w->nchains--;
+            return;
+        }
 }
 
 static worker_t *worker_new(int fmt, const char *place)
@@ -621,8 +673,12 @@ static void worker_free(worker_t *w)
             break;
         }
     g_workers_freed++;
-    if (w->chain && w->chain->w == w)
-        w->chain->w = NULL;
+    for (n = 0; n < w->nchains; n++)
+        if (w->chains[n]->w == w)
+            w->chains[n]->w = NULL;
+    free(w->chains);
+    w->chains = NULL;
+    w->nchains = 0;
     snprintf(path, sizeof(path), "%s/world-w%d", g_root, w->k);
     rm_tree(path);
     snprintf(path, sizeof(path), "%s/w%d.log", g_root, w->k);
@@ -714,7 +770,7 @@ static int world_shared_narrowed(const worker_t *w)
 {
     const format_t *f = format_at(w->fmt);
 
-    return g_conf.require_pins && f->pinned_own_only && f->world_grows && f->narrow_world && (w->pool || w->chain);
+    return g_conf.require_pins && f->pinned_own_only && f->world_grows && f->narrow_world && (w->pool || w->nchains);
 }
 
 /* the world of the worker's members of its own row, and of uri when it is one of that row that is not among them yet:
@@ -749,7 +805,7 @@ static char *narrow_world(worker_t *w, const char *uri)
     if (world_shared_narrowed(w))
         return world_union(w, uri);
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
-    if (w->chain && w->ninst)
+    if (w->nchains && w->ninst)
     {
         uris = member_uris(w, NULL, &n);
         if (!uris)
@@ -918,7 +974,8 @@ int sup_placement_init(void)
 /* whether a worker's place is a chain's, chain:<chain> or a plan's segment chain:<plan>.<k> */
 static int chain_place(const worker_t *w)
 {
-    return w->chain || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX));
+    return w->nchains || !strncmp(w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)) ||
+           !strncmp(w->place, PHD_PLACE_PACK_PREFIX, strlen(PHD_PLACE_PACK_PREFIX));
 }
 
 /* the audio threads of a worker: one per JACK client it opens, so one for a chain's worker whose program runs the chain
@@ -926,7 +983,7 @@ static int chain_place(const worker_t *w)
 static int worker_threads(const worker_t *w)
 {
     if (chain_place(w) && format_at(w->fmt)->native_chain)
-        return 1;
+        return w->nchains > 1 ? w->nchains : 1;
     return w->ninst > 0 ? w->ninst : 1;
 }
 
@@ -1574,10 +1631,22 @@ static void death_finish(worker_t *w, int in_flight)
                 quarantine(culprit, w);
                 move_to_own(culprit, now, 0);
             }
+            else if (w->ninst > 1 && pack_place(w) && recent(w->deaths, &w->ndeaths, now) == 1)
+            {
+                /* a packed worker that died with no culprit (a kill from outside, no verb in flight) starts again as
+                 * the pack it was, the same chains in one process: only an attributed crash moves a member out (the
+                 * planner design v2.1 slice (b), crash attribution per worker); schedule respawns it */
+                fprintf(stderr, "plugin-hostd: %s w%d died with no culprit: its members %s start again together\n",
+                        w->place, w->k, ids);
+            }
             else if (w->ninst > 1)
             {
                 /* the group is split, and the plan that holds it gathers it again after history_regroup_s of steady
-                 * running */
+                 * running. A pack is split only when it died again with no culprit inside storm_window_ms: alone, the
+                 * next death names its culprit */
+                if (pack_place(w))
+                    fprintf(stderr, "plugin-hostd: %s w%d died again with no culprit: each of its members %s to a "
+                            "worker of its own\n", w->place, w->k, ids);
                 for (n = 0; n < w->ninst; n++)
                     plans_regroup(w->inst[n]->id, now, 1);
                 while (w->ninst && move_to_own(w->inst[0], now, 1))
@@ -1741,7 +1810,7 @@ static void replay_refused(worker_t *w, instance_t *i, const char *step, int cod
     event(PHD_EVENT_REPLAY_REFUSED_FMT, i->id, code);
     pin_changed_event(i->uri, code);
     i->unreplayed = 1;
-    chain_stall_note(w->chain, i->id, step, code);
+    chain_stall_note(i->chain, i->id, step, code);
 }
 
 /* the pin of a replayed add, checked again: a binary swapped while its worker was down is refused on respawn.
@@ -1774,14 +1843,14 @@ static int replay_pin(worker_t *w, instance_t *i)
     return RPC_OK;
 }
 
-/* "chain <chain> <instance> ...": the members a chain's worker holds and replayed, in order; 0 when it holds none */
-static int chain_line(worker_t *w, char *line, size_t size)
+/* "chain <chain> <instance> ...": the members of the chain c its worker holds and replayed, in order; 0 when it holds none */
+static int chain_line(const worker_t *w, const struct CHAIN_T *c, char *line, size_t size)
 {
-    size_t used = snprintf(line, size, OMX_VERB_CHAIN " %d", w->chain->id);
+    size_t used = snprintf(line, size, OMX_VERB_CHAIN " %d", c->id);
     int n, count = 0;
 
     for (n = 0; n < w->ninst && used + 12 < size; n++)
-        if (!w->inst[n]->unreplayed)
+        if (!w->inst[n]->unreplayed && w->inst[n]->chain == c)
         {
             used += snprintf(line + used, size - used, " %d", w->inst[n]->id);
             count++;
@@ -1890,23 +1959,31 @@ static int replay_conns(worker_t *w, instance_t *i)
     return 0;
 }
 
-/* the order of a chain, to a worker that runs one in one client: the members it holds. Its refusal is kept on the chain,
- * which ends as soon as nothing is being replayed. RPC_OK, or the worker's death for the caller to handle */
+/* the order of each chain, to a worker that runs one in one client: the members it holds, one line per chain. A refusal
+ * is kept on its chain, which ends as soon as nothing is being replayed. RPC_OK, or the worker's death for the caller to
+ * handle */
 static int chain_order_send(worker_t *w)
 {
     char line[PATH_MAX + 16];
-    int rc, code;
+    int rc, code, k;
 
-    if (!format_at(w->fmt)->native_chain || !chain_line(w, line, sizeof(line)))
+    if (!format_at(w->fmt)->native_chain)
         return RPC_OK;
-    rc = replay_line_code(w, line, &code);
-    if (rc == RPC_OK && code < 0)
-        w->chain->refused = code;
-    return rc;
+    for (k = 0; k < w->nchains; k++)
+    {
+        if (!chain_line(w, w->chains[k], line, sizeof(line)))
+            continue;
+        rc = replay_line_code(w, line, &code);
+        if (rc != RPC_OK)
+            return rc;
+        if (code < 0)
+            w->chains[k]->refused = code;
+    }
+    return RPC_OK;
 }
 
-/* chain_formed: the order a chain's worker runs now, the members it holds and replayed */
-static void chain_formed(worker_t *w)
+/* chain_formed: the order the worker runs the chain c in now, the members of it it holds and replayed */
+static void chain_formed_one(worker_t *w, struct CHAIN_T *c)
 {
     char ids[1024], word[24];
     size_t used = 0;
@@ -1914,12 +1991,22 @@ static void chain_formed(worker_t *w)
 
     ids[0] = '\0';
     for (n = 0; n < w->ninst && used + 8 < sizeof(ids); n++)
-        if (!w->inst[n]->unreplayed)
+        if (!w->inst[n]->unreplayed && w->inst[n]->chain == c)
             used += snprintf(ids + used, sizeof(ids) - used, "%s%d", used ? "," : "", w->inst[n]->id);
-    chain_word(w->chain, word, sizeof(word));
+    chain_word(c, word, sizeof(word));
     event(PHD_EVENT_CHAIN_FORMED_FMT, word, w->k, used ? ids : PHD_WORD_NONE);
-    if (chain_running(w->chain))
-        w->chain->forming_ms = 0;
+    if (chain_running(c))
+        c->forming_ms = 0;
+}
+
+/* chain_formed of every chain of the worker that its worker did not refuse */
+static void chain_formed(worker_t *w)
+{
+    int k;
+
+    for (k = 0; k < w->nchains; k++)
+        if (!w->chains[k]->refused)
+            chain_formed_one(w, w->chains[k]);
 }
 
 static void replay(worker_t *w, int64_t started)
@@ -1935,7 +2022,7 @@ static void replay(worker_t *w, int64_t started)
         any_ckpt |= added && w->inst[n]->has_ckpt;
     }
     /* the order of a chain, to a worker that runs one in one client, before the state: the members it holds */
-    if (w->chain && chain_order_send(w) != RPC_OK)
+    if (w->nchains && chain_order_send(w) != RPC_OK)
     {
         on_death(w, -1);
         return;
@@ -1966,7 +2053,7 @@ static void replay(worker_t *w, int64_t started)
     for (n = 0; n < w->ninst; n++)
         if (!w->inst[n]->unreplayed)
             event(PHD_EVENT_INSTANCE_RESTORED_FMT, w->inst[n]->id, w->k);
-    if (w->chain && !w->chain->refused)
+    if (w->nchains)
         chain_formed(w);
 }
 
@@ -1977,7 +2064,10 @@ static void respawn(worker_t *w)
 
     if (rc != SUCCESS)
     {
-        chain_stall_note(w->chain, -1, "spawn", rc);
+        int k;
+
+        for (k = 0; k < w->nchains; k++)
+            chain_stall_note(w->chains[k], -1, "spawn", rc);
         note_death(w->deaths, &w->ndeaths, started);
         schedule(w, started);
         return;
@@ -2304,7 +2394,9 @@ static void learn_layout(worker_t *w, int id, const char *uri)
     free(reply);
 }
 
-static char *add(const char *uri, int id, const char *placement, const char *client, int row);
+static char *add(const char *uri, int id, const char *placement, const char *client, int row, int pack);
+static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
+static const char *plan_class(int fmt);
 /* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
  * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap-core#299) */
 static int g_chain_refusal;
@@ -2361,8 +2453,13 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     c->ids = ids;
     c->ids[c->n++] = i->id;
     i->chain = c;
+    if (worker_take_chain(w, c) != 0)
+    {
+        c->n--;
+        i->chain = NULL;
+        goto out_of_memory;
+    }
     c->w = w;
-    w->chain = c;
     c->refused = 0;
     rc = chain_order_send(w);
     if (rc != RPC_OK)
@@ -2372,7 +2469,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     }
     if (!c->refused)
     {
-        chain_formed(w);
+        chain_formed_one(w, c);
         return 0;
     }
     /* refused: out of the worker and out of the chain, and the order as it was before it */
@@ -2400,7 +2497,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
     }
     else
     {
-        w->chain = NULL;
+        worker_drop_chain(w, c);
         chain_slot(chain_id, NULL);
         g_nchains--;
         free(c->ids);
@@ -2515,7 +2612,7 @@ static void bypassed_promote(void)
         if (unqualified(i->uri) || pins_check(format_at(i->fmt), i->uri, search_of(i->fmt), &layout) != SUCCESS)
             continue;
         g_inst[id] = NULL;
-        reply = add(i->byp_uri, id, i->byp_place, i->byp_client, i->fmt);
+        reply = add(i->byp_uri, id, i->byp_place, i->byp_client, i->fmt, 0);
         if (g_inst[id] && !g_inst[id]->bypassed)
         {
             instance_free(i);
@@ -2531,11 +2628,73 @@ static void bypassed_promote(void)
 
 char *sup_add(const char *uri, int id, const char *placement, const char *client)
 {
-    return add(uri, id, placement, client, -1);
+    return add(uri, id, placement, client, -1, 0);
+}
+
+/* whether a plugin may share no worker with another chain: its crash history on this host class, or a quarantine of an
+ * instance of it (the blast radius, the planner design v2.1 section 1); 1 for such a plugin, else 0 */
+static int pack_alone_uri(const char *uri)
+{
+    planner_history_t h;
+    int id;
+
+    if (plan_history(uri, 0, &h) && h.crashed)
+        return 1;
+    for (id = 0; id < MAX_INSTANCE; id++)
+        if (g_inst[id] && meta_of(id)->quarantined && !strcmp(g_inst[id]->uri, uri))
+            return 1;
+    return 0;
+}
+
+/* the client a worker stands for in planner_pack_admits: its class, crashed when any plugin it runs may share with no
+ * one, and the type set of its first chain's head */
+static void pack_client_of(const worker_t *w, planner_client_t *c)
+{
+    int n;
+
+    memset(c, 0, sizeof(*c));
+    c->id = w->k;
+    c->klass = plan_class(w->fmt);
+    c->cost = PLANNER_COST_UNKNOWN;
+    c->types = w->ninst ? w->inst[0]->uri : NULL;
+    for (n = 0; n < w->ninst && !c->crashed; n++)
+        c->crashed = pack_alone_uri(w->inst[n]->uri) || meta_of(w->inst[n]->id)->quarantined;
+}
+
+/* the packed worker a new chain headed by the plugin uri of the row fmt joins: first one whose chains have the same head
+ * plugin (homogeneous workers), else the first that admits it; NULL for none, and then a new one is started */
+static worker_t *pack_worker(int fmt, const char *uri)
+{
+    planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
+    planner_client_t x, f;
+    int n, pass;
+
+    memset(&x, 0, sizeof(x));
+    x.id = -1;
+    x.klass = plan_class(fmt);
+    x.cost = PLANNER_COST_UNKNOWN;
+    x.types = uri;
+    x.crashed = pack_alone_uri(uri);
+    for (pass = 0; pass < 2; pass++)
+        for (n = 0; n < g_nworkers; n++)
+        {
+            worker_t *w = g_workers[n];
+
+            if (w->fmt != fmt || !pack_place(w) ||
+                (w->state != W_UP && w->state != W_STARTING))
+                continue;
+            pack_client_of(w, &f);
+            if (!planner_pack_admits(&s, &f, w->nchains, 0, &x))
+                continue;
+            if (pass == 0 && !(f.types && !strcmp(f.types, uri)))
+                continue;
+            return w;
+        }
+    return NULL;
 }
 
 /* the add on the row `row`, or on the row the uri is routed to when it is -1 */
-static char *add(const char *uri, int id, const char *placement, const char *client, int row)
+static char *add(const char *uri, int id, const char *placement, const char *client, int row, int pack)
 {
     const char *fwd;
     int fmt = format_of_uri(uri, &fwd);
@@ -2633,14 +2792,19 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
 
     if (chain_id >= 0 && c && c->w)
         w = c->w;
+    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd)) != NULL)
+        ;   /* a rack's new chain auto placed joins a packed worker that admits it, as one more client (section 2.1) */
     else if (chain_id >= 0)
     {
         /* the chain's first member starts its worker: a pool's, so its world is the whole search path until it has
-         * members (narrow_world), and the next members are found in it without a start */
+         * members (narrow_world), and the next members are found in it without a start. A packed one is pack:<k>, k
+         * its own number, and takes the chains of other racks too */
         snprintf(place, sizeof(place), PHD_PLACE_CHAIN_PREFIX "%d", chain_id);
         w = worker_new(fmt, place);
         if (!w)
             return sup_resp(ERR_MEMORY_ALLOCATION);
+        if (pack && pack_alone_uri(fwd) == 0)
+            snprintf(w->place, sizeof(w->place), PHD_PLACE_PACK_PREFIX "%d", w->k);
         w->pool = 1;
         is_new = 1;
     }
@@ -2836,7 +3000,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     }
     /* a member that changes the chain's CLAP thread pool (a grant joins a worker started without it, or a pool=off
      * joins one started with it) forms the chain again, in a worker started as its members now say (#355) */
-    if (chain_id >= 0 && g_chain[chain_id] && w->chain == g_chain[chain_id] && w->state == W_UP &&
+    if (chain_id >= 0 && g_chain[chain_id] && worker_runs(w, g_chain[chain_id]) && w->state == W_UP &&
         chain_wants_pool(g_chain[chain_id]) != w->thread_pool)
         chain_form(g_chain[chain_id]);
     return reply;
@@ -2850,7 +3014,7 @@ static void chain_free(chain_t *c)
         if (g_inst[c->ids[n]] && g_inst[c->ids[n]]->chain == c)
             g_inst[c->ids[n]]->chain = NULL;
     if (c->w)
-        c->w->chain = NULL;
+        worker_drop_chain(c->w, c);
     if (c->planned)
     {
         plan_t *p = g_plan[c->id];
@@ -3298,7 +3462,7 @@ char *sup_remove(int id)
     rack_forget(id);
     if (w->ninst == 0)
         worker_retire(w);
-    else if (w->chain)
+    else if (w->nchains)
         chain_tell(w);
     return sup_resp(SUCCESS);
 }
@@ -4065,7 +4229,13 @@ static int chain_form(chain_t *c)
             return -1;
         }
         w->pool = 1;
-        w->chain = c;
+        if (worker_take_chain(w, c) != 0)
+        {
+            worker_free(w);
+            chain_stall_note(c, -1, "memory", ERR_MEMORY_ALLOCATION);
+            c->rejoin = 1;
+            return -1;
+        }
     }
     for (n = 0; n < c->n; n++)
     {
@@ -4092,11 +4262,11 @@ static int chain_form(chain_t *c)
         worker_attach(w, i);
     }
     if (c->w && c->w != w)
-        c->w->chain = NULL;
+        worker_drop_chain(c->w, c);
     /* every member was found quarantined on its way, or had no memory to move */
     if (w && !w->ninst)
     {
-        w->chain = NULL;
+        worker_drop_chain(w, c);
         worker_free(w);
         w = NULL;
     }
@@ -4537,7 +4707,7 @@ static void plan_free(plan_t *p)
 /* a member is alone in a worker of its own, or is made so */
 static void make_alone(instance_t *i)
 {
-    if (i->w && i->w->ninst == 1 && !i->w->pool && !i->w->chain)
+    if (i->w && i->w->ninst == 1 && !i->w->pool && !i->w->nchains)
         return;
     to_own(i);
 }
@@ -4620,7 +4790,7 @@ static char *running_segments(const int *ids, int n)
     for (k = 0; k < n; k++)
     {
         const instance_t *i = g_inst[ids[k]], *prev = k ? g_inst[ids[k - 1]] : NULL;
-        int joined = prev && i && i->w && i->w == prev->w && i->w->chain;
+        int joined = prev && i && i->w && i->w == prev->w && i->chain && i->chain == prev->chain;
 
         put(&buf, &used, &cap, "%s%d", k ? (joined ? "," : ";") : "", ids[k]);
     }
@@ -5118,6 +5288,16 @@ static void plans_regroup(int id, int64_t now, int arm)
                 g_plan[n]->regroup_ms = now + (int64_t)g_conf.history_regroup_s * 1000;
 }
 
+static int rack_plan(int rack, char **segments, char **reasons, char **running);
+
+/*
+ * The host-wide plan (owner ruling 2026-12-08): one record per chain the planner placed, in the order of their numbers,
+ * <chain>:<planned>:<running>: every plan, and every rack an auto add placed that no plan of the same number holds
+ * (rack_plan; a packed worker's racks among them, the planner design v2.1 slice (b)).
+ *
+ * PRE: none.
+ * POST: "resp <n>" and the n records, malloc'd; NULL for no memory; nothing else is written.
+ */
 char *sup_plan_get_all(void)
 {
     size_t used = 0, cap = 64;
@@ -5131,18 +5311,22 @@ char *sup_plan_get_all(void)
         return NULL;
     }
     body[0] = '\0';
-    for (n = 0; n < g_plan_top && !failed; n++)
+    for (n = 0; n < MAX_INSTANCE && !failed; n++)
     {
         const plan_t *p = g_plan[n];
-        char *runs;
+        char *planned = NULL, *runs = NULL;
+        int got = 1;
 
-        if (!p)
+        if (p)
+            runs = running_segments(p->ids, p->n);
+        else if ((got = rack_plan(n, &planned, NULL, &runs)) == 0)
             continue;
-        runs = running_segments(p->ids, p->n);
-        if (!runs)
+        if (got < 0 || !runs || (!p && !planned))
             failed = 1;
         else
-            put(&body, &used, &cap, " %d:%s:%s", n, p->graph_segments ? p->graph_segments : p->segments, runs);
+            put(&body, &used, &cap, " %d:%s:%s", n, p ? (p->graph_segments ? p->graph_segments : p->segments) : planned,
+                runs);
+        free(planned);
         free(runs);
         failed |= !body;
         count++;
@@ -5162,19 +5346,25 @@ char *sup_plan_get_all(void)
     return reply;
 }
 
+/* the plan of a chain: the last plan's, else the plan of a rack an auto add placed (rack_plan), else -532 */
 char *sup_plan_get(int id)
 {
     plan_t *p = (id >= 0 && id < MAX_INSTANCE) ? g_plan[id] : NULL;
     size_t used = 0, cap = 64;
-    char *buf, *cores;
+    char *buf, *cores, *segments = NULL, *reasons = NULL;
+    int got = 1;
 
-    if (!p)
+    if (!p && (got = rack_plan(id, &segments, &reasons, NULL)) == 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_PLAN_RESP);
-    cores = plan_cores(p->segments);
+    if (got < 0)
+        return NULL;
+    cores = plan_cores(p ? p->segments : segments);
     buf = cores ? malloc(cap) : NULL;
     if (buf)
-        put(&buf, &used, &cap, "resp 0 %s %s %s", p->segments, p->reasons, cores);
+        put(&buf, &used, &cap, "resp 0 %s %s %s", p ? p->segments : segments, p ? p->reasons : reasons, cores);
     free(cores);
+    free(segments);
+    free(reasons);
     return buf;
 }
 
@@ -5564,6 +5754,76 @@ static int rack_join(int rack, int id, const char *request)
     return 0;
 }
 
+/*
+ * The plan of a rack whose chain the planner placed: an add (or a place) of one of its members asked for auto (the
+ * planner design v2.1 slice (b): such a chain runs in a packed worker, and plan_get answers for it as for a plan).
+ * planned is what the adds decided: the members in signal order, joined by commas where one chain holds them; reasons
+ * are the planner's judgement of the same members (planner_plan, as plan_graph makes it, without the live graph); running
+ * is running_segments. A rack of more than PLANNER_MEMBERS_MAX members is read up to that many.
+ *
+ * PRE: none; any of segments, reasons and running may be NULL for not wanted.
+ * POST: 0 when no member of the rack asked for auto, nothing written; 1 with each wanted text malloc'd; -1 for no memory,
+ *       nothing left allocated. No worker, chain, plan or rack changes.
+ */
+static int rack_plan(int rack, char **segments, char **reasons, char **running)
+{
+    const rack_t *r = rack >= 0 && rack < MAX_INSTANCE ? g_rack[rack] : NULL;
+    int ids[PLANNER_MEMBERS_MAX], n = 0, k, autos = 0;
+    size_t used = 0, cap = 64;
+    char *seg = NULL, *rea = NULL, *run = NULL;
+
+    for (k = 0; r && k < r->n && n < PLANNER_MEMBERS_MAX; k++)
+        if (g_inst[r->m[k].id])
+        {
+            ids[n++] = r->m[k].id;
+            autos |= !strcmp(r->m[k].request, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO);
+        }
+    if (!autos)
+        return 0;
+    if (segments && (seg = malloc(cap)))
+    {
+        seg[0] = '\0';
+        for (k = 0; k < n && seg; k++)
+        {
+            const instance_t *i = g_inst[ids[k]], *prev = k ? g_inst[ids[k - 1]] : NULL;
+
+            put(&seg, &used, &cap, "%s%d", k ? (prev->chain && prev->chain == i->chain ? "," : ";") : "", ids[k]);
+        }
+    }
+    if (reasons)
+    {
+        planner_member_t m[PLANNER_MEMBERS_MAX];
+        planner_history_t h[PLANNER_MEMBERS_MAX];
+        planner_settings_t s;
+        planner_plan_t pp;
+
+        g_qual = qualcost_open();
+        for (k = 0; k < n; k++)
+            plan_member(g_inst[ids[k]], &m[k], &h[k]);
+        qualcost_close(g_qual);
+        g_qual = NULL;
+        plan_settings(&s);
+        if (planner_plan(&s, m, n, &pp) == 0)
+            rea = plan_text(planner_format_reasons, m, &pp, 0);
+    }
+    if (running)
+        run = running_segments(ids, n);
+    if ((segments && !seg) || (reasons && !rea) || (running && !run))
+    {
+        free(seg);
+        free(rea);
+        free(run);
+        return -1;
+    }
+    if (segments)
+        *segments = seg;
+    if (reasons)
+        *reasons = rea;
+    if (running)
+        *running = run;
+    return 1;
+}
+
 /* the placement an instance runs in now, as a reply names it: own, chain or pool:<name> (a full pool's sibling is its pool) */
 static void placed_of(const instance_t *i, char *out, size_t size)
 {
@@ -5822,7 +6082,7 @@ static char *chain_refused_own(const char *uri, int id, const char *client, char
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
     fprintf(stderr, "plugin-hostd: the chain's worker refused instance %d as a member (resp %s); it runs own\n", id, code);
-    reply = add(uri, id, PHD_PLACE_OWN, client, -1);
+    reply = add(uri, id, PHD_PLACE_OWN, client, -1, 0);
     if (resp_code(reply) >= 0)
     {
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_CHAIN_REFUSED, code);
@@ -5864,7 +6124,8 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     if (d.why[0])
         return refusal(request, &d);
     add_place(&d, rack, place, sizeof(place));
-    reply = add(uri, id, place, client, -1);
+    /* the planner design v2.1 slice (b): a rack's chain that auto placed, and no person, starts in a packed worker */
+    reply = add(uri, id, place, client, -1, by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN));
     if (resp_code(reply) < 0 && g_chain_refusal)
         reply = chain_refused_own(uri, id, client, reply, &d);
     if (resp_code(reply) < 0)

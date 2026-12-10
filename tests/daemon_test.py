@@ -6005,7 +6005,8 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
         check((i, where) == (1, "chain") and why[:2] == ["pinned", "qualified-shared"] and "measured-cost:0.240" in why,
               "1: %s %s" % (where, why))
-        check(place_of(d, 1) == "chain:5", "1 runs in the rack's chain: %s" % d.workers())
+        # the rack's chain auto placed runs in a packed worker (the planner design v2.1 slice (b))
+        check(place_of(d, 1).startswith("pack:"), "1 runs in the rack's chain, in a packed worker: %s" % d.workers())
         i, where, why = placed(d.send("add %s 2 to 5" % clap_n(p, 2)))
         check(where == "own" and why[:2] == ["pinned", "needs-isolation"], "2: %s %s" % (where, why))
         check(place_of(d, 2) == "own", "2 runs own: %s" % d.workers())
@@ -6029,7 +6030,7 @@ def a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost():
         i, where, why = placed(d.send("add %s 3 to 5 place=chain" % clap_n(p, 3)))
         check(where == "chain" and why[0] == "person-choice" and "cost-over" in why and "measured-cost:0.600" in why,
               "3: %s %s" % (where, why))
-        check(place_of(d, 3) == "chain:5" and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
+        check(place_of(d, 3) == place_of(d, 1) and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6170,11 +6171,173 @@ def an_auto_add_puts_a_sibling_in_the_racks_pool_never_in_its_chain():
         check(where == "pool:rack5" and "sibling" in why, "5 too: %s %s" % (where, why))
         w4, w5 = runs_in(d, 4, "pool:rack5"), runs_in(d, 5, "pool:rack5")
         check(w4 is w5 or w4 == w5, "4 and 5 share one pool worker: %s" % d.workers())
-        check(place_of(d, 1) == "chain:5", "1 stays in the chain: %s" % d.workers())
+        check(place_of(d, 1).startswith("pack:"), "1 stays in the chain, in its packed worker: %s" % d.workers())
         d.expect("rack_get 5", "resp 0 auto 1/auto/chain,4/auto/pool:rack5,5/auto/pool:rack5")
         # a person's chain stands: a layer is a chain of siblings someone asked for
         i, where, why = placed(d.send("add %s 6 to 5 place=chain" % clap_n(p, 5)))
         check(where == "chain" and why[0] == "person-choice" and "sibling" not in why, "6: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling():
+    """the planner design v2.1 slice (b), section 2.1: the chain of each rack auto placed is one client, and the chains
+    of racks share a packed worker, pack:<k>, up to worker_chains_ceiling (8) of them; the ninth starts a second one.
+    Each chain's worker is told its own order, one chain line per chain, and a member after a chain's head joins that
+    chain's walk, never another rack's"""
+    p, d = place_daemon()
+    try:
+        for rack in range(1, 10):
+            i, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+            check(where == "chain", "rack %d: %s %s" % (rack, where, why))
+        for rack in range(1, 10):
+            d.wait_up(rack)
+        packs = {k: w for k, w in d.workers().items() if w["place"].startswith("pack:")}
+        check(sorted(len(w["inst"]) for w in packs.values()) == [1, 8],
+              "9 racks: one packed worker of 8 chains and one of 1: %s" % d.workers())
+        first = next(w for w in packs.values() if len(w["inst"]) == 8)
+        check(sorted(first["inst"]) == list(range(1, 9)), "racks 1-8 in the first: %s" % d.workers())
+        # a second member of rack 2 joins rack 2's chain, in the same worker, and its chain line names 2 and 12 only
+        placed(d.send("add %s 12 to 2" % clap_n(p, 4)))
+        d.wait_up(12)
+        check(d.holder(12)[1]["pid"] == first["pid"], "12 joins rack 2's chain in its packed worker: %s" % d.workers())
+        chain_lines = [c for pid, c in p.received() if pid == str(first["pid"]) and c.startswith("chain ")]
+        check("chain 2 2 12" in chain_lines and "chain 1 1" in chain_lines,
+              "each chain's own order to the packed worker: %s" % chain_lines)
+        check(not any("12" in c.split()[2:] for c in chain_lines if not c.startswith("chain 2 ")),
+              "12 is in no other rack's chain line: %s" % chain_lines)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_crash_in_a_packed_worker_quarantines_its_member_and_the_next_add_of_it_runs_alone():
+    """the planner design v2.1 slice (b): crash attribution per worker. A member that crashes a packed worker is
+    quarantined to a worker of its own; the pack's other chains come back in their packed worker, each told its own
+    order; the next rack chain of that plugin runs alone (its crash history); and a packed worker still running
+    another instance of that plugin takes no new chain (no chain holding it is packed with more: the blast radius)"""
+    p, d = place_daemon()
+    try:
+        for rack, n in ((1, 1), (2, 4), (3, 4)):
+            placed(d.send("add %s %d to %d" % (clap_n(p, n), rack, rack)))
+            d.wait_up(rack)
+        k, w = d.holder(1)
+        check(w["place"].startswith("pack:") and sorted(w["inst"]) == [1, 2, 3], "three racks, one pack: %s" % d.workers())
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(died.endswith(" 1,2,3"), "the packed worker died with all three: " + died)
+        d.wait_event("instance_quarantined 2 %s" % k, since=mark)
+        _, w2 = d.wait_up(2)
+        check(w2["place"] == "own" and w2["inst"] == [2], "the crashed member runs alone: %s" % d.workers())
+        _, w1 = d.wait_up(1)
+        _, w3 = d.wait_up(3)
+        check(w1["place"].startswith("pack:") and w1["pid"] == w3["pid"] and sorted(w1["inst"]) == [1, 3],
+              "racks 1 and 3 run on in their packed worker: %s" % d.workers())
+        chain_lines = [c for pid, c in p.received() if pid == str(w1["pid"]) and c.startswith("chain ")]
+        check("chain 1 1" in chain_lines and "chain 3 3" in chain_lines and not any(c.startswith("chain 2") for c in chain_lines),
+              "each chain's own order to the new process, rack 2 in none: %s" % chain_lines)
+        # the plugin that crashed: its next rack chain runs alone
+        placed(d.send("add %s 6 to 6" % clap_n(p, 4)))
+        _, w6 = d.wait_up(6)
+        check(w6["place"] == "own" and w6["inst"] == [6], "the crashed plugin's next chain runs alone: %s" % d.workers())
+        # the pack still runs 3, an instance of the plugin with crash history: a new chain goes to another pack
+        placed(d.send("add %s 7 to 7" % clap_n(p, 1)))
+        _, w7 = d.wait_up(7)
+        check(w7["place"].startswith("pack:") and w7["pid"] != w1["pid"] and w7["inst"] == [7],
+              "a new chain is never packed beside a plugin with crash history: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def an_unattributed_crash_of_a_packed_worker_starts_the_pack_again_as_a_pack():
+    """the planner design v2.1 slice (b), crash attribution per worker: a packed worker that dies with no culprit (a
+    kill from outside, no verb in flight) starts again as the pack it was, the same chains in ONE new process, each told
+    its own order, nobody quarantined, and the daemon logs why; plan_get still lists every rack. Only a second death of
+    the pack within storm_window_ms with no culprit splits it, each chain to a worker of its own, so that the next death
+    names its culprit"""
+    p, d = place_daemon()
+    try:
+        for rack in (1, 2, 3):
+            placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+        for rack in (1, 2, 3):
+            d.wait_up(rack)
+        k, w = d.holder(1)
+        check(w["place"].startswith("pack:") and sorted(w["inst"]) == [1, 2, 3], "three racks, one pack: %s" % d.workers())
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(died.endswith(" 1,2,3"), "the packed worker died with all three: " + died)
+        _, w1 = d.wait_up(1)
+        _, w2 = d.wait_up(2)
+        _, w3 = d.wait_up(3)
+        check(w1["place"] == w["place"] and w1["pid"] == w2["pid"] == w3["pid"] != w["pid"] and sorted(w1["inst"]) == [1, 2, 3],
+              "the pack started again as one worker, all three in it: %s" % d.workers())
+        check(len([x for x in d.workers().values() if x["state"] == "up"]) == 1, "and no other worker: %s" % d.workers())
+        check(not any(e.startswith("instance_quarantined") for e in d.events[mark:]), "nobody quarantined: %s" % d.events[mark:])
+        chain_lines = sorted(c for pid, c in p.received() if pid == str(w1["pid"]) and c.startswith("chain "))
+        check(chain_lines == ["chain 1 1", "chain 2 2", "chain 3 3"], "each chain's own order to the new process: %s" % chain_lines)
+        check(re.search(r"^plugin-hostd: %s %s died with no culprit: its members 1,2,3 start again together$" % (w["place"], k),
+                        d.log(), re.M), "the daemon says why the pack is a pack again: %s" % d.log()[-600:])
+        d.expect("plan_get", "resp 3 1:1:1 2:2:2 3:3:3")
+        # a second death of the pack with no culprit inside the storm window: each chain to a worker of its own
+        mark = d.mark()
+        os.kill(w1["pid"], signal.SIGKILL)
+        d.wait_event("worker_died %s " % k, since=mark)
+        owns = [runs_in(d, i, "own") for i in (1, 2, 3)]
+        check(len({x["pid"] for x in owns}) == 3, "the pack split, each chain alone: %s" % d.workers())
+        check(re.search(r"^plugin-hostd: %s %s died again with no culprit: each of its members 1,2,3 to a worker of its own$" %
+                        (w["place"], k), d.log(), re.M), "the daemon says why the pack split: %s" % d.log()[-600:])
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def plan_get_lists_the_racks_auto_placed_and_answers_the_plan_of_one():
+    """owner ruling 2026-12-08: plan_get with no chain is THE host-wide plan. A rack whose chain an auto add placed (a
+    packed worker's included) is a chain the planner placed: a record <rack>:<planned>:<running> beside the plans, and
+    plan_get <rack> answers its plan as for a plan, never -532. A rack only a person placed is the person's, not the
+    planner's, and stays -532"""
+    p, d = place_daemon()
+    try:
+        d.expect("plan_get", "resp 0")
+        for rack in (1, 2, 3):
+            placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+        placed(d.send("add %s 12 to 2" % clap_n(p, 4)))
+        placed(d.send("add %s 9 to 9 place=own" % clap_n(p, 1)))
+        for i in (1, 2, 3, 12, 9):
+            d.wait_up(i)
+        check(d.holder(12)[1]["place"].startswith("pack:"), "the racks run packed: %s" % d.workers())
+        d.expect("plan_get", "resp 3 1:1:1 2:2,12:2,12 3:3:3")
+        r = d.send("plan_get 2")
+        words = without_cores(r).split()
+        check(words[2] == "2,12" and len(words) == 4, "plan_get 2 answers the rack's plan, its segments and reasons: %r" % r)
+        check(r.split()[-1] == "-,-", "and its cores: %r" % r)
+        d.expect("plan_get 9", "resp -532")
+        d.expect("plan_get 4", "resp -532")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_person_chain_runs_in_a_worker_of_its_own_never_packed():
+    """a placement a person named is pinned (the planner design v2.1 section 1): place=chain keeps the rack's chain in
+    its own worker, chain:<rack>, and never in a packed one"""
+    p, d = place_daemon()
+    try:
+        placed(d.send("add %s 1 to 1" % clap_n(p, 1)))
+        i, where, why = placed(d.send("add %s 2 to 2 place=chain" % clap_n(p, 1)))
+        check(where == "chain" and why[0] == "person-choice", "2: %s %s" % (where, why))
+        d.wait_up(2)
+        check(place_of(d, 2) == "chain:2" and place_of(d, 1).startswith("pack:"),
+              "the person's chain alone, the auto one packed: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6223,6 +6386,7 @@ def place_moves_a_running_plugin_and_says_the_restart():
     p, d = place_daemon()
     try:
         d.expect("add %s 1 to 9" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        rack9 = place_of(d, 1)
         placed(d.send("add %s 4 to 9" % clap_n(p, 4)))
         placed(d.send("add %s 2 to 9" % clap_n(p, 2)))
         d.expect("param_set 4 gain 0.4000", "resp 0")
@@ -6236,7 +6400,7 @@ def place_moves_a_running_plugin_and_says_the_restart():
         check(r[2] == "own" and r[4] == "unchanged", "place 4 own again: %s" % r)
         r = d.send("place 4 chain").split()
         check(r[2] == "chain" and r[4] == "restart", "place 4 chain: %s" % r)
-        runs_in(d, 4, "chain:9")
+        runs_in(d, 4, rack9)
         d.expect("param_get 4 gain", "resp 0 0.4000")
         r = d.send("place 4 pool:fx").split()
         check(r[2] == "pool:fx" and r[4] == "restart", "place 4 pool:fx: %s" % r)
