@@ -85,10 +85,11 @@ void conf_defaults(conf_t *conf);
  * @return 0; -1 for a missing required file or a bad setting, with the reason on stderr.
  */
 int conf_load(conf_t *conf, const char *path, int required);
-/** @brief appends lv2_extra to lv2_path, so it is searched after it; once, after the file
+/** @brief appends lv2_extra to lv2_path, so it is searched after it, and puts each ~ folder of lv2_path under $HOME
+ * (the declared default names lilv's ~/.lv2); once, after the file
  *
  * @param[in,out] conf the settings.
- * @return 0; -1 when the two together do not fit lv2_path, with the reason on stderr.
+ * @return 0; -1 when the two together, or the expanded list, do not fit lv2_path, with the reason on stderr.
  */
 int conf_merge_extra(conf_t *conf);
 

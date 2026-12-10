@@ -40,12 +40,12 @@ for name in ("LV2", "CLAP"):
     paths[name] = "".join(re.findall(r'"([^"]*)"', m.group(1))) if m else ""
 
 lv2 = paths["LV2"].split(":")
-check(lv2[:1] == ["/usr/lib/lv2"] and "/usr/local/lib/aarch64-linux-gnu/lv2" in lv2 and "/usr/lib64/lv2" in lv2,
+check(lv2[:2] == ["~/.lv2", "/usr/lib/lv2"] and "/usr/local/lib/aarch64-linux-gnu/lv2" in lv2 and "/usr/lib64/lv2" in lv2,
       "the LV2 list holds Zynthian's folders and the lib64 ones")
 check(paths["CLAP"].split(":")[:2] == ["~/.clap", "/usr/lib/clap"], "the CLAP list is ~/.clap, then /usr/lib/clap")
 
 # what the tool prints is the header's lists
-check(printed("lv2") == lv2, "tools/search-paths.py lv2 prints the header's list")
+check(printed("lv2") == [os.path.expanduser(d) for d in lv2], "tools/search-paths.py lv2 prints the header's list")
 check(printed("clap") == [os.path.expanduser(d) for d in paths["CLAP"].split(":")],
       "tools/search-paths.py clap prints the header's list")
 
@@ -55,7 +55,7 @@ if not os.path.exists(os.path.join(ROOT, "include", "plugin-hostd", "search_path
     with tempfile.TemporaryDirectory() as checkout:
         os.makedirs(os.path.join(checkout, "include", "plugin-hostd"))
         shutil.copy(protocol_files.header("search_paths.h", ROOT), os.path.join(checkout, "include", "plugin-hostd"))
-        check(printed("lv2", PKG_CONFIG=os.path.join(checkout, "no-pkg-config"), PROTOCOL_DIR=checkout) == lv2,
+        check(printed("lv2", PKG_CONFIG=os.path.join(checkout, "no-pkg-config"), PROTOCOL_DIR=checkout) == [os.path.expanduser(d) for d in lv2],
               "tools/search-paths.py lv2 reads PROTOCOL_DIR where no pkg-config is installed")
 
 # the generated outputs carry the header's defaults; the protocol's JSON is plugin-hostd-protocol's, written from the

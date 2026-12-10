@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.24.0
+Version: 0.25.0
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -225,6 +225,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_datadir}/plugin-hostd/preset.schema.json
 
 %changelog
+* Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.25.0-1
+- A ~ folder of lv2_path is put under $HOME when the settings are merged, so
+  lilv's ~/.lv2, now in the declared default list (plugin-hostd-protocol's domain
+  search-paths), is searched; a bundle only in a multiarch LV2 folder or in
+  ~/.lv2 is found by the default search (tests/multiarch_test.c, CSD-02).
+
 * Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
 - Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
   #391 #395 #408 #409 #413 #450 #455 #470 #482

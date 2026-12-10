@@ -65,18 +65,63 @@ const char *conf_source(const conf_t *conf, enum conf_string_key key)
     return value && *value ? "env" : "default";
 }
 
+/* lv2_path with each "~" or "~/..." folder under $HOME, as the CLAP list's are on first use (pins.c): the declared default
+ * names lilv's ~/.lv2, and the bundle search opens a folder as written. Without a $HOME the folder stays as written, which
+ * no search finds. 0, or -1 when the expanded list does not fit */
+static int expand_home(char *list, size_t size)
+{
+    const char *home = getenv("HOME"), *c = list;
+    char out[sizeof(((conf_t *)0)->lv2_path)];
+    size_t used = 0;
+
+    if (!home || !*home)
+        return 0;
+    while (*c)
+    {
+        size_t n = strcspn(c, ":"), room = sizeof(out) - used;
+        int made;
+
+        if (c[0] == '~' && (n == 1 || c[1] == '/'))
+            made = snprintf(out + used, room, "%s%.*s", home, (int)n - 1, c + 1);
+        else
+            made = snprintf(out + used, room, "%.*s", (int)n, c);
+        if (made < 0 || (size_t)made >= room)
+            return -1;
+        used += (size_t)made;
+        c += n;
+        if (*c == ':')
+        {
+            if (used + 1 >= sizeof(out))
+                return -1;
+            out[used++] = ':';
+            c++;
+        }
+    }
+    out[used] = '\0';
+    if (used >= size)
+        return -1;
+    memcpy(list, out, used + 1);
+    return 0;
+}
+
 int conf_merge_extra(conf_t *conf)
 {
     size_t have = strlen(conf->lv2_path);
 
-    if (!*conf->lv2_extra)
-        return 0;
-    if (have + 1 + strlen(conf->lv2_extra) >= sizeof(conf->lv2_path))
+    if (*conf->lv2_extra)
     {
-        fprintf(stderr, "lv2_path and lv2_extra together are longer than %zu\n", sizeof(conf->lv2_path) - 1);
+        if (have + 1 + strlen(conf->lv2_extra) >= sizeof(conf->lv2_path))
+        {
+            fprintf(stderr, "lv2_path and lv2_extra together are longer than %zu\n", sizeof(conf->lv2_path) - 1);
+            return -1;
+        }
+        snprintf(conf->lv2_path + have, sizeof(conf->lv2_path) - have, "%s%s", have ? ":" : "", conf->lv2_extra);
+    }
+    if (expand_home(conf->lv2_path, sizeof(conf->lv2_path)) != 0)
+    {
+        fprintf(stderr, "lv2_path with its ~ folders expanded is longer than %zu\n", sizeof(conf->lv2_path) - 1);
         return -1;
     }
-    snprintf(conf->lv2_path + have, sizeof(conf->lv2_path) - have, "%s%s", have ? ":" : "", conf->lv2_extra);
     return 0;
 }
 

@@ -19,6 +19,7 @@ tests/history-test
 tests/proc-test
 tests/proc-term-test
 tests/conf-test
+tests/multiarch-test
 tests/relay-test
 tests/relay-test-relay.o
 tests/relay-seq-test

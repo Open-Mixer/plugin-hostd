@@ -1,3 +1,11 @@
+plugin-hostd (0.25.0) unstable; urgency=medium
+
+  * A ~ folder of lv2_path is put under $HOME, so lilv's ~/.lv2 of the declared
+    default list is searched; a bundle only in a multiarch LV2 folder or in
+    ~/.lv2 is found by the default search (CSD-02).
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Thu, 10 Dec 2026 22:45:00 +0100
+
 plugin-hostd (0.24.0) unstable; urgency=medium
 
   * Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
