@@ -4,7 +4,8 @@ How plugins are grouped
 The same plugins can be packed into processes in different ways. Each way trades CPU and memory against safety: how
 much else stops when one plugin crashes. This page names the pieces, draws the six arrangements the benchmark measures,
 and says what each benchmark row measures. The exact rules are in the [guide](guide.md); the benchmark itself is
-[bench/README.md](../bench/README.md).
+[bench/README.md](../bench/README.md). How the daemon decides which plugins share a client and which clients share a
+worker, and how a controller may take part, is the planner's spec, [planner.md](planner.md).
 
 The words
 ---------

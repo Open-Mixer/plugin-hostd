@@ -7279,6 +7279,14 @@ def a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did
                  "the replan is logged: %s" % d.log()[-800:])
         check(pids_and_places(d) == before, "nothing moved: %s, was %s" % (pids_and_places(d), before))
         check(plan_of(d, 1)[0]["pid"] == first, "and the first segment never restarted: %s" % d.workers())
+        # 2, of the segment that runs, quarantined, and every quarantine cleared at once: the plan is made again the same
+        # way (4 runs alone now, and a crash alone quarantines only a member a death split)
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 2 ", since=mark)
+        wait_for(lambda: "2:history-crashed" in d.send("plan_get 1"), "the plan again: %s" % d.send("plan_get 1"))
+        d.expect("quarantine_clear all", "resp 0")
+        wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1,2;3,4;5 "), "the plan once more: %s" % d.send("plan_get 1"))
     finally:
         d.close()
 
@@ -7375,6 +7383,88 @@ def history_regroup_s_zero_leaves_a_split_group_apart_and_a_plan_over_its_runnin
         check(plan_lines(d, 1, "verb")[-1] == ("1,2,3", "1:cost-assumed,2:cost-assumed,3:cost-assumed", "1;2;3"), "it logs: %s" % d.log()[-600:])
     finally:
         d.close()
+
+@test
+def a_plan_over_a_split_group_whose_members_are_down_gathers_it_again_in_the_segment_it_kept():
+    """a segment's worker killed from outside splits its group: each member waits out its backoff in a worker of its own.
+    A plan made then, before any member runs again, keeps the segment (it did not change) and gathers its members in it
+    once more: a member that does not run is the plan's to place (the planner design v2.1, slice (a)); only one that runs
+    outside it is left where it runs"""
+    d = daemon(conf=dict(DOWN_CONF, history_regroup_s=0))
+    try:
+        for i in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ")
+        d.wait_up(1)
+        os.kill(plan_of(d, 1)[0]["pid"], signal.SIGKILL)
+        wait_for(lambda: not plan_of(d, 1) and all(d.holder(n)[1]["place"] == "own" and d.holder(n)[1]["state"] == "backoff"
+                                                    for n in (1, 2, 3)),
+                 "the group split, each member down in a worker of its own: %s" % d.workers())
+        # the kill is the test's: the history forgets it, or the planner would keep each member alone
+        d.send("history_clear all")
+        mark = d.mark()
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ", since=mark)
+        check(places(d) == {"chain:1.0": [1, 2, 3]}, "the segment it kept holds its three members again: %s" % d.workers())
+    finally:
+        d.close()
+
+
+@test
+def a_member_a_new_plan_leaves_out_goes_from_the_worker_of_its_old_segment_to_one_of_its_own():
+    """1 2 | 3 4 | 5 under group_max 2. 5 is removed (a member gone: the daemon's own replan leaves the plan as it was), then 4
+    crashes its segment's worker: 4 is the culprit, quarantined in a worker of its own, and 3 waits out the backoff in the
+    worker of segment 1.1, not running. A plan over 1 2 alone keeps segment 1.0 in its worker and dissolves 1.1: 3, which
+    it leaves out, leaves that worker for one of its own"""
+    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    try:
+        down(d, (1, 2, 3, 4, 5))
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
+        d.wait_event("chain_formed 1.1 ")
+        for i in (1, 2, 3, 4, 5):
+            d.wait_up(i)
+        first = plan_of(d, 1)[0]["pid"]
+        d.expect("remove 5", "resp 0")
+        mark = d.mark()
+        d.expect("param_set 4 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 4 ", since=mark)
+        wait_for(lambda: d.holder(3)[1]["place"] == "chain:1.1" and d.holder(3)[1]["state"] == "backoff",
+                 "3 waits in the worker of its segment: %s" % d.workers())
+        check(d.holder(4)[1]["place"] == "own", "4, the culprit, is in a worker of its own: %s" % d.workers())
+        expect_plan(d, "plan 1 1 2", "resp 0 1,2")
+        check(plan_of(d, 1)[0]["pid"] == first and sorted(plan_of(d, 1)) == [0], "segment 1.0 runs on, 1.1 is gone: %s" % d.workers())
+        _, w3 = d.wait_up(3)
+        check(w3["place"] == "own" and w3["inst"] == [3], "3, left out, runs in a worker of its own: %s" % d.workers())
+    finally:
+        d.close()
+
+
+@test
+def a_plan_made_again_for_a_quarantine_keeps_a_segment_that_did_not_change_in_its_worker_under_its_new_place():
+    """1 2 | 3 4 | 5 under group_max 2: 2 crashes segment 1.0's worker and is quarantined, so the plan made again cuts 1 and
+    2 apart and [3 4], which did not change, is its third segment now. The daemon keeps that segment in the worker that
+    runs it, restarts nothing, and the worker takes the name of its new place, chain:1.2"""
+    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    try:
+        down(d, (1, 2, 3, 4, 5))
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
+        d.wait_event("chain_formed 1.1 ")
+        for i in (1, 2, 3, 4, 5):
+            d.wait_up(i)
+        kept = plan_of(d, 1)[1]["pid"]
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 2 ", since=mark)
+        wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1;2;3,4;5 "), "the plan again: %s" % d.send("plan_get 1"))
+        segs = plan_of(d, 1)
+        check(sorted(segs) == [2] and segs[2]["inst"] == [3, 4] and segs[2]["pid"] == kept,
+              "the segment of 3 and 4 is the plan's third, in the worker it ran in, named for it: %s" % d.workers())
+    finally:
+        d.close()
+
 
 @test
 def a_clap_member_and_an_lv2_member_of_the_adapter_row_form_one_chain():
