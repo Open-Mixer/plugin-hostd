@@ -1,0 +1,69 @@
+name: probe real-time arm on a host runner
+# SCRATCH (openmixer-ops lane/host-runner-tools, 2026-12-10): ci.yml's probe-cap job, byte for byte but runs-on omx-host
+# and the channel inputs as a train dispatch resolves them, run once on push to prove the host runners' real-time limits.
+# Never merged.
+on:
+  push:
+    branches: [probe/rt-host-runner]
+permissions:
+  contents: read
+jobs:
+  probe-cap:
+    name: the probe's real-time arm under CAP_SYS_NICE
+    runs-on: omx-host
+    timeout-minutes: 30
+    container:
+      image: fedora:45
+      options: --cap-add SYS_NICE
+    steps:
+      # every package manager call below runs bounded (tools/bounded-install.sh): a hung mirror is a fast red
+      # naming it, never a hang to timeout-minutes. The wrapper is fetched first and copied onto PATH, since
+      # the job's own checkout cleans every file it does not track.
+      - uses: actions/checkout@v4
+        with:
+          path: .ci-tools
+          sparse-checkout: tools/bounded-install.sh
+          sparse-checkout-cone-mode: false
+      - name: The bounded package manager wrapper
+        run: install -m 0755 .ci-tools/tools/bounded-install.sh /usr/local/bin/bounded-install && rm -rf .ci-tools
+      - name: Install the build tools
+        run: |
+          bounded-install dnf install -y --setopt=install_weak_deps=False git dnf5-plugins gcc make python3 pkgconf-pkg-config openssl-devel cjson-devel clap-devel lv2-devel \
+            iproute util-linux procps-ng diffutils python3-jsonschema
+
+      - uses: actions/checkout@v4
+
+      - name: Add the OpenMixer channel
+        uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
+        with:
+          # a pull request into devel, or a dispatch off main (devel, a devel-wave head), builds against the staging channel
+          staging: true
+          # a pull request into devel, or a dispatch off main, in a wave reads that wave's devel channel above staging (Open-Mixer/.github#329)
+          devel-channel: ${{ vars.OMX_DEVEL_CHANNEL }}
+          devel-base: ${{ vars.OMX_DEVEL_BASE }}
+
+      # a dedupe/all run builds on its siblings' dedupe/all (.github/wave-deps); @main until Open-Mixer/.github moves v1 past it
+      - uses: Open-Mixer/.github/.github/actions/wave-deps@openmixer-v1
+
+      - name: Install the build dependencies from the channel
+        run: bounded-install dnf builddep -y --setopt=retries=10 packaging/plugin-hostd.spec
+
+      - name: Build
+        run: make
+
+      # an arm that cannot be taken fails here (PROBE_REQUIRE_REALTIME), and an arm that did not run fails on its own line
+      - name: Test the probe's real-time arm on the capability route
+        env:
+          PROBE_REQUIRE_REALTIME: "1"
+        run: |
+          set -euo pipefail
+          grep -q '^CapEff:' /proc/self/status
+          capeff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
+          test $(( (0x$capeff >> 23) & 1 )) -eq 1 || { echo "this container holds no CAP_SYS_NICE"; exit 1; }
+          test $(( (0x$capeff >> 24) & 1 )) -eq 0 || { echo "this container holds CAP_SYS_RESOURCE: the rlimit route would be measured"; exit 1; }
+          for t in with_the_grant_the_measurement_runs_fifo_at_the_highest_priority \
+                   a_describe_child_keeps_the_memory_lock_and_rt_time_the_runner_was_started_with; do
+            ONLY=$t make test-probe 2>&1 | tee "probe-$t.log"
+            grep -qx "ok   $t" "probe-$t.log" || { echo "the probe arm $t did not run"; exit 1; }
+          done
+
