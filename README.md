@@ -52,7 +52,8 @@ Documentation
 - <https://www.openmixer.org/projects/plugin-hostd>, and the documentation at <https://www.openmixer.org/docs>.
 - In the source tree: how plugins are grouped into workers, drawn, in [docs/groupings.md](docs/groupings.md); how the
   daemon decides that grouping, the planner's spec, in [docs/planner.md](docs/planner.md); the whole
-  guide, with the protocol, placement, grouping, pins and formats, in [docs/guide.md](docs/guide.md); using it from your own host in [docs/own-host.md](docs/own-host.md).
+  guide, with the protocol, placement, grouping, pins and formats, in [docs/guide.md](docs/guide.md); using it from your own host in [docs/own-host.md](docs/own-host.md); which plugins run and why, the verdicts
+  of the qualification store and `pin_accept`, in [docs/verdicts.md](docs/verdicts.md).
 
 Building from source: see [BUILDING.md](BUILDING.md).
 

@@ -1,0 +1,106 @@
+Which plugins run: the verdicts of the qualification store
+==========================================================
+
+plugin-hostd runs a plugin only once it knows two things about it: the files it loads (its pin) and how it may be
+hosted (its verdict). Since plugin-hostd 0.23.0 both come from one place, the qualification store, the SQLite database
+that plugin-qualify writes and that plugin-db-qualification ships and reads. There is no pin file any more and
+nothing to configure: a default install reads the store and runs what qualified.
+
+This page says what you see as an operator. The rules in full are in the [guide](guide.md#pins).
+
+Where the verdict comes from
+----------------------------
+
+The daemon reads two layers of the store, through libplugin-qualification-db:
+
+| layer | file |
+| --- | --- |
+| the base, the records we measured and ship (`plugin-qualification-records`) | `/usr/share/omx/qualification/qualification.sqlite` |
+| what this machine measured, as a system service | `/var/lib/omx/qualification/qualification.sqlite` |
+| what this machine measured, run as a user | `~/.local/share/omx/qualification/qualification.sqlite` |
+
+A daemon run as root reads the system layer, otherwise the user's. On an `add` it hashes the files the plugin loads and
+looks for a record of exactly those files. A record of other bytes (an upgraded plugin, a rebuilt one) is not its
+record: the plugin is treated as never qualified until it is measured again.
+
+The store is read again while the daemon runs. When plugin-qualify puts a new record, the daemon sees it at its next
+idle tick and before the next `add`, with no restart and no command.
+
+What each verdict does
+----------------------
+
+| the store says | what the daemon does | what you see |
+| --- | --- | --- |
+| `in-process` | the plugin may share a worker with others | `add` answers `resp 0`; the plugin plays |
+| `isolated` | the plugin runs alone, in a worker of its own | `add` answers `resp 0`; `worker_list` shows a worker for it alone |
+| `refused` | no worker loads it | `add` answers `resp -516`; the insert passes audio through untouched |
+| nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends |
+
+A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
+`qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
+on the cores the audio does not use, at idle priority, and writes the result into the store. The insert then goes live
+by itself, in the worker its verdict places it in, or stays bypassed if the check refused it. The packages do not run
+the runner for you yet (plugin-qualify#221): until they do, a plugin with no verdict waits for the next
+plugin-qualify-sync pass, or for your `pin_accept`.
+
+When the check crashed, ran out of memory or timed out
+-------------------------------------------------------
+
+A quick check can end with no figures at all: the plugin crashed the probe, the probe reached its memory limit, or it
+ran past its time budget. That plugin is refused, not left waiting. The store records the files that were checked and
+the reason, one of:
+
+| reason | what happened |
+| --- | --- |
+| `probe.crashed` | the plugin crashed the probe (killed by a signal) |
+| `probe.memory-limit` | the probe reached its memory limit |
+| `probe.timeout` | the check ran past its budget |
+
+The `add` of those files answers `-516`, as for any refused plugin, and the daemon's log names the reason:
+
+```
+plugin-hostd: org.example.plugin: the qualification store holds a check of its files that ended with no figures (probe.crashed): refused
+```
+
+The refusal covers those exact files, and no other bytes of the plugin. A later run of plugin-qualify that takes real
+figures for the plugin replaces it.
+
+To see what was refused on this machine, and why:
+
+```sh
+sudo sqlite3 -readonly /var/lib/omx/qualification/qualification.sqlite \
+  'SELECT format, uri, reason, at FROM no_figures'
+```
+
+Running a refused plugin anyway: `pin_accept`
+---------------------------------------------
+
+A refusal is our advice, not a wall. You decide. Under the default `pin_mode first-use`:
+
+```
+pin_accept <uri>     # resp 0
+```
+
+loads the plugin anyway, alone in a worker of its own, so that if it crashes it takes only itself down; the daemon
+starts that worker again if it dies. The log says so:
+
+```
+plugin-hostd: <uri>: its pin carries verdict=refused; the user chose to load it, alone in a worker of its own
+```
+
+Your choice is kept in `pins.accepted` beside the pin store (`$XDG_STATE_HOME/plugin-hostd/`), survives a restart and
+a new refusal written into the store, and covers the files you accepted: if the plugin's files change, its `add`
+answers `-509` until you accept it again. `pin_clear <uri>` takes the choice back.
+
+`pin_accept` is also how you run a plugin that has no verdict yet, without waiting for its check. Under
+`pin_mode strict` it is refused (`-902`): strict runs only what qualified.
+
+What no longer exists
+---------------------
+
+- `/var/lib/omx/qualified.pins`, and the step of plugin-qualify-sync that wrote it. An old file left on disk is read by
+  nothing.
+- The `pin_file` setting. A settings file that still names it stops the daemon at start with
+  `bad setting 'pin_file'`: remove the line.
+
+The packages' own pins (`pins_dir`, `/usr/share/plugin-hostd/pins.d`) and a controller's `pin_set` stay as they were.

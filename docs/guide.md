@@ -88,6 +88,9 @@ How plugins are grouped into workers, chains, plans and pools, drawn, with what 
 [docs/groupings.md](groupings.md). How the daemon decides that grouping and migrates it, the planner's spec:
 [docs/planner.md](planner.md).
 
+Which plugins run and why, as an operator sees it: the verdicts of the qualification store, the refusal of a check
+that crashed, ran out of memory or timed out, and `pin_accept`, in [docs/verdicts.md](verdicts.md).
+
 Under Zynthian on a Raspberry Pi 5: <https://openmixer.org/docs/zynthian> says what it changes, how to install and use
 it and where it stands; the measurements are at <https://openmixer.org/benchmarks>, and how they were taken, with the
 design of pins, chains and grouping, in the technical notes at <https://openmixer.org/notes>.
@@ -767,6 +770,8 @@ codes in `protocol.h`, and installed with the protocol.
 
 Pins
 ----
+
+What an operator sees of the pins and verdicts is [docs/verdicts.md](verdicts.md); this section is the rules.
 
 Why: a plugin is checked before the console trusts it. We measure one build of it for crashes, real-time safety and
 its parameters. The pin makes sure the bytes that load are the bytes that were checked, so an update or a swapped
