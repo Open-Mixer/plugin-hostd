@@ -111,6 +111,41 @@ The daemon and the UI keep the reserved core to themselves while the audio fits 
 only when an audio thread would otherwise wait for another: the kernel puts a woken real-time thread on the reserved
 core when every audio core runs one, since the daemon and the UI run below it.
 
+Pinned LV2 plugins in a shared worker
+-------------------------------------
+
+An LV2 plugin's pin holds only in a world that holds its own files: a bundle elsewhere on the search path may extend
+its description, so a worker that sees the whole path could load what nobody hashed. Up to plugin-hostd 0.23.12 that
+kept every pinned LV2 plugin in a worker of its own while `require_pins` was on: `add ... to <rack> place=chain` and
+`place=pool` were refused, and `auto` placed each one `own` (`not-qualified-shared`). On the Zynthian Pi
+(plugin-hostd#421, 2026-12-04, 48000 Hz, 256 frames) a guitar rack of 7 LV2 plugins ran in 7 workers, 838 MB RSS and
+8.92 % DSP, where mod-host ran it in one process, 143 MB and 8.14 %.
+
+A worker's world is narrowed to the plugins it holds, so it may hold more than one:
+
+- **own**: the world of its one plugin.
+- **a chain or a pool of a row whose worker finds each plugin by walking its world at that plugin's add** (`world_grows`:
+  the `lv2-clap` row, omx-clap-host, which walks `LV2_PATH` again at every add): the union of the bundles of the
+  plugins it holds. The worker starts in the world of its first member; before each next member's add, or a member's
+  replay into it, the daemon builds the union again with the member that joins, in the same directory, and the worker
+  finds it at that add with no restart. A respawn starts in the union of the members it holds. A plugin whose bundle is
+  not found is refused `-501`, and so is an LV2 plugin added to a shared worker of another row (a chain headed by a CLAP
+  plugin), whose world is not narrowed.
+- **a row whose worker loads its world once, at its start** (`lv2`, mod-host): a member added later would not be in it,
+  so a pinned plugin of that row stays alone under `chain` and `pool` as before (`-501`, `auto` places it `own` with
+  `not-qualified-shared`); the verb `chain` still forms a chain of them in a worker started in the union.
+
+The qualification still decides who may share: under `pin_mode first-use` a plugin of the `lv2-clap` row joins a chain or
+a pool only with an `in-process` verdict, as a CLAP plugin does; with none, or `isolated`, `add ... place=` refuses it
+by name (`-546 <mode> own not-qualified-shared`, or `needs-isolation`).
+
+The placement is decided on the store's verdict of the plugin's files as they are now: `add ... to <rack>` and
+`add ... place=` look the plugin up in the qualification store (the lookup `pins_resolve`, section 4 of
+pins-from-the-store.md) before they decide. Up to 0.23.12 only the add itself looked it up, after the decision, so the
+first add of each plugin in a daemon's life was decided on no pin at all: `auto` placed it `own`
+(`not-qualified-shared`) and `place=chain` or `place=pool` was refused, whatever its record said. On the Pi every rack
+was loaded so.
+
 Which core is reserved
 ----------------------
 

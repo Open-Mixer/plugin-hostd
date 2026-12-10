@@ -702,8 +702,43 @@ static int chain_row_of(const int *ids, int n)
     return 0;
 }
 
+/* whether the worker is shared (a pool's, or a chain's started by its first member's add) and its world is narrowed to
+ * the plugins it holds: while pins are read, of a row whose worker walks its world at every add (world_grows) */
+static int world_shared_narrowed(const worker_t *w)
+{
+    const format_t *f = format_at(w->fmt);
+
+    return g_conf.require_pins && f->pinned_own_only && f->world_grows && f->narrow_world && (w->pool || w->chain);
+}
+
+/* the world of the worker's members of its own row, and of uri when it is one of that row that is not among them yet:
+ * built again whole in the worker's directory, malloc'd; NULL when a bundle is not found or memory runs out */
+static char *world_union(worker_t *w, const char *uri)
+{
+    const format_t *f = format_at(w->fmt);
+    char dir[PATH_MAX], *world;
+    const char **uris = malloc((w->ninst + 1) * sizeof(char *));
+    int k, n = 0, in = 0;
+
+    if (!uris)
+        return NULL;
+    for (k = 0; k < w->ninst; k++)
+        if (w->inst[k]->fmt == w->fmt)
+        {
+            uris[n++] = w->inst[k]->uri;
+            in |= uri && !strcmp(w->inst[k]->uri, uri);
+        }
+    if (uri && !in)
+        uris[n++] = uri;
+    snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
+    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;
+    free(uris);
+    return world;
+}
+
 /* a format that can narrow its worker's world gives an own worker the world of the one plugin and a chain's worker the
- * union of its members'; a pool, and a plugin the format cannot find, gets the whole search path */
+ * union of its members'; a shared worker whose world grows (world_shared_narrowed) the union of its members' and the
+ * plugin it starts with; any other pool, and a plugin the format cannot find, gets the whole search path */
 static char *narrow_world(worker_t *w, const char *uri)
 {
     const format_t *f = format_at(w->fmt);
@@ -713,6 +748,8 @@ static char *narrow_world(worker_t *w, const char *uri)
 
     if (!f->narrow_world)
         return NULL;
+    if (world_shared_narrowed(w))
+        return world_union(w, uri);
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
     if (w->chain && w->ninst)
     {
@@ -726,6 +763,23 @@ static char *narrow_world(worker_t *w, const char *uri)
     if (w->pool || !uri)
         return NULL;
     return f->narrow_world(&g_conf, dir, &uri, 1);
+}
+
+/* before a plugin of the row `fmt` joins the running worker w: the world of a shared worker that grows is built again
+ * with it, and the worker finds it at its add. SUCCESS; -501 for a pinned plugin whose pin would not hold there (a
+ * worker of a row whose world is not narrowed to its members, or a bundle not found) */
+static int world_admit(worker_t *w, int fmt, const char *uri)
+{
+    const format_t *f = format_at(fmt);
+    char *world;
+
+    if (!g_conf.require_pins || !f->pinned_own_only)
+        return SUCCESS;
+    if (w->fmt != fmt || !world_shared_narrowed(w))
+        return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    world = world_union(w, uri);
+    free(world);
+    return world ? SUCCESS : OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
 }
 
 /* how many times one start asks for ports before it is a failed spawn */
@@ -2554,8 +2608,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
             return add_bypassed(uri, fwd, fmt, id, placement, client);
         }
-        /* a pool's world holds every member's files: what a format pins holds only in a world of the plugin's own */
-        if (format->pinned_own_only)
+        /* a pool's world holds every member's files: what a format pins holds only in a world of the plugin's own,
+         * unless its worker's world grows by each member (world_grows), where it shares as any plugin does */
+        if (format->pinned_own_only && !format->world_grows)
         {
             if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
@@ -2621,6 +2676,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     /* room for it in a pool that holds others, before the worker is asked to take it */
     if (worker_reserve(w, w->ninst + 1) != 0)
         return sup_resp(ERR_MEMORY_ALLOCATION);
+    /* a running shared worker sees the plugin's files before its add: its world grows by them, or the pin would not hold */
+    if (!is_new && (rc = world_admit(w, fmt, fwd)) != SUCCESS)
+        return sup_resp(rc);
     if (is_new)
     {
         rc = worker_start(w, fwd);
@@ -5576,6 +5634,14 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
 
     memset(d, 0, sizeof(*d));
     plan_settings(&s);
+    /* the store's verdict of the plugin's files as they are now, before it is read: a plugin no add of this daemon looked
+     * up yet has its store pin only from here, and a placement decided on no pin is decided on no verdict (#421) */
+    if (s.require_pins)
+    {
+        pins_resolve(format_at(fmt), fwd, search_of(fmt));
+        pin = plan_pin(fwd);
+        pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    }
     memset(&m, 0, sizeof(m));
     m.klass = plan_class(fmt);
     m.pin = pin;
@@ -5617,8 +5683,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         default:
             break;
     }
-    /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read */
-    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only)
+    /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read, unless its
+     * shared worker's world grows by each member (docs/placement.md, Pinned LV2 plugins in a shared worker) */
+    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only && !format_at(fmt)->world_grows)
     {
         safety = 1;
         alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NOT_QUALIFIED_SHARED;
@@ -5844,7 +5911,7 @@ static int rack_chain_ids(int rack, int id, int in, int *ids)
  * joins (its add, its state, its ledger, its connections); else a new worker of that pool is started with it */
 static int to_pool(instance_t *i, const char *name)
 {
-    int full, unavailable;
+    int full, unavailable, rc;
     worker_t *w = pool_worker(i->fmt, name, &full, &unavailable);
     char place[64], dir[PATH_MAX], msg[PATH_MAX + 16];
 
@@ -5866,6 +5933,9 @@ static int to_pool(instance_t *i, const char *name)
     }
     if (worker_reserve(w, w->ninst + 1) != 0)
         return ERR_MEMORY_ALLOCATION;
+    /* the running pool sees the plugin's files before it is moved: its world grows by them, or it stays where it runs */
+    if ((rc = world_admit(w, i->fmt, i->uri)) != SUCCESS)
+        return rc;
     evict(i);
     worker_attach(w, i);
     if (replay_add(w, i) < 0)
