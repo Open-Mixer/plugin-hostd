@@ -4,7 +4,7 @@
 # so a runner that refuses the namespace fails the job instead of passing it with a warning (#107). A step with no
 # else at all is an error of its own: the shell takes it as a quiet skip.
 # Usage: ci_guards.py [root]. The scan proves it can see a planted warn-only branch before it trusts an empty result.
-import os, re, shutil, sys, tempfile
+import json, os, re, shutil, sys, tempfile
 
 ROOT = sys.argv[1] if len(sys.argv) > 1 else os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IF_UNSHARE = re.compile(r"^(\s*)if unshare .*; then\s*$")
@@ -150,6 +150,35 @@ def tier_scan(root):
         if re.match(r"^\s*suite: \[", line):
             found.append("ci.yml:%d a literal suite matrix: the cells come from check-matrix" % (n + 1))
     return found
+
+
+# The guards run in shards, one cell of the test job each (SABOTAGE_SHARD: ${{ matrix.shard }}/<n>): the cells off a pull
+# request are 0 (the build and the tests) and 1 .. n, each once. tests/sabotage_pool_test.py proves the n shards together
+# are every arm of the table; this holds the matrix to running all n, so a shard dropped from the list is red here.
+SHARD_ENV = re.compile(r"^\s*SABOTAGE_SHARD: \$\{\{ matrix\.shard \}\}/(\d+)\s*$")
+SHARD_CELLS = re.compile(r"^\s*shard: \$\{\{ fromJSON\(github\.event_name == 'pull_request' && '\[0\]' \|\| '(\[[\d, ]*\])'\) \}\}\s*$")
+
+
+def shard_scan(root):
+    """every finding as 'path what'"""
+    path = os.path.join(root, ".github", "workflows", "ci.yml")
+    if not os.path.exists(path):
+        return []
+    text = open(path).read()
+    if not re.search(r"\bmake sabotage\b", text):
+        return []
+    lines = text.split("\n")
+    ns = [int(m.group(1)) for m in map(SHARD_ENV.match, lines) if m]
+    cells = [m.group(1) for m in map(SHARD_CELLS.match, lines) if m]
+    if len(ns) != 1 or len(cells) != 1:
+        return ["ci.yml: make sabotage runs, but not as one SABOTAGE_SHARD: ${{ matrix.shard }}/<n> (%d) over one shard "
+                "matrix of the cells off a pull request (%d)" % (len(ns), len(cells))]
+    want = list(range(ns[0] + 1))
+    got = json.loads(cells[0])
+    if got != want:
+        return ["ci.yml: the shard cells are %s, not %s: a sabotage shard of %d is never run, or run twice"
+                % (got, want, ns[0])]
+    return []
 
 
 # A job tests the daemon of its own run: plugin-hostd and plugin-hostd-contract are installed from the packages the run
@@ -451,6 +480,25 @@ def main():
     finally:
         shutil.rmtree(tiers, ignore_errors=True)
     print("ok   the tier scan sees a planted sabotage, a literal suite matrix and a dry run on a pull request, and passes them split")
+    shard_cases = [("'[0, 1, 2, 3, 4]'", "/4", 0), ("'[0, 1, 2, 3]'", "/4", 1), ("'[0, 1, 2, 3, 4, 4]'", "/4", 1),
+                   ("'[1, 2, 3, 4]'", "/4", 1), ("'[0, 1, 2]'", "/2", 0), ("'[0, 1, 2, 3, 4]'", "/5", 1)]
+    for cells, n, want in shard_cases:
+        sd = tempfile.mkdtemp(prefix="ci-guards.", dir=os.environ.get("TMPDIR") or ROOT)
+        try:
+            wf = os.path.join(sd, ".github", "workflows")
+            os.makedirs(wf)
+            open(os.path.join(wf, "ci.yml"), "w").write(
+                "jobs:\n  test:\n    strategy:\n      matrix:\n"
+                "        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0]' || %s) }}\n"
+                "    steps:\n      - name: s\n        env:\n          SABOTAGE_SHARD: ${{ matrix.shard }}%s\n"
+                "        run: make sabotage\n" % (cells, n))
+            seen = shard_scan(sd)
+            if len(seen) != want:
+                print("FAIL the shard scan on planted cells %s of %s: want %d finding(s), saw %s" % (cells, n, want, seen))
+                return 1
+        finally:
+            shutil.rmtree(sd, ignore_errors=True)
+    print("ok   the shard scan sees a planted dropped, doubled or zero-less shard cell and a count the cells do not reach")
     matrix_cases = [
         ("      arch-matrix: ${{ (github.event_name != 'push' && inputs.arm == false) && '[\"amd64\"]' || '[\"arm64\"]' }}\n", 1),
         ("      arch-matrix: '[\"arm64\"]'\n", 1),
@@ -498,6 +546,11 @@ def main():
         failed += 1
     if not failed:
         print("ok   a pull request runs the plain tier and one package arm; sabotage and the dry run on push, tags, dispatch")
+    for f in shard_scan(ROOT):
+        print("FAIL %s" % f)
+        failed += 1
+    if not failed:
+        print("ok   the sabotage shards off a pull request are cells 1 .. n of the n SABOTAGE_SHARD names, each once")
     for f in cancel_scan(ROOT):
         print("FAIL %s" % f)
         failed += 1

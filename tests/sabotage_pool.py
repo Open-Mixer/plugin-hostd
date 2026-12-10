@@ -36,6 +36,32 @@ def jobs_from(env, cpus=None):
     return max(1, min(cpus, 8))
 
 
+def shard_from(env):
+    """SABOTAGE_SHARD=<k>/<n> as (k, n), 1 <= k <= n; unset is (1, 1), the whole table. Anything else is refused by
+    name: a shard that read as no shard would run every arm, or none, and say ok"""
+    raw = env.get("SABOTAGE_SHARD")
+    if not raw:
+        return 1, 1
+    k, sep, n = raw.partition("/")
+    if not sep or not k.isdigit() or not n.isdigit() or not 1 <= int(k) <= int(n):
+        raise SystemExit("SABOTAGE_SHARD must be <k>/<n> with 1 <= k <= n, not '%s'" % raw)
+    return int(k), int(n)
+
+
+def shards(kinds, n):
+    """the shard (1 .. n) of each arm of the table, from the arms' kinds alone, never the environment: every shard job
+    cuts the same table the same way. The arms of each kind are dealt round the shards in the order of the table, each
+    kind starting one shard on from the kind before it, so a kind's heavy rebuilds, and the jack arms that run one at a
+    time, spread over every shard. Every arm lands in exactly one shard."""
+    first, dealt, out = {}, {}, []
+    for kind in kinds:
+        if kind not in first:
+            first[kind] = len(first)
+        out.append((first[kind] + dealt.get(kind, 0)) % n + 1)
+        dealt[kind] = dealt.get(kind, 0) + 1
+    return out
+
+
 def arm_tree(work, index):
     """the directory arm number `index` of the table builds and breaks in: its own, never another arm's"""
     return os.path.join(work, "arm%04d" % index)

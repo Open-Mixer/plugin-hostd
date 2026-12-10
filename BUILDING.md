@@ -196,7 +196,9 @@ beside its clean twin. Without it those tests print `skip`.
 requires the named test to go red. The arms run side by side, `SABOTAGE_JOBS` at a time (default: the cores
 the process may use, at most 8), each in a directory of its own with its own range of test ports, and print in the
 order of the table; `SABOTAGE_JOBS=1` runs them one after the other. `SABOTAGE_KIND=<kind>` and `SABOTAGE_ONLY=<words>`
-run some of them.
+run some of them. `SABOTAGE_SHARD=<k>/<n>` runs shard k of n: the table is cut by its arms' kinds alone, each kind
+dealt round the shards, so the n shards together are every arm once; CI runs the four shards as four cells of its test
+job, and `SABOTAGE_LIST=1` prints the table's size and a shard's places without running anything.
 
 The last verb is a suspect
 --------------------------
