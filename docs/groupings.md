@@ -193,6 +193,13 @@ zynthian-ui#187 (the plugin card).
 - **A conflict decided by safety** (the verdict requires isolation, or the plugin is not qualified for shared workers):
   REFUSED by name, for example `REFUSED placement chain: plugin requires own (qualification verdict)`. Never silently
   overridden, never quietly placed somewhere else.
+- **A placement the worker cannot run** (omx-clap-core#299, 2026-12-02): a chain's worker runs its members in series,
+  so it refuses a member with no channel on a side of the walk, an instrument with no audio input, or one wider than
+  the walk (`chain N: effect_M (0 in, 1 out) has no channel on a side`). That is neither a safety nor a performance
+  conflict, and the add is never lost: under `chain` and under `auto` the plugin runs own, and the reply says so with
+  the worker's own answer, `resp <instance> own person-choice,...,chain-refused:-902`. The request persists in the rack
+  as it was asked (`rack_get` gives `<instance>/chain/own`), so a worker that can run it in the chain takes it there at
+  the next load. The old `add ... chain:<chain>` alias still answers `-501` and leaves the fallback to the controller.
 - **Persistence.** An explicit placement persists in the rack. `auto` is decided again at every load, so a new verdict
   or a new cost moves it. A rack has a default `placement=`, and a plugin may override it.
 - **Moving a running plugin:** `place <instance> <mode>`. It restarts that plugin, a short audio gap; the reply says so,
