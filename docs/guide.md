@@ -85,7 +85,8 @@ Using it from your own host (Zynthian, a Raspberry Pi, any Debian): [docs/own-ho
 nothing to a plugin running.
 
 How plugins are grouped into workers, chains, plans and pools, drawn, with what the benchmark measures of each:
-[docs/groupings.md](groupings.md).
+[docs/groupings.md](groupings.md). How the daemon decides that grouping and migrates it, the planner's spec:
+[docs/planner.md](planner.md).
 
 Under Zynthian on a Raspberry Pi 5: <https://openmixer.org/docs/zynthian> says what it changes, how to install and use
 it and where it stands; the measurements are at <https://openmixer.org/benchmarks>, and how they were taken, with the
