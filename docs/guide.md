@@ -786,8 +786,10 @@ from then on (the store is written again: its migration, never a new measurement
 never written, and its old digest holds for that file and no other. Before any worker is spawned or sees the
 `add`, the daemon hashes each pinned file over one open descriptor: for a CLAP the files beside the `.clap` that
 `clap:<path>#<id>` names, the `.clap` itself among them; for an LV2 the files of the bundle whose `manifest.ttl` names
-the URI, the manifest among them, and every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin
-must be held by the pin. No pin, or a layout pin in a scheme this version does not know, answers `PHD_ERR_PIN_ABSENT`;
+the URI, the manifest among them, every file the manifest names with `lv2:binary` or `rdfs:seeAlso` for the plugin,
+and the `lv2:binary` one of those Turtle files states for it (Dexed's manifest names only `Dexed.ttl` and `modgui.ttl`,
+and `Dexed.ttl` names `dexed.so`; a name in a file of a subdirectory is in that subdirectory, and a file that sets a base
+and names the binary is refused) must be held by the pin. No pin, or a layout pin in a scheme this version does not know, answers `PHD_ERR_PIN_ABSENT`;
 a file missing, changed or not held answers `PHD_ERR_PIN_BINARY_MISMATCH`. The worker opens the files again by path,
 so once it answers the `add` the daemon checks that each pinned path is still the file it hashed (device, inode, size
 and change time) and that the worker maps the plugin's binary as that very inode (`/proc/<pid>/maps`); a file swapped in

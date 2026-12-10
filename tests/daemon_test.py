@@ -3822,6 +3822,67 @@ def an_lv2_plugin_whose_files_sort_before_its_manifest_takes_its_pin_from_the_st
         p.close()
 
 
+DEXED_URI = "urn:test:dexed"
+DEXED_MANIFEST = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+<%s> a lv2:Plugin ; rdfs:seeAlso <Dexed.ttl> ; rdfs:seeAlso <modgui.ttl> .
+""" % DEXED_URI
+
+
+@test
+def a_binary_named_only_in_a_seealso_file_is_pinned_and_its_qualified_record_makes_the_add_live():
+    """plugin-hostd#397, Dexed on the Zynthian Pi: its manifest names Dexed.ttl and modgui.ttl, and only Dexed.ttl names
+    dexed.so. The daemon collected the manifest's files alone, so the store's record (which lists dexed.so, as the host
+    loads it) matched nothing; a pin it had learned of the three Turtle files, with no verdict, held the plugin bypassed
+    (resp and no worker) until pin_accept. The binary a seeAlso file names is the pin's, so the record matches and the add
+    is live; a new dexed.so under the stale learned pin is refused by name with pin_changed, and once the store holds a
+    record of the new bytes the add is live again, the stale pin no hold"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        bundle = os.path.join(p.lv2_dir, "dexed.lv2")
+        os.makedirs(bundle)
+        write(os.path.join(bundle, "manifest.ttl"), DEXED_MANIFEST.encode())
+        write(os.path.join(bundle, "Dexed.ttl"), ("@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n<%s> a lv2:Plugin ; "
+                                                  "lv2:binary <dexed.so> ; lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .\n"
+                                                  % DEXED_URI).encode())
+        write(os.path.join(bundle, "modgui.ttl"), ("<%s> <urn:x> <urn:y> .\n" % DEXED_URI).encode())
+        write(os.path.join(bundle, "dexed.so"), b"dexed prebuilt")
+        names = ("Dexed.ttl", "dexed.so", "manifest.ttl", "modgui.ttl")
+        scheme, _, hexd = fake_layout().partition(":")
+
+        def record():
+            return {"format": "lv2", "uri": DEXED_URI, "files": [(f, sha(os.path.join(bundle, f))) for f in names],
+                    "layout": (scheme, hexd), "rating": "suitable", "steps": [("isolated", "isolated")]}
+
+        put_store(store, [record()])
+        # the pin an older daemon learned of the files it collected then: the three Turtle files, no verdict
+        os.makedirs(os.path.dirname(p.store), exist_ok=True)
+        write(p.store, ("pin_set %s %s %s\n" % (DEXED_URI, ",".join("%s=%s" % (f, sha(os.path.join(bundle, f)))
+                                                                  for f in ("manifest.ttl", "Dexed.ttl", "modgui.ttl")),
+                                                fake_layout())).encode())
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % DEXED_URI, "resp 0")
+            check(d.workers() != {} and d.holder(0)[1]["state"] == "up",
+                  "the store's record of all four files admits it, live: %s" % d.workers())
+            check(spool_requests(p) == {}, "a plugin with a verdict asks for no check: %s" % spool_requests(p))
+            d.expect("remove 0", "resp 0")
+            write(os.path.join(bundle, "dexed.so"), b"dexed built from source")
+            mark = d.mark()
+            d.expect("add %s 1" % DEXED_URI, resp("PIN_BINARY_MISMATCH"))
+            d.wait_event("pin_changed %s files" % DEXED_URI, since=mark)
+            check(not [w for w in d.workers().values() if 1 in w["inst"]], "the new binary reached no worker: %s" % d.workers())
+            put_store(store, [record()])
+            wait_for(lambda: d.send("add %s 1" % DEXED_URI) == "resp 1", "the add of the qualified new binary")
+            check(d.holder(1)[1]["state"] == "up", "a qualified new binary is live, the stale learned pin no hold: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
 OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "open-count.so")))
 
 
@@ -5333,6 +5394,55 @@ def an_add_the_chain_worker_refuses_to_run_in_the_chain_is_refused_and_left_out(
             d.close()
             if os.path.exists(log):
                 os.unlink(log)
+
+
+def rack_workers(d, rack):
+    """{place: members} of the workers up of a rack's chain and its segments, chain:<rack> and chain:<rack>.<k>"""
+    return {w["place"]: sorted(w["inst"]) for w in d.workers().values()
+            if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack))}
+
+
+@test
+def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
+    """the worker's host says how many members a chain holds (--capabilities, chain_members=2 here; omx-clap-host says
+    64): a member placed chain, by auto or by the person, whose rack's last chain is full opens the rack's next segment,
+    chain:<rack>.<k>, and later members join the last one. None is refused (#390: the 65th to 96th strip of a 96-strip
+    rack answered -501 and did not run). A removed segment's members leave no segment behind; a member placed chain into
+    a rack that runs in segments is refused before anything moves. A host that says no number keeps one chain"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        d.expect("add clap:fake#m4 4 to 4 place=chain", "resp 4 chain person-choice,pins-off,cost-unknown")
+        d.expect("add clap:fake#m5 5 to 4", "resp 5 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.1": [3, 4], "chain:4.2": [5]} or None,
+                 "rack 4 in three segments of at most 2: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain,4/chain/chain,5/auto/chain")
+        got = sent_to(log, [w["pid"] for w in d.workers().values() if w["place"] == "chain:4.1"][0])
+        check("chain 4 3 4" in got, "the segment's worker runs its members in order: %s" % got)
+        # the middle segment emptied is forgotten, and the next member joins the last one, which has room
+        d.expect("remove 3", "resp 0")
+        d.expect("remove 4", "resp 0")
+        d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.2": [5, 6]} or None,
+                 "6 joined the last segment: %s" % d.workers())
+        d.expect("add clap:fake#m7 7 to 4 place=own", "resp 7 own person-choice,pins-off,cost-unknown")
+        d.wait_up(7)
+        d.expect("place 7 chain", resp("PLACEMENT_INVALID"))
+        check(d.holder(7)[1]["place"] == "own", "a refused place moves nothing: %s" % d.workers())
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+    # a host that says no number: the rack is one chain, as before
+    d = daemon()
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2, 3]} or None, "one chain: %s" % d.workers())
+    finally:
+        d.close()
 
 
 @test
