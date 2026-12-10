@@ -148,6 +148,18 @@ int relay_abi_clobbers(int fd, int *ids, int max);
 int relay_param_moves(int fd, int *ids, int max);
 
 /**
+ * @brief Whether any worker's abi_clobber or value-move report waits to be taken by relay_abi_clobbers or
+ *        relay_param_moves.
+ *
+ * It takes no lock and walks no socket, so an idle tick asks it first and asks each worker only when it says 1
+ * (plugin-hostd#377). A report the relay's thread reads after it answered 0 is seen at the next call.
+ *
+ * @return 1 when one waits, 0 when none does
+ * @post 0 means every relay_abi_clobbers and relay_param_moves would have returned 0 at the moment it read the count.
+ */
+int relay_reports_waiting(void);
+
+/**
  * @brief Arms the one watch there is on a feedback socket: the first line its worker writes from now on that starts with
  *        prefix (a watch armed before is dropped). The line still goes to the controller.
  *
