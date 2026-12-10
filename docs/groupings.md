@@ -310,3 +310,34 @@ twins, stress, scaling, machine state and output.
 
 The private JACK server of a run uses the dummy driver unless `--alsa hw:X` names an audio interface, and it never
 touches a JACK server already running on the machine.
+
+What the daemon itself costs
+----------------------------
+
+Audio never passes through the daemon: the worker's process callback is the same code under plugin-hostd as in
+omx-clap-host alone, and a worker spends the same instructions per block either way. What the daemon adds is its own
+process, beside the audio cores: the idle tick every `idle_ms`, the relay of the controller's verbs, and its memory.
+Measured on x86 (Core Ultra 9 285K, a fedora:45 container, a private PipeWire graph at 128 frames), plugin-hostd with
+one chain of 12 CLAP plugins (8 omx-strip, LSP compressor, LSP parametric EQ x8, LSP limiter, omx-reverb) and the same
+12 one per worker, `perf stat -e instructions:u` over 10 s, the median of three:
+
+| | 48 kHz | 96 kHz | 192 kHz |
+|---|---|---|---|
+| chain worker and pad worker, instructions per block (omx-clap-host alone) | 157 788 (157 606) | 155 183 (155 094) | 154 040 (153 939) |
+| daemon with the chain, instructions per block, before #367 | 31 776 | 15 928 | 7 984 |
+| daemon with the chain, instructions per block, with #367 | 170 | 85 | 43 |
+| daemon with 13 workers, instructions per block | 797 | 399 | 199 |
+
+The daemon holds 9.0 to 9.3 MB resident at every rate, 2.1 MB of it its own (its heap and libcrypto's relocations).
+
+Before #367 the tick walked the 10 000 slots of the chain and plan tables seven times while one chain or plan existed.
+Before #368 it asked each worker for its death with a system call of its own on every tick: with 48 idle workers the
+daemon's main thread spent 2752 us a second on a CPU, 1404 with one call for every child.
+
+A verb the controller sends costs the daemon about 11 000 instructions to relay, a few microseconds; the reply waits
+for the worker, which applies a `param_set` at its next block and answers then (2667 us at 48 kHz / 128, the same
+through the daemon as to omx-clap-host directly).
+
+What one worker per plugin costs is the worker's process, not the daemon: about 3 800 instructions a block of its own
+client, and about 3.3 MB of proportional memory each, 0.43 MB of it libcrypto's relocations, which every worker maps.
+That is what a chain saves.
