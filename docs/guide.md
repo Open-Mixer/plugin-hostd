@@ -450,6 +450,20 @@ line, the latest per property, and a respawned mod-host gets each after the stat
 <uri> <type> <value>` (relayed as written), and its value is the reply; a plugin that writes none within a second is
 `-902`. A bundle the daemon cannot find or read has no properties.
 
+A file a plugin's saved state names (a sampler's sample, a kit, an SFZ) is kept portable by the worker, never by the
+daemon: `state_save <dir>` and `state_load <dir>` name the folder, and the daemon neither reads nor rewrites a state.
+omx-clap-host's LV2 adapter stores a file under that folder relative to it, and a file under one of the data roots its
+environment declares as `<name>/<path>`, resolved at the load under the root as it is then (omx-clap-core#349,
+lv2-as-clap-adapter spec §6.5): `OMX_CLAP_PATH_ROOTS`, one `<name>=<absolute directory>` a line, set where the daemon is
+started and inherited by every worker it starts, a respawned one included. A Zynthian's plugin-hostd engine sets it from
+the same table its snapshots name files by (zynthian-ui's `zynthian_portable_path.py`), so a moved data root, or a USB
+stick mounted under another label, gives the plugin the same sample. Old states that hold an absolute path load as
+before. What stays absolute: an LV2 state on mod-host (lilv's own map, which knows no roots), and a CLAP plugin's
+state, which is the plugin's own bytes (CLAP has no path map, and no parameter is typed as a file the host could map),
+in a `.clapstate` and in an `org.openmixer.preset/2` state body alike. A file property the controller sets
+(`patch_set`, `property_set`) is the controller's to keep portable: a Zynthian snapshot and a Zynthian user preset keep
+it by the same token.
+
 A plugin with a window or a surface of its own tells its host when the user takes hold of one of its knobs and lets go,
 moves values by itself, and suggests a remote page. Its worker writes `param_gesture`, mod-host's `param_set` and
 `remote_page_suggest` on its feedback port, and the daemon relays them as written, in order (events below). If the
