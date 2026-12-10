@@ -2680,9 +2680,22 @@ static void pack_client_of(const worker_t *w, planner_client_t *c)
         c->crashed = pack_alone_uri(w->inst[n]->uri) || meta_of(w->inst[n]->id)->quarantined;
 }
 
-/* the packed worker a new chain headed by the plugin uri of the row fmt joins: first one whose chains have the same head
- * plugin (homogeneous workers), else the first that admits it; NULL for none, and then a new one is started */
-static worker_t *pack_worker(int fmt, const char *uri)
+/* whether the worker runs a chain of the number id: its chain lines name a chain by its number alone, so a rack's
+ * segments (one number, chain:<rack>.<k>) are never two chains of one worker */
+static int worker_runs_id(const worker_t *w, int id)
+{
+    int n;
+
+    for (n = 0; n < w->nchains; n++)
+        if (w->chains[n]->id == id)
+            return 1;
+    return 0;
+}
+
+/* the packed worker a new chain of the number chain_id headed by the plugin uri of the row fmt joins: first one whose
+ * chains have the same head plugin (homogeneous workers), else the first that admits it, never one that runs a chain of
+ * that number already (worker_runs_id); NULL for none, and then a new one is started */
+static worker_t *pack_worker(int fmt, const char *uri, int chain_id)
 {
     planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
     planner_client_t x, f;
@@ -2699,7 +2712,7 @@ static worker_t *pack_worker(int fmt, const char *uri)
         {
             worker_t *w = g_workers[n];
 
-            if (w->fmt != fmt || !pack_place(w) ||
+            if (w->fmt != fmt || !pack_place(w) || worker_runs_id(w, chain_id) ||
                 (w->state != W_UP && w->state != W_STARTING))
                 continue;
             pack_client_of(w, &f);
@@ -2818,7 +2831,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
 
     if (chain_id >= 0 && c && c->w)
         w = c->w;
-    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd)) != NULL)
+    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd, chain_id)) != NULL)
         ;   /* a rack's new chain auto placed joins a packed worker that admits it, as one more client (section 2.1) */
     else if (chain_id >= 0)
     {

@@ -5462,9 +5462,12 @@ def an_add_the_chain_worker_refuses_to_run_in_the_chain_is_refused_and_left_out(
 
 
 def rack_workers(d, rack):
-    """{place: members} of the workers up of a rack's chain and its segments, chain:<rack> and chain:<rack>.<k>"""
-    return {w["place"]: sorted(w["inst"]) for w in d.workers().values()
-            if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack))}
+    """the members of each worker up that runs a rack's chain or one of its segments, sorted: chain:<rack> and
+    chain:<rack>.<k>, or a packed worker, pack:<k>, when auto placed them (the planner design v2.1 slice (b)); a worker
+    never runs two chains of one number, so each segment is in a worker of its own"""
+    return sorted(sorted(w["inst"]) for w in d.workers().values()
+                  if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack)
+                                             or w["place"].startswith("pack:")))
 
 
 @test
@@ -5481,16 +5484,16 @@ def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
             d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
         d.expect("add clap:fake#m4 4 to 4 place=chain", "resp 4 chain person-choice,pins-off,cost-unknown")
         d.expect("add clap:fake#m5 5 to 4", "resp 5 chain pins-off,cost-unknown")
-        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.1": [3, 4], "chain:4.2": [5]} or None,
+        wait_for(lambda: rack_workers(d, 4) == [[1, 2], [3, 4], [5]] or None,
                  "rack 4 in three segments of at most 2: %s" % d.workers())
         d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain,4/chain/chain,5/auto/chain")
-        got = sent_to(log, [w["pid"] for w in d.workers().values() if w["place"] == "chain:4.1"][0])
+        got = sent_to(log, d.holder(3)[1]["pid"])
         check("chain 4 3 4" in got, "the segment's worker runs its members in order: %s" % got)
         # the middle segment emptied is forgotten, and the next member joins the last one, which has room
         d.expect("remove 3", "resp 0")
         d.expect("remove 4", "resp 0")
         d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
-        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2], "chain:4.2": [5, 6]} or None,
+        wait_for(lambda: rack_workers(d, 4) == [[1, 2], [5, 6]] or None,
                  "6 joined the last segment: %s" % d.workers())
         d.expect("add clap:fake#m7 7 to 4 place=own", "resp 7 own person-choice,pins-off,cost-unknown")
         d.wait_up(7)
@@ -5505,7 +5508,7 @@ def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
     try:
         for n in (1, 2, 3):
             d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
-        wait_for(lambda: rack_workers(d, 4) == {"chain:4": [1, 2, 3]} or None, "one chain: %s" % d.workers())
+        wait_for(lambda: rack_workers(d, 4) == [[1, 2, 3]] or None, "one chain: %s" % d.workers())
     finally:
         d.close()
 
