@@ -126,3 +126,12 @@ int fs_into_place(const char *tmp, const char *final)
     fs_sync_dir(final);
     return 0;
 }
+
+uint64_t fs_fnv1a64(uint64_t basis, const char *text)
+{
+    const unsigned char *c;
+
+    for (c = (const unsigned char *)text; *c; c++)
+        basis = (basis ^ *c) * 1099511628211ULL;
+    return basis;
+}

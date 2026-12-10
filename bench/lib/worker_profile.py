@@ -17,6 +17,17 @@ to <rack> place=<PLACE>` under require_pins 0 (the tpool scenario: require_pins 
                      refuses an instrument (a source member, -902): under place=chain the instruments read refused
   tpool              omx-clap-core's fake_pool (an effect: 16 tasks of 48 voices a block) then fake.clap, chain:1,
                      the pin granting the CLAP thread pool, so the chain's worker runs --thread-pool=on
+  zsnap              the owner's Zynthian snapshot set of 2021 (plugin-hostd#400) as Zynthian adds it, each engine with no
+                     rack (`add <uri> <id> place=<PLACE>`): 7 sfizz (LV2), each loading another .sfz of SFZ_DIR (the
+                     Pi's zynthian-data: Pan Flute, SCC Expressive Strings, Steel Drums, Harp, Accordion, Choir,
+                     Violins), and 3 setBfree (LV2 b_synth: upper, lower, pedals), all played by the chord. Under auto
+                     the instances of one binary share a worker (shared-binary); under own each is a worker
+  sb3                3 setBfree (LV2 b_synth) with no rack: under pool, one worker (pool:pool), what auto gives once
+                     plugin-hostd resolves b_synth's binary (Fedora's bundle is b_synth/, not *.lv2, which the bundle
+                     search skips); under own, three
+  sfz1, sfz2same     1 or 2 sfizz loading the same .sfz (SCC Expressive Strings), no rack: what a second instance of
+                     one sample set costs in the same worker (auto) and in a worker of its own (own), so whether sfizz
+                     shares sample memory between its instances in one process is read, not assumed
 
 After SETTLE seconds the threads of the daemon and every worker are sampled, SECONDS later again, while pw-profiler records
 every cycle. Per process: smaps_rollup's Rss, Pss, Pss_Anon, Private_Dirty, and Pss by mapping (heap, anonymous, stacks,
@@ -56,6 +67,11 @@ ZYN_EFFECTS = ("lv2:http://calf.sourceforge.net/plugins/Compressor",
                "lv2:http://github.com/mikeoliphant/neural-amp-modeler-lv2", "lv2:http://aidadsp.cc/plugins/aidadsp-bundle/rt-neural-loader",
                "clap:/usr/lib64/clap/DragonflyHallReverb.clap#michaelwillis.dragonfly.hall")
 POOL_ID, GAIN_ID = "org.omx-clap-host.test.pool", "org.omx-clap-host.test.passthrough"
+SFIZZ, SETBFREE = "lv2:http://sfztools.github.io/sfizz", "lv2:http://gareus.org/oss/lv2/b_synth"
+# the .sfz of the zsnap set, relative to SFZ_DIR (zynthian-data's soundfonts/sfz), in the snapshot's order of layers
+ZSNAP_SFZ = ("Ethnic/Pan Flute.sfz", "Strings/SCC Expressive Strings/Key Switch-CC1.sfz",
+             "Percussion/SteelDrums/steeldrums.sfz", "Strings/Harp/harp.sfz", "Organs/Accordion/accordion.sfz",
+             "Vocals/Choir/choir.sfz", "Strings/JgViolins/violins.sfz")
 
 
 def env(name, default=None):
@@ -74,7 +90,8 @@ def clap_id(path):
 
 
 def scenario(name, clap_dir):
-    """[(uri, rack)] of a scenario, in add order; pre: name is a scenario of the module docstring"""
+    """[(uri, rack)] of a scenario, in add order, rack None for an add with no rack; pre: name is a scenario of the
+    module docstring"""
     clap = lambda b: "clap:%s#%s" % (os.path.join(clap_dir, b + ".clap"), clap_id(os.path.join(clap_dir, b + ".clap")))
     if name in ("strip16", "strip96"):
         return [(clap("omx-strip"), 1)] * int(name[5:])
@@ -83,6 +100,12 @@ def scenario(name, clap_dir):
     if name == "zyn":
         return ([(u % {"clap_dir": clap_dir}, r) for r, u in enumerate(ZYN_INSTRUMENTS, 1)] +
                 [(u, len(ZYN_INSTRUMENTS) + 1) for u in ZYN_EFFECTS])
+    if name == "zsnap":
+        return [(SFIZZ, None)] * len(ZSNAP_SFZ) + [(SETBFREE, None)] * 3
+    if name in ("sfz1", "sfz2same"):
+        return [(SFIZZ, None)] * int(name[3])
+    if name == "sb3":
+        return [(SETBFREE, None)] * 3
     if name == "tpool":
         return [("clap:%s#%s" % (os.path.join(clap_dir, "fake_pool.clap"), POOL_ID), 1),
                 ("clap:%s#%s" % (os.path.join(clap_dir, "fake.clap"), GAIN_ID), 1)]
@@ -234,6 +257,36 @@ def layout(host, uri, tmp):
         p.wait(timeout=10)
 
 
+def sfz_load(c, name, adds, replies):
+    """each sfizz instance of a zsnap, sfz1 or sfz2same run loads its .sfz of SFZ_DIR with property_set on its writable
+    property whose symbol holds sfzfile (sfizz reads it on its worker thread and says nothing back: the property is not
+    readable), then the run waits until the workers' memory has stopped growing, at most 90 s; [(instance, file, reply)]
+    and the workers' Pss in kB before the sets and once settled. Pre: the adds were answered, replies in add order.
+    Post: ([], None, None) for any other scenario"""
+    if name not in ("zsnap", "sfz1", "sfz2same"):
+        return [], None, None
+    files = ZSNAP_SFZ if name == "zsnap" else (ZSNAP_SFZ[1],) * int(name[3])
+    sfz_dir, done = env("SFZ_DIR"), []
+    pids = lambda: [int(r.split(":")[1]) for r in c.cmd("worker_list").split()[2:]]
+    # smaps_rollup alone: memory() also sums smaps, which a worker still loading samples moves between the two reads
+    pss = lambda: sum(int(l.split()[1]) for p in pids() for l in open("/proc/%d/smaps_rollup" % p) if l.startswith("Pss:"))
+    before = pss()
+    for k, ((uri, _), reply, rel) in enumerate(zip(adds, replies, files), 1):
+        if uri != SFIZZ or not reply.startswith("resp %d" % k):
+            continue
+        props = [c.cmd("property_info %d %d" % (k, i)).split() for i in range(int(c.cmd("property_list %d" % k).split()[1]))]
+        sym = next((p[2] for p in props if len(p) > 2 and "sfzfile" in p[2]), None)
+        assert sym, "instance %d has no sfzfile property: %s" % (k, props)
+        path = os.path.join(sfz_dir, rel)
+        assert os.path.exists(path), path
+        done.append((k, rel, c.cmd('property_set %d %s "%s"' % (k, sym, path))))
+    deadline, seen = time.monotonic() + 90, []
+    while time.monotonic() < deadline and (len(seen) < 4 or max(seen[-4:]) - min(seen[-4:]) > max(seen[-1] // 200, 64)):
+        time.sleep(1)
+        seen.append(pss())
+    return done, before, seen[-1] if seen else before
+
+
 def sha(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
@@ -276,16 +329,19 @@ def main():
                 assert c.cmd(line) == "resp 0", line
         replies = []
         for k, (uri, rack) in enumerate(adds, 1):
-            replies.append(c.cmd("add %s %d to %d place=%s no-ask" % (uri, k, rack, place)))
+            to = "" if rack is None else " to %d" % rack
+            replies.append(c.cmd("add %s %d%s place=%s no-ask" % (uri, k, to, place)))
         refused = [r for r in replies if not r.startswith("resp ") or r.split()[1].startswith("-")]
+        loaded, pss_before_sfz, pss_after_sfz = sfz_load(c, name, adds, replies)
         workers = []
         for rec in c.cmd("worker_list").split()[2:]:
             f = rec.split(":")
             workers.append({"worker": f[0], "pid": int(f[1]), "pool": f[5], "place": ":".join(f[6:-1]),
                             "members": f[-1]})
-        if name == "zyn":
-            zyn = subprocess.Popen(["zynaddsubfx", "-U", "-I", "jack", "-O", "jack", "-r", str(rate), "-b", str(quantum)],
-                                   stdout=open(os.path.join(tmp, "zyn.log"), "w"), stderr=subprocess.STDOUT)
+        if name in ("zyn", "zsnap", "sfz1", "sfz2same", "sb3"):
+            if name == "zyn":
+                zyn = subprocess.Popen(["zynaddsubfx", "-U", "-I", "jack", "-O", "jack", "-r", str(rate), "-b", str(quantum)],
+                                       stdout=open(os.path.join(tmp, "zyn.log"), "w"), stderr=subprocess.STDOUT)
             chords = subprocess.Popen([os.path.join(env("BIN"), "chords"), "chords", "2", "1.5"],
                                       stdout=subprocess.PIPE, text=True)
             assert chords.stdout.readline().strip() == "chords ready"
@@ -329,7 +385,8 @@ def main():
         base = procs["bare"]["pss_kb"]
         n = len(adds)
         doc = {"scenario": label, "place": place, "rate": rate, "quantum": quantum, "seconds": round(elapsed, 2),
-               "blocks": round(blocks), "profiler_cycles": cycles, "instances": n, "refused": refused, "midi_linked": linked,
+               "blocks": round(blocks), "profiler_cycles": cycles, "instances": n, "refused": refused, "midi_linked": linked, "sfz_loaded": loaded, "workers_pss_kb_before_sfz": pss_before_sfz,
+               "workers_pss_kb_after_sfz": pss_after_sfz,
                "replies": sorted(set(replies)), "workers": workers, "procs": procs,
                "daemon_version": subprocess.run([daemon, "-V"], capture_output=True, text=True).stdout.strip(),
                "host_version": subprocess.run([host, "-V"], capture_output=True, text=True).stdout.strip()}

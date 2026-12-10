@@ -47,14 +47,15 @@ static int request_path(const char *uri, char *path, size_t size)
 {
     const char *dir = qualify_dir();
     char safe[64];
-    uint64_t h = 1469598103934665603ULL;
+    /* the basis the request names were first written with (one digit short of FNV's own): a name already spooled
+     * keeps its name */
+    uint64_t h = fs_fnv1a64(1469598103934665603ULL, uri);
     size_t n, k = 0;
 
     if (!*dir)
         return -1;
     for (n = 0; uri[n]; n++)
     {
-        h = (h ^ (unsigned char)uri[n]) * 1099511628211ULL;
         if (k + 1 < sizeof(safe) && ((uri[n] >= 'a' && uri[n] <= 'z') || (uri[n] >= 'A' && uri[n] <= 'Z') ||
                                      (uri[n] >= '0' && uri[n] <= '9') || uri[n] == '.' || uri[n] == '-'))
             safe[k++] = uri[n];

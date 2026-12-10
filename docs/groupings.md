@@ -226,6 +226,57 @@ mean process time from 2086 µs to 537 µs; a chain costs 62 MB and 167 k contex
 cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). With the pool a rack keeps the cheap chain
 and still uses the Pi's cores.
 
+**Instances of one binary share a worker (owner direction 2026-12-03, plugin-hostd#400).** omx-clap-host loads a plugin
+file once per worker and makes every instance from that one load (omx-clap-core's `struct omx_clap_binary`: one
+`dlopen`, one `entry.init`, one factory, the code and its relocations mapped once). Instances in separate workers share
+only the kernel's read-only pages; each worker pays its own load, globals and init. So `auto` places a plugin that would
+otherwise start a worker of its own, one added with no rack (Zynthian adds each engine `place=auto` with no rack, one
+per MIDI channel), in the shared worker of its binary: the pool `bin<key>`, the key 16 hexadecimal digits of the FNV-1a
+64 of the binary's resolved path (`PHD_BINARY_POOL_PREFIX`, `PHD_BINARY_POOL_KEY_DIGITS` in plugin-hostd-protocol). The
+binary is the file the format resolves: the `.clap` file, an LV2 plugin's `lv2:binary`. Every plugin of one file shares
+it, two plugin ids of one `.clap` too. The reply names `pool:bin<key>` and the reason `shared-binary`; `rack_get` and
+`worker_list` show the pool. Beside the other rules:
+
+- **The chain rule wins.** A member of a rack goes into the rack's chain in signal order, as before; only a plugin with
+  no rack is placed by its binary. Rack heads of one binary in different racks stay in their racks' chains: sharing a
+  worker between them needs one omx-clap-host running several racks' chains, each its own client (an open question for
+  the owner).
+- **Isolation.** Never across a safety reason: `needs-isolation` and `not-qualified-shared` (no verdict under pins, or
+  a format pinned only in a world of its own) keep the plugin own, and so do the performance reasons, `history` (it
+  crashed or raised xruns here) and `cost-over`. A member that crashes its binary's worker is quarantined `own`, as in
+  any pool. A plugin whose pin grants the CLAP thread pool (`pool=cores`) runs own: a pool's worker never has it.
+- **`pool_max`.** A binary's pool is a pool: past `pool_max` instances (8 by default) it opens its sibling
+  `bin<key>#2`, which loads the file once more.
+- **Only under `auto`.** `place=own`, `place=pool:<name>` and a rack's `placement=` stand as asked.
+- **What it does not share.** Data a plugin keeps per instance is not shared by placement. Two sfizz instances in one
+  worker share the code, and a sample file only if sfizz shares it inside its process; measured, not assumed.
+- **The cost.** One worker is one failure domain and one scheduling unit: a crash stops every instance of that binary,
+  and the daemon restarts them together. Each instance is still a JACK client of its own (a wake-up of its data loop per
+  block, PipeWire's client memory), as in any pool.
+
+Measured on omx (Pentium Gold 8505, Fedora 45, governor powersave), `bench/worker-profile.sh` at 48 kHz and 128
+frames, omx-clap-host 0.38.0 running sfizz 1.2.3 (LV2) and setBfree 0.8.13 (LV2 `b_synth`), each played by one chord
+every 2 s, no rack, the .sfz files from the Pi's zynthian-data. `before` is the daemon without the rule (auto ran each
+own), `after` with it. Worker Pss is all workers together; wake-ups are the workers' threads per audio block; CPU moves
+with the governor from run to run, so it is not compared.
+
+| scenario | before: workers, Pss MB, wake-ups/block | after: workers, Pss MB, wake-ups/block |
+|---|---|---|
+| `zsnap`: 7 sfizz, 7 .sfz (Pan Flute, SCC Expressive Strings, Steel Drums, Harp, Accordion, Choir, Violins), and 3 setBfree | 10, 143.9, 36.68 | 4, 105.7, 35.86 |
+| the 7 sfizz of it | 7, 128.2, 25.58 | 1, 87.9, 24.79 |
+| `sb3`: 3 setBfree, one worker (`place=pool`) against own | 3, 18.5, 11.12 | 1, 13.5, 10.70 |
+| `sfz2same`: 2 sfizz, the same .sfz | 2, 90.9, 7.36 | 1, 83.2, 7.22 |
+| `sfz1`: 1 sfizz | 1, 48.4, 3.66 | 1, 48.5, 3.66 |
+
+- **sfizz does not share sample memory between its instances in one process.** The second instance of the same .sfz
+  costs 34.8 MB in the same worker (83.2 - 48.5) and 42.6 MB in a worker of its own: the placement saves the 7.8 MB of a
+  worker, its load of sfizz and its JACK client memory, and each instance loads its samples again.
+- **The wake-ups hardly move**: one control tick per worker less (#377 names it), since every instance stays a JACK
+  client and every sfizz its LV2 worker thread.
+- **setBfree is not grouped under auto yet.** Fedora installs its bundle as `/usr/lib64/lv2/b_synth/`, and the daemon's
+  bundle search (`proc_find_lv2_bundle`) reads only directories named `*.lv2`, so `b_synth`'s binary is not resolved and
+  auto keeps it own (`no-rack`). `sb3` above measures what auto gives once it is found.
+
 The comparison
 --------------
 

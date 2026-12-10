@@ -42,6 +42,7 @@
 
 #include "descriptors.h"
 #include "observe.h"
+#include "fsutil.h"
 #include "history.h"
 #include "pins.h"
 #include "placement.h"
@@ -6028,6 +6029,21 @@ static double rack_chain_cost(int rack, int fmt)
     return sum;
 }
 
+/* the pool of the shared worker of the binary the row fmt resolves for fwd, bin<key> (docs/groupings.md, #400): the key
+ * the FNV-1a 64 of the binary's resolved path, so two names of one file are one pool. Pre: name holds size bytes. Post:
+ * 1 with name a pool name, or 0 when the row resolves no binary for fwd (a format with none, a file not found) */
+static int binary_pool(const char *fwd, int fmt, char *name, size_t size)
+{
+    const format_t *f = format_at(fmt);
+    char path[PATH_MAX], real[PATH_MAX];
+
+    if (!f->binary || f->binary(fwd, search_of(fmt), path, sizeof(path)) != 0)
+        return 0;
+    return snprintf(name, size, PHD_BINARY_POOL_PREFIX "%0*llx", PHD_BINARY_POOL_KEY_DIGITS,
+                    (unsigned long long)fs_fnv1a64(FS_FNV1A64_BASIS, realpath(path, real) ? real : path)) < (int)size &&
+           phd_pool_name_valid(name);
+}
+
 /*
  * The placement of uri (forwarded as fwd, run by the row fmt) for the mode asked for by `by`, in the rack (-1 for none):
  * auto decides from the qualification store, its pin, isolation verdict, history, cost and edge, as the planner judges
@@ -6036,7 +6052,9 @@ static double rack_chain_cost(int rack, int fmt)
  * PRE: fwd and mode are not NULL; d is writable.
  * POST: under auto in a rack, a sibling (a source by its descriptor: descriptors_source) that no safety or performance
  * reason keeps own is placed pool:rack<rack> and its reasons carry sibling, never chain; its cost is its own, never
- * added to the rack's chain's. A plugin whose descriptor is not in place yet is decided as a member in series.
+ * added to the rack's chain's. A plugin whose descriptor is not in place yet is decided as a member in series. Under auto
+ * with no rack, one that no safety or performance reason (nor a thread pool its pin grants) keeps own is placed
+ * pool:bin<key>, the shared worker of its binary (binary_pool, #400), and its reasons carry shared-binary.
  */
 static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, decision_t *d)
 {
@@ -6046,6 +6064,8 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     char cost_text[32];
     double cost;
     int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    int shared = 0;
+    char binary[PHD_POOL_NAME_MAX + 1];
     int sibling = rack >= 0 && descriptors_source(fwd) == 1;
     const char *alone_word = NULL;
 
@@ -6124,7 +6144,14 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
 
     if (!strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
     {
-        if (safety || perf || rack < 0)
+        /* one with no rack would start a worker of its own: it shares its binary's instead, one load of the file and
+         * one entry.init, unless a safety or performance reason, or a thread pool its pin grants (never a pool's),
+         * keeps it alone (#400) */
+        shared = !safety && !perf && rack < 0 && !(pool_cores && s.require_pins) && binary_pool(fwd, fmt, binary, sizeof(binary));
+        if (shared)
+            snprintf(d->placed, sizeof(d->placed), OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR
+                     "%s", binary);
+        else if (safety || perf || rack < 0)
             snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
         /* a sibling runs beside the chain, one client of its own in the rack's pool, so JACK runs it in parallel */
         else if (sibling)
@@ -6171,7 +6198,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         reason(d, alone_word, NULL);
     else if (s.require_pins && pin == PLANNER_PIN_IN_PROCESS)
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_QUALIFIED_SHARED, NULL);
-    if (!safety && !perf && rack < 0 && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+    if (shared)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_SHARED_BINARY, NULL);
+    else if (!safety && !perf && rack < 0 && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NO_RACK, NULL);
     if (!safety && !perf && sibling && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_SIBLING, NULL);

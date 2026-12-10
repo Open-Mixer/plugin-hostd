@@ -8,13 +8,15 @@
 # QUANTUM, as bench/chain-thread-pool.sh did, and stops only what it started. Synthetic load: a build host, never a console.
 #
 #   PLUGIN_HOSTD=<daemon> OMX_CLAP_HOST=<omx-clap-host> CLAP_DIR=<dir> [LV2_DIR=<dir>] BIN=<dir holding chords> \
-#   SCENARIO=strip16|strip96|grp16|zyn|tpool PLACE=own|chain|pool|auto OUT=<dir> \
-#   [RATE=48000] [QUANTUM=128] [SECONDS=20] [SETTLE=4] [POOL_WORD=cores|none] bench/worker-profile.sh
+#   SCENARIO=strip16|strip96|grp16|zyn|tpool|zsnap|sb3|sfz1|sfz2same PLACE=own|chain|pool|auto OUT=<dir> \
+#   [RATE=48000] [QUANTUM=128] [SECONDS=20] [SETTLE=4] [POOL_WORD=cores|none] [SFZ_DIR=<dir>] bench/worker-profile.sh
 #
 # CLAP_DIR holds the CLAPs a scenario names by that directory: omx-strip, omx-comp, omx-drive, omx-delay (omx-plugins),
 # SurgeXT.clap (Surge XT.clap renamed: an add line is split at spaces), fake_pool.clap (bench/chain-thread-pool.sh says
 # how it is built) and fake.clap; LV2_DIR the Pianoteq 9 bundle. The zyn scenario's other plugins are found in
-# /usr/lib64/clap and /usr/lib64/lv2 (Fedora and audinux packages), and zynaddsubfx on the PATH. BIN holds bench/chords.c built:
+# /usr/lib64/clap and /usr/lib64/lv2 (Fedora and audinux packages), and zynaddsubfx on the PATH. zsnap, sb3, sfz1 and sfz2same
+# take sfizz and setBfree (lv2-sfizz-ui, lv2-setBfree-plugins) from /usr/lib64/lv2 and the .sfz files from SFZ_DIR, a copy
+# of zynthian-data's soundfonts/sfz (bench/lib/worker_profile.py names the files). BIN holds bench/chords.c built:
 #   cc -O2 -o chords bench/chords.c $(pkg-config --cflags --libs jack)
 # Run it in a container of its own (rootless podman is fine): the PipeWire is private to its runtime dir.
 
