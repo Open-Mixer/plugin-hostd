@@ -432,6 +432,33 @@ channel merged onto the zone's master. The `test-clap-host-mpe` target (BUILDING
 the dummy driver at 48, 96 and 192 kHz, reading the worker's note trace (`OMX_CLAP_NOTE_TRACE`, which the daemon's
 environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap-core#322).
 
+MIDI 2.0 input (#363). JACK MIDI carries MIDI 1.0 bytes only, so on a JACK-only machine such as a Zynthian a MIDI 2.0
+controller reaches a plugin cut to 7 bits, with no per-note pitch or controllers. omx-clap-host can read the
+controller's ALSA sequencer port in UMP mode instead, beside JACK: set `OMX_CLAP_UMP_INPUT=alsa` in the daemon's
+environment, which every worker it starts inherits; on a systemd install, a drop-in for the unit:
+
+    # systemctl edit plugin-hostd
+    [Service]
+    Environment=OMX_CLAP_UMP_INPUT=alsa
+
+Every CLAP worker then opens one sequencer client, `omx-clap-host`, in UMP MIDI 2.0 mode (kernel 6.5 or later, alsa-lib
+1.2.10 or later), and each instance that takes notes reads them from a port of its own there and from nowhere else: it
+has no jack `midi_in`, so a controller cannot play it twice. `note_input <instance>` says where:
+`resp 0 alsa-seq:<client>:<port>`, which `aconnect <controller client>:<port> <client>:<port>` connects as it is
+(`resp 0 midi_in` without the setting). A PipeWire that sends MIDI reaches the same port through its ALSA sequencer
+bridge. Each message plays at its frame of the JACK cycle, one period late so their spacing is kept, and the plugin gets
+it in the note dialect it asks for: per-note pitch, per-note controllers and per-note pressure as CLAP note expressions
+on the right note, 16-bit velocity and 32-bit controllers whole; MIDI 2.0 unchanged to a plugin that reads MIDI 2.0;
+the standard MIDI 1.0 downgrade to one that reads MIDI or MPE. Under PipeWire's JACK, `OMX_CLAP_UMP_INPUT=jack` makes
+`midi_in` a port of PipeWire's raw UMP type instead. omx-clap-core's doc/reference.md has the details;
+`make test-clap-host-ump` runs it through this daemon on a desk. In a chain every instrument after the head hears the
+head's packets, as with JACK MIDI it hears the head's `midi_in`. `tools/zynthian/ump-instrument-proof.sh` plays real
+instruments through the daemon, one scenario as UMP into the sequencer port and as its MIDI 1.0 bytes into `midi_in`,
+at 48, 96 and 192 kHz, and judges what comes out (`ump-instrument-check.py`): a per-note pitch bend moves only its note
+on a plugin that takes CLAP notes and nothing on one that reads MIDI 1.0, and every other window of the UMP take reads
+what the MIDI 1.0 take reads. A take the server xruns in is refused as no measurement (`JACKD_REALTIME=1` on a loaded
+machine).
+
 `preset_list` and `preset_get` list a plugin's presets the way `remote_pages` and `remote_page_get` list its pages; the
 key `preset_get` gives is the one `preset_load` takes. mod-host cannot list presets, so for an LV2 instance on mod-host
 the daemon answers both `-515`. omx-clap-host lists them with `preset_list` and `preset_get`.
