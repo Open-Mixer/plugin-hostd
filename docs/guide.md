@@ -283,6 +283,23 @@ both). One measurement of the two, with
 How: a Raspberry Pi 5 with 4 cores, CPU governor on performance during the runs, plugin-hostd 0.12.0 with
 omx-clap-host 0.22.1 as the worker, N omx plugins in series, 256 frames, on a private JACK server.
 
+Measured again with plugin-hostd 0.22.5 and omx-clap-host 0.36.0 (omx-plugins 0.22.5): the same Pi at Zynthian's setting,
+48000 Hz, 256 frames, three periods, a private JACK server at SCHED_FIFO 70 on the device's ALSA interface (an Mbox 2),
+16 plugins (omx-comp, Calf Compressor, omx-delay, omx-drive in turn), ten minutes a cell, the benchmark document
+`rpi5-20261129-1` of the website's benchmarks:
+
+| 16 plugins | one chain | one worker per plugin | |
+|---|---|---|---|
+| proportional memory (PSS) | 62.2 MB | 169.2 MB | 2.7x smaller grouped |
+| resident memory (RSS) | 151.0 MB | 1880.6 MB | 12x smaller grouped (see the RSS note above) |
+| DSP load, mean (highest one-second reading) | 6.97 % (8.73 %) | 9.18 % (10.69 %) | 1.3x less grouped |
+| context switches in 600 s | 167 053 | 2 323 347 | 13.9x fewer grouped |
+| xruns in 600 s | 0 | 0 | |
+
+With 16 CLAP builds only (omx-comp, omx-delay, omx-drive) the chain read 6.56 % (8.49 %) and 0 xruns, one worker per
+plugin 9.74 % (13.37 %) and 42 xruns, 252 an hour. The harness records JACK's DSP load and xruns, not a cycle-time
+distribution, so no percentile of the cycle is claimed here.
+
 Not measured: only 256 frames; only plugin-hostd, with omx plugins; the grouping planner is not part of the result and
 no default has been changed because of the numbers; DSP load and xruns are those of the JACK dummy driver, so no claim
 about real audio hardware is made.
