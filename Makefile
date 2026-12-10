@@ -273,7 +273,7 @@ install_protocol:
 # the domain machine (contract.d/machine: its document and its catalogs), installed to <contractdir>/machine/ by the
 # domain mode of omx-contract's installer and by nothing else, no copy of ours: plugin-hostd-contract ships it.
 # INSTALL_CONTRACT_DIR (below) names the installer: omx-contract's own when installed, a checkout's otherwise
-.PHONY: install_machine_domain
+.PHONY: test-omx-plugins-round-trip install_machine_domain
 install_machine_domain:
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_machine_domain: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(DESTDIR)$(CONTRACTDIR) $(PROG)
@@ -565,7 +565,7 @@ test-no-sha256-copy:
 	  echo "FAIL the sabotage arm: a planted SHA-256 is not found"; exit 1; fi
 	@echo "ok   SHA-256 is libcrypto's, and a planted copy is found"
 
-test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
+test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards check-sabotage-fixtures test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
@@ -633,6 +633,13 @@ test-verbs-declared: $(PROG_TEST) $(PROBE) $(FAKE)
 # publishes a panel (omx-plugins-clap's omx-delay) and one that publishes none (omx-clap-host-tests' fake compressor)
 test-panel-wire: $(PROG_TEST) $(PROBE) $(FAKE)
 	PLUGIN_HOSTD=./$(PROG_TEST) PROBE=./$(PROBE) FAKE_HOST=./$(FAKE) python3 tests/panel_wire.py
+
+# the round trip of the PUBLISHED omx-plugins through this probe (owner 2026-12-03: omx-plugins no longer builds against
+# plugin-hostd, so its round trip is ours): every installed descriptor against describe of both installed faces,
+# red on a word read otherwise, a describe that fails, or nothing installed; its self-test arms first
+test-omx-plugins-round-trip: $(PROBE)
+	python3 tests/omx_plugins_round_trip.py --self-test
+	PROBE=./$(PROBE) python3 tests/omx_plugins_round_trip.py
 
 $(FAKE): tests/fake_host.c src/verbs.h $(PROTOCOL_LIB)
 	$(CC) $(INCS) $(CFLAGS) -Werror -o $@ $< $(PROTOCOL_LIBS) $(PIN_LIBS) -lm
@@ -764,7 +771,7 @@ $(RELAY_SEQ_TEST): tests/relay_seq_test.c src/relay.c src/relay.h $(PROTOCOL_HEA
 
 $(RELAY_TEST): tests/relay_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -Drealloc=relay_test_realloc -c -o tests/relay-test-relay.o src/relay.c
-	$(CC) -Isrc $(CFLAGS) -Werror -o $@ tests/relay_test.c tests/relay-test-relay.o -pthread $(PIN_LIBS)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_test.c tests/relay-test-relay.o -pthread $(PIN_LIBS)
 # the whole daemon when memory runs out: built with every allocation of its own sources going through tests/alloc_fail.c,
 # and the scenario of tests/alloc_sweep.py run with each allocation refused in turn
 ALLOC_SWEEP_DAEMON = tests/plugin-hostd-alloc-fail
@@ -816,7 +823,8 @@ tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
-sabotage: $(PROG_TEST) $(FAKE) $(OPEN_COUNT) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so $(LV2_FIXTURE)
+# its prerequisites are SABOTAGE_FIXTURES, at the end of this file, below every variable they name
+sabotage:
 	PROTOCOL_DIR=$(PROTOCOL_DIR) FAKE_HOST=./$(FAKE) python3 tests/sabotage.py
 
 # the jack server the real-worker tests run over: pipewire's own jack implementation (default) or JACK2's jackd
@@ -1058,6 +1066,18 @@ test-install-schemas: all
 	done; \
 	echo "install carries the two schemas"
 
+# The contract ratchet (omx-contract's omx-contract-ratchet, docs/contract-ratchet.md there; never a copy here): every
+# exported C function a change touches carries a doc comment with PRE: and POST: lines and checks its PRE (assert, or
+# <omxcontract/omx_check.h>'s OMXC_PRE; OMXC_RT_PRE on the audio thread, compiled out under NDEBUG), and every public
+# Python function its docstring with both lines. Judged against the merge base with origin/devel (CONTRACT_BASE names
+# another); only touched functions, never old code.
+OMX_CONTRACT_RATCHET ?= omx-contract-ratchet
+.PHONY: contract-ratchet
+contract-ratchet:
+	$(OMX_CONTRACT_RATCHET) --self-test c py
+	$(OMX_CONTRACT_RATCHET) c . --src src --src include
+	$(OMX_CONTRACT_RATCHET) py . --src tools
+
 # the C documentation gate is doxygen (tools/Doxyfile over the headers): a warning that tools/doxygen.baseline does not
 # list fails, and so does a listed one that is gone; the baseline only shrinks. Needs doxygen.
 .PHONY: check-doxygen
@@ -1098,6 +1118,12 @@ test-doc-gates:
 
 check-ci-guards:
 	python3 tests/ci_guards.py
+
+# make sabotage builds every fixture of the targets that run its arms' tests (tests/sabotage_fixtures.py): a shard cell of
+# CI runs it with no test before it
+.PHONY: check-sabotage-fixtures
+check-sabotage-fixtures:
+	python3 tests/sabotage_fixtures.py
 
 # the probe output's words shared with omx-contract are the contract's: each enum the template takes from it matches the
 # installed omx-vocabulary.schema.json, and the template types none of the contract's lists by hand
@@ -1247,3 +1273,12 @@ test-reader-optional: $(PROG)
 	$(CC) -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(PQDB_CFLAGS) $(CFLAGS) -Werror -DPQDB_SONAME='"libplugin-qualification-db-absent.so.0"' \
 	    -o tests/reader_absent_test tests/reader_absent_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(PROTOCOL_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 	./tests/reader_absent_test
+
+# Every fixture the arms of make sabotage read from the checkout: what each target that runs one of their tests builds
+# first (tests/sabotage_fixtures.py reads make's database and is red on one missing). Last in the file, because a rule's
+# prerequisites are expanded where the rule stands: $(LV2_FIXTURE), named on the sabotage rule above its definition, was
+# empty there, and the LV2 fixture was built only by the tests that ran before it in one job.
+SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) \
+	$(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so \
+	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
+sabotage: $(SABOTAGE_FIXTURES)

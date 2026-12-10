@@ -19,7 +19,7 @@ jobs:
   # pull request; this file is the one it allows
   trigger-gate:
     name: trigger gate
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -50,6 +50,47 @@ jobs:
       - run: make check-ruff check-doxygen check-doc-shrink test-doc-gates
         env:
           DOC_GATE_BASE: origin/${{ github.base_ref || github.event.repository.default_branch }}
+
+  # the contract ratchet: omx-contract's installed omx-contract-ratchet (from the OpenMixer channel, never a copy here)
+  # holds every exported C function and public Python function this change touches to its doc comment with PRE and
+  # POST, its PRE checked; judged against the merge base with the pull request's base branch
+  contract-ratchet:
+    name: every touched function carries its contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    container:
+      image: fedora:45
+    steps:
+      # every package manager call below runs bounded (tools/bounded-install.sh): a hung mirror is a fast red
+      # naming it. The wrapper is fetched first and copied onto PATH, since the job's own checkout cleans every
+      # file it does not track.
+      - uses: actions/checkout@v4
+        with:
+          path: .ci-tools
+          sparse-checkout: tools/bounded-install.sh
+          sparse-checkout-cone-mode: false
+      - name: The bounded package manager wrapper
+        run: install -m 0755 .ci-tools/tools/bounded-install.sh /usr/local/bin/bounded-install && rm -rf .ci-tools
+      - name: The tools
+        run: bounded-install dnf install -y --setopt=install_weak_deps=False --setopt=retries=10 git make nodejs26 nodejs26-bin nodejs26-npm python3
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Add the OpenMixer channel
+        uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
+        with:
+          staging: ${{ startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel' }}
+          devel-channel: ${{ startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel' && vars.OMX_DEVEL_CHANNEL || '' }}
+          devel-base: ${{ startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel' && vars.OMX_DEVEL_BASE || '' }}
+      - name: omx-contract
+        run: bounded-install dnf install -y --setopt=install_weak_deps=False --setopt=retries=10 omx-contract
+      - name: make contract-ratchet
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          make contract-ratchet CONTRACT_BASE="$(git merge-base HEAD "origin/${BASE_BRANCH}")"
+        env:
+          BASE_BRANCH: ${{ github.base_ref || github.event.repository.default_branch }}
 
   # the pull request body closes an issue (Fixes #N): a job of the workflow pull requests run, since ci.yml is dispatch-only
   pr-fixes-issue:

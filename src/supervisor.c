@@ -74,6 +74,9 @@ typedef struct POOLCFG_T {
 static conf_t g_conf;
 static worker_t **g_workers;
 static int g_nworkers, g_capworkers, g_next_k = 1;
+/* how many workers worker_free took out of g_workers, ever: a tick that copied the table knows none of the copy went
+ * while this has not moved */
+static unsigned long g_workers_freed;
 static instance_t *g_inst[MAX_INSTANCE];
 /* zero pages until an instance touches its entry, and nothing that can run out */
 static meta_t g_meta[MAX_INSTANCE];
@@ -669,6 +672,7 @@ static void worker_free(worker_t *w)
             g_workers[n] = g_workers[--g_nworkers];
             break;
         }
+    g_workers_freed++;
     for (n = 0; n < w->nchains; n++)
         if (w->chains[n]->w == w)
             w->chains[n]->w = NULL;
@@ -714,19 +718,25 @@ static const char *search_of(int fmt)
     return f->search ? f->search(&g_conf) : NULL;
 }
 
-/* the uris of a chain's members of the worker's own row that run in it, in order (a CLAP member of an adapter-row
- * chain is found by its path, not in the world); malloc'd, *n of them */
-static const char **chain_uris(const worker_t *w, int *n)
+/* the uris of the worker's members of its own row, in order (a CLAP member of an adapter-row chain is found by its
+ * path, not in the world), then uri when it is one of that row not among them yet: the one list every narrowed world
+ * of a shared worker is built from (a chain's, and a growing pool's or chain's, world_union); malloc'd, *n of them */
+static const char **member_uris(const worker_t *w, const char *uri, int *n)
 {
-    const char **uris = malloc((w->ninst ? w->ninst : 1) * sizeof(char *));
-    int k;
+    const char **uris = malloc((w->ninst + 1) * sizeof(char *));
+    int k, in = 0;
 
     *n = 0;
     if (!uris)
         return NULL;
     for (k = 0; k < w->ninst; k++)
         if (w->inst[k]->fmt == w->fmt)
+        {
             uris[(*n)++] = w->inst[k]->uri;
+            in |= uri && !strcmp(w->inst[k]->uri, uri);
+        }
+    if (uri && !in)
+        uris[(*n)++] = uri;
     return uris;
 }
 
@@ -754,8 +764,35 @@ static int chain_row_of(const int *ids, int n)
     return 0;
 }
 
+/* whether the worker is shared (a pool's, or a chain's started by its first member's add) and its world is narrowed to
+ * the plugins it holds: while pins are read, of a row whose worker walks its world at every add (world_grows) */
+static int world_shared_narrowed(const worker_t *w)
+{
+    const format_t *f = format_at(w->fmt);
+
+    return g_conf.require_pins && f->pinned_own_only && f->world_grows && f->narrow_world && (w->pool || w->nchains);
+}
+
+/* the world of the worker's members of its own row, and of uri when it is one of that row that is not among them yet:
+ * built again whole in the worker's directory, malloc'd; NULL when a bundle is not found or memory runs out */
+static char *world_union(worker_t *w, const char *uri)
+{
+    const format_t *f = format_at(w->fmt);
+    char dir[PATH_MAX], *world;
+    int n;
+    const char **uris = member_uris(w, uri, &n);
+
+    if (!uris)
+        return NULL;
+    snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
+    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;
+    free(uris);
+    return world;
+}
+
 /* a format that can narrow its worker's world gives an own worker the world of the one plugin and a chain's worker the
- * union of its members'; a pool, and a plugin the format cannot find, gets the whole search path */
+ * union of its members'; a shared worker whose world grows (world_shared_narrowed) the union of its members' and the
+ * plugin it starts with; any other pool, and a plugin the format cannot find, gets the whole search path */
 static char *narrow_world(worker_t *w, const char *uri)
 {
     const format_t *f = format_at(w->fmt);
@@ -765,10 +802,12 @@ static char *narrow_world(worker_t *w, const char *uri)
 
     if (!f->narrow_world)
         return NULL;
+    if (world_shared_narrowed(w))
+        return world_union(w, uri);
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
     if (w->nchains && w->ninst)
     {
-        uris = chain_uris(w, &n);
+        uris = member_uris(w, NULL, &n);
         if (!uris)
             return NULL;
         world = f->narrow_world(&g_conf, dir, uris, n);
@@ -778,6 +817,23 @@ static char *narrow_world(worker_t *w, const char *uri)
     if (w->pool || !uri)
         return NULL;
     return f->narrow_world(&g_conf, dir, &uri, 1);
+}
+
+/* before a plugin of the row `fmt` joins the running worker w: the world of a shared worker that grows is built again
+ * with it, and the worker finds it at its add. SUCCESS; -501 for a pinned plugin whose pin would not hold there (a
+ * worker of a row whose world is not narrowed to its members, or a bundle not found) */
+static int world_admit(worker_t *w, int fmt, const char *uri)
+{
+    const format_t *f = format_at(fmt);
+    char *world;
+
+    if (!g_conf.require_pins || !f->pinned_own_only)
+        return SUCCESS;
+    if (w->fmt != fmt || !world_shared_narrowed(w))
+        return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    world = world_union(w, uri);
+    free(world);
+    return world ? SUCCESS : OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
 }
 
 /* how many times one start asks for ports before it is a failed spawn */
@@ -2033,6 +2089,10 @@ static void abi_isolate(void)
     int ids[MAX_REPORTS], from[MAX_REPORTS];
     int n, k, total = 0;
 
+    /* almost every tick no worker reported anything: one lock-free read instead of a lock and a walk of every socket
+     * for each worker (plugin-hostd#377) */
+    if (!relay_reports_waiting())
+        return;
     for (n = 0; n < g_nworkers && total < MAX_REPORTS; n++)
         if (g_workers[n]->state == W_UP && g_workers[n]->fb_fd >= 0)
         {
@@ -2071,6 +2131,9 @@ static void moved_dirty(void)
     int n, k;
     const int64_t now = proc_now_ms();
 
+    /* as abi_isolate: the workers are asked only when some report waits */
+    if (!relay_reports_waiting())
+        return;
     for (n = 0; n < g_nworkers; n++)
         if (g_workers[n]->state == W_UP && g_workers[n]->fb_fd >= 0)
         {
@@ -2094,6 +2157,7 @@ void sup_tick(void)
     int64_t now = proc_now_ms();
     worker_t *list[1024];
     int count = g_nworkers < 1024 ? g_nworkers : 1024, exited;
+    const unsigned long freed = g_workers_freed;
 
     sup_pins_poll();
     proc_term_poll();
@@ -2104,10 +2168,12 @@ void sup_tick(void)
     for (n = 0; n < count; n++)
     {
         worker_t *w = list[n];
-        int i, found = 0;
+        int i, found = g_workers_freed == freed;
 
-        for (i = 0; i < g_nworkers; i++)
-            found |= g_workers[i] == w;
+        /* a worker of the copy is looked for in the table only once some worker was freed since the copy was taken: until
+         * then every one is still there, and the walk of the table for each (plugin-hostd#377) is skipped */
+        for (i = 0; !found && i < g_nworkers; i++)
+            found = g_workers[i] == w;
         if (!found)
             continue;
         if (w->state == W_UP && (exited || w->pid <= 0) && proc_dead(w->pid))
@@ -2331,6 +2397,9 @@ static void learn_layout(worker_t *w, int id, const char *uri)
 static char *add(const char *uri, int id, const char *placement, const char *client, int row, int pack);
 static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
 static const char *plan_class(int fmt);
+/* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
+ * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap-core#299) */
+static int g_chain_refusal;
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
 
@@ -2404,6 +2473,7 @@ static int add_to_chain(int chain_id, worker_t *w, instance_t *i)
         return 0;
     }
     /* refused: out of the worker and out of the chain, and the order as it was before it */
+    g_chain_refusal = c->refused;
     c->refused = 0;
     c->n--;
     i->chain = NULL;
@@ -2639,6 +2709,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     int chain_id = add_chain_id(placement);
     chain_t *c = chain_id >= 0 ? g_chain[chain_id] : NULL;
 
+    g_chain_refusal = 0;
     /* the format may hand the uri to another row: which worker runs an LV2 plugin is a setting, not the uri's */
     fmt = row >= 0 ? row : format_route(&g_conf, fmt, fwd);
     format = format_at(fmt);
@@ -2694,8 +2765,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
             return add_bypassed(uri, fwd, fmt, id, placement, client);
         }
-        /* a pool's world holds every member's files: what a format pins holds only in a world of the plugin's own */
-        if (format->pinned_own_only)
+        /* a pool's world holds every member's files: what a format pins holds only in a world of the plugin's own,
+         * unless its worker's world grows by each member (world_grows), where it shares as any plugin does */
+        if (format->pinned_own_only && !format->world_grows)
         {
             if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
@@ -2766,6 +2838,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     /* room for it in a pool that holds others, before the worker is asked to take it */
     if (worker_reserve(w, w->ninst + 1) != 0)
         return sup_resp(ERR_MEMORY_ALLOCATION);
+    /* a running shared worker sees the plugin's files before its add: its world grows by them, or the pin would not hold */
+    if (!is_new && (rc = world_admit(w, fmt, fwd)) != SUCCESS)
+        return sup_resp(rc);
     if (is_new)
     {
         rc = worker_start(w, fwd);
@@ -2840,6 +2915,7 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
      * the controller adds it own */
     if (expected && resp_code(reply) == ERR_INVALID_OPERATION)
     {
+        g_chain_refusal = ERR_INVALID_OPERATION;
         free(reply);
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
@@ -5816,6 +5892,14 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
 
     memset(d, 0, sizeof(*d));
     plan_settings(&s);
+    /* the store's verdict of the plugin's files as they are now, before it is read: a plugin no add of this daemon looked
+     * up yet has its store pin only from here, and a placement decided on no pin is decided on no verdict (#421) */
+    if (s.require_pins)
+    {
+        pins_resolve(format_at(fmt), fwd, search_of(fmt));
+        pin = plan_pin(fwd);
+        pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
+    }
     memset(&m, 0, sizeof(m));
     m.klass = plan_class(fmt);
     m.pin = pin;
@@ -5857,8 +5941,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         default:
             break;
     }
-    /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read */
-    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only)
+    /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read, unless its
+     * shared worker's world grows by each member (docs/placement.md, Pinned LV2 plugins in a shared worker) */
+    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only && !format_at(fmt)->world_grows)
     {
         safety = 1;
         alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NOT_QUALIFIED_SHARED;
@@ -5965,6 +6050,49 @@ static void add_place(const decision_t *d, int rack, char *out, size_t size)
         snprintf(out, size, "%s", PHD_PLACE_OWN);
 }
 
+/**
+ * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap-core#299).
+ *
+ * A chain's worker refuses a member it cannot run in series: an instrument, which has no audio input for the walk, or a
+ * plugin wider than the walk. That is no safety conflict (those are refused by name before any worker is asked, decide),
+ * so the add is not lost: the plugin runs in a worker of its own, and the reasons say why, chain-refused:<code> with the
+ * worker's own answer.
+ *
+ * @param uri the plugin, as the add named it
+ * @param id its instance
+ * @param client the jack client name the add named, or NULL
+ * @param refused the add's reply into the chain, freed here
+ * @param d the decision: its reasons gain chain-refused:<code>
+ * @return the add's reply own, malloc'd
+ * @pre g_chain_refusal is the worker's code; no instance id exists (the refused add left nothing of it)
+ * @post on success, instance id exists in a worker of place own; g_chain_refusal is 0
+ */
+static char *chain_refused_own(const char *uri, int id, const char *client, char *refused, decision_t *d)
+{
+    char code[16];
+    char *reply;
+
+    snprintf(code, sizeof(code), "%d", g_chain_refusal);
+    free(refused);
+    if (g_inst[id])
+    {
+        /* the precondition does not hold: the refused add left an instance, so a second one is not made */
+        fprintf(stderr, "plugin-hostd: instance %d is still there after its chain refused it; it is not added own\n", id);
+        g_chain_refusal = 0;
+        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+    }
+    fprintf(stderr, "plugin-hostd: the chain's worker refused instance %d as a member (resp %s); it runs own\n", id, code);
+    reply = add(uri, id, PHD_PLACE_OWN, client, -1, 0);
+    if (resp_code(reply) >= 0)
+    {
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_CHAIN_REFUSED, code);
+        if (!g_inst[id] || g_inst[id]->chain)
+            fprintf(stderr, "plugin-hostd: instance %d answered own but is not in a worker of its own\n", id);
+    }
+    g_chain_refusal = 0;
+    return reply;
+}
+
 char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
 {
     const char *fwd, *request = mode ? mode : NULL;
@@ -5998,6 +6126,8 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     add_place(&d, rack, place, sizeof(place));
     /* the planner design v2.1 slice (b): a rack's chain that auto placed, and no person, starts in a packed worker */
     reply = add(uri, id, place, client, -1, by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN));
+    if (resp_code(reply) < 0 && g_chain_refusal)
+        reply = chain_refused_own(uri, id, client, reply, &d);
     if (resp_code(reply) < 0)
         return reply;
     /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */
@@ -6040,7 +6170,7 @@ static int rack_chain_ids(int rack, int id, int in, int *ids)
  * joins (its add, its state, its ledger, its connections); else a new worker of that pool is started with it */
 static int to_pool(instance_t *i, const char *name)
 {
-    int full, unavailable;
+    int full, unavailable, rc;
     worker_t *w = pool_worker(i->fmt, name, &full, &unavailable);
     char place[64], dir[PATH_MAX], msg[PATH_MAX + 16];
 
@@ -6062,6 +6192,9 @@ static int to_pool(instance_t *i, const char *name)
     }
     if (worker_reserve(w, w->ninst + 1) != 0)
         return ERR_MEMORY_ALLOCATION;
+    /* the running pool sees the plugin's files before it is moved: its world grows by them, or it stays where it runs */
+    if ((rc = world_admit(w, i->fmt, i->uri)) != SUCCESS)
+        return rc;
     evict(i);
     worker_attach(w, i);
     if (replay_add(w, i) < 0)

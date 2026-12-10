@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.23.12
+Version: 0.24.0
 Release: 1%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -107,7 +107,8 @@ Requires: plugin-db-devel
 
 %description devel
 The pin header, the words of the grouping planner and the running history,
-and the schemas of the probe output and of a preset file. The protocol a
+and the schema of the probe output (a preset file's schema is in
+plugin-hostd-contract). The protocol a
 controller speaks (the verbs, error codes, feedback events and settings) is
 declared in plugin-hostd-protocol-devel, which this package requires:
 pkg-config plugin-hostd gives the flags for both.
@@ -204,7 +205,6 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_includedir}/plugin-hostd/plugin_hostd_vocabulary.h
 %{_datadir}/pkgconfig/plugin-hostd.pc
 %{_datadir}/plugin-hostd/probe-output.schema.json
-%{_datadir}/plugin-hostd/preset.schema.json
 
 %files -n plugin-hostd-contract
 %license COPYING
@@ -219,8 +219,16 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{omx_contract_dir}/machine/
 # the domain qualification (contract.d/qualification), what a qualification measures and records, the same way
 %{omx_contract_dir}/qualification/
+# the schema of a preset file (docs/presets.md): a contract, which a program that writes presets for this daemon reads
+# at build or run time without the development package (owner 2026-12-03: omx-plugins checks its presets against it)
+%dir %{_datadir}/plugin-hostd
+%{_datadir}/plugin-hostd/preset.schema.json
 
 %changelog
+* Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
+- Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
+  #391 #395 #408 #409 #413 #450 #455 #470 #482
+
 * Sat Dec 05 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.12-1
 - probe: describe and panel give the scan the clap file's own name, decoded
   once; a confined child's HOME is set before its descriptors close (#414)

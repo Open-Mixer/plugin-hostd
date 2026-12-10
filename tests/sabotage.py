@@ -17,7 +17,7 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
-# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py;
+# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
 # "vocabulary" breaks the probe schema, its template or a copy of omx-contract's omx-vocabulary.schema.json and runs
 # tests/vocabulary_derived.py; "presetschema" breaks
 # protocol/preset.schema.json and runs tests/preset_format.py; "pool" breaks tests/sabotage_pool.py or the port range of
@@ -84,6 +84,10 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
+    # a plugin the rack's chain cannot hold runs own, never lost (omx-clap-core#299)
+    ('a plugin the chain refuses is lost again', 'src/supervisor.c',
+     '    if (resp_code(reply) < 0 && g_chain_refusal)\n        reply = chain_refused_own(uri, id, client, reply, &d);\n', '',
+     'a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why'),
     # an add waits add_timeout_ms, never every other command's rpc_timeout_ms (#392)
     ('an add waits rpc_timeout_ms again, as every other command does', 'src/supervisor.c',
      '        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);\n',
@@ -117,6 +121,24 @@ SABOTAGE = [
     ('a pool counts one audio thread for all its instances', 'src/supervisor.c',
      '    return w->ninst > 0 ? w->ninst : 1;\n', '    return 1;\n',
      'a_pool_counts_one_audio_thread_per_instance'),
+    # pinned LV2 plugins in a shared worker whose world grows by each member (plugin-hostd#421)
+    ('a placement is decided before the store gives the plugin its pin', 'src/supervisor.c',
+     '        pins_resolve(format_at(fmt), fwd, search_of(fmt));\n', '',
+     'pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member'),
+    ('a pinned plugin of a row whose world grows still runs alone', 'src/supervisor.c',
+     '        if (format->pinned_own_only && !format->world_grows)\n', '        if (format->pinned_own_only)\n',
+     'pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member'),
+    ('a running shared worker\'s world does not grow by the member that joins', 'src/supervisor.c',
+     '    world = world_union(w, uri);\n    free(world);\n    return world ? SUCCESS',
+     '    world = (char *)1;\n    (void)world_union;\n    return world ? SUCCESS',
+     'pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member'),
+    ('a shared worker that grows starts in the whole search path', 'src/supervisor.c',
+     '    if (world_shared_narrowed(w))\n        return world_union(w, uri);\n', '',
+     'pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member'),
+    ('mod-host\'s row shares a worker whose world it loaded once', 'src/supervisor.c',
+     '    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only && !format_at(fmt)->world_grows)\n',
+     '    if (!safety && s.require_pins && format_at(fmt)->pinned_own_only && format_at(fmt)->world_grows)\n',
+     'a_pinned_lv2_plugin_whose_worker_loads_its_world_once_still_runs_alone'),
     ('worker_env cpus are overridden by the policy', 'src/supervisor.c',
      '    if (g_audio_cpus[0] && !env.cpus[0])\n', '    if (g_audio_cpus[0])\n',
      'a_format_given_cpus_by_worker_env_is_not_moved_by_the_policy'),
@@ -177,6 +199,11 @@ SABOTAGE = [
     ("a runner that refuses unshare passes build-and-test with a warning", ".github/workflows/ci.yml",
      '            echo "::error::test-jack did not run: this runner refuses a private user and pid namespace with its own /proc"\n            exit 1\n',
      '            echo "::warning::test-jack SKIPPED"\n', "every if unshare in the workflows fails", "ciguards"),
+    ("make sabotage no longer builds the slow-fsync shim its daemon tests read", "Makefile",
+     "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) ",
+     "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) ", "make sabotage builds every fixture", "fixtures"),
+    ("the guards' matrix drops its last shard", ".github/workflows/ci.yml", "'[0, 1, 2, 3, 4]'", "'[0, 1, 2, 3]'",
+     "the sabotage shards off a pull request are cells 1 .. n", "ciguards"),
     ("the ready marker is looked for in the first page of the worker's log only", "src/proc.c",
      "while (!found && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
      "while (!found && held == 0 && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
@@ -291,8 +318,8 @@ SABOTAGE = [
     ("the manifest's bytes are not compared with the pin", "src/pins.c", "    else if (strcmp(hex, want))\n",
      "    else if (0)\n", "an_lv2_bundle_is_pinned_by_its_manifest_binary_and_seealso"),
     ("a pinned LV2 plugin may ask for a pool", "src/supervisor.c",
-     "        if (format->pinned_own_only)\n        {\n            if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))\n"
-     "                return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);\n", "        if (format->pinned_own_only)\n        {\n", "a_pinned_lv2_plugin_gets_a_worker_of_its_own"),
+     "        if (format->pinned_own_only && !format->world_grows)\n        {\n            if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))\n"
+     "                return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);\n", "        if (format->pinned_own_only && !format->world_grows)\n        {\n", "a_pinned_lv2_plugin_gets_a_worker_of_its_own"),
     ("a pinned LV2 plugin follows a policy into a pool", "src/supervisor.c",
      "            snprintf(place, sizeof(place), PHD_PLACE_OWN);\n        }\n        /* first-use", "        }\n        /* first-use",
      "a_pinned_lv2_plugin_gets_a_worker_of_its_own"),
@@ -533,10 +560,10 @@ SABOTAGE = [
      "        .native_instance_verbs = 1,\n        .adapter = 1,", "        .native_instance_verbs = 0,\n        .param_info = lv2_param_info,\n        .adapter = 1,",
      "the_adapter_row_answers_the_instance_verbs_from_its_worker_and_replays_track_info"),
     ("the adapter row checks the layout", "src/formats.c",
-     "        .layout_check = 0,\n        .pinned_own_only = 1,\n        .native_instance_verbs = 1,", "        .layout_check = 1,\n        .pinned_own_only = 1,\n        .native_instance_verbs = 1,",
+     "        .layout_check = 0,\n        .pinned_own_only = 1,\n        .world_grows = 1,", "        .layout_check = 1,\n        .pinned_own_only = 1,\n        .world_grows = 1,",
      "the_adapter_row_keeps_the_pin_rules_of_the_lv2_row_and_checks_no_layout"),
     ("the adapter row pools pinned plugins", "src/formats.c",
-     "        .layout_check = 0,\n        .pinned_own_only = 1,\n        .native_instance_verbs = 1,", "        .layout_check = 0,\n        .pinned_own_only = 0,\n        .native_instance_verbs = 1,",
+     "        .layout_check = 0,\n        .pinned_own_only = 1,\n        .world_grows = 1,", "        .layout_check = 0,\n        .pinned_own_only = 0,\n        .world_grows = 1,",
      "the_adapter_row_keeps_the_pin_rules_of_the_lv2_row_and_checks_no_layout"),
     ("the adapter row's worker sees every bundle", "src/formats.c",
      "        .narrow_world = lv2_narrow_world,\n        .pin_collect = lv2_pin_collect,\n        .binary = lv2_binary,\n        .layout_check = 0,",
@@ -793,7 +820,8 @@ SABOTAGE = [
      "    { OMX_VERB_NOTE_ON, KIND_HOST, 1, NULL },\n    { MIDI_LEARN, KIND_HOST, 0, NULL },\n",
      "notes_are_never_replayed"),
     ("a gesture its worker did not end stays held", "src/relay.c",
-     "            gestures_end(&g_src[i]);\n            free(g_src[i].buf);", "            free(g_src[i].buf);",
+     "            gestures_end(&g_src[i]);\n            reports_add(-(g_src[i].nabi + g_src[i].nmoved));\n            free(g_src[i].buf);",
+     "            reports_add(-(g_src[i].nabi + g_src[i].nmoved));\n            free(g_src[i].buf);",
      "a_gesture_its_worker_did_not_end_is_ended_by_the_daemon_before_worker_died"),
     ("a removed instance's gesture stays held while its worker lives", "src/supervisor.c",
      "    relay_instance_gone(id);\n", "",
@@ -1012,8 +1040,8 @@ SABOTAGE = [
      "        if (0)\n            return g_inst[ids[k]]->fmt;",
      "a_clap_member_and_an_lv2_member_of_the_adapter_row_form_one_chain"),
     ("a chain's world is built from every member's uri", "src/supervisor.c",
-     "        if (w->inst[k]->fmt == w->fmt)\n            uris[(*n)++]",
-     "        if (1)\n            uris[(*n)++]",
+     "        if (w->inst[k]->fmt == w->fmt)\n        {\n            uris[(*n)++]",
+     "        if (1)\n        {\n            uris[(*n)++]",
      "under_require_pins_a_chain_of_a_clap_and_an_lv2_member_sees_the_lv2_members_bundle_only"),
     ("a chain's world is checked against every member's uri", "src/supervisor.c",
      "        if (g_inst[ids[k]]->fmt == row)\n            uris[m++]",
@@ -1144,8 +1172,8 @@ SABOTAGE = [
      "    for (k = 0; k < 1; k++)\n    {\n        char *bundle = proc_find_lv2_bundle(conf->lv2_path, uris[k], bundle_version);",
      "under_require_pins_a_chain_of_lv2_members_runs_in_a_world_of_the_union_of_their_bundles"),
     ("a chain's worker gets the whole lv2_path", "src/supervisor.c",
-     "        world = f->narrow_world(&g_conf, dir, uris, n);\n        free(uris);\n        return world;",
-     "        world = NULL;\n        free(uris);\n        return world;",
+     "    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;",
+     "    world = NULL;",
      "under_require_pins_a_chain_of_lv2_members_runs_in_a_world_of_the_union_of_their_bundles"),
     ("a worker's refusal of the order fails its replay", "src/supervisor.c",
      '    return rc;\n}\n\n/* chain_formed:',
@@ -1363,7 +1391,10 @@ SABOTAGE = [
      'snprintf(conf->clap_path, sizeof(conf->clap_path), "%s", env);', "conf_test", "conf"),
     ("lv2_extra is joined with no separator", 'src/conf.c', 'have ? ":" : "", conf->lv2_extra',
      '"", conf->lv2_extra', "conf_test", "conf"),
-    ("the daemon never merges lv2_extra", 'src/main.c', 'conf_merge_extra(&g_conf) != 0 || ', '', "conf_test", "conf"),
+    ("the daemon never merges lv2_extra", 'src/main.c',
+     '    snprintf(lv2_path, sizeof(lv2_path), "%s", g_conf.lv2_path);\n    if (conf_merge_extra(&g_conf) != 0 || ',
+     '    snprintf(lv2_path, sizeof(lv2_path), "%s", g_conf.lv2_path);\n    if (',
+     "the LV2 list searched is lv2_path then lv2_extra", "searchpath"),
     ("the benchmark keeps a list of its own", 'bench/lib/bench.py', '    return _search_paths().search("lv2", env=True)',
      '    return ["/usr/lib/lv2", "/usr/lib64/lv2"]', "conf_test", "conf"),
     ("protocol.h writes the LV2 list again", 'include/plugin-hostd/protocol.h', '#include <plugin-hostd/search_paths.h>',
@@ -1696,26 +1727,26 @@ SABOTAGE = [
      '            if (g_meta[id].quarantined)\n                plans_replan_for(id);\n',
      '',
      'a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did_not_change_keep_their_workers'),
-    ('the plan that is made again restarts every segment', 'src/supervisor.c',
+    ('the plan that is made again does not keep a segment that did not change: it runs on under its old place', 'src/supervisor.c',
      '            if (!kept[j] && was[j]->n == pp->seg_len[k]',
      '            if (0 && !kept[j] && was[j]->n == pp->seg_len[k]',
-     'a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did_not_change_keep_their_workers'),
+     'a_plan_made_again_for_a_quarantine_keeps_a_segment_that_did_not_change_in_its_worker_under_its_new_place'),
     ('a segment that did not change is not gathered again', 'src/supervisor.c',
-     '        if (at[k] && !formed[k] && !chain_whole(at[k]))',
-     '        if (0 && at[k] && !formed[k] && !chain_whole(at[k]))',
-     'history_regroup_s_zero_leaves_a_split_group_apart_until_the_controller_plans_it_again'),
+     '        if (at[k] && !formed[k] && !chain_whole(at[k]) && !split_running(at[k]))',
+     '        if (0 && at[k] && !formed[k] && !chain_whole(at[k]) && !split_running(at[k]))',
+     'a_plan_over_a_split_group_whose_members_are_down_gathers_it_again_in_the_segment_it_kept'),
     ('the regroup timer is never armed', 'src/supervisor.c',
      '                    plans_regroup(w->inst[n]->id, now, 1);',
      '                    plans_regroup(w->inst[n]->id, now, 0);',
-     'a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_regroup_s_of_steady_running'),
+     'a_group_split_by_a_death_with_no_culprit_is_planned_again_after_history_regroup_s_and_logged_not_moved'),
     ('the regroup timer never fires', 'src/supervisor.c',
      '(g_plan[n]->regroup_ms && now >= g_plan[n]->regroup_ms)',
      '(0 && g_plan[n]->regroup_ms && now >= g_plan[n]->regroup_ms)',
-     'a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_regroup_s_of_steady_running'),
+     'a_group_split_by_a_death_with_no_culprit_is_planned_again_after_history_regroup_s_and_logged_not_moved'),
     ('the regroup timer fires at once', 'src/supervisor.c',
      'now >= g_plan[n]->regroup_ms',
      '1',
-     'a_group_split_by_a_death_with_no_culprit_is_gathered_again_after_history_regroup_s_of_steady_running'),
+     'a_group_split_by_a_death_with_no_culprit_is_planned_again_after_history_regroup_s_and_logged_not_moved'),
     ('another death does not put the regroup off', 'src/supervisor.c',
      '(arm || g_plan[n]->regroup_ms)',
      '(arm)',
@@ -1723,7 +1754,7 @@ SABOTAGE = [
     ('history_regroup_s 0 regroups at once', 'src/supervisor.c',
      '    if (g_conf.history_regroup_s <= 0)\n        return;\n    for (n = 0; n < g_plan_top',
      '    for (n = 0; n < g_plan_top',
-     'history_regroup_s_zero_leaves_a_split_group_apart_until_the_controller_plans_it_again'),
+     'history_regroup_s_zero_leaves_a_split_group_apart_and_a_plan_over_its_running_members_moves_nothing'),
     ("a bundle's own file:// IRI is matched as written, not decoded", "src/lv2.c",
      "phd_pin_path_decode(iri, decoded, sizeof(decoded)) == 0 &&",
      "snprintf(decoded, sizeof(decoded), \"%s\", iri) >= 0 &&",
@@ -1938,7 +1969,7 @@ SABOTAGE = [
     ('a member the new plan leaves out stays in the worker of its old segment', 'src/supervisor.c',
      '                    if (c->w && i->w == c->w)\n                        to_own(i);\n                }\n            }\n            chain_free(c);',
      '                }\n            }\n            chain_free(c);',
-     'a_plan_again_keeps_the_worker_of_a_segment_that_did_not_change_and_forms_the_ones_that_did'),
+     'a_member_a_new_plan_leaves_out_goes_from_the_worker_of_its_old_segment_to_one_of_its_own'),
     ("a member of another chain's plan is the plan's to place", 'src/supervisor.c',
      'if (i->chain && !(i->chain->planned && i->chain->id == id))',
      'if (0)',
@@ -1986,6 +2017,14 @@ SABOTAGE = [
      "the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked", "pool"),
     ("a range of ports is ignored", "tests/harness.py", 'base = os.environ.get("PLUGIN_HOSTD_TEST_PORT_BASE")',
      'base = None', "a_port_pair_inside_a_range_comes_from_that_range", "pool"),
+    ("a shard drops the arms dealt past the last one", "tests/sabotage_pool.py", "% n + 1)", "% (n + 1) + 1)",
+     "the_shards_together_are_every_arm_once", "pool"),
+    ("a malformed shard runs as a shard", "tests/sabotage_pool.py",
+     "if not sep or not k.isdigit() or not n.isdigit() or not 1 <= int(k) <= int(n):", "if not sep:",
+     "a_shard_is_k_of_n_or_refused", "pool"),
+    # (the text is joined here, so that this line is not a second place it occurs)
+    ("the last arm of the table is in no shard", "tests/sabotage.py", "if s " + "== k]",
+     "if s == k and index != len(SABOTAGE) - 1]", "the_shards_of_the_real_table_are_the_table", "pool"),
     # a timing proof reads the load (ruling 2026-11-11): tests/timing_load_test.py, with a fake load
     ("a loaded node is never seen: a timing miss fails there too", "tests/harness.py",
      "            if load > cores:\n", "            if False:\n", "on a loaded node a missed bound and a wait past its bound do not fail the run", "timing"),
@@ -2281,8 +2320,8 @@ def run_test(tree, name, jack=False):
         p = subprocess.run([sys.executable, os.path.join(tree, "tests", "timing_load_test.py")], capture_output=True,
                            text=True, timeout=120)
         return p.returncode, p.stdout
-    if jack in ("nopins", "ciguards"):
-        script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py"}[jack]
+    if jack in ("nopins", "ciguards", "fixtures"):
+        script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py", "fixtures": "sabotage_fixtures.py"}[jack]
         p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", script), tree], capture_output=True,
                            text=True, timeout=60)
         return p.returncode, p.stdout
@@ -2425,7 +2464,7 @@ def arm(entry, tree):
             shutil.copy(os.path.join(ROOT, f), os.path.join(tree, f))
     elif jack == "pool":
         shutil.copytree(os.path.join(ROOT, "tests", "lib"), os.path.join(tree, "tests", "lib"))
-        for f in ("sabotage_pool.py", "sabotage_pool_test.py", "harness.py", "declared.py"):
+        for f in ("sabotage_pool.py", "sabotage_pool_test.py", "harness.py", "declared.py", "sabotage.py"):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
     elif jack == "timing":
         shutil.copytree(os.path.join(ROOT, "tests", "lib"), os.path.join(tree, "tests", "lib"))
@@ -2433,6 +2472,11 @@ def arm(entry, tree):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
     elif jack == "ciguards":
         shutil.copytree(os.path.join(ROOT, ".github", "workflows"), os.path.join(tree, ".github", "workflows"))
+    elif jack == "fixtures":
+        # the Makefile make's database is read from, and the table whose scripts name the targets it holds to it
+        os.makedirs(os.path.join(tree, "tests"))
+        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        shutil.copy(os.path.join(ROOT, "tests", "sabotage.py"), os.path.join(tree, "tests"))
     elif jack == "verbs":
         # the declaration, what renders and builds from it, and the tests that read it
         for d in ("contract.d", "src", "include", "tools", "protocol", "tests", "packaging", "fuzz"):
@@ -2463,7 +2507,7 @@ def arm(entry, tree):
         declared.render_overlay(tree, os.path.join(tree, PROTOCOL_VERBS))
     if jack in ("probe", "qualdomain"):
         build_probe(tree)
-    elif jack not in ("readme", "nopins", "ciguards", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "presetschema", "vocabulary", "alloc",
+    elif jack not in ("readme", "nopins", "ciguards", "fixtures", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "presetschema", "vocabulary", "alloc",
                       "verbtable", "planner", "qualcost", "placement", "pool", "timing", "seam"):
         for f in os.listdir(os.path.join(tree, "src")):
             if f.endswith(".o"):
@@ -2496,11 +2540,28 @@ ROOT_WRITES_READ_ONLY = ("a_read_only_directory_stops_the_daemon_with_its_code_a
                          "a_directory_that_turns_read_only_makes_the_scan_answer_its_code")
 work = None
 
+def kind(entry):
+    return entry[5] if len(entry) > 5 else False
+
+
+def in_shard(env):
+    """the places in the table of the arms SABOTAGE_SHARD=<k>/<n> runs (CI's sabotage matrix: one job per shard); the
+    cut reads the table alone, so the n shards together are every arm once (tests/sabotage_pool_test.py)"""
+    k, n = sabotage_pool.shard_from(env)
+    return [index for index, s in enumerate(sabotage_pool.shards([kind(e) for e in SABOTAGE], n)) if s == k]
+
+
 if __name__ == "__main__":
-    # every arm in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at most 8; 1 is one
-    # after the other) and print in that order whichever finishes first
+    shard = in_shard(os.environ)
+    # SABOTAGE_LIST=1: the size of the table, then the places of the shard's arms, one a line, and nothing run
+    if os.environ.get("SABOTAGE_LIST"):
+        print("\n".join(["of %d" % len(SABOTAGE)] + [str(index) for index in shard]))
+        sys.exit(0)
+    # every arm of the shard in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at
+    # most 8; 1 is one after the other) and print in that order whichever finishes first
     plan = []
-    for index, entry in enumerate(SABOTAGE):
+    for index in shard:
+        entry = SABOTAGE[index]
         why = selected(entry, index)
         if why is None:
             plan.append((index, entry, None))
@@ -2513,5 +2574,8 @@ if __name__ == "__main__":
                           label=table_name)
     finally:
         shutil.rmtree(work, ignore_errors=True)
+    k, n = sabotage_pool.shard_from(os.environ)
+    if n > 1:
+        print("sabotage shard %d/%d: %d of the table's %d arms" % (k, n, len(shard), len(SABOTAGE)))
     print("sabotage FAILED (%d)" % failed if failed else "sabotage ok")
     sys.exit(1 if failed else 0)

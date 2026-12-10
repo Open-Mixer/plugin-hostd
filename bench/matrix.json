@@ -1,6 +1,6 @@
 {
   "schema": "omx-bench-matrix/1",
-  "about": "The benchmark matrix: every run of bench/run.sh a full pass makes, in order. The bench-matrix playbook reads this file from the harness checkout and runs each step for each host whose class the step names, as `bench/run.sh --class <class> --out <out>/<step> --resume --matrix-step <step> <args>`, every key of `args` (and of the host's `args`) a long option, a list joined by commas, true a bare flag. bench/tests/test_matrix_plan.py parses every step with bench.py's own parser and checks every scenario and mode exists.",
+  "about": "The benchmark matrix: every run of bench/run.sh a full pass makes, in order. A host key is a role id, never a machine name: the operations inventory says which machine plays each role. The bench-matrix playbook reads this file from the harness checkout and runs each step for each host whose class the step names, as `bench/run.sh --class <class> --out <out>/<step> --resume --matrix-step <step> <args>`, every key of `args` (and of the host's `args`) a long option, a list joined by commas, true a bare flag. bench/tests/test_matrix_plan.py parses every step with bench.py's own parser and checks every scenario and mode exists.",
   "hosts": {
     "rpi5": {
       "class": "rpi5",
@@ -12,6 +12,12 @@
       "class": "desk",
       "args": { "periods": 3 },
       "audio_cores": ["1", "1-3", "1-5", "1-7"],
+      "families": []
+    },
+    "desk-x86-babyface": {
+      "class": "desk",
+      "args": { "alsa": "hw:Pro73107815", "periods": 3 },
+      "audio_cores": ["1", "1-3", "1-7"],
       "families": []
     }
   },

@@ -5086,11 +5086,17 @@ def the_adapter_row_keeps_the_pin_rules_of_the_lv2_row_and_checks_no_layout():
         d.expect("add %s 0" % LV2_URI, resp("PIN_ABSENT"))
         check(d.workers() == {}, "an unpinned plugin starts no worker on the adapter row either")
         d.expect(p.lv2_pin(), "resp 0")
-        # pin_pool: the world holds one bundle, so a pool is refused and a default that resolves to one is placed own
-        d.expect("add %s 0 pool:fx" % LV2_URI, resp("PLACEMENT_INVALID"))
-        d.expect("policy_set lv2-clap pool:fx", "resp 0")
-        d.expect("add %s 1 default" % LV2_URI, "resp 1")
-        d.expect("add %s 2" % LV2_URI, "resp 2")
+        # pin_pool: the adapter walks its world at every add, so a pool's world is the union of its members' bundles and
+        # a pinned plugin of this row shares one (#421, docs/placement.md); the lv2 row keeps it alone
+        d.expect("add %s 0 pool:fx" % LV2_URI, "resp 0")
+        _, w = d.holder(0)
+        check(w["place"] == "pool:fx" and w["fmt"] == "lv2-clap", "a pool, on the adapter row: %s" % d.workers())
+        world = programs.of(w["pid"])[1]
+        # narrowed: a directory of its own, never the search path (which holds that one bundle too at this point)
+        check(world != p.lv2_dir and os.listdir(world) == ["pinned.lv2"], "its world is its member's bundle: %s" % world)
+        d.expect("remove 0", "resp 0")
+        d.expect("add %s 1 own" % LV2_URI, "resp 1")
+        d.expect("add %s 2 own" % LV2_URI, "resp 2")
         for i in (1, 2):
             _, w = d.holder(i)
             check(w["place"] == "own" and w["inst"] == [i] and w["fmt"] == "lv2-clap", "own, on the adapter row: %s" % d.workers())
@@ -6055,6 +6061,47 @@ def a_safety_conflict_is_refused_by_name_and_moves_nothing():
 
 
 @test
+def a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why():
+    """omx-clap-core#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
+    input; a plugin wider than the walk). That is no safety conflict, so the add is not lost: under place=chain and under
+    auto the plugin runs own, the reply says own with chain-refused:<the worker's code>, and the chain runs on with its
+    other members. Refused as the first member of an empty rack (the order line), and as a member that joins a running
+    chain, at its add (chain_expect) or by the order line (a worker that does not know chain_expect)"""
+    for no_expect in (False, True):
+        env = {"FAKE_REFUSE_CHAIN_MEMBER": "1"}
+        if no_expect:
+            env["FAKE_NO_CHAIN_EXPECT"] = "1"
+        d = daemon(env=env)
+        try:
+            i, where, why = placed(d.send("add clap:fake#synth 1 to 5"))
+            check((i, where) == (1, "own") and why[-1] == "chain-refused:-902", "auto, first member: %s %s" % (where, why))
+            check(place_of(d, 1) == "own", "1 runs own: %s" % d.workers())
+            for n in (2, 3):
+                i, where, why = placed(d.send("add clap:fake#fx%d %d to 5 place=chain" % (n, n)))
+                check(where == "chain" and "chain-refused" not in ",".join(why), "%d joins the chain: %s %s" % (n, where, why))
+            env_k, w = list(chain_of(d, 5).items())[0]
+            check(sorted(w["inst"]) == [2, 3], "the chain holds 2 and 3: %s" % d.workers())
+        finally:
+            d.close()
+        env = {"FAKE_REFUSE_CHAIN_MEMBER": "4"}
+        if no_expect:
+            env["FAKE_NO_CHAIN_EXPECT"] = "1"
+        d = daemon(env=env)
+        try:
+            for n in (2, 3):
+                placed(d.send("add clap:fake#fx%d %d to 5 place=chain" % (n, n)))
+            i, where, why = placed(d.send("add clap:fake#wide 4 to 5 place=chain"))
+            check((i, where) == (4, "own") and why[0] == "person-choice" and why[-1] == "chain-refused:-902",
+                  "chain, a member that joins: %s %s" % (where, why))
+            check(place_of(d, 4) == "own", "4 runs own: %s" % d.workers())
+            _, w = list(chain_of(d, 5).items())[0]
+            check(sorted(w["inst"]) == [2, 3], "the chain runs on with 2 and 3: %s" % d.workers())
+            d.expect("rack_get 5", "resp 0 auto 2/chain/chain,3/chain/chain,4/chain/own")
+        finally:
+            d.close()
+
+
+@test
 def an_explicit_placement_persists_in_the_rack_and_auto_is_decided_again_at_load():
     """rack_get gives each member's request, the mode its add asked for: an explicit one as it is, auto as auto. A rack
     loaded again from it keeps the explicit placement and decides auto again: a plugin whose verdict turned isolated
@@ -6367,6 +6414,110 @@ def place_moves_a_running_plugin_and_says_the_restart():
             d.expect(bad, "resp -902")
     finally:
         d.close()
+        p.close()
+
+
+# ---------------------------------------------------------------- pinned LV2 plugins in a shared worker (#421)
+
+def lv2_rack(p, n, rating="suitable", decoys=2):
+    """n LV2 bundles fx<k>.lv2 of their own (urn:test:fx:<k>, a binary each), and decoy bundles on the same path no add
+    names; a store record of each plugin with the rating given; the uris, and the store's path"""
+    store = os.path.join(p.dir, "qualification.sqlite")
+    scheme, _, hexd = fake_layout().partition(":")
+    uris, records = [], []
+    for k in range(1, n + decoys + 1):
+        uri = "urn:test:fx:%d" % k if k <= n else "urn:test:decoy:%d" % k
+        bundle = os.path.join(p.lv2_dir, ("fx%d.lv2" if k <= n else "decoy%d.lv2") % k)
+        os.makedirs(bundle)
+        write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+        write(os.path.join(bundle, "pinned.so"), ("lv2 binary %d" % k).encode())
+        write(os.path.join(bundle, "pinned.ttl"), b"lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .")
+        if k <= n:
+            uris.append(uri)
+            files = [(f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+            records.append({"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": rating})
+    put_store(store, records)
+    return uris, store
+
+
+def world_of(d, inst):
+    """the bundles the world of the worker holding inst links to: the names of its LV2_PATH directory"""
+    pid = d.holder(inst)[1]["pid"]
+    with open("/proc/%d/environ" % pid, "rb") as f:
+        env = dict(x.split(b"=", 1) for x in f.read().split(b"\0") if b"=" in x)
+    path = env[b"LV2_PATH"].decode()
+    return sorted(os.path.basename(os.path.realpath(os.path.join(path, e))) for e in os.listdir(path))
+
+
+def maps_binary_of(pid, bundle):
+    with open("/proc/%d/maps" % pid) as f:
+        return any(line.rstrip().endswith(os.path.join(bundle, "pinned.so")) for line in f)
+
+
+@test
+def pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member():
+    """plugin-hostd#421: under require_pins and first-use, LV2 plugins the store rates suitable, run by omx-clap-host,
+    share one worker: a rack's chain and a pool each hold all of them, the worker started once, its world the union of
+    their bundles and nothing else on the path; each member's binary is the one the worker loaded. auto no longer runs
+    each one own for want of a shared world"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 3)
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            for k, uri in enumerate(uris, 1):
+                i, where, why = placed(d.send("add %s %d to 5 place=chain" % (uri, k)))
+                check(where == "chain" and "not-qualified-shared" not in why, "%d joins the rack's chain: %s %s" % (k, where, why))
+            key, w = d.holder(1)
+            check(sorted(w["inst"]) == [1, 2, 3] and w["place"] == "chain:5" and w["fmt"] == "lv2-clap",
+                  "one worker holds the chain: %s" % d.workers())
+            check(world_of(d, 1) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "its world is the members' bundles: %s" % world_of(d, 1))
+            for k in (1, 2, 3):
+                check(maps_binary_of(w["pid"], os.path.join(p.lv2_dir, "fx%d.lv2" % k)), "the worker loaded fx%d's binary" % k)
+            for k, uri in enumerate(uris, 11):
+                i, where, why = placed(d.send("add %s %d place=pool:fx" % (uri, k)))
+                check(where == "pool:fx", "%d joins the pool: %s %s" % (k, where, why))
+            check(sorted(d.holder(11)[1]["inst"]) == [11, 12, 13], "one worker holds the pool: %s" % d.workers())
+            check(world_of(d, 11) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "the pool's world: %s" % world_of(d, 11))
+            i, where, why = placed(d.send("add %s 21 to 7" % uris[0]))
+            check(where != "own" and "not-qualified-shared" not in why, "auto shares it: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_pinned_lv2_plugin_whose_worker_loads_its_world_once_still_runs_alone():
+    """mod-host loads its world at its start, so a member added later would not be in it: a pinned LV2 plugin of the
+    mod-host row is refused a chain and a pool by name and auto runs it own, as before #421; one with no in-process
+    verdict is refused a shared worker under the adapter too"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2)
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "mod-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            d.expect("add %s 1 to 5 place=chain" % uris[0], resp("PLACEMENT_REFUSED") + " chain own not-qualified-shared")
+            d.expect("add %s 1 place=pool:fx" % uris[0], resp("PLACEMENT_REFUSED") + " pool:fx own not-qualified-shared")
+            i, where, why = placed(d.send("add %s 1 to 5" % uris[0]))
+            check(where == "own" and "not-qualified-shared" in why, "auto runs it own: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2, rating="unsuitable")
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            d.expect("add %s 1 to 5 place=chain" % uris[0], resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+            check(d.workers() == {}, "nothing runs: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
         p.close()
 
 
@@ -7268,6 +7419,14 @@ def a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did
                  "the replan is logged: %s" % d.log()[-800:])
         check(pids_and_places(d) == before, "nothing moved: %s, was %s" % (pids_and_places(d), before))
         check(plan_of(d, 1)[0]["pid"] == first, "and the first segment never restarted: %s" % d.workers())
+        # 2, of the segment that runs, quarantined, and every quarantine cleared at once: the plan is made again the same
+        # way (4 runs alone now, and a crash alone quarantines only a member a death split)
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 2 ", since=mark)
+        wait_for(lambda: "2:history-crashed" in d.send("plan_get 1"), "the plan again: %s" % d.send("plan_get 1"))
+        d.expect("quarantine_clear all", "resp 0")
+        wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1,2;3,4;5 "), "the plan once more: %s" % d.send("plan_get 1"))
     finally:
         d.close()
 
@@ -7364,6 +7523,88 @@ def history_regroup_s_zero_leaves_a_split_group_apart_and_a_plan_over_its_runnin
         check(plan_lines(d, 1, "verb")[-1] == ("1,2,3", "1:cost-assumed,2:cost-assumed,3:cost-assumed", "1;2;3"), "it logs: %s" % d.log()[-600:])
     finally:
         d.close()
+
+@test
+def a_plan_over_a_split_group_whose_members_are_down_gathers_it_again_in_the_segment_it_kept():
+    """a segment's worker killed from outside splits its group: each member waits out its backoff in a worker of its own.
+    A plan made then, before any member runs again, keeps the segment (it did not change) and gathers its members in it
+    once more: a member that does not run is the plan's to place (the planner design v2.1, slice (a)); only one that runs
+    outside it is left where it runs"""
+    d = daemon(conf=dict(DOWN_CONF, history_regroup_s=0))
+    try:
+        for i in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
+            d.wait_up(i)
+        down(d, (1, 2, 3))
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ")
+        d.wait_up(1)
+        os.kill(plan_of(d, 1)[0]["pid"], signal.SIGKILL)
+        wait_for(lambda: not plan_of(d, 1) and all(d.holder(n)[1]["place"] == "own" and d.holder(n)[1]["state"] == "backoff"
+                                                    for n in (1, 2, 3)),
+                 "the group split, each member down in a worker of its own: %s" % d.workers())
+        # the kill is the test's: the history forgets it, or the planner would keep each member alone
+        d.send("history_clear all")
+        mark = d.mark()
+        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
+        d.wait_event("chain_formed 1.0 ", since=mark)
+        check(places(d) == {"chain:1.0": [1, 2, 3]}, "the segment it kept holds its three members again: %s" % d.workers())
+    finally:
+        d.close()
+
+
+@test
+def a_member_a_new_plan_leaves_out_goes_from_the_worker_of_its_old_segment_to_one_of_its_own():
+    """1 2 | 3 4 | 5 under group_max 2. 5 is removed (a member gone: the daemon's own replan leaves the plan as it was), then 4
+    crashes its segment's worker: 4 is the culprit, quarantined in a worker of its own, and 3 waits out the backoff in the
+    worker of segment 1.1, not running. A plan over 1 2 alone keeps segment 1.0 in its worker and dissolves 1.1: 3, which
+    it leaves out, leaves that worker for one of its own"""
+    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    try:
+        down(d, (1, 2, 3, 4, 5))
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
+        d.wait_event("chain_formed 1.1 ")
+        for i in (1, 2, 3, 4, 5):
+            d.wait_up(i)
+        first = plan_of(d, 1)[0]["pid"]
+        d.expect("remove 5", "resp 0")
+        mark = d.mark()
+        d.expect("param_set 4 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 4 ", since=mark)
+        wait_for(lambda: d.holder(3)[1]["place"] == "chain:1.1" and d.holder(3)[1]["state"] == "backoff",
+                 "3 waits in the worker of its segment: %s" % d.workers())
+        check(d.holder(4)[1]["place"] == "own", "4, the culprit, is in a worker of its own: %s" % d.workers())
+        expect_plan(d, "plan 1 1 2", "resp 0 1,2")
+        check(plan_of(d, 1)[0]["pid"] == first and sorted(plan_of(d, 1)) == [0], "segment 1.0 runs on, 1.1 is gone: %s" % d.workers())
+        _, w3 = d.wait_up(3)
+        check(w3["place"] == "own" and w3["inst"] == [3], "3, left out, runs in a worker of its own: %s" % d.workers())
+    finally:
+        d.close()
+
+
+@test
+def a_plan_made_again_for_a_quarantine_keeps_a_segment_that_did_not_change_in_its_worker_under_its_new_place():
+    """1 2 | 3 4 | 5 under group_max 2: 2 crashes segment 1.0's worker and is quarantined, so the plan made again cuts 1 and
+    2 apart and [3 4], which did not change, is its third segment now. The daemon keeps that segment in the worker that
+    runs it, restarts nothing, and the worker takes the name of its new place, chain:1.2"""
+    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    try:
+        down(d, (1, 2, 3, 4, 5))
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
+        d.wait_event("chain_formed 1.1 ")
+        for i in (1, 2, 3, 4, 5):
+            d.wait_up(i)
+        kept = plan_of(d, 1)[1]["pid"]
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 2 ", since=mark)
+        wait_for(lambda: d.send("plan_get 1").startswith("resp 0 1;2;3,4;5 "), "the plan again: %s" % d.send("plan_get 1"))
+        segs = plan_of(d, 1)
+        check(sorted(segs) == [2] and segs[2]["inst"] == [3, 4] and segs[2]["pid"] == kept,
+              "the segment of 3 and 4 is the plan's third, in the worker it ran in, named for it: %s" % d.workers())
+    finally:
+        d.close()
+
 
 @test
 def a_clap_member_and_an_lv2_member_of_the_adapter_row_form_one_chain():

@@ -32,7 +32,7 @@ concurrency:
 jobs:
   trigger-gate:
     name: only this workflow runs on a pull request
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
@@ -44,7 +44,7 @@ jobs:
   # is trixie arm64, run on the ARM runner, since the -dev debs are arm64-only and an amd64 container cannot install them
   checks:
     name: which deb cells this run covers
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       deb: ${{ steps.m.outputs.deb }}
@@ -63,7 +63,7 @@ jobs:
   # on a v* tag; fast-release dispatches this workflow on a release head.
   changes:
     name: what the pull request changes
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       packages: ${{ steps.diff.outputs.packages }}
@@ -76,12 +76,21 @@ jobs:
         run: |
           if [ "$EVENT" = workflow_dispatch ]; then echo "packages=true"; else echo "packages=false"; fi >> "$GITHUB_OUTPUT"
 
+  # Cell 0 is the build and the tests (the required check "build and test"); cells 1 .. 4 each build and break one shard of
+  # the guards (`make sabotage`, SABOTAGE_SHARD=<k>/4): the whole table in one job was 55 minutes on ubuntu-latest and
+  # over 70 on the ARC runners, past the 90 of this job (plugin-hostd train run 48441965150, cancelled twice). The cut
+  # reads the table alone, so the four together are every arm once (tests/sabotage_pool_test.py), and the cells are 1 .. n
+  # of the n SABOTAGE_SHARD names (tests/ci_guards.py). A pull request runs cell 0 alone.
   test:
-    name: build and test
-    runs-on: ubuntu-latest
-    # 90: the guards step alone is ~52 minutes on the 4-core runner, steady with no hung arm (545 arms, ~11 a minute;
-    # the jack arms run one at a time), after ~12 minutes of build and tests: 60 cancelled it mid-table
-    timeout-minutes: 90
+    name: ${{ matrix.shard == 0 && 'build and test' || format('break every guard on purpose, shard {0} of 4', matrix.shard) }}
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0]' || '[0, 1, 2, 3, 4]') }}
+    # 45: ~12 minutes of setup and build, then either the tests (~10 minutes) or a quarter of the ~600 arms (~11 a minute
+    # on a 4-core runner, the jack arms one at a time), ~20 minutes on the slower ARC runners
+    timeout-minutes: 45
     container:
       image: fedora:45
       # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own
@@ -150,6 +159,7 @@ jobs:
       # satisfies its schema, a C consumer compiles against the installed header, and changing the declaration in a
       # scratch copy moves the daemon and the docs
       - name: Test the daemon against workers that die on cue, and the declared protocol
+        if: matrix.shard == 0
         # the container holds the grant: a real-time or memory-lock arm of the probe test that cannot be taken fails
         env:
           PROBE_REQUIRE_REALTIME: "1"
@@ -159,14 +169,24 @@ jobs:
       # then the installed omx-contract (the builddep above) validates it with its own tables and omx-clap-core's; red on
       # any table its schema refuses, and red when the command is absent (#165)
       - name: Validate the staged contract directory with the installed omx-contract
+        if: matrix.shard == 0
         run: make check-contract-dir
 
       # panel_get on the wire: the installed omx-clap-scan (0.31.2 or later, which the test checks) reads the panel of a
       # plugin of omx-plugins-clap that publishes one and of omx-clap-host-tests' fake compressor, which publishes none
       - name: Test panel_get against the installed scanner and real plugins
+        if: matrix.shard == 0
         run: |
           bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-contract
           make test-panel-wire
+
+      # the round trip of the published omx-plugins (owner 2026-12-03): it no longer builds against plugin-hostd, so
+      # this probe scans both of its installed faces back and compares each with its published descriptor
+      - name: Round-trip the published omx-plugins through the probe
+        if: matrix.shard == 0
+        run: |
+          bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-lv2 omx-plugins-contract
+          make test-omx-plugins-round-trip
 
       # mod-host itself, the LV2 worker, from the OpenMixer channel, with the patches Open-Mixer/.github carries. The
       # floor is the first build whose ports listen on 127.0.0.1 unless told otherwise (11.3).
@@ -186,6 +206,7 @@ jobs:
       # runner that refuses one cannot run it, and the step fails (tests/ci_guards.py holds both branches to that). The
       # LV2 steps are required to have run: a run that skipped them fails here.
       - name: Test the daemon with real workers over jack, CLAP and LV2
+        if: matrix.shard == 0
         run: |
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
@@ -211,6 +232,7 @@ jobs:
       # the channel serves. A fixture that is not installed fails the step by name (exit 2), never a skip. Same
       # namespace rule as test-jack above.
       - name: Test omx-clap-host behind the daemon, pins and a chain's crash drill
+        if: matrix.shard == 0
         run: |
           set -euo pipefail
           bounded-install dnf install -y --setopt=retries=10 jq
@@ -222,10 +244,17 @@ jobs:
             exit 1
           fi
 
-      # every guard broken on purpose (~52 minutes: 545 arms on a 4-core runner): push to main, tags and dispatch, never a
-      # pull request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
+      # a shard's cell skips the tests above, so it installs here what they install before the guards run over it
+      - name: The packages the tests above install
+        if: matrix.shard != 0
+        run: bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-lv2 omx-plugins-contract jq
+
+      # every guard broken on purpose, one shard of the table a cell: push to main, tags and dispatch, never a pull
+      # request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
       - name: Break every guard on purpose
-        if: github.event_name != 'pull_request'
+        if: github.event_name != 'pull_request' && matrix.shard != 0
+        env:
+          SABOTAGE_SHARD: ${{ matrix.shard }}/4
         run: |
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
@@ -233,9 +262,12 @@ jobs:
           export FAKE_CLAP=/usr/libexec/omx-clap-host/tests/fake.clap
           export MOD_HOST=/usr/bin/mod-host LV2_DIR=$PWD/tests LV2_URI=urn:plugin-hostd:test:stereo
           export LV2_BUNDLE=plugin-hostd-fixture.lv2 LV2_PARAM=gain
+          # the cell runs no test before it: make sabotage builds every fixture its arms read, and this says so first
+          make check-sabotage-fixtures
           if unshare --user --map-root-user --net --pid --fork --mount-proc true; then
             OMX_CLAP_HOST=/usr/bin/omx-clap-host make sabotage 2>&1 | tee sabotage.log
             if grep -q 'skip sabotage (no LV2 bundle' sabotage.log; then echo 'an LV2 sabotage was skipped'; exit 1; fi
+            grep -qx "sabotage shard $SABOTAGE_SHARD: .*" sabotage.log || { echo "the run names no shard $SABOTAGE_SHARD"; exit 1; }
           else
             echo "::error::make sabotage did not run: this runner refuses a private user and pid namespace with its own /proc"
             exit 1
@@ -389,7 +421,7 @@ jobs:
     name: RPMs (fc45, ${{ matrix.arch }}), installed in a clean root
     needs: changes
     if: needs.changes.outputs.packages == 'true'
-    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || 'ubuntu-latest' }}
+    runs-on: ${{ matrix.arch == 'aarch64' && 'ubuntu-24.04-arm' || github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -464,14 +496,15 @@ jobs:
             rpm -qp --suggests "$rpm" | tee suggests.txt
             grep -qx mod-host suggests.txt
           done
-          # the development package: the vocabulary of data/, its pkg-config file, the schemas of the probe
-          # output and of a preset file; the protocol's headers and JSON are plugin-hostd-protocol's and never here
+          # the development package: the vocabulary of data/, its pkg-config file, the schema of the probe output
+          # (a preset file's schema is a contract, plugin-hostd-contract's); the protocol's headers and JSON are
+          # plugin-hostd-protocol's and never here
           for rpm in rpms/plugin-hostd-devel-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
               /usr/include/plugin-hostd/plugin_hostd_vocabulary.h \
-              /usr/share/plugin-hostd/probe-output.schema.json /usr/share/plugin-hostd/preset.schema.json \
+              /usr/share/plugin-hostd/probe-output.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
             rpm -qp --requires "$rpm" | tee requires.txt
@@ -481,7 +514,8 @@ jobs:
             grep -qE '^plugin-hostd-protocol-devel( >= [0-9][^ ]*)?$' requires.txt
             grep -qE '^plugin-db-devel( >= [0-9][^ ]*)?$' requires.txt
           done
-          # the contract package: the contract directory's files, which readers read at run time, noarch
+          # the contract package: the contract directory's files, which readers read at run time, and the schema of a
+          # preset file, which a program writing presets reads without the development package (omx-plugins), noarch
           for rpm in rpms/plugin-hostd-contract-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
@@ -504,6 +538,7 @@ jobs:
               /usr/share/omx-contract/contract.d/qualification/catalogs/fr.json \
               /usr/share/omx-contract/contract.d/qualification/catalogs/it.json \
               /usr/share/omx-contract/contract.d/qualification/catalogs/pt.json \
+              /usr/share/plugin-hostd/preset.schema.json \
               /usr/share/doc/plugin-hostd-contract/README.md /usr/share/licenses/plugin-hostd-contract/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
           done
@@ -882,7 +917,7 @@ jobs:
   # no Zynthian UI.
   zynthian-chain:
     name: a Zynthian chain of omx-plugins members, run by omx-clap-host, its audio measured member by member
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 45
     container:
       image: fedora:45

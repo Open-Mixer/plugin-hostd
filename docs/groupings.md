@@ -4,7 +4,8 @@ How plugins are grouped
 The same plugins can be packed into processes in different ways. Each way trades CPU and memory against safety: how
 much else stops when one plugin crashes. This page names the pieces, draws the six arrangements the benchmark measures,
 and says what each benchmark row measures. The exact rules are in the [guide](guide.md); the benchmark itself is
-[bench/README.md](../bench/README.md).
+[bench/README.md](../bench/README.md). How the daemon decides which plugins share a client and which clients share a
+worker, and how a controller may take part, is the planner's spec, [planner.md](planner.md).
 
 The words
 ---------
@@ -192,6 +193,13 @@ zynthian-ui#187 (the plugin card).
 - **A conflict decided by safety** (the verdict requires isolation, or the plugin is not qualified for shared workers):
   REFUSED by name, for example `REFUSED placement chain: plugin requires own (qualification verdict)`. Never silently
   overridden, never quietly placed somewhere else.
+- **A placement the worker cannot run** (omx-clap-core#299, 2026-12-02): a chain's worker runs its members in series,
+  so it refuses a member with no channel on a side of the walk, an instrument with no audio input, or one wider than
+  the walk (`chain N: effect_M (0 in, 1 out) has no channel on a side`). That is neither a safety nor a performance
+  conflict, and the add is never lost: under `chain` and under `auto` the plugin runs own, and the reply says so with
+  the worker's own answer, `resp <instance> own person-choice,...,chain-refused:-902`. The request persists in the rack
+  as it was asked (`rack_get` gives `<instance>/chain/own`), so a worker that can run it in the chain takes it there at
+  the next load. The old `add ... chain:<chain>` alias still answers `-501` and leaves the fallback to the controller.
 - **Persistence.** An explicit placement persists in the rack. `auto` is decided again at every load, so a new verdict
   or a new cost moves it. A rack has a default `placement=`, and a plugin may override it.
 - **Moving a running plugin:** `place <instance> <mode>`. It restarts that plugin, a short audio gap; the reply says so,
@@ -323,3 +331,34 @@ twins, stress, scaling, machine state and output.
 
 The private JACK server of a run uses the dummy driver unless `--alsa hw:X` names an audio interface, and it never
 touches a JACK server already running on the machine.
+
+What the daemon itself costs
+----------------------------
+
+Audio never passes through the daemon: the worker's process callback is the same code under plugin-hostd as in
+omx-clap-host alone, and a worker spends the same instructions per block either way. What the daemon adds is its own
+process, beside the audio cores: the idle tick every `idle_ms`, the relay of the controller's verbs, and its memory.
+Measured on x86 (Core Ultra 9 285K, a fedora:45 container, a private PipeWire graph at 128 frames), plugin-hostd with
+one chain of 12 CLAP plugins (8 omx-strip, LSP compressor, LSP parametric EQ x8, LSP limiter, omx-reverb) and the same
+12 one per worker, `perf stat -e instructions:u` over 10 s, the median of three:
+
+| | 48 kHz | 96 kHz | 192 kHz |
+|---|---|---|---|
+| chain worker and pad worker, instructions per block (omx-clap-host alone) | 157 788 (157 606) | 155 183 (155 094) | 154 040 (153 939) |
+| daemon with the chain, instructions per block, before #367 | 31 776 | 15 928 | 7 984 |
+| daemon with the chain, instructions per block, with #367 | 170 | 85 | 43 |
+| daemon with 13 workers, instructions per block | 797 | 399 | 199 |
+
+The daemon holds 9.0 to 9.3 MB resident at every rate, 2.1 MB of it its own (its heap and libcrypto's relocations).
+
+Before #367 the tick walked the 10 000 slots of the chain and plan tables seven times while one chain or plan existed.
+Before #368 it asked each worker for its death with a system call of its own on every tick: with 48 idle workers the
+daemon's main thread spent 2752 us a second on a CPU, 1404 with one call for every child.
+
+A verb the controller sends costs the daemon about 11 000 instructions to relay, a few microseconds; the reply waits
+for the worker, which applies a `param_set` at its next block and answers then (2667 us at 48 kHz / 128, the same
+through the daemon as to omx-clap-host directly).
+
+What one worker per plugin costs is the worker's process, not the daemon: about 3 800 instructions a block of its own
+client, and about 3.3 MB of proportional memory each, 0.43 MB of it libcrypto's relocations, which every worker maps.
+That is what a chain saves.
