@@ -28,7 +28,7 @@ jobs:
   # is trixie arm64, run on the ARM runner, since the -dev debs are arm64-only and an amd64 container cannot install them
   checks:
     name: which deb cells this run covers
-    runs-on: ubuntu-latest
+    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       deb: ${{ steps.m.outputs.deb }}
