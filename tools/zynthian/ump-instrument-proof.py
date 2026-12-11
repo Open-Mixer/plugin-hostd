@@ -47,7 +47,12 @@ KEY, OTHER = 69, 70
 
 
 def ump4(status, index, lo, w1):
-    """a MIDI 2.0 channel voice packet, group 0, channel 1: its two words"""
+    """a MIDI 2.0 channel voice packet, group 0, channel 1: its two words
+
+    PRE: status is 0 to 15, index and lo 0 to 255, w1 a 32-bit word.
+    POST: (word 0, w1); nothing is written.
+    """
+    assert 0 <= status <= 15 and 0 <= index <= 255 and 0 <= lo <= 255 and 0 <= w1 <= 0xffffffff
     return (0x40000000 | status << 20 | index << 8 | lo, w1)
 
 
@@ -71,7 +76,11 @@ WINDOW_MS, END_MS = 300, 3900
 
 
 def probe_steps(midi):
-    """the probe's scenario: with midi the MIDI 1.0 bytes in time order, then the scenario's end"""
+    """the probe's scenario: with midi the MIDI 1.0 bytes in time order, then the scenario's end
+
+    PRE: none.
+    POST: the steps, "mark take" first and "end" last; nothing is written.
+    """
     steps, now = ["mark take"], 0
     for t, _, b in (EVENTS if midi else []):
         if b is None:
@@ -86,7 +95,12 @@ def probe_steps(midi):
 
 
 def take_read(path):
-    """the probe's take: channel 1 and channel 2, float32 interleaved"""
+    """the probe's take: channel 1 and channel 2, float32 interleaved
+
+    PRE: path names a readable file.
+    POST: the two channels; nothing is written.
+    """
+    assert os.path.isfile(path), path
     a = array.array("f")
     with open(path, "rb") as f:
         a.frombytes(f.read())
@@ -96,7 +110,12 @@ def take_read(path):
 def pitch(x, rate):
     """the fundamental of x (one channel) in Hz by YIN: decimated to 48 kHz by block means, the cumulative mean
     normalised difference of 2048 samples over the lags of 2000 Hz to 200 Hz, its first dip under 0.15 refined by a
-    parabola; nan when none dips"""
+    parabola; nan when none dips
+
+    PRE: rate > 0.
+    POST: the pitch in Hz, or nan; nothing is written.
+    """
+    assert rate > 0
     step = max(1, int(rate) // 48000)
     y = [sum(x[i:i + step]) / step for i in range(0, len(x) - step + 1, step)]
     n, lo, hi = 2048, 24, 240
@@ -123,7 +142,12 @@ def pitch(x, rate):
 
 
 def windows(path, rate):
-    """each window's peak and RMS dBFS (both channels) and channel 1's pitch, placed on the first note's onset"""
+    """each window's peak and RMS dBFS (both channels) and channel 1's pitch, placed on the first note's onset
+
+    PRE: path names a readable take; rate > 0.
+    POST: a dict of the windows that fit in the take, empty when it is silent; nothing is written.
+    """
+    assert int(rate) > 0
     l, r = take_read(path)
     rate = int(rate)
     onset = next((i for i in range(len(l)) if abs(l[i]) > 1e-4 or abs(r[i]) > 1e-4), None)
@@ -144,6 +168,12 @@ def windows(path, rate):
 
 
 def play(host, client, out_ports, note, mode, out, label, rate):
+    """one take of the scenario through the probe, by MIDI 1.0 bytes (mode midi1) or by UMP packets (mode ump).
+
+    PRE: mode is ump or midi1; out is a directory.
+    POST: (the take's file, the server's xruns in it); SystemExit when the probe or the sender fails.
+    """
+    assert mode in ("ump", "midi1") and os.path.isdir(out)
     path = os.path.join(out, "probe-%s.txt" % label)
     with open(path, "w") as f:
         f.write("\n".join(probe_steps(mode == "midi1")) + "\n")
@@ -182,6 +212,11 @@ def play(host, client, out_ports, note, mode, out, label, rate):
 
 
 def main():
+    """the proof: each plugin played by UMP and by MIDI 1.0 through the daemon, its windows appended to windows.tsv.
+
+    PRE: none (the arguments are argparse's).
+    POST: windows.tsv under --out holds a row per window of every take.
+    """
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--out", required=True)
     ap.add_argument("--rate", required=True)

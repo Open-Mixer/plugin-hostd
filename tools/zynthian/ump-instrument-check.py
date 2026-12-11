@@ -24,16 +24,32 @@ fails = 0
 
 
 def check(ok, what):
+    """one check's line, ok or FAIL, and its count.
+
+    PRE: none.
+    POST: one line printed; fails is one more when ok is false.
+    """
     global fails
     print(("ok   " if ok else "FAIL ") + what)
     fails += 0 if ok else 1
 
 
 def near(a, b, rel):
+    """whether a is within rel of b, both finite.
+
+    PRE: rel >= 0.
+    POST: True exactly when a and b are finite and |a - b| <= rel * max(|b|, 1e-9); nothing is written.
+    """
+    assert rel >= 0
     return math.isfinite(a) and math.isfinite(b) and abs(a - b) <= rel * max(abs(b), 1e-9)
 
 
 def main():
+    """the judgement of the windows.tsv sys.argv[1] names, for the kinds sys.argv[2:] give.
+
+    PRE: none (a missing argument or file is a traceback, as any reader's).
+    POST: one line per check and a summary printed; 0 when none failed, else 1.
+    """
     kinds = dict(a.split("=", 1) for a in sys.argv[2:])
     w = collections.defaultdict(dict)
     for line in open(sys.argv[1]):
