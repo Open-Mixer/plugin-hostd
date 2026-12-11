@@ -253,7 +253,8 @@ int sup_reply_code(const char *reply);
  * @param client the jack client name for the instance, or NULL
  * @return the worker's reply, or a refusal (instance invalid or already existing, placement invalid, no backend, gave
  *         up, a pin refusal, no memory, ...); malloc'd
- * @pre uri is not NULL.
+ * PRE: uri is not NULL.
+ * POST: a malloc'd reply; on success the instance is in the ledger and its worker runs it.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_add(const char *uri, int id, const char *placement, const char *client);
@@ -271,6 +272,8 @@ char *sup_add(const char *uri, int id, const char *placement, const char *client
  * @param client the jack client name, NULL for none.
  * @return the reply, malloc'd: the add's, the placement and its reasons; -546 \<mode\> own \<reason\> on a safety
  *         conflict; -501 for chain with no rack; -902 for a rack or a mode that is none.
+ * PRE: uri is not NULL.
+ * POST: a malloc'd reply, or NULL when memory ran out; the rack keeps the request, never the decision.
  */
 char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client);
 /**
@@ -279,6 +282,8 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
  * @param id the instance.
  * @param mode auto, own, chain, pool or pool:\<name\>.
  * @return resp 0 \<placement\> \<reasons\> restart|unchanged, malloc'd; -546, -501, -1 or -902 as the protocol says.
+ * PRE: mode is not NULL.
+ * POST: a malloc'd reply; on restart the instance runs where the mode places it, its state, ledger and links replayed.
  */
 char *sup_place(int id, const char *mode);
 /**
@@ -349,6 +354,8 @@ char *sup_call_seen(int id, const char *line, const char *prefix, int ms, int *a
  * @param id the instance
  * @return success, also when there is no such instance and when the worker died on the removal; the worker's refusal
  *         when it refuses the removal, the instance then stays
+ * PRE: none (any id; one with no instance is a success).
+ * POST: a malloc'd reply; on success no instance id is in the ledger.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_remove(int id);
@@ -482,7 +489,8 @@ char *sup_reset(const char *which);
  *
  * @param which an instance number, read as atoi reads it, or the all word
  * @return success; instance-non-exists for a number out of range or with no instance and no quarantine
- * @pre which is not NULL.
+ * PRE: which is not NULL.
+ * POST: a malloc'd reply; on success the instance (or every one) is out of quarantine.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_quarantine_clear(const char *which);
@@ -513,6 +521,8 @@ char *sup_pin_reload(void);
  * Called when a plugin loads (an add, a plan), never by the idle tick (the owner's ruling of 2026-12-03). Nothing is
  * done when pins are not required, and nothing is read while a write of the writer waits; the next load looks again.
  *
+ * PRE: none.
+ * POST: the pins are the ones on disk when they changed and pins are required; otherwise nothing changes.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_pins_poll(void);
@@ -617,6 +627,8 @@ char *sup_plan(int id, const int *ids, int n);
  *
  * @param id the plan's number
  * @return "resp 0 \<segments\> \<reasons\> \<cores\>"; no-such-plan when there is none; NULL when memory ran out
+ * PRE: none (any id; one with no plan is no-such-plan).
+ * POST: nothing changes: no worker, chain or plan.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_plan_get(int id);
@@ -629,8 +641,8 @@ char *sup_plan_get(int id);
  * of the planner moves none (the planner design v2.1).
  *
  * @return "resp \<n\> \<record\> ...", "resp 0" for no plan; NULL when memory ran out
- * @pre main thread.
- * @post nothing changes: no worker, chain or plan.
+ * PRE: none (the daemon's main thread, as the note says).
+ * POST: nothing changes: no worker, chain or plan.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_plan_get_all(void);
@@ -688,6 +700,9 @@ char *sup_history_clear(const char *uri);
  * Also reads the pins again if they changed, runs the history windows, makes the plans again that are due, gathers the
  * chains that are to rejoin, says a chain that stays forming past its timeout and ends a chain its worker refused.
  *
+ * PRE: none (the daemon's main thread, as the note says).
+ * POST: every dead worker is reaped and every due one respawned or given up; the due plans, gatherings and checkpoints
+ *       are done.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_tick(void);

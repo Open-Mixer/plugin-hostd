@@ -18,6 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <assert.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
@@ -348,6 +349,7 @@ static void pack_sort(const planner_client_t *c, const double *set_cost, int *id
 int planner_pack_admits(const planner_pack_settings_t *s, const planner_client_t *first, int held, double cost,
                         const planner_client_t *x)
 {
+    assert(s && first && x && first->klass && x->klass);
     if (pack_alone(first) || pack_alone(x))
         return 0;
     if (strcmp(first->klass, x->klass) || held >= s->chains_ceiling)
@@ -364,6 +366,7 @@ int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, in
     double cost[PLANNER_CLIENTS_MAX], set_cost[PLANNER_CLIENTS_MAX];
     int nmov = 0, nalone = 0, k, j, w, nw = 0;
 
+    assert(s && c && out);
     if (n < 1 || n > PLANNER_CLIENTS_MAX || s->chains_ceiling < 1)
         return -1;
     for (k = 0; k < n; k++)

@@ -59,6 +59,9 @@ int pins_init(const char *store, const char *dir);
  *
  * A controller's pin_set pins are kept.
  *
+ * PRE: none (before pins_init the tables it replaces are empty).
+ * POST: the pins, the package pins and the held list are those read now; a controller's pin_set pins are kept; the
+ *       store handle pins_changed asks is the store as it is now, held open.
  */
 void pins_reload(void);
 /** @brief whether the qualification store or a pins_dir file is not the one the pins were last read from
@@ -69,6 +72,8 @@ void pins_reload(void);
  * plugin loads, never per tick.
  *
  * @return 1 when one changed, 0 otherwise.
+ * PRE: none.
+ * POST: 1 when the store or a pins_dir file changed, else 0; no pin is read, at most the store handle is opened.
  */
 int pins_changed(void);
 

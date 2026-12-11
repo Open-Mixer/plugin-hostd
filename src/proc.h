@@ -308,8 +308,8 @@ int proc_have_binary(const char *bin);
  * @param timeout_ms how long the program may take
  * @param[out] value the number, untouched unless 1 is returned
  * @return 1 when a line word=\<n\> with n > 0 was printed, 0 when none was, -1 when the program could not be run
- * @pre bin, word and value are not NULL; word holds no '=' and no newline.
- * @post the child is reaped before the return, on every path.
+ * PRE: bin, word and value are not NULL; word holds no '=' and no newline.
+ * POST: the child is reaped before the return, on every path.
  */
 int proc_capability(const char *bin, const char *word, int timeout_ms, long *value);
 

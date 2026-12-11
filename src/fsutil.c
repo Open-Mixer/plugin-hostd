@@ -18,6 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -131,6 +132,7 @@ uint64_t fs_fnv1a64(uint64_t basis, const char *text)
 {
     const unsigned char *c;
 
+    assert(text != NULL);
     for (c = (const unsigned char *)text; *c; c++)
         basis = (basis ^ *c) * 1099511628211ULL;
     return basis;

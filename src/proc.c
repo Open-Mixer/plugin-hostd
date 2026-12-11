@@ -18,6 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <assert.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -158,11 +159,14 @@ void proc_env_report(pid_t pid, const worker_env_t *env)
 int proc_capability(const char *bin, const char *word, int timeout_ms, long *value)
 {
     char out[4096], *line, *save = NULL;
-    size_t used = 0, wlen = strlen(word);
+    size_t used = 0, wlen;
+
     int64_t end = proc_now_ms() + timeout_ms;
     int fds[2], null, found = 0, status, eof = 0;
     pid_t pid;
 
+    assert(bin && word && value && !strpbrk(word, "=\n"));
+    wlen = strlen(word);
     if (pipe2(fds, O_CLOEXEC) != 0)
         return -1;
     null = open("/dev/null", O_RDWR | O_CLOEXEC);

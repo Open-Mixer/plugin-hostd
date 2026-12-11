@@ -268,8 +268,8 @@ typedef struct PLANNER_PACK_T {
  * @param n the number of clients, 1 to PLANNER_CLIENTS_MAX
  * @param[out] out the pack, written on 0 only
  * @return 0, or -1 for n outside that or a chains_ceiling below 1
- * @pre s, c and out are not NULL; every client has a klass; the ids are distinct.
- * @post on 0: every worker holds clients of one class only, at most chains_ceiling of them, their known costs within
+ * PRE: s, c and out are not NULL; every client has a klass; the ids are distinct.
+ * POST: on 0: every worker holds clients of one class only, at most chains_ceiling of them, their known costs within
  *       worker_cost_max when it is set; a pinned, isolated or crashed client is alone in its worker; the same clients
  *       in any order give the same grouping (which clients share a worker); no two workers could be merged under the
  *       limits when both hold only clients of one type set.
@@ -287,8 +287,8 @@ int planner_pack(const planner_pack_settings_t *s, const planner_client_t *c, in
  * @param cost the known costs of its clients, added
  * @param x the client to place
  * @return 1 when x may join the worker, else 0
- * @pre s, first and x are not NULL and have a klass.
- * @post 1 exactly when neither first nor x is pinned, isolated or crashed, their classes are equal, held is below
+ * PRE: s, first and x are not NULL and have a klass.
+ * POST: 1 exactly when neither first nor x is pinned, isolated or crashed, their classes are equal, held is below
  *       chains_ceiling and, with worker_cost_max, cost plus the known cost of x stays within it.
  */
 int planner_pack_admits(const planner_pack_settings_t *s, const planner_client_t *first, int held, double cost,

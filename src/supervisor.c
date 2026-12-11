@@ -18,6 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <ftw.h>
@@ -2647,6 +2648,7 @@ static void bypassed_promote(void)
 
 char *sup_add(const char *uri, int id, const char *placement, const char *client)
 {
+    assert(uri != NULL);
     return add(uri, id, placement, client, -1, 0);
 }
 
@@ -4005,6 +4007,7 @@ char *sup_quarantine_clear(const char *which)
 {
     int id;
 
+    assert(which != NULL);
     if (!strcmp(which, PHD_WORD_ALL))
     {
         for (id = 0; id < MAX_INSTANCE; id++)
@@ -6297,13 +6300,15 @@ static char *chain_refused_own(const char *uri, int id, const char *client, char
 char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
 {
     const char *fwd, *request = mode ? mode : NULL;
-    int fmt = format_of_uri(uri, &fwd), by = RACK_BY_PERSON;
+    int fmt, by = RACK_BY_PERSON;
     rack_t *r = rack_at(rack, 0);
     chain_t *seg = NULL;
     decision_t d;
     char place[64], *reply, *out;
     size_t size;
 
+    assert(uri != NULL);
+    fmt = format_of_uri(uri, &fwd);
     if ((rack != -1 && (rack < 0 || rack >= MAX_INSTANCE)) || (mode && !mode_valid(mode)))
         return sup_resp(ERR_INVALID_OPERATION);
     if (id < 0 || id >= MAX_INSTANCE)
@@ -6444,6 +6449,7 @@ char *sup_place(int id, const char *mode)
     pid_t before;
     size_t size;
 
+    assert(mode != NULL);
     if (!mode_valid(mode))
         return sup_resp(ERR_INVALID_OPERATION);
     if (!i)

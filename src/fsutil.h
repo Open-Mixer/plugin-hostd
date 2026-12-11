@@ -70,7 +70,8 @@ int fs_into_place(const char *tmp, const char *final);
  * @param basis the value it starts from: FS_FNV1A64_BASIS, or the basis a name already written was made with.
  * @param text the text, NUL-terminated.
  * @return the hash.
- * @pre text is not NULL.
+ * PRE: text is not NULL.
+ * POST: the hash of basis and every byte of text; nothing is written.
  */
 uint64_t fs_fnv1a64(uint64_t basis, const char *text);
 
