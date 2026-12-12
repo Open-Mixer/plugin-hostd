@@ -42,6 +42,7 @@ It prints
 .\" END GENERATED protocol:man-ready
 once both ports accept. No worker exists until the first
 .BR add .
+Before that line, while the daemon opens the qualification store (the first start after an upgrade of its schema migrates it, which can take tens of seconds on a Raspberry Pi), it prints one line on stderr, flushed: \fBplugin\-hostd: opening the qualification store\fR followed by a note; it is the log's last line until the open returns.
 .B quit
 or SIGTERM stops every worker and the daemon.
 .SH OPTIONS
