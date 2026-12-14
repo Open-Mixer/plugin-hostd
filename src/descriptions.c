@@ -262,10 +262,13 @@ static void step_add(ask_t *a, const char *const *words)
 static void ask_plan(ask_t *a)
 {
     const char *bundle = strrchr(a->key.bundle, '/');
+    /* plugin-qualify-sync takes an LV2 plugin by its bare uri and a CLAP by clap:<path>#<id>; omx-panel takes lv2:<uri>.
+     * Given lv2:<uri>, the qualification matches no plugin, measures nothing, and an insert held for a verdict stays held */
+    const char *qualify_target = !strcmp(a->key.format, "lv2") ? a->key.id : a->key.target;
     size_t g;
 
     {
-        const char *w[] = { ASK_QUALIFY, "--plugin", a->key.target, "--under-load", geteuid() == 0 ? "--system" : NULL, NULL };
+        const char *w[] = { ASK_QUALIFY, "--plugin", qualify_target, "--under-load", geteuid() == 0 ? "--system" : NULL, NULL };
         step_add(a, w);
     }
     {
