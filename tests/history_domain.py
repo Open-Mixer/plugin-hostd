@@ -86,13 +86,13 @@ try:
             e["const"] = "pss_x"
     with open(os.path.join(cd, "plugin-hostd", "history", "history.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     keys, err = line_keys(inc) if rc == 0 else (None, msg)
     check(keys is not None and keys[6] == "pss_x", "c. a renamed key in a scratch domain is history_line's: %s %s" % (keys and keys[6], err))
     del sab["components"]["schemas"]["PLUGIN_HOSTD_HISTORY_KEYS"]
     with open(os.path.join(cd, "plugin-hostd", "history", "history.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     keys, err = line_keys(inc) if rc == 0 else (None, msg)
     check(keys is None, "c. without PLUGIN_HOSTD_HISTORY_KEYS in a scratch domain the history does not build: %s" % (keys or "refused"))
 finally:

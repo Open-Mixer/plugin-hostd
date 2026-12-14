@@ -157,7 +157,7 @@ def perturb_modhost():
     work = tempfile.mkdtemp(prefix="plugin-hostd-perturbation.")
     try:
         tree = os.path.join(work, "t")
-        headers = os.path.join(work, "mod-host")
+        headers = os.path.join(work, "inc", "plugin-hostd-protocol")
         os.mkdir(tree)
         for name in ("contract.d", "include", "src", "tests", "tools", "Makefile"):
             src = os.path.join(ROOT, name)
@@ -166,14 +166,14 @@ def perturb_modhost():
             else:
                 shutil.copy(src, os.path.join(tree, name))
         shutil.copytree(include, headers)
-        header = os.path.join(headers, "mod-host.h")
+        header = os.path.join(headers, "mod_host.h")
         text, n = re.subn(r'(#define\s+%s\s+")%s\b' % (macro, before), r"\g<1>" + after, open(header).read())
         assert n == 1, "the edit of %s matched %d times" % (macro, n)
         open(header, "w").write(text)
         assert modhost.commands(headers)[macro] == after
 
-        r = make(tree, "PROTOCOL_CFLAGS=-I" + headers, DAEMON_TEST, "tests/fake-host")
-        assert r.returncode == 0, "make against the perturbed mod-host.h: %s%s" % (r.stdout, r.stderr)
+        r = make(tree, "PROTOCOL_CFLAGS=-I" + os.path.join(work, "inc"), DAEMON_TEST, "tests/fake-host")
+        assert r.returncode == 0, "make against the perturbed mod_host.h: %s%s" % (r.stdout, r.stderr)
         subprocess.run([sys.executable, __file__, "behave-modhost", os.path.join(tree, DAEMON_TEST),
                         os.path.join(tree, "tests", "fake-host"), headers, before],
                        check=True, env=dict(os.environ, PLUGIN_HOSTD_PROTOCOL=protocol))
@@ -212,7 +212,7 @@ def main():
                                                                        **({"ignore": shutil.ignore_patterns("*.o", "reply_words.h")} if os.path.isdir(src) else {}))
         # the declaration, plugin-hostd-protocol's: a copy of its headers and of its domain plugin-hostd-protocol in the scratch tree
         declared.overlay(tree)
-        header = os.path.join(tree, "include", "plugin-hostd", "protocol.h")
+        header = os.path.join(tree, "include", "plugin-hostd-protocol", "surface.h")
         text = open(header).read()
         declaration = os.path.join(tree, "protocol-data", "contract.d", "plugin-hostd-protocol", "plugin-hostd-protocol.json")
         os.makedirs(os.path.dirname(declaration))

@@ -24,7 +24,7 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # tests/harness.py and runs tests/sabotage_pool_test.py; "placement" breaks src/placement.c and runs tests/placement_test.c;
 # "timing" breaks how tests/harness.py reads the load, or a timing proof of tests/daemon_test.py, and runs
 # tests/timing_load_test.py (ruling 2026-11-11: a timing proof warns on a loaded node and fails on a quiet one)
-# The declared protocol is plugin-hostd-protocol's. An arm that breaks one of its headers (include/plugin-hostd/ and a
+# The declared protocol is plugin-hostd-protocol's. An arm that breaks one of its headers (include/plugin-hostd-protocol/ and a
 # name of PROTOCOL_HEADERS below) breaks a copy of the installed headers in the arm's tree, which -Iinclude finds before
 # the installed ones (tests/declared.py, overlay); an arm that breaks the domain plugin-hostd-protocol (the words of the protocol) breaks a copy of the
 # installed document, protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json, and renders it into that copy, as plugin-hostd-protocol renders it.
@@ -53,7 +53,7 @@ def protocol_overlay(tree, path):
         shutil.copy(declared.domain_json(), os.path.join(tree, PROTOCOL_VERBS))
         declared.render_overlay(tree, os.path.join(tree, PROTOCOL_VERBS))
         return True
-    if path.startswith("include/plugin-hostd/") and os.path.basename(path) in PROTOCOL_HEADERS:
+    if path.startswith("include/plugin-hostd-protocol/") and os.path.basename(path) in PROTOCOL_HEADERS:
         declared.overlay(tree)
         return True
     return False
@@ -2364,7 +2364,7 @@ def selected(entry, index):
     # SABOTAGE_ONLY=<words>: the arms whose test name holds them, for a change that touches a few guards
     if os.environ.get("SABOTAGE_ONLY") and os.environ["SABOTAGE_ONLY"] not in name:
         return ""
-    # SABOTAGE_FILE=<path>: the arms that break files whose path starts with it (protocol-data/, include/plugin-hostd/)
+    # SABOTAGE_FILE=<path>: the arms that break files whose path starts with it (protocol-data/, include/plugin-hostd-protocol/)
     if os.environ.get("SABOTAGE_FILE") and not path.startswith(os.environ["SABOTAGE_FILE"]):
         return ""
     jack = entry[5] if len(entry) > 5 else False

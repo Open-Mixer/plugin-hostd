@@ -44,15 +44,15 @@ def spelled(text, verbs):
 
 
 include = modhost.include_dir(PROTOCOL_DIR)
-if not os.path.exists(os.path.join(include, "mod-host.h")):
-    print("FAIL verbs contract: no mod-host.h in " + include)
+if not os.path.exists(os.path.join(include, "mod_host.h")):
+    print("FAIL verbs contract: no mod_host.h in " + include)
     sys.exit(1)
 commands = modhost.commands(include)
-own = set(re.findall(r'^#define\s+PHD_(?:VERB|EVENT)_\w+\s+"(\w+)"', declared.read_header("protocol.h"), re.M))
+own = set(re.findall(r'^#define\s+PHD_(?:VERB|EVENT)_\w+\s+"(\w+)"', declared.read_header("surface.h"), re.M))
 # the daemon's own verbs, declared in the domain plugin-hostd-protocol and rendered: the word and the format of each are in the rendered
 # header and nowhere else
 rendered = set(re.findall(r'^#define\s+OMX_VERB_[A-Z0-9_]+\s+"(\w+)"$',
-                          declared.read_header("plugin_hostd_protocol_host_verbs.h"), re.M))
+                          declared.read_header("verbs.h"), re.M))
 verbs = set(commands.values()) | own | rendered
 if len(commands) < 40 or len(own) < 15 or len(rendered) < 15:
     fail("found only %d commands in %s, %d verbs and events in protocol.h and %d rendered verbs"
@@ -90,7 +90,7 @@ for m in names:
 
 # every verb protocol.h adds that a controller sends is answered by verbs.c through its declaration; the ones the daemon
 # sends a worker are not. A chain's first argument is a chain, not an instance: no table routes it by instance
-header_text = declared.read_header("protocol.h")
+header_text = declared.read_header("surface.h")
 block = header_text[header_text.index("#define PHD_VERBS(X)"):]
 block = block[:block.index("\n\n")]
 with open(os.path.join(ROOT, "src", "verbs.c")) as f:
@@ -116,11 +116,11 @@ else:
         grammar = set(re.findall(r"^\s{4}(\w+) <instance_number>", f.read(), re.M))
     # protocol.h's PHD_INSTANCE_VERBS, routed by instance through verbs.c's table of them, and its events, which a
     # controller never sends
-    header = declared.read_header("protocol.h")
+    header = declared.read_header("surface.h")
     rows = header[header.index("#define PHD_INSTANCE_VERBS(X)"):]
     rows = rows[:rows.index("\n\n")]
     # the verbs of both hosts are the protocol's too (ruling R5): one rendered header holds them all
-    header += declared.read_header("plugin_hostd_protocol_host_verbs.h")
+    header += declared.read_header("verbs.h")
     by_macro = dict(re.findall(r'^#define\s+((?:PHD_(?:VERB|EVENT)|OMX_VERB)_\w+)\s+"(\w+)"$', header, re.M))
     instance_info = {by_macro[m] for m in re.findall(r"X\(\w+, ((?:PHD|OMX)_VERB_\w+),", rows)}
     events = {v for m, v in by_macro.items() if m.startswith("PHD_EVENT_")}

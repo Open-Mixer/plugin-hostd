@@ -26,7 +26,7 @@ def header_path():
         dirs += [f[2:] for f in p.stdout.split() if f.startswith("-I")]
     dirs.append(os.path.join(os.environ.get("PROTOCOL_DIR", os.path.join(ROOT, "..", "plugin-hostd-protocol")), "include"))
     for d in dirs:
-        path = os.path.join(d, "plugin-hostd", "search_paths.h")
+        path = os.path.join(d, "plugin-hostd-protocol", "search_paths.h")
         if os.path.exists(path):
             return path
     sys.exit("search-paths.py: no plugin-hostd-protocol/search_paths.h: install plugin-hostd-protocol-devel 0.3.0 or later, before 0.4")

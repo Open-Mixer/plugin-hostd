@@ -295,7 +295,7 @@ def main():
                   "positive control: the generator writes the contract's scales: rc %d %s" % (rc, err[-200:]))
         # protocol.h is plugin-hostd-protocol's: a changed copy of its headers, read before the installed ones
         own = os.path.dirname(declared_protocol.overlay(os.path.join(tmp, "own")))
-        proto = os.path.join(own, "plugin-hostd", "protocol.h")
+        proto = os.path.join(own, "plugin-hostd-protocol", "surface.h")
         ptext = open(proto).read()
         renamed = ptext.replace('X(LOG, "log", ', 'X(LOG, "logarithmic", ')
         check(renamed != ptext, "positive control: the scratch protocol.h's word was changed")

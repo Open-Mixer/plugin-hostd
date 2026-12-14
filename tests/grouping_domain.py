@@ -97,13 +97,13 @@ try:
     inc = os.path.join(scratch, "include")
     os.makedirs(os.path.join(inc, "plugin-hostd"))
     shutil.copytree(os.path.join(ROOT, "include", "plugin-hostd"), os.path.join(inc, "plugin-hostd"), dirs_exist_ok=True)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     words, err = planner_words(inc) if rc == 0 else (None, msg)
     check(words is not None and words[1] == "no-pin-x", "c. a renamed word in a scratch domain is planner_reason_word's: %s %s" % (words and words[1], err))
     del sab["components"]["schemas"]["PLUGIN_HOSTD_GROUPING_REASONS"]
     with open(os.path.join(cd, "plugin-hostd", "grouping", "grouping.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     words, err = planner_words(inc) if rc == 0 else (None, msg)
     check(words is None, "c. without PLUGIN_HOSTD_GROUPING_REASONS in a scratch domain the planner does not build: %s" % (words or "refused"))
 finally:

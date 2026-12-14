@@ -88,10 +88,10 @@ def check_one_name(own_docs, shared_docs):
     for resp, names in sorted(named.items()):
         if len(names) > 1:
             fail("%d has %d names: %s" % (resp, len(names), ", ".join(names)))
-    header = protocol_files.read_header("protocol.h", TREE)
+    header = protocol_files.read_header("surface.h", TREE)
     # the numbers PHD_ERRORS answers are the rendered OMX_REPLY_*_RESP macros it names; the header defines none of its own
     rendered = {}
-    for name in ("plugin_hostd_protocol_vocabulary.h",):
+    for name in ("vocabulary.h",):
         rendered.update({m: int(n) for m, n in re.findall(r"^#define\s+(OMX_REPLY_\w+_RESP)\s+\((-[0-9]+)\)",
                                                           protocol_files.read_header(name, TREE), re.M)})
     if re.search(r"^#define\s+PHD_ERR_", header, re.M):
@@ -594,7 +594,7 @@ def main():
     declared_verbs = dict(shared, **own)
     check_one_name(own_docs, docs)
     # the words and the formats protocol.h names for both hosts are the declared ones
-    header = protocol_files.read_header("protocol.h", TREE)
+    header = protocol_files.read_header("surface.h", TREE)
     word = dict(re.findall(r'^#define\s+(PHD_VERB_\w+)\s+"(\w+)"', header, re.M))
     named = 0
     for macro, verb_macro, rest in re.findall(r'^#define\s+(PHD_VERB_\w+)_FMT\s+(PHD_VERB_\w+) "([^"]*)"', header, re.M):
