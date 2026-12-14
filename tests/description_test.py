@@ -295,7 +295,9 @@ def an_unknown_plugin_is_asked_for_once_at_the_lowest_priority_and_description_c
                   "the next remote_pages answer from the entry: %s" % pages(d, 1))
             target = w.lv2_uri
             system = " --system" if os.geteuid() == 0 else ""
-            want = ["plugin-qualify-sync --plugin %s --under-load%s" % (target, system),
+            # plugin-qualify-sync takes an LV2 plugin by its bare uri (its --plugin: a CLAP clap:<path>#<id> or an LV2
+            # uri) and omx-panel by lv2:<uri>: a qualify step given lv2:<uri> matches no plugin and measures nothing
+            want = ["plugin-qualify-sync --plugin %s --under-load%s" % (UNGROUPED, system),
                     "omx-panel describe --plugin %s --descriptor %s --sha256 %s --store" % (target, w.descriptor(), sha(w.lv2_binary)),
                     "omx-complement-sync --only ungrouped.lv2",
                     "omx-modgui-sync --only ungrouped.lv2",
@@ -373,7 +375,7 @@ def no_ask_asks_nothing_and_ask_asks_and_a_second_plugin_is_not_asked_for_by_the
             mark = d.mark()
             d.expect("add %s 2 own client ask" % w.lv2_uri, "resp 2")
             d.wait_event("description_changed %s" % w.lv2_uri, since=mark)
-            check(len(runs(w, "plugin-qualify-sync")) == 1 and all(w.lv2_uri in l for l in runs(w, "plugin-qualify-sync")),
+            check(len(runs(w, "plugin-qualify-sync")) == 1 and all(l.split()[2] == UNGROUPED for l in runs(w, "plugin-qualify-sync")),
                   "add ... ask runs them for that plugin only: %s" % w.asked())
         finally:
             d.close()
@@ -439,7 +441,7 @@ def ask_unknown_0_runs_none_and_add_ask_still_runs_them():
             d.expect("add %s 2 ask" % w.lv2_uri, "resp 2")
             d.wait_event("description_changed %s" % w.lv2_uri, since=mark)
             qualify = runs(w, "plugin-qualify-sync")
-            check(len(qualify) == 1 and w.lv2_uri in qualify[0], "add ... ask with ask_unknown 0 runs them: %s" % w.asked())
+            check(len(qualify) == 1 and qualify[0].split()[2] == UNGROUPED, "add ... ask with ask_unknown 0 runs them: %s" % w.asked())
             check(not [l for l in w.asked() if w.clap in l], "never for the other plugin: %s" % w.asked())
         finally:
             d.close()
