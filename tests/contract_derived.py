@@ -103,7 +103,7 @@ def dsp_data(name):
 def dsp_header():
     out = subprocess.run([PKG_CONFIG, "--cflags-only-I", "omx-dsp"], capture_output=True, text=True).stdout.split()
     for flag in out + ["-I/usr/include"]:
-        path = os.path.join(flag[2:], "omxdsp", "omxdsp_definitions.h")
+        path = os.path.join(flag[2:], "omx-dsp", "definitions.h")
         if flag.startswith("-I") and os.path.exists(path):
             return path
     raise SystemExit("omx-dsp's rendered omx-dsp/definitions.h is not installed (omx-dsp-devel)")
@@ -112,7 +112,7 @@ def dsp_header():
 def header(name="omx_contract.h"):
     for flag in pkg("--cflags").split() + ["-I/usr/include"]:
         if flag.startswith("-I"):
-            path = os.path.join(flag[2:], "omxcontract", name)
+            path = os.path.join(flag[2:], name)
             if os.path.exists(path):
                 return path
     raise SystemExit("omx-contract's C header %s is not installed" % name)
@@ -188,23 +188,22 @@ def gen_methods(gen, contract_path):
 
 def moved_include(scratch, whole=False, move=True):
     """a scratch include directory whose omx-dsp ORACLE_FLOOR_RATES are other rates (32000, 88200), searched before the
-    installed headers; whole: with every installed *.h beside it, the layout `make perturb-contract` reads;
+    installed headers; whole: with omx-contract's installed headers (omx_*.h) beside it, the layout `make perturb-contract` reads;
     move False: the installed definitions as they are (that layout's control)"""
-    os.makedirs(os.path.join(scratch, "omxcontract"), exist_ok=True)
-    os.makedirs(os.path.join(scratch, "omxdsp"), exist_ok=True)
+    os.makedirs(os.path.join(scratch, "omx-dsp"), exist_ok=True)
     if whole:
         inc = os.path.dirname(header())
         for f in sorted(os.listdir(inc)):
-            if f.endswith(".h"):
-                shutil.copy(os.path.join(inc, f), os.path.join(scratch, "omxcontract", f))
+            if f.startswith("omx_") and f.endswith(".h"):
+                shutil.copy(os.path.join(inc, f), os.path.join(scratch, f))
     dtext = open(dsp_header()).read()
     if not move:
-        with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+        with open(os.path.join(scratch, "omx-dsp", "definitions.h"), "w") as f:
             f.write(dtext)
         return
     moved = re.sub(r"(#define OMX_ORACLE_FLOOR_RATES_INIT )\{[^}]*\}", r"\1{ 32000, 88200 }", dtext)
     check(moved != dtext, "positive control: the scratch omx-dsp header's floor was changed")
-    with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+    with open(os.path.join(scratch, "omx-dsp", "definitions.h"), "w") as f:
         f.write(moved.replace("#define OMX_ORACLE_FLOOR_RATES_COUNT 4u", "#define OMX_ORACLE_FLOOR_RATES_COUNT 2u"))
 
 
@@ -219,8 +218,8 @@ def declared_list(path, name):
 def follows(inc, gen):
     """make perturb-contract: the probe and the generator built with inc before the installed headers carry inc's
     ORACLE_FLOOR_RATES and STANDARD_QUANTA, the values of omx-dsp and omx-contract this tree reads, and nothing else"""
-    floor = declared_list(os.path.join(inc, "omxdsp", "omxdsp_definitions.h"), "OMX_ORACLE_FLOOR_RATES")
-    quanta = declared_list(os.path.join(inc, "omxcontract", "omx_contract.h"), "OMX_STANDARD_QUANTA")
+    floor = declared_list(os.path.join(inc, "omx-dsp", "definitions.h"), "OMX_ORACLE_FLOOR_RATES")
+    quanta = declared_list(os.path.join(inc, "omx_contract.h"), "OMX_STANDARD_QUANTA")
     moved = [n for n, h, v in (("ORACLE_FLOOR_RATES", dsp_header(), floor), ("STANDARD_QUANTA", header(), quanta))
              if declared_list(h, "OMX_" + n) != v]
     print("perturb-contract: %s moved: %s" % (inc, ", ".join(moved) if moved else
@@ -316,7 +315,7 @@ def main():
         swapped = text.replace("OMX_PARAM_SCALES_LOG = 1", "OMX_PARAM_SCALES_LOG = 2").replace(
             "OMX_PARAM_SCALES_STEPPED = 2", "OMX_PARAM_SCALES_STEPPED = 1")
         check(swapped != text, "positive control: the scratch header's scales were swapped")
-        with open(os.path.join(scratch, "omxcontract", "omx_contract.h"), "w") as f:
+        with open(os.path.join(scratch, "omx_contract.h"), "w") as f:
             f.write(swapped)
         for source in (OWN_GEN,):
             built = build_gen(scratch, os.path.join(tmp, "gen-swapped"), source)
