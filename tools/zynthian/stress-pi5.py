@@ -66,6 +66,9 @@ def sh(cmd, timeout=30):
 
 
 def lv2_path():
+    """The image's LV2_PATH.
+    PRE: none (a missing envars file falls back to plugin-hostd's default list).
+    POST: the LV2_PATH the image's envars file exports, else the default list of tools/search-paths.py, ':'-joined."""
     with open(ENVARS) as f:
         for line in f:
             m = re.match(r'^export LV2_PATH="?([^"\n]*)"?', line)

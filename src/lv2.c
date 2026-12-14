@@ -22,6 +22,7 @@
 /* The LV2 format: how a bundle's files are found for a pin, how a worker's world is narrowed to one bundle, and what the
  * daemon answers for the instance verbs mod-host does not have. */
 
+#include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -634,15 +635,21 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
     return rc;
 }
 
-/* the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
- * files it links name (plugin-hostd#433) */
+/** the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
+ * files it links name (plugin-hostd#433)
+ *
+ * PRE: uri, search and path are not NULL; size is the room in path, more than 0.
+ * POST: 0 and path holds the bundle's one binary, or -1 and path is untouched (no bundle, no manifest, or not exactly
+ * one binary). */
 int lv2_binary(const char *uri, const char *search, char *path, size_t size)
 {
     names_t names = { NULL, 0 };
-    char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version), *manifest = NULL, decoded[PATH_MAX];
+    char *bundle, *manifest = NULL, decoded[PATH_MAX];
     size_t manifest_size = 0;
     int rc = -1;
 
+    assert(uri && search && path && size > 0);
+    bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version);
     if (!bundle)
         return -1;
     if (read_manifest(bundle, &manifest, &manifest_size) == 0 &&

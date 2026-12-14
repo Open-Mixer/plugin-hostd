@@ -16,6 +16,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def header_path():
+    """The search_paths.h the lists are read from.
+    PRE: none (PKG_CONFIG and PROTOCOL_DIR are read from the environment when set).
+    POST: the path of the first plugin-hostd-protocol/search_paths.h of this tree's include/, pkg-config's include root
+    or PROTOCOL_DIR's include/; with none, the program exits naming the package to install."""
     dirs = [os.path.join(ROOT, "include")]
     try:
         p = subprocess.run([os.environ.get("PKG_CONFIG", "pkg-config"), "--cflags-only-I", "plugin-hostd-protocol"],
