@@ -78,7 +78,7 @@ out = tempfile.mkdtemp(prefix="grouping-out-")
 rc, msg = render(os.path.join(ROOT, "contract.d"), out)
 with open(HEADER, "rb") as f:
     committed = f.read()
-got = open(os.path.join(out, "vocabulary.h"), "rb").read() if rc == 0 else b""
+got = open(os.path.join(out, "plugin-hostd", "vocabulary.h"), "rb").read() if rc == 0 else b""
 check(rc == 0 and got == committed, "b. the committed vocabulary header is the domain's render, byte for byte %s" % ("" if rc == 0 else msg))
 check(not os.path.exists(os.path.join(ROOT, "data", "grouping.json")), "b. data/grouping.json, the old source, is gone")
 shutil.rmtree(out)

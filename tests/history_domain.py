@@ -69,7 +69,7 @@ check([e["const"] for e in doc["components"]["schemas"]["PLUGIN_HOSTD_HISTORY_KE
 # b
 out = tempfile.mkdtemp(prefix="history-out-")
 rc, msg = render(os.path.join(ROOT, "contract.d"), out)
-got = open(os.path.join(out, "vocabulary.h"), "rb").read() if rc == 0 else b""
+got = open(os.path.join(out, "plugin-hostd", "vocabulary.h"), "rb").read() if rc == 0 else b""
 check(rc == 0 and got == open(HEADER, "rb").read(), "b. the committed vocabulary header is the domains' render, byte for byte %s" % ("" if rc == 0 else msg))
 check(not os.path.exists(os.path.join(ROOT, "data", "history.json")), "b. data/history.json, the old source, is gone")
 shutil.rmtree(out)

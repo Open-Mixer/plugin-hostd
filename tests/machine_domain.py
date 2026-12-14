@@ -165,7 +165,7 @@ def arm4(doc):
     for name in marked:
         if not any(name in open(os.path.join(ROOT, f), errors="replace").read() for f in glob.glob(os.path.join(ROOT, "src", "*.c"))):
             fail("arm 4: %s is marked x-c-codes and no file of src/ names it" % name)
-    r = run(OMX + ["render", "--target", "c", "--package", "machine", "--contract-dir", machine_alone(), "--out", "include/plugin-hostd", "--check"])
+    r = run(OMX + ["render", "--target", "c", "--package", "machine", "--contract-dir", machine_alone(), "--out", "include", "--check"])
     if r.returncode != 0:
         fail("arm 4: omx-contract render --check: %s" % (r.stderr.strip() or r.stdout.strip()))
     if len(failures) == before:
