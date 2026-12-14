@@ -3,7 +3,7 @@
 # headers through pkg-config's Cflags of plugin-hostd-protocol, the JSON documents through its variables, and the
 # daemon's verbs from the domain plugin-hostd-protocol of omx-contract's contract directory (plugin-hostd-protocol#26). Without an installed
 # plugin-hostd-protocol, a checkout of it at PROTOCOL_DIR (default ../plugin-hostd-protocol) stands in, as the Makefile
-# does. A tree's own include/plugin-hostd/ comes first, so a scratch tree that holds a changed copy of the headers
+# does. A tree's own include/plugin-hostd-protocol/ comes first, so a scratch tree that holds a changed copy of the headers
 # (tests/sabotage.py, tests/perturbation.py) is read before the installed ones, as the compiler reads them.
 import json
 import os
@@ -45,18 +45,18 @@ def variable(name):
 
 
 def include_dir():
-    """the directory that holds plugin-hostd/protocol.h and mod-host.h, as the compiler finds them"""
+    """the include root that holds plugin-hostd-protocol/surface.h and mod_host.h, as the compiler finds them"""
     if installed():
         for flag in (_pkg("--cflags-only-I") or "").split():
-            if os.path.exists(os.path.join(flag[2:], "plugin-hostd", "protocol.h")):
+            if os.path.exists(os.path.join(flag[2:], "plugin-hostd-protocol", "surface.h")):
                 return flag[2:]
     return os.path.join(PROTOCOL_DIR, "include")
 
 
 def header(name, tree=ROOT):
-    """plugin-hostd/<name>: the tree's own copy when it holds one, else the library's"""
-    own = os.path.join(tree, "include", "plugin-hostd", name)
-    return own if os.path.exists(own) else os.path.join(include_dir(), "plugin-hostd", name)
+    """plugin-hostd-protocol/<name>: the tree's own copy when it holds one, else the library's"""
+    own = os.path.join(tree, "include", "plugin-hostd-protocol", name)
+    return own if os.path.exists(own) else os.path.join(include_dir(), "plugin-hostd-protocol", name)
 
 
 def read_header(name, tree=ROOT):
@@ -65,8 +65,8 @@ def read_header(name, tree=ROOT):
 
 
 def headers():
-    """the library's plugin-hostd/ headers: {name: path}"""
-    d = os.path.join(include_dir(), "plugin-hostd")
+    """the library's plugin-hostd-protocol/ headers: {name: path}"""
+    d = os.path.join(include_dir(), "plugin-hostd-protocol")
     return {f: os.path.join(d, f) for f in sorted(os.listdir(d)) if f.endswith(".h")}
 
 
@@ -121,9 +121,9 @@ def verbs():
 
 
 def overlay(tree):
-    """copy the library's plugin-hostd/ headers into tree/include/plugin-hostd/, where -Iinclude finds them before the
-    installed ones; protocol.h includes its rendered headers by quotes, so it reads the copies beside it"""
-    dest = os.path.join(tree, "include", "plugin-hostd")
+    """copy the library's plugin-hostd-protocol/ headers into tree/include/plugin-hostd-protocol/, where -Iinclude finds them
+    before the installed ones"""
+    dest = os.path.join(tree, "include", "plugin-hostd-protocol")
     os.makedirs(dest, exist_ok=True)
     for name, path in headers().items():
         with open(path) as src, open(os.path.join(dest, name), "w") as out:
@@ -166,7 +166,7 @@ def render_overlay(tree, domain):
                         beside += ["--with-domain", os.path.join(others, name)]
         subprocess.run([os.environ.get("OMX_CONTRACT", "omx-contract"), "render", "--target", "c", "--package", PACKAGE,
                         "--installed", "--with-domain", os.path.dirname(domain)] + beside +
-                       ["--out", os.path.join(tree, "include", "plugin-hostd")],
+                       ["--out", os.path.join(tree, "include")],
                        env=env, check=True, stderr=subprocess.PIPE, text=True, stdout=subprocess.DEVNULL)
     finally:
         shutil.rmtree(work, ignore_errors=True)

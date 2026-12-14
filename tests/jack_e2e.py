@@ -82,9 +82,9 @@ with open(variable("table")) as f:
     NODE_METADATA = {r["name"]: r for r in json.load(f)["node_metadata"]}
 PRETTY_NAME = NODE_METADATA["pretty_name"]["key"]
 INSTANCE_KEY = NODE_METADATA["instance"]["key"]
-# the longest label node_label takes (plugin-hostd#35), PHD_NODE_LABEL_MAX of the protocol.h the daemon is built with
+# the longest label node_label takes (plugin-hostd#35), PHD_NODE_LABEL_MAX of the surface.h the daemon is built with
 import declared
-with open(os.path.join(declared.include_dir(), "plugin-hostd", "protocol.h")) as f:
+with open(os.path.join(declared.include_dir(), "plugin-hostd-protocol", "surface.h")) as f:
     CONSTANT_LABEL_MAX = int(re.search(r"^#define PHD_NODE_LABEL_MAX (\d+)$", f.read(), re.M).group(1))
 
 

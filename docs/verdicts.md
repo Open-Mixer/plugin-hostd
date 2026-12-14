@@ -3,7 +3,7 @@ Which plugins run: the verdicts of the qualification store
 
 plugin-hostd runs a plugin only once it knows two things about it: the files it loads (its pin) and how it may be
 hosted (its verdict). Since plugin-hostd 0.23.0 both come from one place, the qualification store, the SQLite database
-that plugin-qualify writes and that plugin-db-qualification ships and reads. There is no pin file any more and
+that plugin-qualify writes and that plugin-qualification-db ships and reads. There is no pin file any more and
 nothing to configure: a default install reads the store and runs what qualified.
 
 This page says what you see as an operator. The rules in full are in the [guide](guide.md#pins).
@@ -15,7 +15,7 @@ The daemon reads two layers of the store, through libplugin-qualification-db:
 
 | layer | file |
 | --- | --- |
-| the base, the records we measured and ship (`plugin-qualification-records`) | `/usr/share/omx/qualification/qualification.sqlite` |
+| the base, the records we measured and ship (`plugin-qualification-db-base`) | `/usr/share/omx/qualification/qualification.sqlite` |
 | what this machine measured, as a system service | `/var/lib/omx/qualification/qualification.sqlite` |
 | what this machine measured, run as a user | `~/.local/share/omx/qualification/qualification.sqlite` |
 
@@ -40,7 +40,7 @@ A plugin with no verdict is never loaded on a guess. The daemon writes a request
 `qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
 on the cores the audio does not use, at idle priority, and writes the result into the store. The insert then goes live
 by itself, in the worker its verdict places it in, or stays bypassed if the check refused it. The packages do not run
-the runner for you yet (plugin-qualify#221): until they do, a plugin with no verdict waits for the next
+the runner for you yet (plugin-qualification#221): until they do, a plugin with no verdict waits for the next
 plugin-qualify-sync pass, or for your `pin_accept`.
 
 When the check crashed, ran out of memory or timed out

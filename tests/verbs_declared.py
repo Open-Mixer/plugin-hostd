@@ -15,7 +15,7 @@
 # Each word has one home (ruling R5): the verbs both hosts answer (PLUGIN_HOSTD_PROTOCOL_SHARED_VERBS,
 # PLUGIN_HOSTD_PROTOCOL_CLAP_HOST_VERBS), HOST_REPLY_CODES, HOST_TRACK_KINDS and HOST_EVENTS are plugin-hostd-protocol's, in
 # its domains plugin-hostd-protocol and host; HOSTING_WINDOW_CODES is omx-clap's, in its domain hosting (the one home of its
-# hosting codes: omx-clap-core#156). They are read from those domains in the contract directory: the first of
+# hosting codes: omx-clap#156). They are read from those domains in the contract directory: the first of
 # OMX_CONTRACT_PATH (directories that stand where contractdir stands) that holds each, else pkg-config's contractdir,
 # through omx-contract's own rebuild. omx-clap's package 3/omx-clap is read for what is left there: one of these items in
 # the package is refused by name, and one its owner's domains do not hold fails by name. Without the package the run
@@ -88,10 +88,10 @@ def check_one_name(own_docs, shared_docs):
     for resp, names in sorted(named.items()):
         if len(names) > 1:
             fail("%d has %d names: %s" % (resp, len(names), ", ".join(names)))
-    header = protocol_files.read_header("protocol.h", TREE)
+    header = protocol_files.read_header("surface.h", TREE)
     # the numbers PHD_ERRORS answers are the rendered OMX_REPLY_*_RESP macros it names; the header defines none of its own
     rendered = {}
-    for name in ("plugin_hostd_protocol_vocabulary.h",):
+    for name in ("vocabulary.h",):
         rendered.update({m: int(n) for m, n in re.findall(r"^#define\s+(OMX_REPLY_\w+_RESP)\s+\((-[0-9]+)\)",
                                                           protocol_files.read_header(name, TREE), re.M)})
     if re.search(r"^#define\s+PHD_ERR_", header, re.M):
@@ -152,7 +152,7 @@ PROTOCOL, CLAP = "plugin-hostd-protocol", "omx-clap"
 SHARED_VERBS = ("PLUGIN_HOSTD_PROTOCOL_SHARED_VERBS", "PLUGIN_HOSTD_PROTOCOL_CLAP_HOST_VERBS")
 # the one home of each item omx-clap's package held once (ruling R5): the verbs both hosts answer, the reply codes, the
 # track kinds and the events are the protocol's (its domains plugin-hostd-protocol and host), the window codes omx-clap's
-# (its domain hosting, omx-clap-core#156); each is read from its owner's domains only
+# (its domain hosting, omx-clap#156); each is read from its owner's domains only
 HOMES = dict([(k, PROTOCOL) for k in SHARED_VERBS + ("HOST_REPLY_CODES", "HOST_TRACK_KINDS", "HOST_EVENTS")],
              HOSTING_WINDOW_CODES=CLAP)
 
@@ -594,7 +594,7 @@ def main():
     declared_verbs = dict(shared, **own)
     check_one_name(own_docs, docs)
     # the words and the formats protocol.h names for both hosts are the declared ones
-    header = protocol_files.read_header("protocol.h", TREE)
+    header = protocol_files.read_header("surface.h", TREE)
     word = dict(re.findall(r'^#define\s+(PHD_VERB_\w+)\s+"(\w+)"', header, re.M))
     named = 0
     for macro, verb_macro, rest in re.findall(r'^#define\s+(PHD_VERB_\w+)_FMT\s+(PHD_VERB_\w+) "([^"]*)"', header, re.M):

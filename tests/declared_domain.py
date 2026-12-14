@@ -52,9 +52,9 @@ def main():
         with open(copy, "w") as f:
             f.write(text.replace('"x-format": "chain_get %i"', '"x-format": "chain_get %i %i"'))
         out = os.path.join(work, "tree")
-        os.makedirs(os.path.join(out, "include", "plugin-hostd"))
+        os.makedirs(os.path.join(out, "include", "plugin-hostd-protocol"))
         declared.render_overlay(out, copy)
-        with open(os.path.join(out, "include", "plugin-hostd", "plugin_hostd_protocol_host_verbs.h")) as f:
+        with open(os.path.join(out, "include", "plugin-hostd-protocol", "verbs.h")) as f:
             check('"chain_get %i %i"' in f.read(), "(c) the changed copy renders into the header the daemon is built against")
     finally:
         shutil.rmtree(work)

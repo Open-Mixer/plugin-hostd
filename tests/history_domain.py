@@ -6,7 +6,7 @@
 # test of the sorting pass row V18:
 #   a. golden: history_line, the daemon's real writer of a history record (compiled against the committed vocabulary
 #      header), writes the 15 keys frozen from data/history.json at 2235c68, in that order, and the domain holds them
-#   b. the committed include/plugin-hostd/plugin_hostd_vocabulary.h is the domains' render byte for byte, and
+#   b. the committed include/plugin-hostd/vocabulary.h is the domains' render byte for byte, and
 #      data/history.json is gone
 #   c. sabotage: a scratch domain with pss_mb_solo renamed pss_x renders a header whose history_line writes pss_x=, and
 #      with PLUGIN_HOSTD_HISTORY_KEYS removed the history does not build
@@ -21,7 +21,7 @@ import tempfile
 from domain_render import ROOT, env, render, scratch_include
 
 DOMAIN = os.path.join(ROOT, "contract.d", "plugin-hostd", "history", "history.json")
-HEADER = os.path.join(ROOT, "include", "plugin-hostd", "plugin_hostd_vocabulary.h")
+HEADER = os.path.join(ROOT, "include", "plugin-hostd", "vocabulary.h")
 GOLDEN = ["first", "last", "windows_solo", "windows_grouped", "cpu_p95_solo", "cpu_max_solo", "pss_mb_solo",
           "xrun_windows_solo", "xrun_windows_grouped", "crashes_solo", "crashes_grouped", "restarts_grouped",
           "quarantines", "last_crash", "last_crash_grouped"]  # data/history.json at 2235c68
@@ -69,7 +69,7 @@ check([e["const"] for e in doc["components"]["schemas"]["PLUGIN_HOSTD_HISTORY_KE
 # b
 out = tempfile.mkdtemp(prefix="history-out-")
 rc, msg = render(os.path.join(ROOT, "contract.d"), out)
-got = open(os.path.join(out, "plugin_hostd_vocabulary.h"), "rb").read() if rc == 0 else b""
+got = open(os.path.join(out, "plugin-hostd", "vocabulary.h"), "rb").read() if rc == 0 else b""
 check(rc == 0 and got == open(HEADER, "rb").read(), "b. the committed vocabulary header is the domains' render, byte for byte %s" % ("" if rc == 0 else msg))
 check(not os.path.exists(os.path.join(ROOT, "data", "history.json")), "b. data/history.json, the old source, is gone")
 shutil.rmtree(out)
@@ -86,13 +86,13 @@ try:
             e["const"] = "pss_x"
     with open(os.path.join(cd, "plugin-hostd", "history", "history.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     keys, err = line_keys(inc) if rc == 0 else (None, msg)
     check(keys is not None and keys[6] == "pss_x", "c. a renamed key in a scratch domain is history_line's: %s %s" % (keys and keys[6], err))
     del sab["components"]["schemas"]["PLUGIN_HOSTD_HISTORY_KEYS"]
     with open(os.path.join(cd, "plugin-hostd", "history", "history.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     keys, err = line_keys(inc) if rc == 0 else (None, msg)
     check(keys is None, "c. without PLUGIN_HOSTD_HISTORY_KEYS in a scratch domain the history does not build: %s" % (keys or "refused"))
 finally:

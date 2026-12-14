@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
-# The render of plugin_hostd_vocabulary.h from this tree's domains, as the Makefile's check-rendered runs it, over any
+# The render of vocabulary.h from this tree's domains, as the Makefile's check-rendered runs it, over any
 # contract.d: omx-contract's installer stages the package plugin-hostd (no data file), and omx-contract renders it with each
 # domain read by --with-domain (repeated), which rebuilds the domain's data files into that package. Used by the call-level tests of the domains
 # plugin-hostd/grouping (tests/grouping_domain.py) and plugin-hostd/history (tests/history_domain.py).

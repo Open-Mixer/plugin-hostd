@@ -5,7 +5,7 @@ Building plugin-hostd
 
 The protocol is `libplugin-hostd-protocol.so.0`, the plugin-hostd protocol as a
 library of its own (Open-Mixer/plugin-hostd-protocol, 0.4.5 or later, before 0.5), with the
-declared protocol beside it (`<plugin-hostd/protocol.h>` and the headers it
+declared protocol beside it (`<plugin-hostd-protocol/surface.h>` and the headers it
 includes, the protocol's JSON and mod-host's, the verb table), from
 `pkg-config plugin-hostd-protocol` when it is installed (its `make install`, or
 the plugin-hostd-protocol-devel and libplugin-hostd-protocol-dev packages),
@@ -19,13 +19,13 @@ JSON is read with the system cJSON, from `pkg-config libcjson` (`cjson-devel`,
 `libcjson-dev`).
 
 The probe runner and the page generator also read omx-contract's C headers,
-`<omxcontract/omx_contract.h>` and `<omxcontract/omx_vocabulary.h>`, and the
+`<omx_contract.h>` and `<omx_vocabulary.h>`, and the
 daemon and the runner spell their JSON string literals through its one writer,
-`<omxcontract/omx_json_write.h>`, from `pkg-config omx-contract` (`omx-contract-devel`,
+`<omx_json_write.h>`, from `pkg-config omx-contract` (`omx-contract-devel`,
 `libomx-contract-dev`, 3.9.0 or later; `CONTRACT_CFLAGS=-I<dir>` for one that is not
 installed). The contract directory has no schema-major level: a package is
 `<contractdir>/<package>/`, and a document states its format (`x-omx-contract`). The runner's
-default rates are omx-dsp's `ORACLE_FLOOR_RATES` (its `omxdsp/omxdsp_definitions.h`), and the generator refuses
+default rates are omx-dsp's `ORACLE_FLOOR_RATES` (its `omx-dsp/definitions.h`), and the generator refuses
 to build or run when the protocol's parameter scales are not the contract's
 `PARAM_SCALES`.
 
@@ -34,7 +34,7 @@ which is plugin-hostd-protocol's (`contract.d/probe/probe.json` there, shipped b
 `plugin-hostd-protocol-contract`; read the same way, refused by name with 78 when absent; `make
 test-probe-domain`, `make test-probe-owner`). The protocol header's lists give the probe the ids of reasons, outcomes and steps, and
 the words are the domain's, which the test holds to the header's, word for word. `PROBE_SIGNALS` is marked `x-c-codes`: the
-signal codes of `src/probe_words.h` come from `<plugin-hostd/probe_codes.h>`, the render protocol installs with its headers.
+signal codes of `src/probe_words.h` come from `<plugin-hostd-protocol/probe_codes.h>`, the render protocol installs with its headers.
 
 The scopes of a field dump that `describe` reads (`SCAN_FIELD_SCOPES`) are omx-clap-core's scan domain
 (`contract.d/scan/scan.json` there, shipped by `omx-clap-contract`; no version is asked of it), read once at the start
@@ -49,8 +49,8 @@ fails when it is not the render), and the qualification words (`QUALIFICATION_ME
 `QUALIFICATION_MEASUREMENT_VOICE_BASES`, `QUALIFICATION_RESOURCE_THREAD_SCHEDULING`, and the rest of the `QUALIFICATION_*`
 items) are this tree's third domain, `contract.d/qualification/qualification.json`, shipped by `plugin-hostd-contract`
 (`make test-qualification-domain-owned`); this tree renders nothing of it. Both are read
-through one function, `domain_words_open` (`src/domain_words.c`), over omx-contract's C loader (`libomx-domain`,
-`pkg-config libomx-domain`, `omx-contract-devel` / `libomx-domain-devel`; no version is asked of either domain).
+through one function, `domain_words_open` (`src/domain_words.c`), over omx-contract's C loader (`libomx-contract-domain`,
+`pkg-config omx-contract-domain`, `omx-contract-devel` / `libomx-contract-domain-devel`; no version is asked of either domain).
 The probe runner opens both once at start-up and ends it with status 78 and the loader's code, naming the domain, when
 one is absent or invalid. The probe and the schema generator read `OMX_CONTRACT_PATH` (a ':' list, the first
 directory holding the domain wins: their test entry, which the Makefile points at this checkout's `contract.d`
@@ -79,7 +79,7 @@ Regenerating the protocol tables
 --------------------------------
 
 The tables in docs/guide.md marked `BEGIN GENERATED protocol:...`, the key list of the man page and the probe output's
-schema are generated from `<plugin-hostd/protocol.h>`, plugin-hostd-protocol's: `make gen` rewrites them and `make
+schema are generated from `<plugin-hostd-protocol/surface.h>`, plugin-hostd-protocol's: `make gen` rewrites them and `make
 check-generated` fails on any drift. The protocol's JSON, mod-host's, the verb table and the protocol page are
 plugin-hostd-protocol's, generated and checked there; `make check-no-protocol-copy` fails when a copy of any of them,
 or of its headers, is back in this tree.
@@ -96,8 +96,8 @@ domain and omx-clap's from its domains `omx-clap` and `host` of the contract dir
 first directory of `OMX_CONTRACT_PATH` that holds each; its verbs, HOST_REPLY_CODES, HOST_TRACK_KINDS and HOST_EVENTS are read from those domains only (one in the package is refused, one missing from the domains fails).
 
 The words of this tree's domains `plugin-hostd/grouping` and `plugin-hostd/history` (`contract.d/plugin-hostd/`) are rendered by `omx-contract render`
-into `include/plugin-hostd/plugin_hostd_vocabulary.h`, which is committed: `make render-verbs` rewrites it and records
-the omx-contract version that rendered it beside it (`plugin_hostd_vocabulary.h.rendered-with`), and `make
+into `include/plugin-hostd/vocabulary.h`, which is committed: `make render-verbs` rewrites it and records
+the omx-contract version that rendered it beside it (`vocabulary.h.rendered-with`), and `make
 check-rendered` fails on any drift. The package builds run `make check-rendered RENDERED_COMPARE=recorded`: with
 another omx-contract installed than the recorded one, the header is not compared and the check says so, so a release
 tag builds the same after the channel serves a newer omx-contract. `make install` installs the domains of `contract.d/plugin-hostd/` (the format tables `clap` and `lv2`, `grouping`, `history`) and `make install-contract` the
@@ -127,8 +127,8 @@ moved declaration:
 
     make perturb-contract OMX_CONTRACT_INC=<dir>
 
-builds the probe and the generator in a scratch copy of the tree with `<dir>` (holding `omxcontract/*.h` and
-`omxdsp/omxdsp_definitions.h`) before the installed headers, and requires what they write to carry that directory's
+builds the probe and the generator in a scratch copy of the tree with `<dir>` (holding `*.h` and
+`omx-dsp/definitions.h`) before the installed headers, and requires what they write to carry that directory's
 values; it says which of the two the directory moved. The console's nightly perturbation run calls it on the unmoved
 and the moved render of its declaration rule table. `make test-perturb-contract`
 (part of `make test`) runs it on this tree's own moved floor (`tests/contract_derived.py`).
@@ -162,7 +162,7 @@ wait for it with `jack_lsp`, and export `JACK_DEFAULT_SERVER` to it, before runn
     make test-clap-host [OMX_CLAP_HOST=<omx-clap-host>] [OMX_CLAP_HOST_TESTS=<its fixtures>]
 
 runs the tests of omx-clap-host behind this daemon that came from omx-clap-core, which tests against nothing above
-it (omx-clap-core#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
+it (omx-clap#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
 the true layout `clap_layout_pin` computes and with another, an unpinned plugin and a wrong binary digest) and
 `tests/clap-host/hostd_chain_e2e.sh` (`test-clap-host-chain`: a chain of three is one node, its middle member aborts,
 is quarantined into a worker of its own and the other two rejoin in order, bit for bit) and
@@ -189,7 +189,7 @@ that `lv2_worker omx-clap-host` runs an LV2 plugin through the adapter; that a p
 plugins share; that a refused plugin answers `-512` on every add and mod-host is never started for it; and that a
 plugin no bundle holds for the adapter, which it answers `-101`, is not found, with no event. It also checks that a tempo set before a kill is handed to the respawned omx-clap-host, and that the note
 verbs reach it and come back as it answered them, and are answered `-514` by the daemon for a plugin on mod-host. Where
-omx-clap-host does not take them yet (a tempo, Open-Mixer/omx-clap-core#88; the notes, Open-Mixer/omx-clap-core#122) the
+omx-clap-host does not take them yet (a tempo, Open-Mixer/omx-clap#88; the notes, Open-Mixer/omx-clap#122) the
 case prints `PENDING` with the issue and checks what the worker answers today. Without `OMX_CLAP_HOST_SRC` the target
 prints `skip test-lv2-adapter` and does nothing else.
 

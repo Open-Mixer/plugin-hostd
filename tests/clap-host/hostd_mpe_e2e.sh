@@ -21,7 +21,7 @@
 #
 # PLUGIN_HOSTD:        the daemon (required)
 # OMX_CLAP_HOST:       the worker (default the installed omx-clap-host); it must carry the note trace and the MIDI
-#                      downgrade (omx-clap-core#322)
+#                      downgrade (omx-clap#322)
 # OMX_CLAP_HOST_TESTS: the fixtures and jack_mpe_probe (default /usr/libexec/omx-clap-host/tests)
 # MPE_RATES:           default "48000 96000 192000"; JACK_E2E_PORT the daemon's port (default 5586)
 # PHD_READY_LINE:      what plugin-hostd-protocol declares, read from its headers by make test-clap-host-mpe

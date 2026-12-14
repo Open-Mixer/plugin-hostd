@@ -7,7 +7,7 @@
 
 /*
  * The qualification store's reader, loaded when it is first asked for (plugin-hostd#454; owner ruling 2026-12-06: the
- * records and plugin-db-qualification are OPTIONAL for plugin-hostd, which qualifies in real time when a verdict is
+ * records and plugin-qualification-db are OPTIONAL for plugin-hostd, which qualifies in real time when a verdict is
  * missing, so neither may block its promotion, release or install).
  *
  * The daemon is not linked with libplugin-qualification-db: these definitions of the pqdb_* functions it calls load

@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.24.0
+Version: 0.25.0
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -21,17 +21,17 @@ BuildRequires: lv2-devel
 # <jack/jack.h> for the daemon's own JACK client, the observer of the live graph (src/observe.c): libjack is loaded with
 # dlopen, so the package does not require it; with none the daemon plans from the descriptors alone
 BuildRequires: pkgconfig(jack)
-# the protocol library and the declared protocol: <plugin-hostd/protocol.h> and the headers it includes, the protocol's
+# the protocol library and the declared protocol: <plugin-hostd-protocol/surface.h> and the headers it includes, the protocol's
 # JSON and mod-host's, whose words and texts the docs are generated from
 BuildRequires: plugin-hostd-protocol-devel
 # the probe runner's default rates, the protocol's parameter scales and the probe output's shared words are read from
 # omx-contract's C headers, its JSON string literals are spelled by omx-contract's one writer
-# (<omxcontract/omx_json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
+# (<omx_json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
 # this spec names its files by)
 BuildRequires: omx-contract-devel
 # the C loader of the contract's domains: the probe runner, the daemon and the schema generator read the machine domain
 # and this package's qualification domain through it
-BuildRequires: libomx-domain-devel
+BuildRequires: libomx-contract-domain-devel
 # omx-dsp's rendered definitions: the probe runner's default rates are its ORACLE_FLOOR_RATES, and tests/curve_reply.c
 # draws with omx_curve.h the curve the real worker must answer with
 BuildRequires: omx-dsp-devel
@@ -42,10 +42,10 @@ BuildRequires: libplugin-qualification-db-devel
 # the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
 BuildRequires: sqlite-devel >= 3.37.0
 Requires: sqlite-libs >= 3.37.0
-# the reader of the descriptions store, <omx-panel/omx_panel_store.h> (src/descriptions.c): a plugin's port groups and the
-# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-store,
+# the reader of the descriptions store, <omx-panel/db.h> (src/descriptions.c): a plugin's port groups and the
+# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-db,
 # which writes the stores of make test-description
-BuildRequires: omx-panel-store-devel
+BuildRequires: omx-panel-db-devel
 # the shared libraries the daemon links (the protocol library, the qualification store's and the descriptions store's
 # readers, the domain loader, plugin-db's and cJSON) are required through rpm's automatic soname dependencies, never
 # typed here; sqlite's floor above is a third-party API fact and stays
@@ -80,7 +80,7 @@ Recommends: omx-clap-host
 # with neither installed no plugin has a verdict from the store and each is qualified when it is added. Neither may hold
 # plugin-hostd's promotion, release or install
 Recommends: libplugin-qualification-db
-Recommends: plugin-qualification-records
+Recommends: plugin-qualification-db-base
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
 # runs a published benchmark installs mod-host (and jalv) itself.
@@ -100,7 +100,7 @@ Its documentation is on openmixer.org.
 Summary: Talk to plugin-hostd from your own controller without retyping its protocol
 BuildArch: noarch
 Requires: %{name}-contract = %{version}-%{release}
-# the declared protocol, <plugin-hostd/protocol.h>, which plugin-hostd.pc requires
+# the declared protocol, <plugin-hostd-protocol/surface.h>, which plugin-hostd.pc requires
 Requires: plugin-hostd-protocol-devel
 # <plugin-db/pin.h>, which plugin-hostd.pc requires
 Requires: plugin-db-devel
@@ -202,7 +202,7 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %files devel
 %license COPYING
 %doc README.md
-%{_includedir}/plugin-hostd/plugin_hostd_vocabulary.h
+%{_includedir}/plugin-hostd/vocabulary.h
 %{_datadir}/pkgconfig/plugin-hostd.pc
 %{_datadir}/plugin-hostd/probe-output.schema.json
 
@@ -225,6 +225,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_datadir}/plugin-hostd/preset.schema.json
 
 %changelog
+* Mon Dec 14 2026 Pau Aliagas <linuxnow@gmail.com> - 0.25.0-1
+- The naming standard, an incompatible change: the rendered vocabulary
+  header is vocabulary.h under plugin-hostd/, the machine codes header is
+  guarded by its path, and the headers, pc files, libraries and packages of
+  the lower layers are spelled by their standard names.
+
 * Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
 - Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
   #391 #395 #408 #409 #413 #450 #455 #470 #482

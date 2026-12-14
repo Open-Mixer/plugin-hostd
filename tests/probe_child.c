@@ -252,7 +252,7 @@ static void put_rates(const char *rates, long quantum, unsigned notes)
                    "\"warmupNsPerSampleMedian\":%g,\"blocks\":256", ns, ns + 1, ns - 1, ns + 4, ns + 2);
         if (instrument && notes)
             printf(",\"voices\":{\"held\":%u,\"basis\":\"probe\"}", notes);
-        /* the curve plugin-qualify#203 asks for: the cost at each count up to the notes held, one malformed entry dropped */
+        /* the curve plugin-qualification#203 asks for: the cost at each count up to the notes held, one malformed entry dropped */
         if (instrument && notes && r != unmeasured && getenv("PROBE_CHILD_VOICE_CURVE"))
         {
             static const unsigned counts[] = { 1, 8, 16, 32, 64 };

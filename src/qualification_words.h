@@ -24,10 +24,10 @@
  *
  * The qualification domain (contract.d/qualification/qualification.json, items QUALIFICATION_*) is plugin-qualify's:
  * this package ships no copy and no render of it. It is read once at start-up through the C loader of omx-contract
- * (libomx-domain, through domain_words_open), never in a real-time path, and refused loudly by name when it is absent or invalid.
+ * (libomx-contract-domain, through domain_words_open), never in a real-time path, and refused loudly by name when it is absent or invalid.
  */
 #include "domain_words.h"
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 #include <stddef.h>
 
 /** the domain's name */

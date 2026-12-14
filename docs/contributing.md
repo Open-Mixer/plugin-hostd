@@ -10,7 +10,7 @@ plugin-hostd is developed in the open at [Open-Mixer/plugin-hostd](https://githu
   in a clean container. A fix comes with the test that fails without it.
 - **Contracts**: `make contract-ratchet` (omx-contract's `omx-contract-ratchet`, described in its
   `docs/contract-ratchet.md`) holds every exported C function a change touches to a doc comment with `PRE:` and `POST:`
-  lines and its PRE checked (an `assert`, or `OMXC_PRE` of `<omxcontract/omx_check.h>`; `OMXC_RT_PRE` on the audio
+  lines and its PRE checked (an `assert`, or `OMXC_PRE` of `<omx_check.h>`; `OMXC_RT_PRE` on the audio
   thread, compiled out under `NDEBUG`), and every touched public Python function to a docstring with both lines. Old
   code gets its contract when it is next touched.
 - **Documentation** is the markdown under `docs/`, published at openmixer.org/projects/plugin-hostd: a page there is

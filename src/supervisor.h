@@ -36,7 +36,7 @@
 #include "conf.h"
 #include "formats.h"
 #include "proc.h"
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 /** @brief The number of instance ids: an id is valid from 0 up to, not including, this. */
 #define MAX_INSTANCE 10000

@@ -29,8 +29,8 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-#include <plugin-hostd/protocol.h>
-#include <plugin-hostd/plugin_hostd_vocabulary.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <plugin-hostd/vocabulary.h>
 
 #include "history.h"
 #include "machine.h"

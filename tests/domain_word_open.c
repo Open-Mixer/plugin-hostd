@@ -3,7 +3,7 @@
 /* domain_word_open <dir> <domain> <item> <word>: opens the domain in the installed directory <dir>
  * (omx_domain_open_at) and finds the word; exit 0 and one line on success, 1 and the reason otherwise. A test's way to
  * read an installed tree the way the loader does (tests/probe_domain.py). */
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 
 #include <stdio.h>
 

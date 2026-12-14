@@ -225,7 +225,7 @@ jobs:
             exit 1
           fi
 
-      # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: the lower layer tests
+      # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap#277: the lower layer tests
       # against nothing above it): layout pinning with require_pins 1, and a chain's crash drill, each over jack in a
       # PipeWire of its own, against the INSTALLED omx-clap-host and the fixtures omx-clap-host-tests installs (fake.clap,
       # clap_layout_pin, fake_compressor.clap, fake_state.clap, fault-14.clap, fault-0.clap, jack_identity), the omx-clap
@@ -372,7 +372,7 @@ jobs:
 
       # the OpenMixer channel: where the Build-Depends Debian does not carry (omx-clap-host-tests) come from
       # off main it reads the staging channel too: a devel wave's Build-Depends (omx-contract 0.23.x, omx-clap-core 0.35.0,
-      # plugin-db-qualification) are served there alone, and staging is pinned above the released channel
+      # plugin-qualification-db) are served there alone, and staging is pinned above the released channel
       - name: Add the OpenMixer channel
         uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
         with:
@@ -503,7 +503,7 @@ jobs:
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
-              /usr/include/plugin-hostd/plugin_hostd_vocabulary.h \
+              /usr/include/plugin-hostd/vocabulary.h \
               /usr/share/plugin-hostd/probe-output.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
@@ -725,7 +725,7 @@ jobs:
         with:
           name: plugin-hostd-ci-debs-${{ matrix.cell.suite }}-${{ matrix.cell.arch }}
 
-      # the packages Depend on the channel's (libomx-domain0, plugin-db-dev, the contract data): apt resolves the whole
+      # the packages Depend on the channel's (libomx-contract-domain0, plugin-db-dev, the contract data): apt resolves the whole
       # closure from the channel, so no list of them is kept here to fall behind the floors
       - name: Add the OpenMixer channel
         uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
@@ -743,7 +743,7 @@ jobs:
           bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb python3 \
             python3-plugin-hostd-client
           dpkg -L plugin-hostd-dev | tee dev.txt
-          grep -qx /usr/include/plugin-hostd/plugin_hostd_vocabulary.h dev.txt
+          grep -qx /usr/include/plugin-hostd/vocabulary.h dev.txt
           ! grep -q /usr/include/plugin-hostd/pin.h dev.txt
           # the protocol's headers are plugin-hostd-protocol's: no copy here
           ! grep -q '/usr/include/plugin-hostd/\(protocol\|search_paths\|plugin_hostd_host_verbs\|omx_clap_core_\)' dev.txt
@@ -912,7 +912,7 @@ jobs:
   # and a crashed member that leaves the other three playing (tools/zynthian/test-chain-round-trip.py), then each
   # sabotage red on its own check. Everything comes from the OpenMixer channel, by what it must be able to do, never
   # built from source (tests/no_pins.py): the daemon plugin-hostd with chain_get (#162), omx-clap-host 0.21.0 or later
-  # (the chain host, omx-clap-core#104) and omx-clap-host-tests with fault-14.clap and jack_identity (omx-clap-core#351).
+  # (the chain host, omx-clap#104) and omx-clap-host-tests with fault-14.clap and jack_identity (omx-clap#351).
   # A channel that lacks one fails the job by name. It is an x86_64 Fedora container: no Zynthian image, no ARM board,
   # no Zynthian UI.
   zynthian-chain:

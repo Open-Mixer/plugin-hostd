@@ -11,7 +11,7 @@
   "components": {
     "schemas": {
       "MACHINE_CLASS_FIELDS": {
-        "description": "What identifies the machine a figure was taken on (plugin-qualify#115): a verdict for a host profile reads only figures of the class it names.",
+        "description": "What identifies the machine a figure was taken on (plugin-qualification#115): a verdict for a host profile reads only figures of the class it names.",
         "x-since": "0.1.0",
         "oneOf": [
           {

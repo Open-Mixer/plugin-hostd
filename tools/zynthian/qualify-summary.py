@@ -25,7 +25,7 @@ import sys
 
 OURS = re.compile(r"^(org\.openmixer\.|urn:openmixer:)")
 
-# The three classes (plugin-qualify#196, plugin-hostd#231): a plugin that fails the RT-safety sweep is isolated, it runs
+# The three classes (plugin-qualification#196, plugin-hostd#231): a plugin that fails the RT-safety sweep is isolated, it runs
 # in a worker of its own and is never grouped with RT-safe plugins; unsuitable is only a crash, a hang, a load failure
 # or behaviour that breaks the host. A host that does not load the format, and an unmeasured sweep, are neither.
 def klass(verdict):

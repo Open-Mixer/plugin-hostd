@@ -22,6 +22,7 @@
 /* The LV2 format: how a bundle's files are found for a pin, how a worker's world is narrowed to one bundle, and what the
  * daemon answers for the instance verbs mod-host does not have. */
 
+#include <assert.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -33,12 +34,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <host-errors.h>
+#include <plugin-hostd-protocol/errors.h>
 #include <lv2/atom/atom.h>
 #include <lv2/core/lv2.h>
 #include <lv2/patch/patch.h>
-#include <mod-host.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/mod_host.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "descriptions.h"
 #include "domain_words.h"
@@ -414,7 +415,7 @@ static int bundle_ttl(const char *name)
 
 /* the plugin binaries the Turtle files of `linked` (the files the manifest links for the plugin) name for it, added to
  * `bins` once each, a name relative to the file that writes it: lilv reads a plugin's lv2:binary there too, and eq10q's
- * sapistaEQv2.lv2, lv2-stereo-mixer (plugin-qualify#274) and Dexed (its manifest names Dexed.ttl and modgui.ttl, and only
+ * sapistaEQv2.lv2, lv2-stereo-mixer (plugin-qualification#274) and Dexed (its manifest names Dexed.ttl and modgui.ttl, and only
  * Dexed.ttl names dexed.so, plugin-hostd#397) name it only there. 0; 1 when a linked file sets a base the daemon does
  * not resolve; -1 when memory ran out */
 static int linked_binaries(const char *root, const char *uri, const names_t *linked, names_t *bins)
@@ -634,21 +635,27 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
     return rc;
 }
 
-/* the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
- * files it links name (plugin-hostd#433) */
+/** the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
+ * files it links name (plugin-hostd#433)
+ *
+ * PRE: uri, search and path are not NULL; size is the room in path, more than 0.
+ * POST: 0 and path holds the bundle's one binary, or -1 and path is untouched (no bundle, no manifest, or not exactly
+ * one binary). */
 int lv2_binary(const char *uri, const char *search, char *path, size_t size)
 {
     names_t names = { NULL, 0 };
-    char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version), *manifest = NULL, decoded[PATH_MAX];
+    char *bundle, *manifest = NULL, decoded[PATH_MAX];
     size_t manifest_size = 0;
     int rc = -1;
 
+    assert(uri && search && path && size > 0);
+    bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version);
     if (!bundle)
         return -1;
     if (read_manifest(bundle, &manifest, &manifest_size) == 0 &&
         !manifest_files(manifest, manifest_size, bundle, bare(uri), &names, 1) && names.n == 0)
     {
-        /* the manifest leaves the binary to a file it links (plugin-qualify#274): the one that file names */
+        /* the manifest leaves the binary to a file it links (plugin-qualification#274): the one that file names */
         names_t linked = { NULL, 0 };
 
         if (!manifest_files(manifest, manifest_size, bundle, bare(uri), &linked, 0))

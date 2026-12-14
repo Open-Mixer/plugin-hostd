@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Print the plugin search lists, one directory per line, from plugin-hostd/search_paths.h: the one place they are
+"""Print the plugin search lists, one directory per line, from plugin-hostd-protocol/search_paths.h: the one place they are
 written (#212), a header of plugin-hostd-protocol (0.3.0 or later, before 0.4). It is read where the compiler finds it: this tree's
 include/ when a scratch copy is there, else pkg-config's plugin-hostd-protocol, else a checkout of it at PROTOCOL_DIR
 (default ../plugin-hostd-protocol). Usage: search-paths.py lv2|clap [--existing] [--env]
@@ -16,6 +16,10 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def header_path():
+    """The search_paths.h the lists are read from.
+    PRE: none (PKG_CONFIG and PROTOCOL_DIR are read from the environment when set).
+    POST: the path of the first plugin-hostd-protocol/search_paths.h of this tree's include/, pkg-config's include root
+    or PROTOCOL_DIR's include/; with none, the program exits naming the package to install."""
     dirs = [os.path.join(ROOT, "include")]
     try:
         p = subprocess.run([os.environ.get("PKG_CONFIG", "pkg-config"), "--cflags-only-I", "plugin-hostd-protocol"],
@@ -26,10 +30,10 @@ def header_path():
         dirs += [f[2:] for f in p.stdout.split() if f.startswith("-I")]
     dirs.append(os.path.join(os.environ.get("PROTOCOL_DIR", os.path.join(ROOT, "..", "plugin-hostd-protocol")), "include"))
     for d in dirs:
-        path = os.path.join(d, "plugin-hostd", "search_paths.h")
+        path = os.path.join(d, "plugin-hostd-protocol", "search_paths.h")
         if os.path.exists(path):
             return path
-    sys.exit("search-paths.py: no plugin-hostd/search_paths.h: install plugin-hostd-protocol-devel 0.3.0 or later, before 0.4")
+    sys.exit("search-paths.py: no plugin-hostd-protocol/search_paths.h: install plugin-hostd-protocol-devel 0.3.0 or later, before 0.4")
 
 
 HEADER = header_path()

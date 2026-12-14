@@ -34,10 +34,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
+#include <plugin-hostd-protocol/errors.h>
+#include <plugin-hostd-protocol/mod_host.h>
 #include <plugin-db/pin.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/utils.h>
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
@@ -2419,7 +2419,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
 static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
 static const char *plan_class(int fmt);
 /* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
- * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap-core#299) */
+ * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap#299) */
 static int g_chain_refusal;
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
@@ -6255,7 +6255,7 @@ static void add_place(const decision_t *d, int rack, char *out, size_t size)
 }
 
 /**
- * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap-core#299).
+ * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap#299).
  *
  * A chain's worker refuses a member it cannot run in series: an instrument, which has no audio input for the walk, or a
  * plugin wider than the walk. That is no safety conflict (those are refused by name before any worker is asked, decide),

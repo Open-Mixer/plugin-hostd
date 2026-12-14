@@ -10,7 +10,7 @@
 # its layout pin before each add; the host checks the layout. Exit 0 only when
 # every step held; each step is printed. Nothing here touches the PipeWire of
 # the session that runs it. It came from omx-clap-core, which tests against
-# nothing above it (omx-clap-core#277): here it runs against the installed
+# nothing above it (omx-clap#277): here it runs against the installed
 # host and the fixtures omx-clap-host-tests installs (fake.clap, clap_layout_pin).
 #
 # PLUGIN_HOSTD:        the daemon (required)
