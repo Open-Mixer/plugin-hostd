@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.24.0
+Version: 0.25.0
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -225,6 +225,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_datadir}/plugin-hostd/preset.schema.json
 
 %changelog
+* Mon Dec 14 2026 Pau Aliagas <linuxnow@gmail.com> - 0.25.0-1
+- The naming standard, an incompatible change: the rendered vocabulary
+  header is vocabulary.h under plugin-hostd/, the machine codes header is
+  guarded by its path, and the headers, pc files, libraries and packages of
+  the lower layers are spelled by their standard names.
+
 * Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
 - Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
   #391 #395 #408 #409 #413 #450 #455 #470 #482

@@ -1,3 +1,12 @@
+plugin-hostd (0.25.0) unstable; urgency=medium
+
+  * The naming standard, an incompatible change: the rendered vocabulary
+    header is vocabulary.h under plugin-hostd/, the machine codes header is
+    guarded by its path, and the headers, pc files, libraries and packages
+    of the lower layers are spelled by their standard names.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Mon, 14 Dec 2026 08:28:47 +0100
+
 plugin-hostd (0.24.0) unstable; urgency=medium
 
   * Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
