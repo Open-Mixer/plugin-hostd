@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The declaration is the one copy: change values in a scratch copy of plugin-hostd/protocol.h, and a verb in
+# The declaration is the one copy: change values in a scratch copy of plugin-hostd-protocol/surface.h, and a verb in
 # the domain plugin-hostd-protocol, the daemon's verbs that omx-contract renders (both plugin-hostd-protocol's, copied from the installed
 # library into a scratch tree, where -Iinclude finds them first), render and regenerate,
 import sys as _s; _s.stdout.reconfigure(line_buffering=True)

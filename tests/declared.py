@@ -45,7 +45,7 @@ def variable(name):
 
 
 def include_dir():
-    """the directory that holds plugin-hostd/protocol.h and mod-host.h, as the compiler finds them"""
+    """the directory that holds plugin-hostd-protocol/surface.h and mod-host.h, as the compiler finds them"""
     if installed():
         for flag in (_pkg("--cflags-only-I") or "").split():
             if os.path.exists(os.path.join(flag[2:], "plugin-hostd", "protocol.h")):

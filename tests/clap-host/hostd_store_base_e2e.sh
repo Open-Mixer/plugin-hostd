@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
 # an add whose pin comes from a records base OLDER than the store's reader starts a worker and a JACK client
-# (plugin-hostd#373, plugin-db-qualification#122): on the Zynthian Pi, records 0.1.4 left the base at user_version 2
+# (plugin-hostd#373, plugin-qualification-db#122): on the Zynthian Pi, records 0.1.4 left the base at user_version 2
 # under reader 0.1.7, which reads 4. The store was refused, no plugin had a verdict, and under first-use every add answered
 # its id and went bypassed (R-112): no worker, no JACK client, and Zynthian's add failed. Here the store is that base, one
 # record of fake.clap at its whole-file (file/1) digest with its layout pin and an omx-clap-host verdict of suitable, and

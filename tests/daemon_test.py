@@ -2151,7 +2151,7 @@ def a_clap_instance_is_routed_to_its_worker_and_its_reply_passed_through():
 
 @test
 def every_property_set_is_replayed_the_latest_per_symbol_after_the_state():
-    """the ledger keeps property_set per instance and symbol (replace-keyed, omx-clap-core#15): a respawned worker gets
+    """the ledger keeps property_set per instance and symbol (replace-keyed, omx-clap#15): a respawned worker gets
     back every symbol it was given, each its latest value, in the order the symbols were first set, after the
     checkpoint's state_load, and a checkpoint drops none of them; a refused set is not kept, a removed instance's are
     gone"""
@@ -3726,7 +3726,7 @@ def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_p
 @test
 def under_first_use_the_store_places_a_plugin_by_its_verdict():
     """first-use: a record that says in-process (suitable) lets the plugin share a worker, even with an isolated step
-    that ran it alone, which never stands over in-process (store spec 3.7, plugin-db-qualification#131); one whose
+    that ran it alone, which never stands over in-process (store spec 3.7, plugin-qualification-db#131); one whose
     isolated step stands (no verdict word beside it) says isolated, and it gets a worker of its own; a learned pin is
     not needed for either"""
     p = Plugins()
@@ -6294,7 +6294,7 @@ def a_safety_conflict_is_refused_by_name_and_moves_nothing():
 
 @test
 def a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why():
-    """omx-clap-core#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
+    """omx-clap#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
     input; a plugin wider than the walk). That is no safety conflict, so the add is not lost: under place=chain and under
     auto the plugin runs own, the reply says own with chain-refused:<the worker's code>, and the chain runs on with its
     other members. Refused as the first member of an empty rack (the order line), and as a member that joins a running

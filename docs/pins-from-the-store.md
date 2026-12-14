@@ -2,11 +2,11 @@
 
 Status: RULED by the owner 2026-11-28: the ruling of section 1, and the six rulings of section 9 on the points this spec
 put to the owner (point 7 of section 9 is decided by the coordinator, the owner to confirm), which replace the recommendations it made where they differ. Settled: this spec is law for the pins of
-plugin-hostd, plugin-db-qualification's reader, the qualification domain and plugin-qualify's sync and spool.
+plugin-hostd, plugin-qualification-db's reader, the qualification domain and plugin-qualify's sync and spool.
 
 plugin-hostd keeps no design directory since the notes moved to openmixer.org (b50718fe); this spec is the first to
 come back, because a settled spec is law and the change crosses five repositories: plugin-hostd (the reader of the
-pins, and the owner of the qualification domain), plugin-db-qualification (the store and its reader library),
+pins, and the owner of the qualification domain), plugin-qualification-db (the store and its reader library),
 plugin-hostd-protocol (the settings table) and plugin-qualify (the store's writer: the sync and the quick-check spool).
 
 ## 1. The ruling
@@ -19,8 +19,8 @@ verdicts into it are REMOVED. No compatibility path, no fallback to the file.
 
 ## 2. What the store holds, and what its reader does not give yet
 
-The store (plugin-db-qualification `schema/qualification.sql`, user_version 2; its spec
-plugin-db-qualification's `qualification-sqlite.md`, section 3.7 "Binary identity, the key's SHA-256 and the pin") already holds
+The store (plugin-qualification-db `schema/qualification.sql`, user_version 2; its spec
+plugin-qualification-db's `qualification-sqlite.md`, section 3.7 "Binary identity, the key's SHA-256 and the pin") already holds
 every fact a pin needs. **No column is missing, so no migration**:
 
 | a pin needs | the store holds it in | the reader gives it today |
@@ -75,7 +75,7 @@ The store is opened by the daemon's scope, as `qualcost` opens it: `PQDB_SCOPE_S
 otherwise; the test build opens the file `PLUGIN_HOSTD_TEST_QUALIFICATION_STORE` names. A store that cannot be opened is
 said once on stderr by its `qualification-db.*` name and gives no pin, never a start that fails.
 
-## 5. What the reader library gains (plugin-db-qualification)
+## 5. What the reader library gains (plugin-qualification-db)
 
 - `int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_pin *out)`: the words the record's pin
   carries for one host profile, `out->verdict` (`in-process`, `isolated`, `refused`, or NULL) and `out->pool` (`cores`,
@@ -145,7 +145,7 @@ remove it on upgrade.
 3. **The verdicts are read under the fixed host profile `omx-clap-host`**, with no setting, for now.
 4. **`cores` is a word of `QUALIFICATION_STEP_RESULTS`** (the qualification domain, plugin-hostd's `contract.d`, its
    `info.version` 0.1.1 to 0.1.2: its own word change). The writer stores a pool step that ended `cores`, the reader
-   returns it, and a store pin carries `pool=cores` (plugin-db-qualification's `test/test_pool_round_trip.sh`).
+   returns it, and a store pin carries `pool=cores` (plugin-qualification-db's `test/test_pool_round_trip.sh`).
 5. **The qualification domain declares the groupable reason codes once**: `QUALIFICATION_GROUPABLE_CONDITIONAL_CODES`
    (since 0.1.2). plugin-qualify's rule and the store's reader read them from the domain; no source holds a copy, and a
    test in each fails on one.
@@ -167,7 +167,7 @@ remove it on upgrade.
 
 ## 10. Red-first tests
 
-- plugin-db-qualification: `pqdb_pin_of` gives each word of the rule from fixture rows (suitable; conditional with a
+- plugin-qualification-db: `pqdb_pin_of` gives each word of the rule from fixture rows (suitable; conditional with a
   groupable reason only; conditional with another; unsuitable; unknown; not measured; an isolated step of each result;
   a pool step of each result; a refused verdict with a `cores` pool step; unpinnable; no layout); `pqdb_changed` is 0
   on an untouched store, 1 after a rename over the base, 1 after a write in place, 1 after an absent user layer appears.

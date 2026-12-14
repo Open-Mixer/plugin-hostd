@@ -15,7 +15,7 @@
 # Each word has one home (ruling R5): the verbs both hosts answer (PLUGIN_HOSTD_PROTOCOL_SHARED_VERBS,
 # PLUGIN_HOSTD_PROTOCOL_CLAP_HOST_VERBS), HOST_REPLY_CODES, HOST_TRACK_KINDS and HOST_EVENTS are plugin-hostd-protocol's, in
 # its domains plugin-hostd-protocol and host; HOSTING_WINDOW_CODES is omx-clap's, in its domain hosting (the one home of its
-# hosting codes: omx-clap-core#156). They are read from those domains in the contract directory: the first of
+# hosting codes: omx-clap#156). They are read from those domains in the contract directory: the first of
 # OMX_CONTRACT_PATH (directories that stand where contractdir stands) that holds each, else pkg-config's contractdir,
 # through omx-contract's own rebuild. omx-clap's package 3/omx-clap is read for what is left there: one of these items in
 # the package is refused by name, and one its owner's domains do not hold fails by name. Without the package the run
@@ -152,7 +152,7 @@ PROTOCOL, CLAP = "plugin-hostd-protocol", "omx-clap"
 SHARED_VERBS = ("PLUGIN_HOSTD_PROTOCOL_SHARED_VERBS", "PLUGIN_HOSTD_PROTOCOL_CLAP_HOST_VERBS")
 # the one home of each item omx-clap's package held once (ruling R5): the verbs both hosts answer, the reply codes, the
 # track kinds and the events are the protocol's (its domains plugin-hostd-protocol and host), the window codes omx-clap's
-# (its domain hosting, omx-clap-core#156); each is read from its owner's domains only
+# (its domain hosting, omx-clap#156); each is read from its owner's domains only
 HOMES = dict([(k, PROTOCOL) for k in SHARED_VERBS + ("HOST_REPLY_CODES", "HOST_TRACK_KINDS", "HOST_EVENTS")],
              HOSTING_WINDOW_CODES=CLAP)
 

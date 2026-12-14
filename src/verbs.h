@@ -30,7 +30,7 @@
 
 #include <string.h>
 
-#include <utils.h>
+#include <plugin-hostd-protocol/utils.h>
 
 /**
  * @brief The length of the verb of a command format.

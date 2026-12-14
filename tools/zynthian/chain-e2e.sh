@@ -8,7 +8,7 @@
 #   tools/zynthian/chain-e2e.sh [--round-trip] <zynthian-ui clone> <out-dir>
 #
 # Environment: PLUGIN_HOSTD (a daemon with chain_get, plugin-hostd#162), CLAP_HOST (an omx-clap-host that runs the chain
-# line, omx-clap-core#104), FAULT_CLAP_URI and CHAIN_FAULT_PARAM (a CLAP plugin that aborts on a write, and that write
+# line, omx-clap#104), FAULT_CLAP_URI and CHAIN_FAULT_PARAM (a CLAP plugin that aborts on a write, and that write
 # with %d for its instance: omx-clap-core's tests/fault-14.clap and "param_set %d 0 0.95"), PYTHON. test-chain.py
 # also takes CHAIN_LV2_URI (a stereo LV2 effect, default x42's fil4 stereo) and CHAIN_LV2_PATH (its LV2 path, default the plugin-hostd
 # default list, tools/search-paths.py lv2), CHAIN_CLAP_URI (a stereo CLAP effect). --round-trip takes JACK_IDENTITY (omx-clap-core's

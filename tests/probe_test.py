@@ -433,7 +433,7 @@ def an_instrument_point_carries_the_notes_it_held_and_an_untimed_rate_has_no_cos
     valid(doc)
     check(doc["grid"][0]["cost"]["voices"] == {"held": 8, "basis": "probe"}, "--hold 8 is the count held: %s" % doc["grid"][0])
     check(all("voiceCurve" not in g.get("cost", {}) for g in doc["grid"]), "a child that times one count gives no curve: %s" % doc["grid"])
-    # plugin-qualify#203: the cost at each count held, carried into each point; an entry that is not a count and its
+    # plugin-qualification#203: the cost at each count held, carried into each point; an entry that is not a count and its
     # two figures is left out
     code, doc, _, _, _ = run(rates=None, extra=("--probe-notes", "32"),
                              env={"PROBE_CHILD_INSTRUMENT": "1", "PROBE_CHILD_VOICE_CURVE": "1", "PROBE_CHILD_UNMEASURED_RATE": str(untimed)})

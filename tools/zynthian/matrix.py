@@ -37,7 +37,7 @@ snapshot, so the matrix starts only after that run. --wait-idle polls every 5 mi
 /root/omx-stress-* was written in the last 10 minutes, so the run never overlaps another lane's measurement.
 
 What a cell does not measure: the per-block cost of the plugin at that rate and quantum (the probe measures 512-frame
-blocks only, plugin-qualify#193); the CSV holds JACK's DSP load and the host processes' CPU instead.
+blocks only, plugin-qualification#193); the CSV holds JACK's DSP load and the host processes' CPU instead.
 """
 import argparse
 import csv

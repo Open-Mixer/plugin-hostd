@@ -25,7 +25,7 @@
 #ifndef MACHINE_H
 #define MACHINE_H
 
-#include <omxcontract/omx_domain.h>
+#include <omx_domain.h>
 #include <plugin-hostd/machine_codes.h>
 #include <stddef.h>
 

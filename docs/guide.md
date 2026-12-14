@@ -106,7 +106,7 @@ protocol for a reader of another host, mod-host's verbs on plugin-hostd and the 
 [doc/protocol.md](https://github.com/Open-Mixer/plugin-hostd-protocol/blob/main/doc/protocol.md).
 
 What it declares is installed with that library's development package (`plugin-hostd-protocol-devel`,
-`libplugin-hostd-protocol-dev`): the header `<plugin-hostd/protocol.h>` with the placement syntax, the error codes, the
+`libplugin-hostd-protocol-dev`): the header `<plugin-hostd-protocol/surface.h>` with the placement syntax, the error codes, the
 feedback events, the settings and the verbs (`pkg-config --cflags plugin-hostd-protocol`); the one verb table, its
 grammar, and the protocol and mod-host's as JSON (`pkg-config --variable=table`, `grammar`, `protocoljson` and
 `modhostjson` of `plugin-hostd-protocol`). The verbs the daemon adds are its package of omx-contract's contract
@@ -208,7 +208,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `require_pins` | 1  | 1: add admits only a plugin that has a pin (see pin_mode), its files hashed before any worker sees it, and a plugin of a format whose pin holds only in a world of its own gets a worker of its own, its world the plugin's files (a default that resolves to a pool is placed own); 0: no pin is checked |
 <!-- END GENERATED protocol:config -->
 
-Where plugins are searched is written once, in `include/plugin-hostd/search_paths.h`. The LV2 default is Zynthian's own
+Where plugins are searched is written once, in `include/plugin-hostd-protocol/search_paths.h`. The LV2 default is Zynthian's own
 `LV2_PATH` order (`/usr/lib/lv2`, `/usr/lib/<multiarch>/lv2`, `/usr/local/lib/lv2`, `/usr/local/lib/<multiarch>/lv2`)
 and then the lib64 folders; the CLAP rule is CLAP's own, `$CLAP_PATH`, then `~/.clap`, then `/usr/lib/clap`. A site adds
 its own folders in `lv2_extra` (a Zynthian image: `/zynthian/zynthian-plugins/lv2` and the like), searched after
@@ -226,7 +226,7 @@ release.
 with, and exits: one `<key> TAB <source> TAB <value>` line each for `lv2_path` and `clap_path` (source `file`, `env` or
 `default`) and `lv2_extra` (`file`, or `default` for none), then `lv2` and `clap` with the source `effective`, the lists
 as searched (`lv2_path` then `lv2_extra`, `~` expanded under `$HOME`). plugin-qualify scans those lists and keeps none
-of its own (plugin-qualify#9). A list whose source is `env` or `default` is what a daemon started from the same
+of its own (plugin-qualification#9). A list whose source is `env` or `default` is what a daemon started from the same
 environment searches; one written in the file is what every daemon reading that file searches. The benchmark and the
 scripts of `tools/zynthian/` use `tools/search-paths.py lv2|clap [--existing] [--env]`, the defaults and the variables
 without the file.
@@ -386,7 +386,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
+`libomx-panel-db`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store
@@ -419,7 +419,7 @@ Notes are played the same way, by a controller that is not a jack client (a web 
 network): `note_input` says whether an instance takes notes, and `note_on`, `note_off` and `all_notes_off` reach its
 worker unchanged once the daemon has checked their words. A worker answers them from the plugin's note input. mod-host
 takes no notes on its socket, so for an LV2 instance on mod-host the daemon answers all four `-514`, and the plugin is
-played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap-core#122).
+played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap#122).
 
 MPE reaches an instrument through its worker's jack MIDI input as it is played: no verb sets a zone. A controller (or
 Zynthian's channel-ALL switch) sends MPE's configuration message, RPN 6 on channel 1 or 16, and omx-clap-host's one
@@ -430,7 +430,7 @@ and controller 74 as per-note `TUNING`, `PRESSURE` and `BRIGHTNESS` expressions 
 declares no MPE (every LV2 instrument through the adapter, Pianoteq's included) gets MIDI 1.0's downgrade, every member
 channel merged onto the zone's master. The `test-clap-host-mpe` target (BUILDING.md) proves it through the daemon under a private JACK2 on
 the dummy driver at 48, 96 and 192 kHz, reading the worker's note trace (`OMX_CLAP_NOTE_TRACE`, which the daemon's
-environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap-core#322).
+environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap#322).
 
 MIDI 2.0 input (#363). JACK MIDI carries MIDI 1.0 bytes only, so on a JACK-only machine such as a Zynthian a MIDI 2.0
 controller reaches a plugin cut to 7 bits, with no per-note pitch or controllers. omx-clap-host can read the
@@ -480,7 +480,7 @@ line, the latest per property, and a respawned mod-host gets each after the stat
 A file a plugin's saved state names (a sampler's sample, a kit, an SFZ) is kept portable by the worker, never by the
 daemon: `state_save <dir>` and `state_load <dir>` name the folder, and the daemon neither reads nor rewrites a state.
 omx-clap-host's LV2 adapter stores a file under that folder relative to it, and a file under one of the data roots its
-environment declares as `<name>/<path>`, resolved at the load under the root as it is then (omx-clap-core#349,
+environment declares as `<name>/<path>`, resolved at the load under the root as it is then (omx-clap#349,
 lv2-as-clap-adapter spec §6.5): `OMX_CLAP_PATH_ROOTS`, one `<name>=<absolute directory>` a line, set where the daemon is
 started and inherited by every worker it starts, a respawned one included. A Zynthian's plugin-hostd engine sets it from
 the same table its snapshots name files by (zynthian-ui's `zynthian_portable_path.py`), so a moved data root, or a USB
@@ -495,7 +495,7 @@ A plugin with a window or a surface of its own tells its host when the user take
 moves values by itself, and suggests a remote page. Its worker writes `param_gesture`, mod-host's `param_set` and
 `remote_page_suggest` on its feedback port, and the daemon relays them as written, in order (events below). If the
 worker dies, or the instance is removed, while a gesture is held, the daemon ends the gesture itself, so no control
-stays held at the controller. omx-clap-host writes these lines from Open-Mixer/omx-clap-core#87 on.
+stays held at the controller. omx-clap-host writes these lines from Open-Mixer/omx-clap#87 on.
 
 <!-- BEGIN GENERATED protocol:instance-verbs -->
 | verb | arguments | reply | meaning |

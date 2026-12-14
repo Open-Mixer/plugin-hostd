@@ -24,16 +24,16 @@
  * died of.
  *
  * The ids come from the protocol header's own lists (PHD_PROBE_REASONS, PHD_PROBE_OUTCOMES, PHD_PROBE_STEPS) and, for the
- * signals, the domain's own codes header (include/plugin-hostd/probe_codes.h, the render of PROBE_SIGNALS); the word of
+ * signals, the domain's own codes header (include/plugin-hostd-protocol/probe_codes.h, the render of PROBE_SIGNALS); the word of
  * an id is the domain's word at the id's place, read once at start-up, so no word is a literal of the probe.
  */
 
 #ifndef PROBE_WORDS_H
 #define PROBE_WORDS_H
 
-#include <omxcontract/omx_domain.h>
-#include <plugin-hostd/probe_codes.h>
-#include <plugin-hostd/protocol.h>
+#include <omx_domain.h>
+#include <plugin-hostd-protocol/probe_codes.h>
+#include <plugin-hostd-protocol/surface.h>
 #include <signal.h>
 #include <stddef.h>
 

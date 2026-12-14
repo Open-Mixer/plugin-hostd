@@ -457,7 +457,7 @@
         ]
       },
       "QUALIFICATION_RESOURCE_MEMORY_PHASES": {
-        "description": "When a plugin's memory is read, per instance (plugin-qualify#114): after instantiate, after activate, at rest after processing, with notes held, and for a second instance, so a shared one-time load is told apart from the per-instance cost.",
+        "description": "When a plugin's memory is read, per instance (plugin-qualification#114): after instantiate, after activate, at rest after processing, with notes held, and for a second instance, so a shared one-time load is told apart from the per-instance cost.",
         "x-since": "0.1.0",
         "oneOf": [
           {
@@ -513,7 +513,7 @@
         ]
       },
       "QUALIFICATION_RESOURCE_BUDGET_SCOPES": {
-        "description": "What a host profile's budget for a resource is counted over (plugin-qualify#114, #115): one plugin instance, or the whole console.",
+        "description": "What a host profile's budget for a resource is counted over (plugin-qualification#114, #115): one plugin instance, or the whole console.",
         "x-since": "0.1.0",
         "oneOf": [
           {

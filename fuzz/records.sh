@@ -14,7 +14,7 @@
 #
 # A record changes a file of this tree and nothing else: OSS Verify applies each record in a work directory that holds
 # this repository only, so a record that changes an installed header (plugin-hostd-protocol's
-# include/plugin-hostd/protocol.h) cannot be applied there. Such a record is red here too.
+# include/plugin-hostd-protocol/surface.h) cannot be applied there. Such a record is red here too.
 #
 # Usage: FUZZ_BUILD=build/fuzz FUZZ_CC=clang PROTOCOL_CFLAGS=... PIN_CFLAGS=... PROTOCOL_LIBS=... records.sh
 set -u

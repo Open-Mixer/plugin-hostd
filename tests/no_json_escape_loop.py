@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The JSON string literals of the daemon and the probe are spelled by omx-contract's one writer,
-# <omxcontract/omx_json_write.h> (omx_json_escape_byte, omx_json_write_string, omx_json_string; RFC 8259: a quote and a
+# <omx_json_write.h> (omx_json_escape_byte, omx_json_write_string, omx_json_string; RFC 8259: a quote and a
 # backslash backslashed, a byte below 0x20 as \b \t \n \f \r or \u00XX, everything else as it is). No C file of this tree
 # carries an escape loop of its own: a `\u%04x` format, a \u00 escape written byte by byte or as a literal, the writer's
 # switch copied (a `case '"':` that writes a backslash), or a copy of the writer's functions under their names. A loop that
@@ -20,7 +20,7 @@ import sys
 import tempfile
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-HEADER = "omxcontract/omx_json_write.h"
+HEADER = "omx_json_write.h"
 
 MARKS = [
     (re.compile(r'\\\\u%0?\d*[xX]'), "a \\u%04x format: a JSON escape spelled with printf"),

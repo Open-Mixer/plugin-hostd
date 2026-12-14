@@ -172,7 +172,7 @@ What reports the core
 The CLAP thread pool
 --------------------
 
-omx-clap-host's pool of helper threads (`--thread-pool=qualified|off|on`, omx-clap-core#395) sizes itself from the
+omx-clap-host's pool of helper threads (`--thread-pool=qualified|off|on`, omx-clap#395) sizes itself from the
 worker's affinity mask: N cores, N - 1 helpers. Under `spread` that mask is the audio cores, so a Pi 5 with three audio
 cores gives a pool two helpers. The pool is the plugin's qualification's to give, never a global switch,
 and it travels in the plugin's pin as the word `pool=cores` (or `pool=off`) after the verdict:

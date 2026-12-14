@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
-# A chain behind plugin-hostd, its crash drill, end to end (omx-clap-core#104, its docs/chain.md), in a PipeWire of its
+# A chain behind plugin-hostd, its crash drill, end to end (omx-clap#104, its docs/chain.md), in a PipeWire of its
 # own: the daemon with the installed omx-clap-host as its CLAP worker declares a chain of three, comp
 # (fake_compressor.clap: -6 dB on a block peaking at 0.1 or more, so its place shows), gain (fault-14.clap: in x gain,
 # and an abort() on a gain of 0.9 or more once it has run 200 blocks) and pad (fault-0.clap, -20 dB), the fixtures
@@ -16,7 +16,7 @@
 #
 # The references run in a second omx-clap-host of their own, outside the daemon, fed from the same cycles
 # (jack_identity). Exit 0 only when every step held; each step is printed. It came from omx-clap-core, which tests
-# against nothing above it (omx-clap-core#277): here it runs against the installed host, never a checkout of it.
+# against nothing above it (omx-clap#277): here it runs against the installed host, never a checkout of it.
 #
 # PLUGIN_HOSTD:        the daemon (required)
 # OMX_CLAP_HOST:       the worker (default the installed omx-clap-host)

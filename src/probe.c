@@ -76,10 +76,10 @@
 
 #include <linux/capability.h>
 
-#include <omxdsp/omxdsp_definitions.h>
-#include <omxcontract/omx_vocabulary.h>
+#include <omx-dsp/definitions.h>
+#include <omx_vocabulary.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 #if PHD_PROBE_FORMAT_MAJOR != 2
 /* the cost unit is "nsPerSample", omx-contract's RESOURCE_UNITS id: that is format 2 (plugin-hostd#269), so a header
  * of another major would write a document its schema refuses */
@@ -1931,7 +1931,7 @@ static void put_voice_curve(sb_t *b, const cJSON *curve, double percentile)
 }
 
 /* the cost arm's figures at one rate, as that rate's point carries them: nanoseconds per sample, and for an instrument
- * the notes it held and, when the child timed several counts, the cost at each (voiceCurve, plugin-qualify#203); a rate
+ * the notes it held and, when the child timed several counts, the cost at each (voiceCurve, plugin-qualification#203); a rate
  * the arm did not time (an unmeasuredReason in place of the figures) gets no cost, never a neighbour's */
 static void put_cost(sb_t *b, const cJSON *cost, const char *rate)
 {
