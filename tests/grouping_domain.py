@@ -6,7 +6,7 @@
 # test of the sorting pass row V17:
 #   a. golden: planner_reason_word, the planner's real read (compiled against the committed vocabulary header), gives the
 #      16 reasons frozen from data/grouping.json at 2235c68, in that order, and the domain holds them with their groups
-#   b. the committed include/plugin-hostd/plugin_hostd_vocabulary.h is the render of the domain, byte for byte (the
+#   b. the committed include/plugin-hostd/vocabulary.h is the render of the domain, byte for byte (the
 #      render with --with-domain for each domain), and data/grouping.json is gone
 #   c. sabotage: a scratch domain with no-pin renamed no-pin-x renders a header whose planner_reason_word says no-pin-x,
 #      and with PLUGIN_HOSTD_GROUPING_REASONS removed from a scratch domain the planner does not build
@@ -24,7 +24,7 @@ from domain_render import env, render
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOMAIN = os.path.join(ROOT, "contract.d", "plugin-hostd", "grouping", "grouping.json")
-HEADER = os.path.join(ROOT, "include", "plugin-hostd", "plugin_hostd_vocabulary.h")
+HEADER = os.path.join(ROOT, "include", "plugin-hostd", "vocabulary.h")
 GOLDEN = [  # data/grouping.json at 2235c68: (word, group)
     ("refused", "final"), ("no-pin", "final"), ("no-verdict", "retry"), ("verdict-isolated", "final"),
     ("format-world", "final"), ("history-crashed", "final"), ("history-xruns", "final"), ("cost-over", "final"), ("sibling", "final"),
@@ -78,7 +78,7 @@ out = tempfile.mkdtemp(prefix="grouping-out-")
 rc, msg = render(os.path.join(ROOT, "contract.d"), out)
 with open(HEADER, "rb") as f:
     committed = f.read()
-got = open(os.path.join(out, "plugin_hostd_vocabulary.h"), "rb").read() if rc == 0 else b""
+got = open(os.path.join(out, "plugin-hostd", "vocabulary.h"), "rb").read() if rc == 0 else b""
 check(rc == 0 and got == committed, "b. the committed vocabulary header is the domain's render, byte for byte %s" % ("" if rc == 0 else msg))
 check(not os.path.exists(os.path.join(ROOT, "data", "grouping.json")), "b. data/grouping.json, the old source, is gone")
 shutil.rmtree(out)
@@ -97,13 +97,13 @@ try:
     inc = os.path.join(scratch, "include")
     os.makedirs(os.path.join(inc, "plugin-hostd"))
     shutil.copytree(os.path.join(ROOT, "include", "plugin-hostd"), os.path.join(inc, "plugin-hostd"), dirs_exist_ok=True)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     words, err = planner_words(inc) if rc == 0 else (None, msg)
     check(words is not None and words[1] == "no-pin-x", "c. a renamed word in a scratch domain is planner_reason_word's: %s %s" % (words and words[1], err))
     del sab["components"]["schemas"]["PLUGIN_HOSTD_GROUPING_REASONS"]
     with open(os.path.join(cd, "plugin-hostd", "grouping", "grouping.json"), "w") as f:
         json.dump(sab, f, indent=2)
-    rc, msg = render(cd, os.path.join(inc, "plugin-hostd"))
+    rc, msg = render(cd, inc)
     words, err = planner_words(inc) if rc == 0 else (None, msg)
     check(words is None, "c. without PLUGIN_HOSTD_GROUPING_REASONS in a scratch domain the planner does not build: %s" % (words or "refused"))
 finally:

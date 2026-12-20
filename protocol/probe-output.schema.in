@@ -113,6 +113,32 @@
             "runner"
           ]
         },
+        "request": {
+          "description": "what the runner was asked to run: the rates in the order the child was given them, the quantum and the blocks; with the plugin's file and id, the command that replays the run",
+          "type": "object",
+          "required": [
+            "rates",
+            "quantum"
+          ],
+          "additionalProperties": false,
+          "properties": {
+            "rates": {
+              "type": "array",
+              "items": {
+                "type": "integer",
+                "minimum": 1
+              }
+            },
+            "quantum": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "blocks": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
+        },
         "realtime": {
           "$ref": "#/$defs/realtime"
         },
@@ -867,6 +893,10 @@
         "rate": {
           "type": "integer"
         },
+        "fromRate": {
+          "type": "integer",
+          "description": "the rate the instance was activated at before this step (a reactivation: deactivate, then activate at rate)"
+        },
         "quantum": {
           "type": "integer"
         },
@@ -1073,7 +1103,7 @@
               }
             },
             "voiceCurve": {
-              "description": "An instrument's: its cost at each count of notes held (1, 8, 16, 32, 64 up to what it can hold), so an estimate scales by the voices a patch sounds (plugin-qualify#203). Format 1.4.",
+              "description": "An instrument's: its cost at each count of notes held (1, 8, 16, 32, 64 up to what it can hold), so an estimate scales by the voices a patch sounds (plugin-qualification#203). Format 1.4.",
               "type": "array",
               "minItems": 1,
               "items": {

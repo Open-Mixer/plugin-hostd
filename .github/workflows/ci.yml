@@ -16,6 +16,13 @@ name: ci
 
 on:
   workflow_dispatch:
+    inputs:
+      # CI protocol rule 2: the suites the change reaches, chosen by the preflight's fast tier from .omx/test-select;
+      # `all`, the default, runs every suite. A suite is a guarded step below.
+      tests:
+        description: "the suites to run: all, none, or the names of guarded steps"
+        required: false
+        default: all
 
 permissions:
   contents: read
@@ -80,14 +87,17 @@ jobs:
   # the guards (`make sabotage`, SABOTAGE_SHARD=<k>/4): the whole table in one job was 55 minutes on ubuntu-latest and
   # over 70 on the ARC runners, past the 90 of this job (plugin-hostd train run 48441965150, cancelled twice). The cut
   # reads the table alone, so the four together are every arm once (tests/sabotage_pool_test.py), and the cells are 1 .. n
-  # of the n SABOTAGE_SHARD names (tests/ci_guards.py). A pull request runs cell 0 alone.
+  # of the n SABOTAGE_SHARD names (tests/ci_guards.py). Every run, a pull request included, runs all the cells.
   test:
     name: ${{ matrix.shard == 0 && 'build and test' || format('break every guard on purpose, shard {0} of 4', matrix.shard) }}
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
+    # the suites the change reaches (CI protocol rule 2): `all` unless a pull request's fast tier passes fewer
+    env:
+      OMX_TESTS: ${{ inputs.tests || 'all' }}
     strategy:
       fail-fast: false
       matrix:
-        shard: ${{ fromJSON(github.event_name == 'pull_request' && '[0]' || '[0, 1, 2, 3, 4]') }}
+        shard: ${{ fromJSON('[0, 1, 2, 3, 4]') }}
     # 45: ~12 minutes of setup and build, then either the tests (~10 minutes) or a quarter of the ~600 arms (~11 a minute
     # on a 4-core runner, the jack arms one at a time), ~20 minutes on the slower ARC runners
     timeout-minutes: 45
@@ -158,35 +168,56 @@ jobs:
       # the daemon against workers that die on cue, then the declaration: the generated files are current, the JSON
       # satisfies its schema, a C consumer compiles against the installed header, and changing the declaration in a
       # scratch copy moves the daemon and the docs
+      # make test, in the three groups the Makefile names (TEST_WORDS, TEST_SOAK, the rest): together every prerequisite of
+      # test, each a suite of its own, so a change runs the groups it reaches (CI protocol rule 2, .omx/test-select)
+      - name: Test the vocabulary, contract and domain words, and the files generated from them
+        if: matrix.shard == 0
+        # the container holds the grant: a real-time or memory-lock arm of the probe test that cannot be taken fails
+        env:
+          PROBE_REQUIRE_REALTIME: "1"
+        run: |
+          case " $OMX_TESTS " in *" all "*|*" test-words "*) ;; *) echo "NOT SELECTED: test-words"; exit 0 ;; esac
+          make $(make -s print-test-words)
+
       - name: Test the daemon against workers that die on cue, and the declared protocol
         if: matrix.shard == 0
         # the container holds the grant: a real-time or memory-lock arm of the probe test that cannot be taken fails
         env:
           PROBE_REQUIRE_REALTIME: "1"
-        run: make test
+        run: |
+          case " $OMX_TESTS " in *" all "*|*" test-rest "*) ;; *) echo "NOT SELECTED: test-rest"; exit 0 ;; esac
+          make $(make -s print-test-rest)
+
+      - name: Soak the socket, sweep the allocations, time the daemon under load
+        if: matrix.shard == 0
+        # the container holds the grant: a real-time or memory-lock arm of the probe test that cannot be taken fails
+        env:
+          PROBE_REQUIRE_REALTIME: "1"
+        run: |
+          case " $OMX_TESTS " in *" all "*|*" test-soak "*) ;; *) echo "NOT SELECTED: test-soak"; exit 0 ;; esac
+          make $(make -s print-test-soak)
 
       # the package as a reader of the installed contract directory reads it: install-contract into a staging directory,
       # then the installed omx-contract (the builddep above) validates it with its own tables and omx-clap-core's; red on
       # any table its schema refuses, and red when the command is absent (#165)
       - name: Validate the staged contract directory with the installed omx-contract
         if: matrix.shard == 0
-        run: make check-contract-dir
+        run: |
+          case " $OMX_TESTS " in *" all "*|*" check-contract-dir "*) ;; *) echo "NOT SELECTED: check-contract-dir"; exit 0 ;; esac
+          make check-contract-dir
 
-      # panel_get on the wire: the installed omx-clap-scan (0.31.2 or later, which the test checks) reads the panel of a
-      # plugin of omx-plugins-clap that publishes one and of omx-clap-host-tests' fake compressor, which publishes none
-      - name: Test panel_get against the installed scanner and real plugins
+      # panel_get on the wire: the installed omx-clap-scan reads the panel and the parameter contract of
+      # omx-clap-host-tests' curve plugin, which publishes both, and of its fake compressor, which publishes no panel. A
+      # test lives in the repo of what it checks, on fixtures, never on omx-plugins (owner ruling 2026-12-17; the round
+      # trip of the published omx-plugins is omx-plugins' own CI, read by host-neutral readers)
+      - name: Test panel_get against the installed scanner and the fixture plugins
         if: matrix.shard == 0
         run: |
-          bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-contract
-          make test-panel-wire
-
-      # the round trip of the published omx-plugins (owner 2026-12-03): it no longer builds against plugin-hostd, so
-      # this probe scans both of its installed faces back and compares each with its published descriptor
-      - name: Round-trip the published omx-plugins through the probe
-        if: matrix.shard == 0
-        run: |
-          bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-lv2 omx-plugins-contract
-          make test-omx-plugins-round-trip
+          case " $OMX_TESTS " in *" all "*|*" test-panel-wire "*) ;; *) echo "NOT SELECTED: test-panel-wire"; exit 0 ;; esac
+          set -euo pipefail
+          make test-panel-wire 2>&1 | tee test-panel-wire.log
+          grep -qx 'ok   panel_get_answers_the_scans_panel_and_null_for_a_plugin_that_publishes_none' test-panel-wire.log \
+            || { echo "::error::the panel_get test did not run"; exit 1; }
 
       # mod-host itself, the LV2 worker, from the OpenMixer channel, with the patches Open-Mixer/.github carries. The
       # floor is the first build whose ports listen on 127.0.0.1 unless told otherwise (11.3).
@@ -208,10 +239,12 @@ jobs:
       - name: Test the daemon with real workers over jack, CLAP and LV2
         if: matrix.shard == 0
         run: |
+          case " $OMX_TESTS " in *" all "*|*" test-jack "*) ;; *) echo "NOT SELECTED: test-jack"; exit 0 ;; esac
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
           export JACK_METER_SOURCE=/usr/libexec/omx-clap-host/tests/jack_meter_source
           export FAKE_CLAP=/usr/libexec/omx-clap-host/tests/fake.clap
+          export FAKE_CURVE_CLAP=/usr/libexec/omx-clap-host/tests/fake_curve.clap
           make tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so
           export MOD_HOST=/usr/bin/mod-host LV2_DIR=$PWD/tests LV2_URI=urn:plugin-hostd:test:stereo
           export LV2_BUNDLE=plugin-hostd-fixture.lv2 LV2_PARAM=gain
@@ -220,12 +253,14 @@ jobs:
             for t in mod_host_scenarios_pass_unchanged_with_an_lv2_worker lv2_own_worker_sees_one_bundle_and_replays_after_a_kill; do
               grep -qx "ok   $t" test-jack.log || { echo "the LV2 step $t did not run"; exit 1; }
             done
+            grep -qx "ok   dynamics_and_eq_curves_are_omx_curve_points_over_their_values_and_survive_a_kill" test-jack.log \
+              || { echo "the curve test did not run"; exit 1; }
           else
             echo "::error::test-jack did not run: this runner refuses a private user and pid namespace with its own /proc"
             exit 1
           fi
 
-      # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: the lower layer tests
+      # omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap#277: the lower layer tests
       # against nothing above it): layout pinning with require_pins 1, and a chain's crash drill, each over jack in a
       # PipeWire of its own, against the INSTALLED omx-clap-host and the fixtures omx-clap-host-tests installs (fake.clap,
       # clap_layout_pin, fake_compressor.clap, fake_state.clap, fault-14.clap, fault-0.clap, jack_identity), the omx-clap
@@ -234,6 +269,7 @@ jobs:
       - name: Test omx-clap-host behind the daemon, pins and a chain's crash drill
         if: matrix.shard == 0
         run: |
+          case " $OMX_TESTS " in *" all "*|*" test-clap-host "*) ;; *) echo "NOT SELECTED: test-clap-host"; exit 0 ;; esac
           set -euo pipefail
           bounded-install dnf install -y --setopt=retries=10 jq
           rpm -q omx-clap-host omx-clap-host-tests
@@ -247,15 +283,16 @@ jobs:
       # a shard's cell skips the tests above, so it installs here what they install before the guards run over it
       - name: The packages the tests above install
         if: matrix.shard != 0
-        run: bounded-install dnf install -y --setopt=retries=10 omx-plugins-clap omx-plugins-lv2 omx-plugins-contract jq
+        run: bounded-install dnf install -y --setopt=retries=10 jq
 
-      # every guard broken on purpose, one shard of the table a cell: push to main, tags and dispatch, never a pull
-      # request (owner ruling 2026-11-09; tests/ci_guards.py holds it there)
+      # every guard broken on purpose, one shard of the table a cell, on every run, a pull request included (owner
+      # ruling 2026-12-09, replacing 2026-11-09's "never a pull request"; tests/ci_guards.py holds it ungated)
       - name: Break every guard on purpose
-        if: github.event_name != 'pull_request' && matrix.shard != 0
+        if: matrix.shard != 0
         env:
           SABOTAGE_SHARD: ${{ matrix.shard }}/4
         run: |
+          case " $OMX_TESTS " in *" all "*|*" sabotage "*) ;; *) echo "NOT SELECTED: sabotage"; exit 0 ;; esac
           set -euo pipefail
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
           export JACK_METER_SOURCE=/usr/libexec/omx-clap-host/tests/jack_meter_source
@@ -280,6 +317,12 @@ jobs:
   probe-cap:
     name: the probe's real-time arm under CAP_SYS_NICE
     runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
+    # the suites the change reaches (CI protocol rule 2): `all` unless a pull request's fast tier passes fewer
+    env:
+      OMX_TESTS: ${{ inputs.tests || 'all' }}
+      # the capability route needs CAP_SYS_NICE HONOURED, which a rootless container cannot give (the kernel checks it against
+      # the initial user namespace): a runner that reads OMX_NEEDS runs this job only on a rootful runtime, or names it not run
+      OMX_NEEDS: cap:SYS_NICE
     timeout-minutes: 30
     container:
       image: fedora:45
@@ -325,11 +368,16 @@ jobs:
         env:
           PROBE_REQUIRE_REALTIME: "1"
         run: |
+          case " $OMX_TESTS " in *" all "*|*" test-probe "*) ;; *) echo "NOT SELECTED: test-probe"; exit 0 ;; esac
           set -euo pipefail
           grep -q '^CapEff:' /proc/self/status
           capeff=$(sed -n 's/^CapEff:[[:space:]]*//p' /proc/self/status)
           test $(( (0x$capeff >> 23) & 1 )) -eq 1 || { echo "this container holds no CAP_SYS_NICE"; exit 1; }
           test $(( (0x$capeff >> 24) & 1 )) -eq 0 || { echo "this container holds CAP_SYS_RESOURCE: the rlimit route would be measured"; exit 1; }
+          # sched_setscheduler checks CAP_SYS_NICE against the initial user namespace: a rootless container shows the bit
+          # in CapEff and the kernel ignores it, so the arm would measure the rlimit route, or none, and not this one
+          awk 'END { exit !(NR == 1 && $1 == 0 && $2 == 0 && $3 == 4294967295) }' /proc/self/uid_map \
+            || { echo "this container is in a user namespace (rootless): its CAP_SYS_NICE is not honoured, the capability route cannot be measured here"; cat /proc/self/uid_map; exit 1; }
           for t in with_the_grant_the_measurement_runs_fifo_at_the_highest_priority \
                    a_describe_child_keeps_the_memory_lock_and_rt_time_the_runner_was_started_with; do
             ONLY=$t make test-probe 2>&1 | tee "probe-$t.log"
@@ -341,6 +389,9 @@ jobs:
     needs: checks
     if: needs.checks.outputs.deb-count != '0'
     runs-on: ${{ matrix.cell.runner }}
+    # the suites the change reaches (CI protocol rule 2): `all` unless a pull request's fast tier passes fewer
+    env:
+      OMX_TESTS: ${{ inputs.tests || 'all' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -348,8 +399,10 @@ jobs:
         cell: ${{ fromJSON(needs.checks.outputs.deb) }}
     container:
       image: ${{ matrix.cell.image }}
-      # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own
-      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+      # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own. jackd puts a
+      # 107 MB segment in /dev/shm and locks it: the engine's default 64 MiB /dev/shm made it die with "Cannot lock down
+      # 107341340 byte memory area (Cannot allocate memory)" before any test ran
+      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined --shm-size=256m
     steps:
       # every package manager call below runs bounded (tools/bounded-install.sh): a hung mirror is a fast red
       # naming it, never a hang to timeout-minutes. The wrapper is fetched first and copied onto PATH, since
@@ -372,7 +425,7 @@ jobs:
 
       # the OpenMixer channel: where the Build-Depends Debian does not carry (omx-clap-host-tests) come from
       # off main it reads the staging channel too: a devel wave's Build-Depends (omx-contract 0.23.x, omx-clap-core 0.35.0,
-      # plugin-db-qualification) are served there alone, and staging is pinned above the released channel
+      # plugin-qualification-db) are served there alone, and staging is pinned above the released channel
       - name: Add the OpenMixer channel
         uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
         with:
@@ -403,6 +456,7 @@ jobs:
       # step fails.
       - name: Test the daemon with a real worker over JACK2's jackd
         run: |
+          case " $OMX_TESTS " in *" all "*|*" test-jack2 "*) ;; *) echo "NOT SELECTED: test-jack2"; exit 0 ;; esac
           export FAKE_COMPRESSOR_CLAP=/usr/libexec/omx-clap-host/tests/fake_compressor.clap
           export JACK_METER_SOURCE=/usr/libexec/omx-clap-host/tests/jack_meter_source
           export FAKE_CLAP=/usr/libexec/omx-clap-host/tests/fake.clap
@@ -489,6 +543,8 @@ jobs:
             grep -q 'libplugin-hostd-protocol.so.0' requires.txt
             # the protocol library is required through its soname (above), never by a typed name or floor
             grep -qx "plugin-hostd-contract = $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" requires.txt
+            # the qualification domain the daemon and the probe read: plugin-qualification-contract's, at deps.txt's floor
+            grep -qx "plugin-qualification-contract >= $(awk '$1 == "plugin-qualification-contract" {print $3}' packaging/deps.txt)" requires.txt
             rpm -qp --recommends "$rpm" | tee recommends.txt
             grep -q '^(\?omx-clap-host' recommends.txt
             # mod-host runs LV2 only when lv2_worker names it, and is the benchmark's H3: suggested, never recommended
@@ -497,13 +553,13 @@ jobs:
             grep -qx mod-host suggests.txt
           done
           # the development package: the vocabulary of data/, its pkg-config file, the schema of the probe output
-          # (a preset file's schema is a contract, plugin-hostd-contract's); the protocol's headers and JSON are
+          # (a preset file's schema is omx-clap-contract's domain omx-clap/preset); the protocol's headers and JSON are
           # plugin-hostd-protocol's and never here
           for rpm in rpms/plugin-hostd-devel-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
-              /usr/include/plugin-hostd/plugin_hostd_vocabulary.h \
+              /usr/include/plugin-hostd/vocabulary.h \
               /usr/share/plugin-hostd/probe-output.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
@@ -514,31 +570,21 @@ jobs:
             grep -qE '^plugin-hostd-protocol-devel( >= [0-9][^ ]*)?$' requires.txt
             grep -qE '^plugin-db-devel( >= [0-9][^ ]*)?$' requires.txt
           done
-          # the contract package: the contract directory's files, which readers read at run time, and the schema of a
-          # preset file, which a program writing presets reads without the development package (omx-plugins), noarch
+          # the contract package: the contract directory's files, which readers read at run time, noarch (the schema of a
+          # preset file is omx-clap-contract's domain omx-clap/preset since 0.26.0, owner ruling 2026-12-18)
           for rpm in rpms/plugin-hostd-contract-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/omx-contract/contract.d/plugin-hostd/MANIFEST.json \
               /usr/share/omx-contract/contract.d/machine/machine.json \
-              /usr/share/omx-contract/contract.d/qualification/qualification.json \
               /usr/share/omx-contract/contract.d/plugin-hostd/grouping/grouping.json \
               /usr/share/omx-contract/contract.d/plugin-hostd/history/history.json \
-              /usr/share/omx-contract/contract.d/plugin-hostd/clap/clap.json \
-              /usr/share/omx-contract/contract.d/plugin-hostd/lv2/lv2.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/ca.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/de.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/es.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/fr.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/it.json \
               /usr/share/omx-contract/contract.d/machine/catalogs/pt.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/ca.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/de.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/es.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/fr.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/it.json \
-              /usr/share/omx-contract/contract.d/qualification/catalogs/pt.json \
-              /usr/share/plugin-hostd/preset.schema.json \
               /usr/share/doc/plugin-hostd-contract/README.md /usr/share/licenses/plugin-hostd-contract/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
           done
@@ -725,7 +771,7 @@ jobs:
         with:
           name: plugin-hostd-ci-debs-${{ matrix.cell.suite }}-${{ matrix.cell.arch }}
 
-      # the packages Depend on the channel's (libomx-domain0, plugin-db-dev, the contract data): apt resolves the whole
+      # the packages Depend on the channel's (libomx-contract-domain0, plugin-db-dev, the contract data): apt resolves the whole
       # closure from the channel, so no list of them is kept here to fall behind the floors
       - name: Add the OpenMixer channel
         uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
@@ -743,7 +789,7 @@ jobs:
           bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb python3 \
             python3-plugin-hostd-client
           dpkg -L plugin-hostd-dev | tee dev.txt
-          grep -qx /usr/include/plugin-hostd/plugin_hostd_vocabulary.h dev.txt
+          grep -qx /usr/include/plugin-hostd/vocabulary.h dev.txt
           ! grep -q /usr/include/plugin-hostd/pin.h dev.txt
           # the protocol's headers are plugin-hostd-protocol's: no copy here
           ! grep -q '/usr/include/plugin-hostd/\(protocol\|search_paths\|plugin_hostd_host_verbs\|omx_clap_core_\)' dev.txt
@@ -753,9 +799,9 @@ jobs:
           test "$(dpkg-deb -f debs/plugin-hostd-contract_*.deb Architecture)" = all
           dpkg -L plugin-hostd-contract | tee contract.txt
           grep -qx "/usr/share/omx-contract/contract.d/plugin-hostd/MANIFEST.json" contract.txt
-          # the format tables are domains, none of them under plugin-hostd/formats any more
-          ! grep -q "/contract.d/plugin-hostd/formats" contract.txt
-          for d in grouping history clap lv2; do
+          # the format tables are omx-clap's domains omx-clap/clap and omx-clap/lv2: none of them here any more
+          ! grep -q "/contract.d/plugin-hostd/\(formats\|clap\|lv2\)" contract.txt
+          for d in grouping history; do
             grep -qx "/usr/share/omx-contract/contract.d/plugin-hostd/$d/$d.json" contract.txt
           done
           # no Breaks, Replaces or Conflicts between our own packages (owner rule 2026-11-16)
@@ -830,6 +876,8 @@ jobs:
         shell: bash
     container:
       image: ${{ matrix.cell.image }}
+      # jackd -d dummy locks ~107 MB of shared memory: the default 64 MB /dev/shm kills it with a bus error
+      options: --shm-size=256m
     steps:
       # every package manager call below runs bounded (tools/bounded-install.sh): a hung mirror is a fast red
       # naming it, never a hang to timeout-minutes. The wrapper is fetched first and copied onto PATH, since
@@ -904,95 +952,37 @@ jobs:
           done
           ls -l /tmp/state/plugin-hostd/qualify 2>/dev/null || true
 
-  # The spike's Zynthian engine (tools/zynthian/spike-engine.sh reads its patch from the commit it was last changed at;
-  # the engine that ships is Open-Mixer/zynthian-ui's), applied to zynthian-ui at its pin,
-  # declares a chain of three omx-plugins members (omx-strip and omx-limiter CLAP, omx-delay LV2 on the adapter row)
-  # over the chain verb, and the real omx-clap-host runs it in a PipeWire of its own: each member's gain and delay
-  # measured on the chain's output in the declared order, chain_get's read-back, a removal that forms the chain again
-  # and a crashed member that leaves the other three playing (tools/zynthian/test-chain-round-trip.py), then each
-  # sabotage red on its own check. Everything comes from the OpenMixer channel, by what it must be able to do, never
-  # built from source (tests/no_pins.py): the daemon plugin-hostd with chain_get (#162), omx-clap-host 0.21.0 or later
-  # (the chain host, omx-clap-core#104) and omx-clap-host-tests with fault-14.clap and jack_identity (omx-clap-core#351).
-  # A channel that lacks one fails the job by name. It is an x86_64 Fedora container: no Zynthian image, no ARM board,
-  # no Zynthian UI.
+  # The Zynthian chain, on the Zynthian (plugin-hostd#11, owner 2026-12-14): the job runs in host mode on the Raspberry Pi 5
+  # at pi.0cs.lan (Debian trixie aarch64), on the Forgejo runner labelled host-rpi (capacity 1; it yields while a bench
+  # holds the Pi's lock /root/pi-busy, and this job never removes that lock). A real chain of omx-plugins members on this
+  # run's plugin-hostd, run by omx-clap-host in a PipeWire of its own: each member's gain and delay measured on the chain's
+  # output in the declared order, chain_get's read-back, a removal that forms the chain again and a crashed member that
+  # leaves the other three playing (tools/zynthian/test-chain-round-trip.py), then each sabotage red on its own check.
+  # The daemon is this run's arm64 deb (the deb job's artifact), put on the Zynthian by the one privileged helper the
+  # runner's playbook ships (tools/zynthian/pi-chain-on-debs.sh: previous versions recorded, restore armed first, this run's
+  # bytes proved, previous versions ALWAYS restored). Everything else is the channel's debs, by what it must be able to do,
+  # never built from source (tests/no_pins.py): omx-clap-host 0.21.0 or later (the chain host, omx-clap#104),
+  # omx-clap-host-tests with fault-14.clap and jack_identity (omx-clap#351), omx-plugins-clap and omx-plugins-lv2.
+  # libjack is PipeWire's (owner rule 2026-12-09). A package the channel lacks fails the job by name; there is no container
+  # and no other distribution to fall back on, so the job waits for the Pi's runner rather than run anywhere else.
   zynthian-chain:
-    name: a Zynthian chain of omx-plugins members, run by omx-clap-host, its audio measured member by member
-    runs-on: ${{ github.event.pull_request.head.repo.fork && 'ubuntu-latest' || vars.OMX_RUNNER || 'ubuntu-latest' }}
+    name: a Zynthian chain of omx-plugins members on the Pi, run by omx-clap-host, its audio measured member by member
+    needs: [changes, checks, deb]
+    if: needs.changes.outputs.packages == 'true' && contains(needs.checks.outputs.deb, '"arm64"')
+    runs-on: host-rpi
     timeout-minutes: 45
-    container:
-      image: fedora:45
-      # the chain runs the daemon and its workers in a user, net, pid and mount namespace of their own
-      options: --cap-add SYS_ADMIN --security-opt seccomp=unconfined --security-opt apparmor=unconfined --security-opt systempaths=unconfined
+    defaults:
+      run:
+        shell: bash
     steps:
-      # every package manager call below runs bounded (tools/bounded-install.sh): a hung mirror is a fast red
-      # naming it, never a hang to timeout-minutes. The wrapper is fetched first and copied onto PATH, since
-      # the job's own checkout cleans every file it does not track.
-      - uses: actions/checkout@v4
-        with:
-          path: .ci-tools
-          sparse-checkout: tools/bounded-install.sh
-          sparse-checkout-cone-mode: false
-      - name: The bounded package manager wrapper
-        run: install -m 0755 .ci-tools/tools/bounded-install.sh /usr/local/bin/bounded-install && rm -rf .ci-tools
-      # pipewire-jack-audio-connection-kit before the channel's packages: the libjack.so.0 omx-clap-host, plugin-hostd and
-      # jack_identity load is then PipeWire's, never JACK2's, which looks for a jackd that does not run here. lilv-libs:
-      # omx-clap-host opens liblilv-0.so.0 itself at its first LV2 add (dlopen, no rpm requirement), without it every LV2
-      # add answers hosting.no-realisation
-      # and the rpm job's build tools: the daemon under test is built here, from this checkout
-      - name: Install the tools
-        run: |
-          bounded-install dnf install -y --setopt=install_weak_deps=False git dnf5-plugins python3 pipewire pipewire-utils \
-            pipewire-jack-audio-connection-kit lilv-libs iproute util-linux procps-ng \
-            rpm-build gcc make openssl-devel cjson-devel tar gzip pipewire-jack-audio-connection-kit-devel
-
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
 
-      - name: The Open-Mixer channel
-        uses: Open-Mixer/.github/.github/actions/add-openmixer@openmixer-v1
+      - uses: actions/download-artifact@v4
         with:
-          # a pull request into devel, or a dispatch off main (devel, a devel-wave head), builds against the staging channel
-          staging: ${{ (startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
-          # a pull request into devel, or a dispatch off main, in a wave reads that wave's devel channel above staging (Open-Mixer/.github#329)
-          devel-channel: ${{ ((startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && vars.OMX_DEVEL_CHANNEL || '' }}
-          devel-base: ${{ ((startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && vars.OMX_DEVEL_BASE || '' }}
-
-      # the daemon under test is this run's, as the rpm job builds it (which runs on tags and dispatch alone): installed
-      # by name, dnf takes the channel's, and with the omx-clap-host floor it does not meet it cannot install at all
-      - uses: Open-Mixer/.github/.github/actions/wave-deps@openmixer-v1
-
-      - uses: Open-Mixer/.github/.github/actions/build-rpm@openmixer-v1
-
-      - name: Install this run's daemon, and the worker, its fixtures and the members from the Open-Mixer channel
-        run: |
-          set -euo pipefail
-          # the scripts read the plugin search lists from plugin-hostd-protocol's header (tools/search-paths.py)
-          bounded-install dnf install -y --setopt=install_weak_deps=False --setopt=retries=10 \
-            ./rpms/plugin-hostd-[0-9]*.x86_64.rpm ./rpms/plugin-hostd-contract-[0-9]*.noarch.rpm \
-            omx-clap-host \
-            omx-clap-host-tests omx-plugins-clap omx-plugins-lv2 plugin-hostd-protocol-devel pkgconf-pkg-config
-          rpm -q plugin-hostd omx-clap-host omx-clap-host-tests omx-plugins-clap omx-plugins-lv2
-          # the daemon installed is the one built above, not a served one
-          built=$(rpm -qp --qf '%{NEVRA}' ./rpms/plugin-hostd-[0-9]*.x86_64.rpm)
-          test "$(rpm -q --qf '%{NEVRA}' plugin-hostd)" = "$built" || {
-            echo "::error::the installed plugin-hostd is $(rpm -q plugin-hostd), not this run's $built"; exit 1; }
-          # the daemon names its verbs in plugin-hostd-protocol's JSON from 0.16.0, in its own before
-          for json in /usr/share/plugin-hostd-protocol/plugin-hostd.json /usr/share/plugin-hostd/protocol.json; do
-            [ ! -e "$json" ] || break
-          done
-          grep -q '"chain_get"' "$json" || {
-            echo "::error::this run's plugin-hostd has no chain_get (#162)"; exit 1; }
-          for f in /usr/libexec/omx-clap-host/tests/fault-14.clap /usr/libexec/omx-clap-host/tests/jack_identity \
-                   /usr/lib/clap/omx-strip.clap /usr/lib/clap/omx-limiter.clap /usr/lib64/lv2/omx-delay.lv2/manifest.ttl; do
-            test -e "$f" || { echo "::error::the channel's packages lack $f"; exit 1; }
-          done
-          for b in /usr/bin/omx-clap-host /usr/bin/plugin-hostd /usr/libexec/omx-clap-host/tests/jack_identity; do
-            lib=$(ldd "$b" | sed -n 's/^\s*libjack\.so\.0 => \(\S*\) .*/\1/p')
-            test -z "$lib" || rpm -qf "$lib" | grep -q '^pipewire-jack' || {
-              echo "::error::$b loads $lib of $(rpm -qf "$lib"), not PipeWire's libjack"; exit 1; }
-          done
-          ldconfig -p | grep -q 'liblilv-0\.so\.0 ' || { echo "::error::no liblilv-0.so.0 for omx-clap-host's LV2 adds"; exit 1; }
+          name: plugin-hostd-ci-debs-trixie-arm64
+          path: ${{ runner.temp }}/run-artifact
 
       # the commit spike-engine.sh applies the patch to, read from the script
       - name: Fetch zynthian-ui at spike-engine.sh's commit
@@ -1000,29 +990,23 @@ jobs:
           set -euo pipefail
           sha=$(sed -n 's/^ZUI_SHA=\([0-9a-f]\{40\}\)$/\1/p' tools/zynthian/spike-engine.sh)
           test -n "$sha"
-          git init -q /tmp/zynthian-ui
-          git -C /tmp/zynthian-ui fetch -q --depth 1 https://github.com/zynthian/zynthian-ui "$sha"
-          git -C /tmp/zynthian-ui checkout -q FETCH_HEAD
+          rm -rf "$RUNNER_TEMP/zynthian-ui"
+          git init -q "$RUNNER_TEMP/zynthian-ui"
+          git -C "$RUNNER_TEMP/zynthian-ui" fetch -q --depth 1 https://github.com/zynthian/zynthian-ui "$sha"
+          git -C "$RUNNER_TEMP/zynthian-ui" checkout -q FETCH_HEAD
           git config --global --add safe.directory '*'
           # the round trip runs in a namespace with no network: the spike's patch is read here, before it
           . tools/zynthian/spike-engine.sh
-          curl -fsSL --retry 5 -o /tmp/zynthian_engine_plugind.patch "$SPIKE_PATCH_URL"
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zynthian_engine_plugind.patch" "$SPIKE_PATCH_URL"
 
-      - name: The chain round trip, then break every guard on purpose
+      # install this run's debs, run the round trip, restore the previous versions (always): one script, one trap
+      - name: The chain round trip on the Zynthian with this run's debs, then break every guard on purpose
+        env:
+          OMX_ZYNTHIAN_HELPER: sudo -n /usr/local/sbin/omx-zynthian-debs
         run: |
           set -euo pipefail
-          export PLUGIN_HOSTD=/usr/bin/plugin-hostd CLAP_HOST=/usr/bin/omx-clap-host
-          export JACK_IDENTITY=/usr/libexec/omx-clap-host/tests/jack_identity
-          export FAULT_CLAP_URI='clap:/usr/libexec/omx-clap-host/tests/fault-14.clap#org.openmixer.fault.14'
-          export CHAIN_FAULT_PARAM='param_set %d 0 0.95'
-          export SPIKE_ENGINE_PATCH=/tmp/zynthian_engine_plugind.patch
-          if unshare --user --map-root-user --net --pid --fork --mount-proc true; then
-            tools/zynthian/chain-e2e.sh --round-trip /tmp/zynthian-ui /tmp/round-trip 2>&1 | tee round-trip.log
-            grep -qx 'ROUND TRIP PASS: 0 failed' round-trip.log || { echo "the round trip did not pass"; exit 1; }
-          else
-            echo "::error::the round trip did not run: this runner refuses a private user and pid namespace with its own /proc"
-            exit 1
-          fi
+          tools/zynthian/pi-chain-on-debs.sh "$RUNNER_TEMP/run-artifact/debs" -- tools/zynthian/pi-chain-job.sh \
+            "$RUNNER_TEMP/zynthian-ui" "$RUNNER_TEMP/zynthian_engine_plugind.patch" "$RUNNER_TEMP/round-trip"
 
   # The release workflow as a tag would run it, publishing nothing: both architectures build through the
   # shared workflow and an unsigned tree is assembled. The caller grants what the called workflow may ask
@@ -1043,3 +1027,11 @@ jobs:
       staging: ${{ (startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main') }}
       channel-level: ${{ ((startsWith(github.event_name, 'pull_request') && github.base_ref == 'devel') || (github.event_name == 'workflow_dispatch' && github.ref != 'refs/heads/main')) && vars.OMX_DEVEL_CHANNEL || '' }}
 
+  # every site that writes the version, listed once in version-sites.txt (the list ops devel-bump.py raises)
+  version-sites:
+    name: the version agrees everywhere it is written
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: Open-Mixer/.github/.github/actions/version-sites@openmixer-v1

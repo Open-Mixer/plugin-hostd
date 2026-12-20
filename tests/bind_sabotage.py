@@ -10,7 +10,7 @@ exe, fake, cc, cflags, objs, libs = sys.argv[1:7]
 
 ARMS = [
     ("the default is every address",
-     [("include/plugin-hostd/protocol.h", '#define PHD_DEFAULT_BIND_ADDRESS      "127.0.0.1"', '#define PHD_DEFAULT_BIND_ADDRESS      "0.0.0.0"')]),
+     [("include/plugin-hostd-protocol/surface.h", '#define PHD_DEFAULT_BIND_ADDRESS      "127.0.0.1"', '#define PHD_DEFAULT_BIND_ADDRESS      "0.0.0.0"')]),
     ("the library is not told the address",
      [("src/main.c", "socket_set_bind_address(g_conf.bind_address) != 0 ||", "")]),
     ("the feedback port listens on every address",

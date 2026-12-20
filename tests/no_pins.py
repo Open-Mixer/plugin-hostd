@@ -24,6 +24,11 @@ WORKFLOW_PINS = [
 ]
 
 
+# what git would not commit is not the tree's: its own store, and the copy omx-preflight puts in the tree (.omx-preflight/,
+# its dotgithub carries the shared .github's pins.txt); the same set as plugin-hostd-protocol's tools/search-paths-ratchet.py
+NEVER = {".git", ".omx-preflight"}
+
+
 def workflow_files(root):
     d = os.path.join(root, ".github", "workflows")
     return [os.path.join(d, f) for f in sorted(os.listdir(d))] if os.path.isdir(d) else []
@@ -33,9 +38,8 @@ def scan(root):
     """every finding as 'path:line what'"""
     found = []
     for name in ("pins.txt", ".gitmodules"):
-        for base, _, files in os.walk(root):
-            if ".git" in base.split(os.sep):
-                continue
+        for base, dirs, files in os.walk(root):
+            dirs[:] = [d for d in dirs if d not in NEVER]
             if name in files:
                 found.append("%s exists" % os.path.relpath(os.path.join(base, name), root))
     for path in workflow_files(root):
@@ -167,6 +171,20 @@ def main():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("ok   the scan sees every planted kind of pin (%d findings in the scratch tree)" % len(seen))
+    # what git would not commit is not the tree's: the preflight's copy of the shared .github (with its pins.txt) is
+    # skipped, while a pins.txt the tree carries is still seen
+    tmp = tempfile.mkdtemp(prefix="no-pins-skip.", dir=os.environ.get("TMPDIR") or ROOT)
+    try:
+        for d in (os.path.join(tmp, ".omx-preflight", "dotgithub", ".github"), os.path.join(tmp, ".github")):
+            os.makedirs(d)
+            open(os.path.join(d, "pins.txt"), "w").write("x\n")
+        seen = scan(tmp)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if seen != [".github/pins.txt exists"]:
+        print("FAIL the scan reads what the preflight puts in the tree, or misses the tree's own pins file: %s" % seen)
+        return 1
+    print("ok   the scan skips the preflight's .omx-preflight/ and still sees the tree's own pins file")
     failed = 0
     for f in scan(ROOT):
         print("FAIL pin: %s" % f)

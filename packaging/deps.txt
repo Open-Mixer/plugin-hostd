@@ -1,0 +1,12 @@
+# packaging/deps.txt: the versioned dependencies of plugin-hostd, rendered by Open-Mixer/.github's deps-render into
+# packaging/plugin-hostd.spec and debian/control (render.sh --write; CI runs --check). Format: render.sh's header.
+# <rpm name>  <deb name>  <floor>  [<ceiling> | -]
+#
+# the domain qualification, read by the daemon and the probe from the installed contract directory: shipped by
+# plugin-qualification-contract since the qualification recut's W2 (plugin-qualification#10), whose package took the
+# files with a moved: relation; floor-only, as every one of our packages
+plugin-qualification-contract  plugin-qualification-contract  0.26.0
+# the SQLite the qualification store's reader asks for (its pkg-config file), at the floor the spec and the control stated
+# before this file
+sqlite-devel                   libsqlite3-dev                 3.37.0
+sqlite-libs                    libsqlite3-0                   3.37.0

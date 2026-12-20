@@ -58,7 +58,7 @@ by `format-mixed`, by the host's `chain_members` (plugin-hostd#398, `chain:<rack
 sum (section 7(e): a chain over the period cannot be saved by a cut, so `auto` refuses it). A **sibling**, a source by its
 descriptor or a member the live graph shows taking no rack member's output, never joins the open chain: it gets a client
 of its own in the rack. An instrument heading its effects is the chain's first member, not a sibling: `[I F F]` is one
-chain, Zynthian's today. A **layer** (omx-clap-core#303) and a **parallel branch** are siblings. The words are the domain
+chain, Zynthian's today. A **layer** (omx-clap#303) and a **parallel branch** are siblings. The words are the domain
 `plugin-hostd/grouping` ([contract.d](../contract.d/plugin-hostd/grouping/grouping.json)); `sibling` is 0.2.0's.
 
 ### 2.2 Worker packing: which clients share a process

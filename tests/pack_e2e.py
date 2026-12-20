@@ -12,11 +12,12 @@ import os, re, signal, sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import Daemon, check, resp, run_tests, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
 PROBE = os.environ["PLUGIN_HOSTD_PROBE"]
-STRESS = "clap:%s#org.plugin-hostd.test.stress" % os.environ["STRESS_CLAP"]
+STRESS = clap_address(os.environ["STRESS_CLAP"], "org.plugin-hostd.test.stress")
 CRASH = 0   # the stress plugin's crash parameter: a write above 0.5 aborts in process
 TESTS = []
 

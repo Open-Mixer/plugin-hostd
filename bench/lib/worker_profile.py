@@ -53,6 +53,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import bench  # noqa: E402  (Control, free_port, descendants: the bench's one copy of each)
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 PLACES = ("own", "chain", "pool", "auto")
 STRIP_GRP = ("omx-comp", "omx-drive", "omx-delay", "omx-drive", "omx-comp")
@@ -92,7 +93,7 @@ def clap_id(path):
 def scenario(name, clap_dir):
     """[(uri, rack)] of a scenario, in add order, rack None for an add with no rack; pre: name is a scenario of the
     module docstring"""
-    clap = lambda b: "clap:%s#%s" % (os.path.join(clap_dir, b + ".clap"), clap_id(os.path.join(clap_dir, b + ".clap")))
+    clap = lambda b: clap_address(os.path.join(clap_dir, b + ".clap"), clap_id(os.path.join(clap_dir, b + ".clap")))
     if name in ("strip16", "strip96"):
         return [(clap("omx-strip"), 1)] * int(name[5:])
     if name == "grp16":
@@ -107,8 +108,8 @@ def scenario(name, clap_dir):
     if name == "sb3":
         return [(SETBFREE, None)] * 3
     if name == "tpool":
-        return [("clap:%s#%s" % (os.path.join(clap_dir, "fake_pool.clap"), POOL_ID), 1),
-                ("clap:%s#%s" % (os.path.join(clap_dir, "fake.clap"), GAIN_ID), 1)]
+        return [(clap_address(os.path.join(clap_dir, "fake_pool.clap"), POOL_ID), 1),
+                (clap_address(os.path.join(clap_dir, "fake.clap"), GAIN_ID), 1)]
     sys.exit("worker_profile: no scenario %s" % name)
 
 

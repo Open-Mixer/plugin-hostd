@@ -813,6 +813,7 @@ class FakeDaemon:
         self.before_place, self.auto_as = before_place, auto_as  # a daemon before #354; where its auto places
         self.pool_max = {}
         self.inst = {}  # instance -> place
+        self.row = {}  # instance -> its worker row: lv2 for an lv2: uri, else clap (a pool is per row, as pool_worker's)
         self.log = []
         daemon = self
 
@@ -851,14 +852,17 @@ class FakeDaemon:
             else:
                 place = w[3] if len(w) > 3 else "own"
                 place = "own" if place == "default" else place
+            row = "lv2" if w[1].startswith("lv2:") else "clap"
             if place.startswith("pool:"):
                 name = place[5:]
                 cap = self.pool_max.get(name, 8)
                 k = 1
-                while sum(1 for p in self.inst.values() if p == (place if k == 1 else "%s#%d" % (place, k))) >= cap:
+                while sum(1 for i, p in self.inst.items()
+                          if p == (place if k == 1 else "%s#%d" % (place, k)) and self.row[i] == row) >= cap:
                     k += 1
                 place = place if k == 1 else "%s#%d" % (place, k)
             self.inst[int(w[2])] = self.pool_as if self.pool_as and place.startswith("pool:") else place
+            self.row[int(w[2])] = row
             return "resp %s" % w[2] + (" " + placed if placed else "")
         if w[0] == "pool_config":
             self.pool_max[w[1]] = int(w[2])
@@ -891,11 +895,11 @@ class FakeDaemon:
         if w[0] == "worker_list":
             workers = {}
             for i, place in sorted(self.inst.items()):
-                key = place if place.startswith(("chain:", "pool:")) and not (
+                key = (place, self.row.get(i, "clap")) if place.startswith(("chain:", "pool:")) and not (
                     self.pool_apart and place.startswith("pool:")) else "own%d" % i
-                workers.setdefault(key, (place, []))[1].append(i)
-            recs = ["%d:%d:clap:up:%d:qualified:%s:%s" % (n, 1000 + n, 1 + n % 3, place, ",".join(map(str, ids)))
-                    for n, (place, ids) in enumerate(workers.values())]
+                workers.setdefault(key, (place, self.row.get(i, "clap"), []))[2].append(i)
+            recs = ["%d:%d:%s:up:%d:qualified:%s:%s" % (n, 1000 + n, row, 1 + n % 3, place, ",".join(map(str, ids)))
+                    for n, (place, row, ids) in enumerate(workers.values())]
             return "resp 0 " + " ".join(recs)
         return "resp -902"
 
@@ -1001,7 +1005,33 @@ class PoolAdd(unittest.TestCase):
                 host.add("lv2:urn:x%d" % i, i, "pool:fx")
             with self.assertRaises(bench.Failed) as cm:
                 host.pooled_all([0, 1], bench.POOL_MAX)
-            self.assertIn("not 1 of pool:fx", str(cm.exception))
+            self.assertIn("not pool:fx holding [0, 1]", str(cm.exception))
+        finally:
+            d.close()
+
+    def test_a_pool_of_two_rows_runs_a_worker_per_row(self):
+        # cvp16 on the Pi 2026-12-15: 12 CLAP and 4 LV2 members of pool:fx are three workers (8 + 4 CLAP, 4 LV2), and
+        # the row is measured, not failed as "3 workers up of 2 wanted"
+        d = FakeDaemon(isolated=[])
+        try:
+            host = daemon_host(d, self)
+            for i in range(16):
+                host.add(("lv2:urn:calf" if i % 4 == 1 else "clap:/c#comp"), i, "pool:fx")
+            ws = host.pooled_all(list(range(16)), bench.POOL_MAX)
+            self.assertEqual(sorted((w[2], w[4], len(w[5])) for w in ws),
+                             [("clap", "pool:fx", 8), ("clap", "pool:fx#2", 4), ("lv2", "pool:fx", 4)])
+        finally:
+            d.close()
+
+    def test_a_row_past_its_max_in_one_worker_fails(self):
+        d = FakeDaemon(isolated=[])
+        try:
+            host = daemon_host(d, self)
+            d.pool_max["fx"] = 100  # the daemon ignores the bench's 8: one CLAP worker holds 12
+            for i in range(12):
+                host.add("clap:/c#comp", i, "pool:fx")
+            with self.assertRaisesRegex(bench.Failed, "at most 8 each"):
+                host.pooled_all(list(range(12)), bench.POOL_MAX)
         finally:
             d.close()
 
@@ -1057,52 +1087,31 @@ class Grouping(unittest.TestCase):
         finally:
             d.close()
 
-    def test_the_pool_takes_the_shareable_members_the_plan_left_alone(self):
+    def test_the_grouping_pool_adds_the_isolated_own_and_the_rest_into_the_pool(self):
+        # the plan verb is an observer now (moves nothing): the grouping pool is placed at the adds, its isolated
+        # members own beside it (Pi 2026-12-15, grp16 "plan: 16 workers up of 2 wanted")
+        d = FakeDaemon(isolated=[2, 4])
+        fake = types.SimpleNamespace(args=types.SimpleNamespace(pool="shared"))
+        fake.pool_name = lambda k: bench.Runner.pool_name(fake, k)
+        try:
+            host = daemon_host(d, self)
+            host.replies, host.predates_place, host.own_fallback = [], False, set()
+            for i, u in enumerate(self.uris):
+                host.add(u, i, bench.Runner.placement(fake, "H2", "pool", True, 0, i in {2, 4}), rack=1)
+            ws = host.pooled_all([0, 1, 3, 5], bench.POOL_MAX, "fx", 2)
+            self.assertEqual(sorted(w[4] for w in ws), ["own", "own", "pool:fx"])
+            self.assertEqual((d.inst[2], d.inst[4]), ("own", "own"))
+        finally:
+            d.close()
+
+    def test_a_grouping_pool_whose_isolated_member_joined_it_fails(self):
         d = FakeDaemon(isolated=[2, 4])
         try:
             host = daemon_host(d, self)
             for i, u in enumerate(self.uris):
-                host.add(u, i)
-            segs, pooled = host.declare_pool(list(range(6)), self.uris, alone={2, 4})
-            self.assertEqual(segs, [[0, 1], [2], [3], [4], [5]])
-            self.assertEqual(pooled, [3, 5], "the isolated members stay out of the pool")
-            self.assertEqual(d.inst[3], "pool:fx")
-            self.assertEqual(d.inst[5], "pool:fx")
-            self.assertEqual(d.inst[2], "own")
-            self.assertIn("add clap:/c#comp 3 pool:fx", d.log)
-        finally:
-            d.close()
-
-    def test_a_pool_the_daemon_split_is_failed(self):
-        d = FakeDaemon(isolated=[2, 4], pool_apart=True)
-        try:
-            host = daemon_host(d, self)
-            for i, u in enumerate(self.uris):
-                host.add(u, i)
+                host.add(u, i, "pool:fx")  # the isolated ones too: the pins were not honoured
             with self.assertRaises(bench.Failed):
-                host.declare_pool(list(range(6)), self.uris, alone={2, 4})
-        finally:
-            d.close()
-
-    def test_a_pool_under_another_name_is_failed(self):
-        d = FakeDaemon(isolated=[2, 4], pool_as="pool:other")
-        try:
-            host = daemon_host(d, self)
-            for i, u in enumerate(self.uris):
-                host.add(u, i)
-            with self.assertRaisesRegex(bench.Failed, "pool:fx holds"):
-                host.declare_pool(list(range(6)), self.uris, alone={2, 4})
-        finally:
-            d.close()
-
-    def test_a_pool_of_one_is_not_a_pool(self):
-        d = FakeDaemon(isolated=[2, 3, 4])
-        try:
-            host = daemon_host(d, self)
-            for i, u in enumerate(self.uris):
-                host.add(u, i)
-            with self.assertRaisesRegex(bench.Failed, "left 1 shareable"):
-                host.declare_pool(list(range(6)), self.uris, alone={2, 3, 4})
+                host.pooled_all([0, 1, 3, 5], bench.POOL_MAX, "fx", 2)
         finally:
             d.close()
 
@@ -1183,6 +1192,17 @@ class Placements(unittest.TestCase):
         self.assertTrue(host.predates_place)
         self.assertEqual(host.replies, [])
 
+    def test_an_auto_add_the_daemon_refuses_fails_the_row_and_is_never_read_as_a_daemon_before_place(self):
+        """the Pi 2026-12-15: cvp16's Calf members answered -501 to place=auto and the row re-added them `default`
+        (own), said "predates place=auto" and published 5 workers as auto's. Only -902 (the line is not known) is a
+        daemon before #354; any other refusal of auto is the daemon's fault and fails the row by its reply"""
+        d, host = self.daemon()
+        d.reply = lambda line: d.log.append(line) or "resp -501"
+        with self.assertRaisesRegex(bench.Failed, "resp -501"):
+            host.add("lv2:http://calf.sourceforge.net/plugins/Compressor", 1, "place=auto", rack=1)
+        self.assertEqual(d.log, ["add lv2:http://calf.sourceforge.net/plugins/Compressor 1 to 1 place=auto"])
+        self.assertFalse(host.predates_place)
+
     def test_an_explicit_place_that_is_refused_fails_the_row(self):
         d, host = self.daemon()
         d.reply = lambda line: "resp -546 pool own needs-isolation"
@@ -1201,20 +1221,19 @@ class Placements(unittest.TestCase):
         d, host = self.daemon()
         for i in range(6):
             host.add("clap:/c#comp", i, "pool:fx")  # the daemon's own max (8): one worker, where 4 a pool was asked
-        with self.assertRaisesRegex(bench.Failed, "1 workers up of 2 wanted"):
+        with self.assertRaisesRegex(bench.Failed, "at most 4 each"):
             host.pooled_all(list(range(6)), 4, "fx")
 
-    def test_two_strips_plan_into_one_shared_pool(self):
+    def test_two_strips_add_into_one_shared_pool(self):
         uris = ["clap:/c#comp", "clap:/x#drive", "clap:/c#comp", "clap:/x#drive", "clap:/c#comp", "clap:/x#drive",
                 "clap:/c#comp", "clap:/x#drive"]
         d, host = self.daemon()
-        d.isolated = {1, 3, 5, 7}
+        fake = types.SimpleNamespace(args=types.SimpleNamespace(pool="shared"))
+        fake.pool_name = lambda k: bench.Runner.pool_name(fake, k)
         for i, u in enumerate(uris):
-            host.add(u, i)
-        _, first = host.declare_pool([0, 1, 2, 3], uris, {1, 3}, "fx", 8, 1, 4)
-        _, second = host.declare_pool([4, 5, 6, 7], uris, {5, 7}, "fx", 8, 2, len(host.workers()) - 4, first)
-        self.assertEqual((first, second), ([0, 2], [4, 6]))
-        pool = [w for w in host.workers() if w[4] == "pool:fx"]
+            host.add(u, i, bench.Runner.placement(fake, "H2", "pool", True, i // 4, i % 2 == 1), rack=i // 4 + 1)
+        ws = host.pooled_all([0, 2, 4, 6], 8, "fx", 4)
+        pool = [w for w in ws if w[4] == "pool:fx"]
         self.assertEqual(sorted(pool[0][5]), [0, 2, 4, 6], "one pool holds both strips' shareable members")
 
     def test_the_runner_names_the_placement_of_each_mode(self):
@@ -1223,7 +1242,8 @@ class Placements(unittest.TestCase):
         place = lambda mode, grouping=False, strip=0: bench.Runner.placement(fake, "H2", mode, grouping, strip)
         self.assertEqual([place(m) for m in ("individual", "chain-add", "pool-add", "pool", "auto", "chain", "plan")],
                          ["own", "chain:1", "pool:fx", "place=pool:fx", "place=auto", None, None])
-        self.assertIsNone(place("pool", grouping=True), "the grouping pool is declared after the plan")
+        self.assertEqual(place("pool", grouping=True), "place=pool:fx", "the grouping pool is placed at the add")
+        self.assertEqual(bench.Runner.placement(fake, "H2", "pool", True, 0, True), "own", "its isolated member alone")
         fake.args.pool = "per-strip"
         self.assertEqual(place("pool-add", strip=1), "pool:fx2")
         self.assertIsNone(bench.Runner.placement(fake, "H3", "auto", False, 0))
@@ -2663,6 +2683,103 @@ class ManifestNames(unittest.TestCase):
         self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/fil4#ster"))
         self.assertFalse(bench._names(m, "http://gareus.org/oss/lv2/tuna#one"))
         self.assertTrue(bench._names("<urn:x:y> a lv2:Plugin .", "urn:x:y"))
+
+
+class OwnStore(unittest.TestCase):
+    """plugin-hostd#2: a daemon of the bench's own pin store runs where the machine's qualification store is empty"""
+
+    def test_root_runs_in_a_namespace_with_the_stores_covered(self):
+        euid, which = bench.os.geteuid, bench.shutil.which
+        bench.os.geteuid, bench.shutil.which = (lambda: 0), (lambda n: "/usr/bin/" + n)
+        try:
+            argv = bench.own_store(["plugin-hostd", "-n", "-p", "1", "-c", "c"])
+        finally:
+            bench.os.geteuid, bench.shutil.which = euid, which
+        self.assertEqual(argv[:3], ["unshare", "-m", "--propagation"])
+        self.assertEqual(argv[-6:], ["plugin-hostd", "-n", "-p", "1", "-c", "c"])
+        cut = argv.index("--")
+        self.assertEqual(argv[cut - len(bench.MACHINE_STORES):cut], list(bench.MACHINE_STORES))
+
+    def test_the_script_mounts_each_store_then_runs_the_daemon(self):
+        euid, which = bench.os.geteuid, bench.shutil.which
+        bench.os.geteuid, bench.shutil.which = (lambda: 0), (lambda n: "/usr/bin/" + n)
+        try:
+            argv = bench.own_store(["echo", "ran", "it"])
+        finally:
+            bench.os.geteuid, bench.shutil.which = euid, which
+        script = argv[argv.index("-c") + 1].replace("mount -t tmpfs bench-own-store", "echo mount")
+        with tempfile.TemporaryDirectory() as d:
+            out = subprocess.run(["sh", "-c", script, "sh", d, os.path.join(d, "absent"), "--", "echo", "ran", "it"],
+                                 capture_output=True, text=True).stdout.split("\n")
+        self.assertEqual(out[:2], ["mount " + d, "ran it"])
+
+    def test_another_user_runs_the_daemon_as_it_is(self):
+        euid = bench.os.geteuid
+        bench.os.geteuid = lambda: 1000
+        try:
+            self.assertEqual(bench.own_store(["plugin-hostd"]), ["plugin-hostd"])
+        finally:
+            bench.os.geteuid = euid
+
+
+class LearnedAll(unittest.TestCase):
+    """learn_pins stops its daemon once the store holds a line for every plugin, by the daemon's key"""
+
+    def test_every_line_by_its_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = os.path.join(d, "pins")
+            self.assertFalse(bench.learned_all(store, ["lv2:urn:a"]))
+            with open(store, "w") as f:
+                f.write("pin_set urn:a x=1\n")
+            self.assertTrue(bench.learned_all(store, ["lv2:urn:a"]))
+            self.assertFalse(bench.learned_all(store, ["lv2:urn:a", "clap:/c.clap#b"]))
+
+
+class UnsharedPins(unittest.TestCase):
+    """a grouping scenario's `unshared` plugins reach the daemon's pin store as isolated, through the row itself.
+    plugin-hostd#25: the row kept them as instance numbers and plan_conf looked their uris up in that set, so no uri
+    was ever found and every plugin was pinned in-process; auto then shared omx-drive's worker, and only the bench's
+    own pool row (which reads the numbers) kept it alone. Pins.test_the_conf_of_a_plan_row... handed plan_conf uris
+    directly and so never saw it"""
+
+    def test_the_row_pins_the_unshared_plugin_isolated(self):
+        import types
+        with open(os.path.join(BENCH, "scenarios.json")) as f:
+            sc = next(s for s in json.load(f)["scenarios"] if s["id"] == "grp16")
+        seen = {}
+
+        class Row(bench.Runner):
+            def __init__(self):
+                pass
+
+            def learn_pins(self, uris):
+                return "".join("pin_set %s /p=aa omx-layout/1:11\n" % u for u in dict.fromkeys(uris))
+
+            def assert_only_jack(self, when):
+                pass
+
+            def host_conf(self, *a):
+                seen["conf"] = bench.Runner.host_conf(self, *a)
+                raise bench.Refused("stop at the conf")
+
+        with tempfile.TemporaryDirectory() as wd:
+            r = Row()
+            r.args, r.port, r.work = types.SimpleNamespace(pool="shared"), 41000, wd
+            r.cat = types.SimpleNamespace(for_host=lambda k, h, f: ("clap:/p.clap#" + k, k, None),
+                                          plugins={k: {} for k in sc["plugins"]}, name=lambda k: k)
+            which, port = bench.shutil.which, bench.free_port
+            bench.shutil.which, bench.free_port = (lambda p: "/bin/true"), (lambda p: p)
+            try:
+                row = r.row(sc, "H2", "auto", 96000, 512)
+            finally:
+                bench.shutil.which, bench.free_port = which, port
+            self.assertEqual(row["note"], "stop at the conf", row)
+            store = next(c for c in seen["conf"] if c.startswith("pin_store ")).split(" ", 1)[1]
+            with open(store) as f:
+                verdicts = dict(re.match(r"pin_set (\S+) .* verdict=(\S+)$", ln).groups() for ln in f.read().splitlines())
+        self.assertEqual(verdicts["clap:/p.clap#drive"], "isolated", verdicts)
+        self.assertEqual({u for u, v in verdicts.items() if v != "in-process"}, {"clap:/p.clap#drive"}, verdicts)
+
 
 if __name__ == "__main__":
     unittest.main()

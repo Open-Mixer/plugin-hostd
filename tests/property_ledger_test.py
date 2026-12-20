@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# The property ledger is keyed per instance AND symbol (property_set is replace-keyed, omx-clap-core#15): two sets of
+# The property ledger is keyed per instance AND symbol (property_set is replace-keyed, omx-clap#15): two sets of
 # one symbol on one instance keep only the later; two symbols on one instance keep both; one symbol on two instances
 # keeps both. Read back as the lines a respawned worker is sent. tests/property_ledger_sabotage.py builds the daemon
 # with the key losing the symbol, losing the instance, appending every set and keeping none: each must fail this test.

@@ -20,6 +20,7 @@ import hashlib, json, os, shlex, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_format
+import qualification_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OMX = shlex.split(os.environ.get("OMX_CONTRACT", "omx-contract"))
@@ -135,7 +136,7 @@ def validate(tmp, name, qualification, pin, protocol="0.8.0"):
 
 
 def main():
-    qual = json.load(open(os.path.join(ROOT, "contract.d", "qualification", "qualification.json")))
+    qual = qualification_source.document()
     item = qual["components"]["schemas"]["QUALIFICATION_PIN_VERDICTS"]
     words = item["oneOf"]
     pin_path = os.path.join(pin_dir(), "pin", "pin.json")
@@ -175,7 +176,7 @@ def main():
             rc, out = validate(tmp, "differs-" + what.replace(" ", "-"), bad, pin)
             check(rc != 0 and "word-from-differs" in out, "(c) a word whose %s differs from the target's is refused by word-from-differs: %s" % (what, out[-110:]))
         # the document stays in the one formatting (fmt --check, beside the domain pin it names), and a misformatted one is refused
-        text = open(os.environ.get("QUALIFICATION_DOC", os.path.join(ROOT, "contract.d", "qualification", "qualification.json"))).read()
+        text = open(os.environ.get("QUALIFICATION_DOC", os.path.join(qualification_source.source_dir(), "qualification", "qualification.json"))).read()
         rc, out = fmt_check(tmp, "fmt-real", text, open(pin_path).read())
         check(rc == 0, "(d) fmt --check accepts the document as it is: %s" % out[-160:])
         rc, out = fmt_check(tmp, "fmt-misformatted", json.dumps(json.loads(text), indent=4), open(pin_path).read())

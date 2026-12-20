@@ -1,4 +1,4 @@
-.TH PLUGIN\-HOSTD 1 "December 2026" "plugin-hostd 0.24.0" "User Commands"
+.TH PLUGIN\-HOSTD 1 "December 2026" "plugin-hostd @VERSION@" "User Commands"
 .SH NAME
 plugin\-hostd \- supervisor of plugin host processes behind one mod\-host protocol socket
 .SH SYNOPSIS
@@ -110,12 +110,11 @@ per line: mod_host, clap_host, lv2_worker, lv2_path, lv2_extra, clap_path, state
 .PP
 The protocol itself, its JSON and the schema of it are plugin\-hostd\-protocol's, in
 .IR /usr/share/plugin\-hostd\-protocol .
-The development package installs the schemas of the documents the daemon's probe writes and its workers read, in
+The development package installs the schema of the document the daemon's probe writes, in
 .IR /usr/share/plugin\-hostd :
-.IR probe\-output.schema.json
-and
-.IR preset.schema.json
-(the org.openmixer.preset file).
+.IR probe\-output.schema.json .
+The schema of the org.openmixer.preset file is omx\-clap's domain omx\-clap/preset, in
+.IR /usr/share/omx\-contract/contract.d/omx\-clap/preset/preset.json .
 .SH DIRECTORIES
 What the scan of an
 .B add

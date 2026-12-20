@@ -106,7 +106,7 @@ protocol for a reader of another host, mod-host's verbs on plugin-hostd and the 
 [doc/protocol.md](https://github.com/Open-Mixer/plugin-hostd-protocol/blob/main/doc/protocol.md).
 
 What it declares is installed with that library's development package (`plugin-hostd-protocol-devel`,
-`libplugin-hostd-protocol-dev`): the header `<plugin-hostd/protocol.h>` with the placement syntax, the error codes, the
+`libplugin-hostd-protocol-dev`): the header `<plugin-hostd-protocol/surface.h>` with the placement syntax, the error codes, the
 feedback events, the settings and the verbs (`pkg-config --cflags plugin-hostd-protocol`); the one verb table, its
 grammar, and the protocol and mod-host's as JSON (`pkg-config --variable=table`, `grammar`, `protocoljson` and
 `modhostjson` of `plugin-hostd-protocol`). The verbs the daemon adds are its package of omx-contract's contract
@@ -114,9 +114,10 @@ directory (`plugin-hostd-protocol-contract`). A refusal number omx-clap-host ans
 `reply.host.*` code (package `omx-clap-contract`), the others plugin-hostd's `reply.plugin-hostd.*`: one name per
 number. The tables here and the man page's key list are generated from that header; this tree keeps no copy of it.
 
-This tree's development package installs what it declares beside the protocol: the schemas `probe-output.schema.json`
-for the probe's document and `preset.schema.json` for the org.openmixer.preset file (`protocoldir` in the pkg-config
-file of `plugin-hostd` is that directory). `<plugin-db/pin.h>` is plugin-db's, which that pkg-config file requires.
+This tree's development package installs what it declares beside the protocol: the schema `probe-output.schema.json`
+for the probe's document (`protocoldir` in the pkg-config file of `plugin-hostd` is that directory). The schema of the
+org.openmixer.preset file is omx-clap's domain `omx-clap/preset` (omx-clap-contract,
+`<contractdir>/omx-clap/preset/preset.json`, the sheet `OMX_CLAP_PRESET_SCHEMA`). `<plugin-db/pin.h>` is plugin-db's, which that pkg-config file requires.
 
 Sessions: hello, tags, error words, sequence numbers
 -----------------------------------------------------
@@ -170,7 +171,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `mod_host` | `mod-host` | worker for lv2 (a name on PATH or a path) |
 | `clap_host` | `omx-clap-host` | worker for clap |
 | `lv2_worker` | `omx-clap-host` | who runs an LV2 plugin: omx-clap-host (the clap_host program, through its LV2 adapter, a plugin it cannot run refused with a code), mod-host (the mod_host program, only when named here or by lv2_worker_set); a plugin the one in force refuses is never handed to the other; lv2_worker_set overrides it for one plugin |
-| `lv2_path` | `$LV2_PATH`, else `/usr/lib/lv2:/usr/lib/x86_64-linux-gnu/lv2:/usr/lib/aarch64-linux-gnu/lv2:/usr/lib/arm-linux-gnueabihf/lv2:/usr/local/lib/lv2:/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/aarch64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2:/usr/lib64/lv2:/usr/local/lib64/lv2` | where bundles are searched |
+| `lv2_path` | `$LV2_PATH`, else `~/.lv2:/usr/lib/lv2:/usr/lib/x86_64-linux-gnu/lv2:/usr/lib/aarch64-linux-gnu/lv2:/usr/lib/arm-linux-gnueabihf/lv2:/usr/local/lib/lv2:/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/aarch64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2:/usr/lib64/lv2:/usr/local/lib64/lv2` | where bundles are searched |
 | `lv2_extra` | `` | the site's own bundle folders, searched after lv2_path: the one declaration of them, which plugin-qualify and omx-panel read too |
 | `clap_path` | `~/.clap:/usr/lib/clap:/usr/local/lib/clap:/usr/lib64/clap:/usr/local/lib64/clap` | where .clap files are searched by whoever searches (plugin-qualify, omx-panel); an add names its file, so the daemon loads none by search; $CLAP_PATH is searched before it |
 | `state_root` | `$XDG_RUNTIME_DIR`, else `/tmp` | the daemon's checkpoints and worker logs |
@@ -208,8 +209,8 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `require_pins` | 1  | 1: add admits only a plugin that has a pin (see pin_mode), its files hashed before any worker sees it, and a plugin of a format whose pin holds only in a world of its own gets a worker of its own, its world the plugin's files (a default that resolves to a pool is placed own); 0: no pin is checked |
 <!-- END GENERATED protocol:config -->
 
-Where plugins are searched is written once, in `include/plugin-hostd/search_paths.h`. The LV2 default is Zynthian's own
-`LV2_PATH` order (`/usr/lib/lv2`, `/usr/lib/<multiarch>/lv2`, `/usr/local/lib/lv2`, `/usr/local/lib/<multiarch>/lv2`)
+Where plugins are searched is written once, in `include/plugin-hostd-protocol/search_paths.h`. The LV2 default is Zynthian's own
+`LV2_PATH` order (`~/.lv2`, `/usr/lib/lv2`, `/usr/lib/<multiarch>/lv2`, `/usr/local/lib/lv2`, `/usr/local/lib/<multiarch>/lv2`)
 and then the lib64 folders; the CLAP rule is CLAP's own, `$CLAP_PATH`, then `~/.clap`, then `/usr/lib/clap`. A site adds
 its own folders in `lv2_extra` (a Zynthian image: `/zynthian/zynthian-plugins/lv2` and the like), searched after
 `lv2_path`. A setting is taken from the settings file, else from its variable (`LV2_PATH`; `CLAP_PATH`, searched before
@@ -226,7 +227,7 @@ release.
 with, and exits: one `<key> TAB <source> TAB <value>` line each for `lv2_path` and `clap_path` (source `file`, `env` or
 `default`) and `lv2_extra` (`file`, or `default` for none), then `lv2` and `clap` with the source `effective`, the lists
 as searched (`lv2_path` then `lv2_extra`, `~` expanded under `$HOME`). plugin-qualify scans those lists and keeps none
-of its own (plugin-qualify#9). A list whose source is `env` or `default` is what a daemon started from the same
+of its own (plugin-qualification#9). A list whose source is `env` or `default` is what a daemon started from the same
 environment searches; one written in the file is what every daemon reading that file searches. The benchmark and the
 scripts of `tools/zynthian/` use `tools/search-paths.py lv2|clap [--existing] [--env]`, the defaults and the variables
 without the file.
@@ -330,7 +331,7 @@ Verbs the daemon adds
 | `chain_clear` | `<chain>` | `resp 0` | forget the chain: each member goes to a worker of its own; -522 for a chain no chain declared |
 | `chain_get` | `<chain>` | `resp 0 <worker> <instance>,... <instance>,...` | read a chain back: its worker (- when it has none), its members in the declared order, and the members its worker runs now in their order (- for none); a quarantined member is declared and not running; -522 for a chain no chain declared, -902 for a chain that is not a number |
 | `plan` | `<chain> <instance> [<instance> ...]` | `resp 0 <instance>,...;<instance>,...;... <core>,...;<core>,...;...` | an alias for one release (PHD_PLACEMENT_ALIASES): the instances, in signal order, are planned (the grouping-planner design note): the daemon decides, from the pin and the cost of each, which runs of consecutive members share a worker. A run of two or more is declared as a chain of place chain:<chain>.<k>, k counting segments from 0; a member that shares with no neighbour is placed own. The plan is applied to the members that are not running (a worker of theirs is down: a replay after a crash or a restart); a member that runs is never moved, a segment that holds one is not formed and an old segment it runs in stays as it runs, and the daemon logs the plan beside what runs (planner design v2.1, slice (a): moving a running member is the migration of a later slice). The reply names the segments in order, the members of one joined by commas and the segments by semicolons, then the cores: the segments again with each member replaced by the audio core of the worker that runs it now, - for one the setting placement did not pin (docs/placement.md). A chain planned again keeps the running worker of every segment that did not change, and the daemon plans it again by itself when a member is quarantined and history_regroup_s after a death that split its group, by the same rule. The plan numbers are its own, apart from chain's. A member that takes no output of the one before it (an instrument or a source, by its descriptor) is a sibling: it starts a segment of its own and is never chained to the members before it. A segment that cannot be formed refuses the whole plan with its own code, moves nothing and is told by plan_get as plan-refused:<code>. A segment its worker refuses, which is known only once it has moved, refuses the plan with -501 too, and then every segment ends and each member runs in a worker of its own. -518 for an instance no add made, -519 for one named twice, -520 for one in a chain or in the plan of another chain, -501 for a segment no world can be built for or its worker refuses, -902 for a chain or an instance that is not a number, or fewer than chain_members_min (1) instances |
-| `plan_get` | `[<chain>]` | `resp 0 <instance>,...;<instance>,...;... <instance>:<reason>,... <core>,...;<core>,...;...` | read the last plan of a chain back: its segments as plan answered them, then the members that have a reason, instance:reason joined by commas (- for none); the reasons are the words of PLUGIN_HOSTD_GROUPING_REASONS (domain plugin-hostd/grouping), then the cores of the members as plan answers them; -532 for a chain no plan planned, -902 for a chain that is not a number. With no chain, the host-wide plan: resp <n> and one record per plan, <chain>:<planned>:<running>, the segments the plan gives now (the live graph's when the daemon observes it, else the last plan's) and the segments that run, members one worker's chain runs joined by commas; where the two differ the daemon would move members and, until a later slice of the planner moves running members, does not (resp 0 for no plan) |
+| `plan_get` | `[<chain>]` | `resp 0 <instance>,...;<instance>,...;... <instance>:<reason>,... <core>,...;<core>,...;...` | read the last plan of a chain back: its segments as plan answered them, then the members that have a reason, instance:reason joined by commas (- for none); the reasons are the words of PLUGIN_HOSTD_GROUPING_REASONS (domain plugin-hostd/grouping), then the cores of the members as plan answers them. A rack whose chain an add with auto placed (a packed worker's racks among them) is a chain the planner placed and answers the same way: its members in signal order joined where one chain holds them, the reasons the planner gives them, their cores. -532 for a chain no plan planned and no auto add placed, -902 for a chain that is not a number. With no chain, the host-wide plan: resp <n> and one record per chain the planner placed, in the order of their numbers, <chain>:<planned>:<running>, the segments the plan gives now (the live graph's when the daemon observes it, else the last plan's; a rack's as its adds placed it) and the segments that run, members one worker's chain runs joined by commas; where the two differ the daemon would move members and, until a later slice of the planner moves running members, does not (resp 0 for no plan) |
 | `plan_clear` | `<chain>` | `resp 0` | forget the plan: each member goes to a worker of its own; -532 for a chain no plan planned |
 | `place` | `<instance> auto \| own \| chain \| pool[:<name>]` | `resp 0 <placement> <reasons> <restart>` | move a running plugin to the placement the mode gives, decided as add decides it, its state, ledger and links replayed where it lands. The reply names the placement, its reasons as add gives them, then restart when the plugin was restarted to move, a short gap in its audio, which a controller warns of before it sends the line, or unchanged when it already ran there. The mode is kept as the member's request in its rack (rack_get). -546 for a mode the qualification forbids, and nothing moves; -501 for chain of an instance in no rack; -1 for an instance no add made; -902 for a line that is not an instance and a mode |
 | `rack_set` | `<rack> placement=<mode>` | `resp 0` | the rack's default placement, the mode of every later add to the rack that names no place= (reason rack-default); a member's own place= overrides it. A rack no line named has the default auto. -902 for a rack that is not a number or a mode that is not one |
@@ -386,7 +387,7 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-store`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
+`libomx-panel-db`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
 descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store
@@ -419,7 +420,7 @@ Notes are played the same way, by a controller that is not a jack client (a web 
 network): `note_input` says whether an instance takes notes, and `note_on`, `note_off` and `all_notes_off` reach its
 worker unchanged once the daemon has checked their words. A worker answers them from the plugin's note input. mod-host
 takes no notes on its socket, so for an LV2 instance on mod-host the daemon answers all four `-514`, and the plugin is
-played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap-core#122).
+played through its jack MIDI input with `connect`. omx-clap-host does not answer them yet (Open-Mixer/omx-clap#122).
 
 MPE reaches an instrument through its worker's jack MIDI input as it is played: no verb sets a zone. A controller (or
 Zynthian's channel-ALL switch) sends MPE's configuration message, RPN 6 on channel 1 or 16, and omx-clap-host's one
@@ -430,7 +431,7 @@ and controller 74 as per-note `TUNING`, `PRESSURE` and `BRIGHTNESS` expressions 
 declares no MPE (every LV2 instrument through the adapter, Pianoteq's included) gets MIDI 1.0's downgrade, every member
 channel merged onto the zone's master. The `test-clap-host-mpe` target (BUILDING.md) proves it through the daemon under a private JACK2 on
 the dummy driver at 48, 96 and 192 kHz, reading the worker's note trace (`OMX_CLAP_NOTE_TRACE`, which the daemon's
-environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap-core#322).
+environment hands its workers) and Surge XT's pitches; it needs an omx-clap-host that carries both (omx-clap#322).
 
 MIDI 2.0 input (#363). JACK MIDI carries MIDI 1.0 bytes only, so on a JACK-only machine such as a Zynthian a MIDI 2.0
 controller reaches a plugin cut to 7 bits, with no per-note pitch or controllers. omx-clap-host can read the
@@ -480,7 +481,7 @@ line, the latest per property, and a respawned mod-host gets each after the stat
 A file a plugin's saved state names (a sampler's sample, a kit, an SFZ) is kept portable by the worker, never by the
 daemon: `state_save <dir>` and `state_load <dir>` name the folder, and the daemon neither reads nor rewrites a state.
 omx-clap-host's LV2 adapter stores a file under that folder relative to it, and a file under one of the data roots its
-environment declares as `<name>/<path>`, resolved at the load under the root as it is then (omx-clap-core#349,
+environment declares as `<name>/<path>`, resolved at the load under the root as it is then (omx-clap#349,
 lv2-as-clap-adapter spec §6.5): `OMX_CLAP_PATH_ROOTS`, one `<name>=<absolute directory>` a line, set where the daemon is
 started and inherited by every worker it starts, a respawned one included. A Zynthian's plugin-hostd engine sets it from
 the same table its snapshots name files by (zynthian-ui's `zynthian_portable_path.py`), so a moved data root, or a USB
@@ -495,7 +496,7 @@ A plugin with a window or a surface of its own tells its host when the user take
 moves values by itself, and suggests a remote page. Its worker writes `param_gesture`, mod-host's `param_set` and
 `remote_page_suggest` on its feedback port, and the daemon relays them as written, in order (events below). If the
 worker dies, or the instance is removed, while a gesture is held, the daemon ends the gesture itself, so no control
-stays held at the controller. omx-clap-host writes these lines from Open-Mixer/omx-clap-core#87 on.
+stays held at the controller. omx-clap-host writes these lines from Open-Mixer/omx-clap#87 on.
 
 <!-- BEGIN GENERATED protocol:instance-verbs -->
 | verb | arguments | reply | meaning |
@@ -641,7 +642,7 @@ Error codes the daemon adds to mod-host's:
 | `-509` | `OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP` | a pinned file is missing or its SHA-256 differs, or the plugin's manifest names a file the pin does not hold: add is refused and no worker sees it |
 | `-510` | `OMX_REPLY_HOST_PIN_LAYOUT_MISMATCH_RESP` | the worker found the parameter layout after init differs from the layout pin: the instance is destroyed before activate |
 | `-511` | `OMX_REPLY_HOST_NO_PARAM_CONTRACT_RESP` | the host holds no checked unit and scale for this parameter: fall back to qualification |
-| `-512` | `OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP` | the lv2-clap worker's LV2 adapter cannot run this plugin (MIDI it does not feed, a required feature it lacks, a layout it does not take): the worker answered the add -102, the lv2_adapter_refused event carries the hosting.* code of that reply; the plugin is never handed to another host; a plugin no bundle of the worker's world holds is no refusal: the worker's -101 is answered |
+| `-512` | `OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP` | the lv2-clap worker's LV2 adapter cannot run this plugin (MIDI it does not feed, a required feature it lacks, a layout it does not take): the worker answered the add -102, the lv2_adapter_refused event carries the hosting.* code of that reply and what it names after it; the plugin is never handed to another host; a plugin no bundle of the worker's world holds is no refusal: the worker's -101 is answered |
 | `-513` | `OMX_REPLY_HOST_NO_NOTE_INPUT_RESP` | the instance's plugin takes no notes (an effect): its worker answers note_on, note_off and all_notes_off with this code |
 | `-514` | `OMX_REPLY_HOST_NOTES_BY_JACK_RESP` | the instance's worker takes no notes on its socket (mod-host): the daemon answers the note verbs and note_input with this code, and the plugin is played through its jack MIDI input with connect |
 | `-515` | `OMX_REPLY_PLUGIN_HOSTD_NO_PRESET_LIST_RESP` | the instance's worker cannot list the plugin's presets (mod-host): the daemon answers preset_list and preset_get with this code; preset_load still takes a preset the controller knows |
@@ -662,7 +663,7 @@ Error codes the daemon adds to mod-host's:
 | `-529` | `OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP` | descriptor_get (panel_get) of a plugin that has no descriptor (panel) in descriptor_dir for its binary as it is now, and none being written: no add since it changed, or a binary that cannot be found; description_get of a plugin no layer of the descriptions store holds, and whose ask is not running |
 | `-530` | `OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_PENDING_RESP` | descriptor_get (panel_get) of a plugin whose scan, started by its add, has not written its descriptor (panel) yet, or description_get of a plugin whose ask, started by its add, still runs: ask again |
 | `-531` | `OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_SCAN_FAILED_RESP` | descriptor_get (panel_get) of a plugin whose last scan wrote no descriptor (panel): the scanner refused the plugin, made no dump or no panel, or is not installed; the add it ran for stands, and stderr and the scan's log say why. The next add scans again |
-| `-532` | `OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_PLAN_RESP` | plan_get or plan_clear of a chain no plan planned |
+| `-532` | `OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_PLAN_RESP` | plan_get of a chain no plan planned and no auto add placed, or plan_clear of a chain no plan planned |
 | `-533` | `OMX_REPLY_PLUGIN_HOSTD_NO_RECORD_RESP` | a member of estimate that no qualification record names: never a reply, the code of the member in the reply's list |
 | `-534` | `OMX_REPLY_PLUGIN_HOSTD_NO_CELL_RESP` | a member of estimate whose qualification records hold no point of the grid at that rate and quantum with a cost and a latency: never a reply, the code of the member in the reply's list |
 | `-535` | `OMX_REPLY_PLUGIN_HOSTD_UNKNOWN_PLUGIN_RESP` | a member of estimate whose uri names no plugin installed here (its format cannot tell the plugin's binary, or the binary is not there): never a reply, the code of the member in the reply's list |
@@ -715,7 +716,8 @@ Events on the feedback port, one NUL-terminated line each:
 | `supervisor_gave_up` | `<worker> <deaths> <window_ms>` | the storm bound is spent; respawning ends |
 | `pin_changed` | `<uri> files \| layout` | an add or a replay of a plugin was refused because its files, or the layout the worker found, differ from its pin; the pin is as it was until pin_accept or pin_set |
 | `description_changed` | `<uri>` | the ask of a plugin no layer of the descriptions store held has ended, and the daemon read the store's entry of it again: the next remote_page_get and panel_get answer from it, and description_get names its key; read them again |
-| `lv2_adapter_refused` | `<uri> <reason> omx-clap-host` | the LV2 adapter of the lv2-clap worker refused a plugin: <reason> is the hosting.* code after -102 on the worker's reply to that add (- when it named none); the last word is the lv2_worker in force, omx-clap-host, and the add is answered (-512) |
+| `lv2_adapter_refused` | `<uri> <reason> omx-clap-host` | the LV2 adapter of the lv2-clap worker refused a plugin: <reason> is the hosting.* code after -102 on the worker's reply to that add (- when it named none); the third word is the lv2_worker in force, omx-clap-host, and the add is answered (-512) |
+| `lv2_adapter_refused` | `<uri> <reason> omx-clap-host <what the refusal names>` | a refusal whose reply names more after its code (hosting.features.missing: the URI of each required feature the adapter does not offer): the rest of that reply line, whole, after the lv2_worker |
 | `remote_pages_changed` | `<instance>` | relayed from a worker: the plugin changed its remote pages; read them again |
 | `remote_page_suggest` | `<instance> <page_id>` | relayed from a worker: the plugin suggests the remote page of that id (a page_id of remote_page_get); a surface may follow it |
 | `param_gesture` | `<instance> <symbol> begin \| end` | relayed from a worker: the user took hold of a control of the plugin's own, or let it go; a controller writes no automation of that parameter in between. The values the plugin moves meanwhile, or at any time by itself, are mod-host's param_set feedback lines, relayed as written. A gesture whose worker died, or whose instance was removed, before its end is ended by the daemon, before the worker_died event |
@@ -777,6 +779,14 @@ and in the `rt-safety` step, and put back in the runner's environment after the 
 note sweep carries what process() did while notes played. `run.tools.interposer` names it once the child says it counted
 under it. With no interposer beside the child, or one that did not load, no count is written: rtSafety says
 `interposer: false`, and the `rt-safety` and `note-sweep` steps are `probe.not-attempted` and say why.
+
+clap-qualify and lv2_measure both take plugin-qualify's state check, and the step `state-restore` is what their line says
+of it: every parameter set away from its default and the state saved, restored into a fresh instance at the same rate
+and into one at another rate, every parameter and a short render compared. A state that did not come back is
+`probe.state-lost` and ends the run by it, a death in the check `probe.crashed` with its signal, a child killed at its
+bound `probe.timeout`; the detail names the stage that failed and the one-line reproducer
+(`clap-qualify --state-restore ...`, `lv2_measure --state-restore ...`). A line with no state check, as a memory-only run
+prints, is `probe.not-attempted`.
 
 An LV2 plugin is measured the way plugin-qualify's LV2 hosting pass measures it, in two children under the same
 limits and the same wall clock. The first child (`lv2_measure --pin`) pins the bundle's files without instantiating the

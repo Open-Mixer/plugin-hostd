@@ -34,10 +34,10 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
+#include <plugin-hostd-protocol/errors.h>
+#include <plugin-hostd-protocol/mod_host.h>
 #include <plugin-db/pin.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/utils.h>
 
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
@@ -208,15 +208,29 @@ static const char *const g_host_setting_verbs[] = { EFFECT_SET_BPM, EFFECT_SET_B
 static char *g_host_settings[HOST_SETTINGS];
 static int g_nhost_settings;
 
+/* one event line, whole: a line longer than the stack buffer (a refusal naming every feature it is missing) is written
+ * to the heap rather than cut; with no memory for it, the line cut at the buffer is what is said */
 static void event(const char *fmt, ...)
 {
-    char line[1024];
+    char line[1024], *whole = NULL;
     va_list ap;
+    int n;
 
     va_start(ap, fmt);
-    vsnprintf(line, sizeof(line), fmt, ap);
+    n = vsnprintf(line, sizeof(line), fmt, ap);
     va_end(ap);
-    relay_event(line);
+    if (n >= (int)sizeof(line))
+    {
+        whole = malloc((size_t)n + 1);
+        if (whole)
+        {
+            va_start(ap, fmt);
+            vsnprintf(whole, (size_t)n + 1, fmt, ap);
+            va_end(ap);
+        }
+    }
+    relay_event(whole ? whole : line);
+    free(whole);
 }
 
 char *sup_resp(int code)
@@ -724,14 +738,39 @@ static const char *search_of(int fmt)
     return f->search ? f->search(&g_conf) : NULL;
 }
 
-/* the uris of the worker's members of its own row, in order (a CLAP member of an adapter-row chain is found by its
+/**
+ * The row that runs a uri as an add names it: its format's, or the row that format routes it to.
+ *
+ * PRE: uri is not NULL.
+ * POST: -1 when no format knows the uri, else a row (format_at(<result>) is not NULL).
+ */
+static int uri_row(const char *uri)
+{
+    const char *fwd;
+    int fmt, row;
+
+    assert(uri != NULL);
+    fmt = format_of_uri(uri, &fwd);
+    row = fmt < 0 ? -1 : format_route(&g_conf, fmt, fwd);
+    assert(row < 0 || format_at(row) != NULL);
+    return row;
+}
+
+/**
+ * The uris of the worker's members of its own row, in order (a CLAP member of an adapter-row chain is found by its
  * path, not in the world), then uri when it is one of that row not among them yet: the one list every narrowed world
- * of a shared worker is built from (a chain's, and a growing pool's or chain's, world_union); malloc'd, *n of them */
+ * of a shared worker is built from (a chain's, and a growing pool's or chain's, world_union).
+ *
+ * PRE: w and n are not NULL; uri may be NULL (no plugin to add).
+ * POST: NULL when memory runs out, with *n 0; else a malloc'd list of *n uris, 0 <= *n <= w->ninst + 1.
+ */
 static const char **member_uris(const worker_t *w, const char *uri, int *n)
 {
-    const char **uris = malloc((w->ninst + 1) * sizeof(char *));
+    const char **uris;
     int k, in = 0;
 
+    assert(w != NULL && n != NULL);
+    uris = malloc((w->ninst + 1) * sizeof(char *));
     *n = 0;
     if (!uris)
         return NULL;
@@ -741,8 +780,9 @@ static const char **member_uris(const worker_t *w, const char *uri, int *n)
             uris[(*n)++] = w->inst[k]->uri;
             in |= uri && !strcmp(w->inst[k]->uri, uri);
         }
-    if (uri && !in)
+    if (uri && !in && uri_row(uri) == w->fmt)
         uris[(*n)++] = uri;
+    assert(*n >= 0 && *n <= w->ninst + 1);
     return uris;
 }
 
@@ -753,6 +793,32 @@ static int chain_rows_together(int a, int b)
     const char *pa = bin_of(a), *pb = bin_of(b);
 
     return a == b || (format_at(a)->native_chain && format_at(b)->native_chain && pa && pb && !strcmp(pa, pb));
+}
+
+/**
+ * The row a new chain's worker starts on for a first member of the row fmt (planner slice (b), plugin-hostd planner
+ * faults 2026-12-15): while pins are read, the row of the same program that narrows its world and grows it by each
+ * member (lv2-clap for clap), so a later member of either row joins it without a move, as the chain verb's worker
+ * (chain_row_of) holds both; fmt itself when no such row runs the program or pins are not read.
+ *
+ * PRE: fmt is a row (format_at(fmt) is not NULL).
+ * POST: fmt, or a row r != fmt that chain_rows_together(r, fmt) and that narrows and grows its world.
+ */
+static int chain_start_row(int fmt)
+{
+    int r;
+
+    assert(format_at(fmt) != NULL);
+    if (!g_conf.require_pins || !format_at(fmt)->native_chain || format_at(fmt)->narrow_world)
+        return fmt;
+    for (r = 0; format_at(r); r++)
+        if (r != fmt && chain_rows_together(r, fmt) && format_at(r)->narrow_world && format_at(r)->world_grows &&
+            format_at(r)->pinned_own_only)
+        {
+            assert(chain_rows_together(r, fmt) && format_at(r)->narrow_world);
+            return r;
+        }
+    return fmt;
 }
 
 /* the row of a chain's worker: the first member's row that narrows its world (the LV2 members' world is the one to
@@ -779,20 +845,32 @@ static int world_shared_narrowed(const worker_t *w)
     return g_conf.require_pins && f->pinned_own_only && f->world_grows && f->narrow_world && (w->pool || w->nchains);
 }
 
-/* the world of the worker's members of its own row, and of uri when it is one of that row that is not among them yet:
- * built again whole in the worker's directory, malloc'd; NULL when a bundle is not found or memory runs out */
+/**
+ * The world of the worker's members of its own row, and of uri when it is one of that row that is not among them yet:
+ * built again whole in the worker's directory.
+ *
+ * PRE: w is not NULL and its row narrows its world (format_at(w->fmt)->narrow_world); uri may be NULL.
+ * POST: a malloc'd world, or NULL when a bundle is not found, memory runs out, or there is nothing to build (no member
+ *       of any row and no uri); nothing else is changed.
+ */
 static char *world_union(worker_t *w, const char *uri)
 {
-    const format_t *f = format_at(w->fmt);
+    const format_t *f;
     char dir[PATH_MAX], *world;
     int n;
-    const char **uris = member_uris(w, uri, &n);
+    const char **uris;
 
+    assert(w != NULL && format_at(w->fmt) != NULL && format_at(w->fmt)->narrow_world != NULL);
+    f = format_at(w->fmt);
+    uris = member_uris(w, uri, &n);
     if (!uris)
         return NULL;
     snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, w->k);
-    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;
+    /* no member of its row yet: an empty world while it holds members of the other row (a chain started by a CLAP
+     * member on the adapter row, chain_start_row), so an LV2 member that joins later grows it and its pin holds */
+    world = n || uri || w->ninst ? f->narrow_world(&g_conf, dir, uris, n) : NULL;
     free(uris);
+    assert(world == NULL || n || uri || w->ninst);
     return world;
 }
 
@@ -2419,7 +2497,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
 static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
 static const char *plan_class(int fmt);
 /* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
- * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap-core#299) */
+ * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap#299) */
 static int g_chain_refusal;
 static int chain_order_send(worker_t *w);
 static void chain_formed(worker_t *w);
@@ -2445,9 +2523,22 @@ static int add_chain_id(const char *placement)
 /* the adapter of a worker refused the add of `uri`, for the reason `why`: say so on the feedback port, and the add answers
  * OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP. The plugin is never handed to another host: what our host cannot run is
  * a defect to fix, and which program runs a plugin is the user's choice (lv2_worker, lv2_worker_set), never the daemon's */
+/* the event of an adapter's refusal: the code, the lv2_worker, then what the refusal names after the code (the features
+ * it is missing), the rest of the worker's reply whole; a refusal that names nothing more is the three words alone */
 static char *adapter_refused(const char *uri, const char *why)
 {
-    event(PHD_EVENT_LV2_ADAPTER_REFUSED_FMT, uri, why, PHD_LV2_WORKER_CLAP_HOST);
+    const size_t code = strcspn(why, " \t");
+    const char *named = why + code + strspn(why + code, " \t");
+
+    if (*named)
+    {
+        char word[PHD_LINE_MAX];
+
+        snprintf(word, sizeof(word), "%.*s", (int)code, why);
+        event(PHD_EVENT_LV2_ADAPTER_REFUSED_NAMING_FMT, uri, word, PHD_LV2_WORKER_CLAP_HOST, named);
+    }
+    else
+        event(PHD_EVENT_LV2_ADAPTER_REFUSED_FMT, uri, why, PHD_LV2_WORKER_CLAP_HOST);
     return sup_resp(OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP);
 }
 
@@ -2694,15 +2785,22 @@ static int worker_runs_id(const worker_t *w, int id)
     return 0;
 }
 
-/* the packed worker a new chain of the number chain_id headed by the plugin uri of the row fmt joins: first one whose
+/**
+ * The packed worker a new chain of the number chain_id headed by the plugin uri of the row fmt joins: first one whose
  * chains have the same head plugin (homogeneous workers), else the first that admits it, never one that runs a chain of
- * that number already (worker_runs_id); NULL for none, and then a new one is started */
+ * that number already (worker_runs_id).
+ *
+ * PRE: fmt is a row (format_at(fmt) is not NULL); uri is not NULL; chain_id >= 0.
+ * POST: NULL for none (and then a new one is started), else an up or starting worker w of a packed place with
+ *       chain_rows_together(w->fmt, fmt) that runs no chain of the number chain_id; nothing is changed.
+ */
 static worker_t *pack_worker(int fmt, const char *uri, int chain_id)
 {
     planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
     planner_client_t x, f;
     int n, pass;
 
+    assert(format_at(fmt) != NULL && uri != NULL && chain_id >= 0);
     memset(&x, 0, sizeof(x));
     x.id = -1;
     x.klass = plan_class(fmt);
@@ -2714,7 +2812,7 @@ static worker_t *pack_worker(int fmt, const char *uri, int chain_id)
         {
             worker_t *w = g_workers[n];
 
-            if (w->fmt != fmt || !pack_place(w) || worker_runs_id(w, chain_id) ||
+            if (!chain_rows_together(w->fmt, fmt) || !pack_place(w) || worker_runs_id(w, chain_id) ||
                 (w->state != W_UP && w->state != W_STARTING))
                 continue;
             pack_client_of(w, &f);
@@ -2722,6 +2820,8 @@ static worker_t *pack_worker(int fmt, const char *uri, int chain_id)
                 continue;
             if (pass == 0 && !(f.types && !strcmp(f.types, uri)))
                 continue;
+            assert(chain_rows_together(w->fmt, fmt) && !worker_runs_id(w, chain_id) &&
+                   (w->state == W_UP || w->state == W_STARTING));
             return w;
         }
     return NULL;
@@ -2733,12 +2833,19 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
     return add_in(uri, id, placement, client, row, pack, NULL);
 }
 
-/* add, into the rack's segment seg (chain_t.racked) when it is not NULL: placement is then chain:<rack>, which names the
- * rack, and seg the chain of it the member joins; a controller names no segment, so only sup_add_placed passes one */
+/**
+ * add, into the rack's segment seg (chain_t.racked) when it is not NULL: placement is then chain:<rack>, which names the
+ * rack, and seg the chain of it the member joins; a controller names no segment, so only sup_add_placed passes one.
+ *
+ * PRE: uri is not NULL; placement and client may be NULL; row is -1 (the uri's route) or a row. An id out of range or
+ *      in use is no precondition: it is refused with its reply.
+ * POST: a malloc'd reply line, never NULL; on a full success (the last return) instance id exists in g_inst and is
+ *       attached to a worker.
+ */
 static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, int pack, chain_t *seg)
 {
     const char *fwd;
-    int fmt = format_of_uri(uri, &fwd);
+    int fmt;
     const format_t *format;
     char place[48], line[PATH_MAX + 640], *reply = NULL;
     const char *layout = NULL;
@@ -2750,6 +2857,8 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     int chain_id = add_chain_id(placement);
     chain_t *c = seg ? seg : chain_id >= 0 ? g_chain[chain_id] : NULL;
 
+    assert(uri != NULL && (row < 0 || format_at(row) != NULL));
+    fmt = format_of_uri(uri, &fwd);
     g_chain_refusal = 0;
     /* the format may hand the uri to another row: which worker runs an LV2 plugin is a setting, not the uri's */
     fmt = row >= 0 ? row : format_route(&g_conf, fmt, fwd);
@@ -2848,7 +2957,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         else
             snprintf(word, sizeof(word), "%d", chain_id);
         snprintf(place, sizeof(place), PHD_PLACE_CHAIN_PREFIX "%s", word);
-        w = worker_new(fmt, place);
+        w = worker_new(chain_start_row(fmt), place);
         if (!w)
             return sup_resp(ERR_MEMORY_ALLOCATION);
         if (pack && pack_alone_uri(fwd) == 0)
@@ -2969,10 +3078,11 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     }
     if (resp_code(reply) < 0)
     {
-        /* the adapter refuses a plugin with the instantiation error and the hosting.* code after it on the reply line; the
-         * invalid uri is a plugin no bundle of its world holds, which is no refusal and carries no code */
+        /* the adapter refuses a plugin with the instantiation error and the hosting.* code after it on the reply line,
+         * and what the refusal names after the code (the features it is missing), all of it the reason; the invalid uri
+         * is a plugin no bundle of its world holds, which is no refusal and carries no code */
         int refused = format->adapter && resp_code(reply) == ERR_HOST_INSTANTIATION;
-        char why[128] = PHD_WORD_NONE;
+        char why[PHD_LINE_MAX] = PHD_WORD_NONE;
 
         if (refused)
             lv2_refusal_reason(reply, why, sizeof(why));
@@ -3051,6 +3161,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     c = seg ? seg : chain_id >= 0 ? g_chain[chain_id] : NULL;
     if (c && worker_runs(w, c) && w->state == W_UP && chain_wants_pool(c) != w->thread_pool)
         chain_form(c);
+    assert(reply != NULL && g_inst[id] != NULL);
     return reply;
 }
 
@@ -6255,7 +6366,7 @@ static void add_place(const decision_t *d, int rack, char *out, size_t size)
 }
 
 /**
- * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap-core#299).
+ * @brief The add of a plugin the rack's chain cannot hold, made again own (omx-clap#299).
  *
  * A chain's worker refuses a member it cannot run in series: an instrument, which has no audio input for the walk, or a
  * plugin wider than the walk. That is no safety conflict (those are refused by name before any worker is asked, decide),
@@ -6276,6 +6387,7 @@ static char *chain_refused_own(const char *uri, int id, const char *client, char
     char code[16];
     char *reply;
 
+    assert(uri && d && id >= 0);
     snprintf(code, sizeof(code), "%d", g_chain_refusal);
     free(refused);
     if (g_inst[id])
@@ -6294,6 +6406,7 @@ static char *chain_refused_own(const char *uri, int id, const char *client, char
             fprintf(stderr, "plugin-hostd: instance %d answered own but is not in a worker of its own\n", id);
     }
     g_chain_refusal = 0;
+    assert(reply && g_chain_refusal == 0);
     return reply;
 }
 

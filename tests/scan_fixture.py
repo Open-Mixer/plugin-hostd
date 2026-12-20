@@ -6,6 +6,7 @@ import hashlib
 import subprocess, os, shutil, tempfile
 
 import format_tables
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
@@ -75,7 +76,7 @@ class Scan:
         self.clap = os.path.join(self.dir, "clap", "controls.clap")
         os.makedirs(os.path.dirname(self.clap))
         write(self.clap, b"a clap build")
-        self.clap_uri = "clap:%s#%s" % (self.clap, CLAP_ID)
+        self.clap_uri = clap_address(self.clap, CLAP_ID)
         self.lv2_dir = os.path.join(self.dir, "lv2")
         self.bundle = os.path.join(self.lv2_dir, "compressor.lv2")
         os.makedirs(self.bundle)

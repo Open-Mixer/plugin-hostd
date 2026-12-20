@@ -15,7 +15,7 @@
 #                                                       renamed) red naming its field, then the tables as they are green
 #
 # The TERMs are the items of the domain <contract-dir>/<lv2|clap>/<lv2|clap>.json; contract-dir is pkg-config's
-# contractdir of omx-contract, the schema omx-contract.schema.json in its datadir; the tables are this tree's domains plugin-hostd/clap and plugin-hostd/lv2 (contract.d/plugin-hostd/).
+# contractdir of omx-contract, the schema omx-contract.schema.json in its datadir; the tables are omx-clap's domains omx-clap/clap and omx-clap/lv2 (tests/format_tables.py: <contractdir>/omx-clap/).
 import argparse, copy, json, os, re, subprocess, sys, tempfile
 
 import jsonschema

@@ -164,6 +164,39 @@ def main():
               "a plugin's own lv2:symbol is carried as its extension and is no control (%d: %s, %s)"
               % (r.returncode, carried, r.stderr.strip()))
 
+        # one control the descriptor cannot hold does not cost the plugin its descriptor: an LV2 control port that states no
+        # lv2:minimum or no lv2:maximum (both optional in LV2; eq10q's gate states neither on its out_vu_ctl meter) is left
+        # out of the controls, said on stderr, and the rest is written as it would be
+        lv2_rows = open(os.path.join(FIELDS, "lv2-compressor.tsv")).read().splitlines(True)
+        want = json.load(open(os.path.join(FIELDS, "lv2-compressor.json")))
+        r = describe(CASES["lv2-compressor"], scratch(tmp, "no-range.tsv", "".join(
+            l for l in lv2_rows if not l.startswith(("port:11\tlv2:minimum", "port:11\tlv2:maximum")))))
+        doc = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        kept = [c for c in want["controls"] if c["id"] != "gr"]
+        check(r.returncode == 0 and [c["id"] for c in doc.get("controls", [])] == [c["id"] for c in kept]
+              and "gr" in r.stderr and "left out" in r.stderr,
+              "an output control with no range is left out of the controls, said, the descriptor written (%d: %s)"
+              % (r.returncode, r.stderr.strip()))
+        r = describe(CASES["lv2-compressor"], scratch(tmp, "no-min.tsv", "".join(
+            l for l in lv2_rows if not l.startswith("port:5\tlv2:minimum"))))
+        doc = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        check(r.returncode == 0 and "threshold" not in [c["id"] for c in doc.get("controls", [])]
+              and "threshold" in r.stderr and "minimum" in r.stderr,
+              "an input travel with no minimum is left out too, naming it (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # a bundle whose manifest.ttl describes the plugin whole names no other data file (rdfs:seeAlso), as DrumGizmo's
+        # does: the data file is the bundle's manifest.ttl, the bundle the one its lv2:binary is in
+        r = describe(CASES["lv2-compressor"], scratch(tmp, "manifest-only.tsv", "".join(
+            ("plugin\tlv2:binary\tcompressor.lv2/compressor.so\n" if "\trdfs:seeAlso\t" in l else l) for l in lv2_rows)))
+        doc = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        froms = [c.get("source", {}).get("from") for c in doc.get("controls", [])]
+        check(r.returncode == 0 and froms and all(f.startswith("compressor.lv2/manifest.ttl#") for f in froms),
+              "a plugin its manifest describes whole links its controls to manifest.ttl (%d: %s; %s)"
+              % (r.returncode, r.stderr.strip(), froms[:2]))
+        r = describe(CASES["lv2-compressor"], scratch(tmp, "no-file.tsv", "".join(
+            l for l in lv2_rows if "\trdfs:seeAlso\t" not in l)))
+        check(r.returncode == 2 and "rdfs:seeAlso" in r.stderr and not r.stdout,
+              "a dump with neither a data file nor a binary in a bundle is still refused (%d: %s)" % (r.returncode, r.stderr.strip()))
+
         # refusals: each exits 2 and names what it refuses
         lv2 = open(os.path.join(FIELDS, "lv2-compressor.tsv")).read()
         clap = open(os.path.join(FIELDS, "clap-controls.tsv")).read()
@@ -349,6 +382,26 @@ def main():
         r = describe("lv2:urn:example:missing", extra=["--child", child])
         check(r.returncode == 3 and "made no dump" in r.stderr and not r.stdout,
               "a child that fails: exit 3, no descriptor (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # a dump past 4 MiB is read whole: LSP Multi-Sampler x48's is 4.7 MB (13 068 parameters), and the runner kept the
+        # first 4 MiB of it and dropped the rest unsaid, so describe refused a parameter cut in half ("param:11644 is a
+        # travel that states no minimum"). Rows the table drops (rdf:type ev:Event) pad the recorded dump past 4 MiB
+        # before its ports, so a cut dump states no port
+        lines = open(os.path.join(FIELDS, "lv2-compressor.tsv")).read().splitlines(True)
+        pad = "plugin\trdf:type\tev:Event\n"
+        big = scratch(tmp, "big.tsv", lines[0] + pad * (5 * 1024 * 1024 // len(pad)) + "".join(lines[1:]))
+        child_big = scratch(tmp, "omx-clap-scan-big", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\ncat '%s'\n" % big)
+        os.chmod(child_big, stat.S_IRWXU)
+        r = describe(CASES["lv2-compressor"], extra=["--child", child_big])
+        check(r.returncode == 0 and json.loads(r.stdout or "null") == json.load(open(os.path.join(FIELDS, "lv2-compressor.json"))),
+              "a dump of %d bytes, past 4 MiB, is read whole and gives the recorded descriptor (%d: %s)"
+              % (os.path.getsize(big), r.returncode, r.stderr.strip()))
+        # past the most the runner keeps of a child's output: refused by name, never read cut
+        child_huge = scratch(tmp, "omx-clap-scan-huge", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\n"
+                             "cat '%s'; yes '%s' | head -c %d\n" % (big, pad.rstrip("\n").replace("\t", "	"), 64 * 1024 * 1024))
+        os.chmod(child_huge, stat.S_IRWXU)
+        r = describe(CASES["lv2-compressor"], extra=["--child", child_huge])
+        check(r.returncode == 3 and "past" in r.stderr and not r.stdout,
+              "a dump past the most the runner keeps: exit 3, said, no descriptor (%d: %s)" % (r.returncode, r.stderr.strip()))
         # plugin-hostd#414: describe hands the child the uri with its file name decoded once
         spaced = scratch(tmp, "omx-clap-scan-spaced", "#!/bin/sh\n[ \"$1\" = --fields ] || exit 9\n"
                          "case $2 in 'clap:/x/Surge XT.clap#urn:example:compressor') cat '%s' ;; *) echo \"got $2\" >&2; exit 1 ;; esac\n"

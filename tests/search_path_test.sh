@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
 # plugin-hostd --search-path: the LV2 and CLAP directories the daemon searches with its settings, and where each list
-# comes from, so plugin-qualify scans exactly them (plugin-qualify#9). The file is over the environment, which is over
+# comes from, so plugin-qualify scans exactly them (plugin-qualification#9). The file is over the environment, which is over
 # the default; lv2_extra follows lv2_path in the effective LV2 list; CLAP_PATH comes before the default CLAP list; "~"
 # is expanded under $HOME; a -c file that cannot be read is an error.
 set -u

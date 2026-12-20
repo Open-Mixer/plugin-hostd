@@ -23,11 +23,11 @@ CJSON_CFLAGS = os.environ["CJSON_CFLAGS"] if "CJSON_CFLAGS" in os.environ else \
     subprocess.run([PKG_CONFIG, "--cflags", "libcjson"], capture_output=True, text=True, check=True).stdout
 CJSON_LIBS = os.environ["CJSON_LIBS"] if "CJSON_LIBS" in os.environ else \
     subprocess.run([PKG_CONFIG, "--libs", "libcjson"], capture_output=True, text=True, check=True).stdout
-# the machine domain's loader (libomx-domain): the Makefile's DOMAIN_CFLAGS and DOMAIN_LIBS, else pkg-config's
+# the machine domain's loader (omx-contract-domain): the Makefile's DOMAIN_CFLAGS and DOMAIN_LIBS, else pkg-config's
 DOMAIN_CFLAGS = (os.environ["DOMAIN_CFLAGS"] if "DOMAIN_CFLAGS" in os.environ else
-                 subprocess.run([PKG_CONFIG, "--cflags", "libomx-domain"], capture_output=True, text=True, check=True).stdout).split()
+                 subprocess.run([PKG_CONFIG, "--cflags", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
 DOMAIN_LIBS = (os.environ["DOMAIN_LIBS"] if "DOMAIN_LIBS" in os.environ else
-               subprocess.run([PKG_CONFIG, "--libs", "libomx-domain"], capture_output=True, text=True, check=True).stdout).split()
+               subprocess.run([PKG_CONFIG, "--libs", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
 # the CLIs read the machine domain from OMX_CONTRACT_PATH: this checkout's own document
 # (then the installed contract directory)
 MACHINE_ENV = dict(os.environ, OMX_CONTRACT_PATH=":".join(
@@ -83,7 +83,7 @@ def param_scales(dirs=None):
 
 
 # the default rates of a run are omx-dsp's ORACLE_FLOOR_RATES (the sorting pass, V25: the oracle rates left omx-contract),
-# read from omx-dsp's package of the contract directory and, in C, from its rendered omxdsp/omxdsp_definitions.h
+# read from omx-dsp's package of the contract directory and, in C, from its rendered omx-dsp/definitions.h
 GOLDEN_FLOOR = "44100,48000,96000,192000"  # omx-dsp's ORACLE_FLOOR_RATES
 
 
@@ -101,18 +101,18 @@ def dsp_data(name):
 
 
 def dsp_header():
-    out = subprocess.run([PKG_CONFIG, "--cflags-only-I", "omxdsp"], capture_output=True, text=True).stdout.split()
+    out = subprocess.run([PKG_CONFIG, "--cflags-only-I", "omx-dsp"], capture_output=True, text=True).stdout.split()
     for flag in out + ["-I/usr/include"]:
-        path = os.path.join(flag[2:], "omxdsp", "omxdsp_definitions.h")
+        path = os.path.join(flag[2:], "omx-dsp", "definitions.h")
         if flag.startswith("-I") and os.path.exists(path):
             return path
-    raise SystemExit("omx-dsp's rendered omxdsp/omxdsp_definitions.h is not installed (omx-dsp-devel)")
+    raise SystemExit("omx-dsp's rendered omx-dsp/definitions.h is not installed (omx-dsp-devel)")
 
 
-def header(name="omx_contract.h"):
+def header(name="numbers.h"):
     for flag in pkg("--cflags").split() + ["-I/usr/include"]:
         if flag.startswith("-I"):
-            path = os.path.join(flag[2:], "omxcontract", name)
+            path = os.path.join(flag[2:], "omx-contract", name)
             if os.path.exists(path):
                 return path
     raise SystemExit("omx-contract's C header %s is not installed" % name)
@@ -146,14 +146,14 @@ PROBE_SRC = re.search(r"^PROBE_SRC = (.*)$", open(os.path.join(ROOT, "Makefile")
 # <plugin-db/pin.h>: what every build that includes it asks of plugin-db.pc
 PIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "plugin-db"], capture_output=True, text=True, check=True).stdout.split()
 PIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "plugin-db"], capture_output=True, text=True, check=True).stdout.split()
-# the C loader of the contract's domains (libomx-domain): the probe and the schema generator read the qualification domain through it
-DOMAIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "libomx-domain"], capture_output=True, text=True, check=True).stdout.split()
-DOMAIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "libomx-domain"], capture_output=True, text=True, check=True).stdout.split()
+# the C loader of the contract's domains (libomx-contract-domain): the probe and the schema generator read the qualification domain through it
+DOMAIN_CFLAGS = subprocess.run([PKG_CONFIG, "--cflags", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout.split()
+DOMAIN_LIBS = subprocess.run([PKG_CONFIG, "--libs", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout.split()
 
 
 def build_probe(include_first, out):
     cmd = [CC, "-I" + include_first, "-I" + os.path.join(ROOT, "include"), "-I" + declared_protocol.include_dir()] + \
-          pkg("--cflags").split() + subprocess.run([PKG_CONFIG, "--cflags-only-I", "omxdsp"], capture_output=True, text=True).stdout.split() + PIN_CFLAGS + CJSON_CFLAGS.split() + DOMAIN_CFLAGS + ["-I" + os.path.join(ROOT, "src"), "-O2", "-std=gnu99", "-D_GNU_SOURCE",
+          pkg("--cflags").split() + subprocess.run([PKG_CONFIG, "--cflags-only-I", "omx-dsp"], capture_output=True, text=True).stdout.split() + PIN_CFLAGS + CJSON_CFLAGS.split() + DOMAIN_CFLAGS + ["-I" + os.path.join(ROOT, "src"), "-O2", "-std=gnu99", "-D_GNU_SOURCE",
                                      "-DPROBE_VERSION=\"0\"", "-o", out] + \
           [os.path.join(ROOT, f) for f in PROBE_SRC] + PIN_LIBS + ["-lm"] + DOMAIN_LIBS + CJSON_LIBS.split()
     return subprocess.run(cmd, capture_output=True, text=True)
@@ -188,23 +188,23 @@ def gen_methods(gen, contract_path):
 
 def moved_include(scratch, whole=False, move=True):
     """a scratch include directory whose omx-dsp ORACLE_FLOOR_RATES are other rates (32000, 88200), searched before the
-    installed headers; whole: with every installed omxcontract/*.h beside it, the layout `make perturb-contract` reads;
+    installed headers; whole: with every installed omx-contract/*.h beside it, the layout `make perturb-contract` reads;
     move False: the installed definitions as they are (that layout's control)"""
-    os.makedirs(os.path.join(scratch, "omxcontract"), exist_ok=True)
-    os.makedirs(os.path.join(scratch, "omxdsp"), exist_ok=True)
+    os.makedirs(os.path.join(scratch, "omx-contract"), exist_ok=True)
+    os.makedirs(os.path.join(scratch, "omx-dsp"), exist_ok=True)
     if whole:
         inc = os.path.dirname(header())
         for f in sorted(os.listdir(inc)):
             if f.endswith(".h"):
-                shutil.copy(os.path.join(inc, f), os.path.join(scratch, "omxcontract", f))
+                shutil.copy(os.path.join(inc, f), os.path.join(scratch, "omx-contract", f))
     dtext = open(dsp_header()).read()
     if not move:
-        with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+        with open(os.path.join(scratch, "omx-dsp", "definitions.h"), "w") as f:
             f.write(dtext)
         return
     moved = re.sub(r"(#define OMX_ORACLE_FLOOR_RATES_INIT )\{[^}]*\}", r"\1{ 32000, 88200 }", dtext)
     check(moved != dtext, "positive control: the scratch omx-dsp header's floor was changed")
-    with open(os.path.join(scratch, "omxdsp", "omxdsp_definitions.h"), "w") as f:
+    with open(os.path.join(scratch, "omx-dsp", "definitions.h"), "w") as f:
         f.write(moved.replace("#define OMX_ORACLE_FLOOR_RATES_COUNT 4u", "#define OMX_ORACLE_FLOOR_RATES_COUNT 2u"))
 
 
@@ -219,8 +219,8 @@ def declared_list(path, name):
 def follows(inc, gen):
     """make perturb-contract: the probe and the generator built with inc before the installed headers carry inc's
     ORACLE_FLOOR_RATES and STANDARD_QUANTA, the values of omx-dsp and omx-contract this tree reads, and nothing else"""
-    floor = declared_list(os.path.join(inc, "omxdsp", "omxdsp_definitions.h"), "OMX_ORACLE_FLOOR_RATES")
-    quanta = declared_list(os.path.join(inc, "omxcontract", "omx_contract.h"), "OMX_STANDARD_QUANTA")
+    floor = declared_list(os.path.join(inc, "omx-dsp", "definitions.h"), "OMX_ORACLE_FLOOR_RATES")
+    quanta = declared_list(os.path.join(inc, "omx-contract", "numbers.h"), "OMX_STANDARD_QUANTA")
     moved = [n for n, h, v in (("ORACLE_FLOOR_RATES", dsp_header(), floor), ("STANDARD_QUANTA", header(), quanta))
              if declared_list(h, "OMX_" + n) != v]
     print("perturb-contract: %s moved: %s" % (inc, ", ".join(moved) if moved else
@@ -295,7 +295,7 @@ def main():
                   "positive control: the generator writes the contract's scales: rc %d %s" % (rc, err[-200:]))
         # protocol.h is plugin-hostd-protocol's: a changed copy of its headers, read before the installed ones
         own = os.path.dirname(declared_protocol.overlay(os.path.join(tmp, "own")))
-        proto = os.path.join(own, "plugin-hostd", "protocol.h")
+        proto = os.path.join(own, "plugin-hostd-protocol", "surface.h")
         ptext = open(proto).read()
         renamed = ptext.replace('X(LOG, "log", ', 'X(LOG, "logarithmic", ')
         check(renamed != ptext, "positive control: the scratch protocol.h's word was changed")
@@ -316,7 +316,7 @@ def main():
         swapped = text.replace("OMX_PARAM_SCALES_LOG = 1", "OMX_PARAM_SCALES_LOG = 2").replace(
             "OMX_PARAM_SCALES_STEPPED = 2", "OMX_PARAM_SCALES_STEPPED = 1")
         check(swapped != text, "positive control: the scratch header's scales were swapped")
-        with open(os.path.join(scratch, "omxcontract", "omx_contract.h"), "w") as f:
+        with open(os.path.join(scratch, "omx-contract", "numbers.h"), "w") as f:
             f.write(swapped)
         for source in (OWN_GEN,):
             built = build_gen(scratch, os.path.join(tmp, "gen-swapped"), source)

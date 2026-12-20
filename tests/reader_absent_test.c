@@ -38,7 +38,9 @@ int main(void)
     check(st != 0 && db == NULL, "the test opener is refused the same way");
     check(qualcost_open() == NULL, "the daemon's store opener gives no store (a plugin has no verdict from it)");
     check(qualcost_read(NULL, "urn:x", 48000, 128) < 0, "no store: no cost");
-    check(pqdb_changed(NULL) == 0 && pqdb_each(NULL, NULL, NULL, NULL) == 0, "no store: nothing changed, nothing read");
+    /* pqdb_each(NULL, ...) is the caller's fault, with the reader or without it (pqdb.h: PRE db, q and each are not NULL,
+     * checked by src/pqdb_load.c as by the reader since plugin-qualification-db 6fcb8a0c7) */
+    check(pqdb_changed(NULL) == 0, "no store: nothing changed");
     qualcost_close(NULL);
     return failures ? 1 : 0;
 }

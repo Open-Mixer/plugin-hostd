@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.24.0
+Version: 0.26.1
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -21,31 +21,31 @@ BuildRequires: lv2-devel
 # <jack/jack.h> for the daemon's own JACK client, the observer of the live graph (src/observe.c): libjack is loaded with
 # dlopen, so the package does not require it; with none the daemon plans from the descriptors alone
 BuildRequires: pkgconfig(jack)
-# the protocol library and the declared protocol: <plugin-hostd/protocol.h> and the headers it includes, the protocol's
+# the protocol library and the declared protocol: <plugin-hostd-protocol/surface.h> and the headers it includes, the protocol's
 # JSON and mod-host's, whose words and texts the docs are generated from
 BuildRequires: plugin-hostd-protocol-devel
 # the probe runner's default rates, the protocol's parameter scales and the probe output's shared words are read from
 # omx-contract's C headers, its JSON string literals are spelled by omx-contract's one writer
-# (<omxcontract/omx_json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
+# (<omx-contract/json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
 # this spec names its files by)
 BuildRequires: omx-contract-devel
 # the C loader of the contract's domains: the probe runner, the daemon and the schema generator read the machine domain
 # and this package's qualification domain through it
-BuildRequires: libomx-domain-devel
+BuildRequires: libomx-contract-domain-devel
 # omx-dsp's rendered definitions: the probe runner's default rates are its ORACLE_FLOOR_RATES, and tests/curve_reply.c
-# draws with omx_curve.h the curve the real worker must answer with
+# draws with omx-dsp/curve.h the curve the real worker must answer with
 BuildRequires: omx-dsp-devel
-# the reader of the qualification store, <plugin-qualification-db/pqdb.h>: the daemon reads what a plugin costs through it and
-# reads no record file; its library opens the store with sqlite. The header only: the daemon loads the library at run time
-# (src/pqdb_load.c, plugin-hostd#454) and works without it
-BuildRequires: libplugin-qualification-db-devel
-# the reader's pkg-config file asks for sqlite3, which the Debian package of the reader does not pull in: named here too
+# the qualification store's interface is this package's own, <plugin-hostd/pqdb.h> (shipped in -devel; owner ruling
+# 2026-12-17, plugin-hostd#26): the daemon loads the reader that implements it at run time (src/pqdb_load.c,
+# plugin-hostd#454) and works without it, and %check reads a test double of it (tests/pqdb_double.c), so no package of
+# plugin-qualification-db is a BuildRequires (that one made the release cycle plugin-hostd <-> plugin-qualification-db).
+# The descriptions store's library asks pkg-config for sqlite3
 BuildRequires: sqlite-devel >= 3.37.0
 Requires: sqlite-libs >= 3.37.0
-# the reader of the descriptions store, <omx-panel/omx_panel_store.h> (src/descriptions.c): a plugin's port groups and the
-# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-store,
+# the reader of the descriptions store, <omx-panel/db.h> (src/descriptions.c): a plugin's port groups and the
+# key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-db,
 # which writes the stores of make test-description
-BuildRequires: omx-panel-store-devel
+BuildRequires: omx-panel-db-devel
 # the shared libraries the daemon links (the protocol library, the qualification store's and the descriptions store's
 # readers, the domain loader, plugin-db's and cJSON) are required through rpm's automatic soname dependencies, never
 # typed here; sqlite's floor above is a third-party API fact and stays
@@ -55,12 +55,16 @@ BuildRequires: omx-panel-store-devel
 %if %{with check}
 # the tests import the protocol's Python client, plugin_hostd_client (plugin-hostd-protocol issue 45)
 BuildRequires: python3-plugin-hostd-client
+# the panel plugin and the curve plugin (fake_panel.clap, fake_curve.clap), the fixtures of test-panel-wire and of the
+# curve test in test-jack (Open-Mixer/omx-clap#9), are the published package's; named with no version (tests/no_pins.py)
 BuildRequires: omx-clap-host-tests
 # the reader that holds the committed render of data/ (make check-rendered)
 BuildRequires: omx-contract
 # the daemon's verbs (plugin-hostd-protocol's package of the contract directory) and the shared verbs and the
 # reply.host.* codes they refer to (make test-verbs-declared)
 BuildRequires: plugin-hostd-protocol-contract
+# the qualification domain, which %check's tests read installed (the test contract tree, the probe): this tree holds no copy
+BuildRequires: plugin-qualification-contract
 BuildRequires: omx-clap-contract
 # the LV2 terms the format table and the qualification domain name: plugin-db's domain lv2 (0.5.0 the release that ships it),
 # and its unit and designation mappings the unit-id and designation-meaning rows read, units:coef's coef 0.5.1's
@@ -69,8 +73,16 @@ BuildRequires: plugin-db-contract
 # package, and this tree keeps no codec (make test-daemon)
 BuildRequires: python3-plugin-hostd-protocol
 %endif
-# the format tables, which readers read at run time
+# the words of its contract directory (the machine, history and grouping domains), which it reads at run time
 Requires: %{name}-contract = %{version}-%{release}
+# the format tables describe maps a scan through: omx-clap's domains omx-clap/clap and omx-clap/lv2 (owner ruling
+# 2026-12-17), <contractdir>/omx-clap/<format>/<format>.json, read at run time
+Requires: omx-clap-contract
+# the domain qualification (what a qualification measures and records), which the daemon and the probe read from the
+# installed contract directory at start-up: plugin-qualification-contract ships it since the qualification recut's W2
+# (plugin-qualification#10; this package's contract package shipped it before). The floor is packaging/deps.txt's,
+# rendered by deps-render
+Requires: plugin-qualification-contract >= 0.26.0
 
 # the workers: a format whose worker is not installed refuses its adds (-502, no-backend), the other formats are
 # unaffected. omx-clap-host runs CLAP plugins and, through its LV2 adapter, LV2 plugins.
@@ -80,7 +92,7 @@ Recommends: omx-clap-host
 # with neither installed no plugin has a verdict from the store and each is qualified when it is added. Neither may hold
 # plugin-hostd's promotion, release or install
 Recommends: libplugin-qualification-db
-Recommends: plugin-qualification-records
+Recommends: plugin-qualification-db-base
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
 # runs a published benchmark installs mod-host (and jalv) itself.
@@ -100,13 +112,14 @@ Its documentation is on openmixer.org.
 Summary: Talk to plugin-hostd from your own controller without retyping its protocol
 BuildArch: noarch
 Requires: %{name}-contract = %{version}-%{release}
-# the declared protocol, <plugin-hostd/protocol.h>, which plugin-hostd.pc requires
+# the declared protocol, <plugin-hostd-protocol/surface.h>, which plugin-hostd.pc requires
 Requires: plugin-hostd-protocol-devel
 # <plugin-db/pin.h>, which plugin-hostd.pc requires
 Requires: plugin-db-devel
 
 %description devel
 The pin header, the words of the grouping planner and the running history,
+the interface the qualification store's reader implements (pqdb.h),
 and the schema of the probe output (a preset file's schema is in
 plugin-hostd-contract). The protocol a
 controller speaks (the verbs, error codes, feedback events and settings) is
@@ -115,25 +128,20 @@ pkg-config plugin-hostd gives the flags for both.
 Its documentation is on openmixer.org.
 
 %package -n plugin-hostd-contract
-Summary: plugin-hostd's format tables, for programs that read them at run time
+Summary: plugin-hostd's words in the contract directory, for programs that read them at run time
 BuildArch: noarch
 # the daemon's verbs are plugin-hostd-protocol's package of the contract directory since 0.2.0 (they were this
 # package's before): a reader of this package reads that one too
 Requires: plugin-hostd-protocol-contract
-# the CLAP contract unit's standard ids (OMX_PARAM_CONTRACT_UNIT_IDS of omx-clap's domain omx-param-contract, which a
-# unit-id row reads: docs/formats.md, Lookup values the owners publish)
+# the CLAP terms the qualification domain names (omx-clap's domain clap: CLAP_EXT_LATENCY_TERMS, CLAP_EXT_VOICE_INFO_TERMS)
 Requires: omx-clap-contract
-# the LV2 terms of the format table and of the qualification domain are plugin-db's domain lv2, the CLAP terms omx-clap's
-# domain clap (omx-clap-contract above); the LV2 unit and designation mappings a unit-id or designation-meaning row reads
-# (LV2_UNIT_IDS with units:coef's coef, LV2_OPENMIXER_UNIT_IDS, LV2_DESIGNATION_MEANINGS)
+# the LV2 terms the qualification domain names (plugin-db's domain lv2: LV2_CORE_TERMS)
 Requires: plugin-db-contract
-# the tables live in omx-contract's contract directory and are read against its schema
+# the domains live in omx-contract's contract directory and are read against its schema
 Requires: omx-contract
 
 %description -n plugin-hostd-contract
-plugin-hostd's package of omx-contract's contract directory: the format tables
-a scan maps a CLAP or LV2 plugin through (the domains plugin-hostd/clap and
-plugin-hostd/lv2), the keys of the
+plugin-hostd's package of omx-contract's contract directory: the keys of the
 running history and the reasons a plan gives for a plugin it leaves alone (the
 domains plugin-hostd/history and plugin-hostd/grouping), under
 %{omx_contract_dir}/plugin-hostd. A program that reads them at run
@@ -141,8 +149,15 @@ time requires this package, never the development one.
 Its documentation is on openmixer.org.
 
 %package tests
-Summary: A stand-in plugin worker to test a program that drives plugin-hostd
+Summary: A stand-in plugin worker, and plugin-hostd's store tests to run over a reader
 Requires: %{name}%{?_isa} = %{version}-%{release}
+# plugin-hostd-store-tests: the fixtures are written at the schema version of <plugin-hostd/pqdb.h>, and the daemon
+# suite reads the declared protocol through plugin-hostd.pc's plugin-hostd-protocol-devel
+Requires: %{name}-devel = %{version}-%{release}
+Requires: python3
+# the daemon suite imports the protocol's Python client and codec (plugin-hostd-protocol's packages, never a copy here)
+Requires: python3-plugin-hostd-client
+Requires: python3-plugin-hostd-protocol
 
 %description tests
 A small worker that speaks the same protocol as mod-host and omx-clap-host and
@@ -151,6 +166,13 @@ tested against a real daemon without a plugin, a JACK server or any audio.
 Run it with -L to print the layout it reports. It is installed in
 %{_libexecdir}/plugin-hostd/tests, away from the directories programs run
 from.
+
+Beside it are plugin-hostd's store tests, built with the daemon: the cost
+test and every test of the daemon suite that writes a qualification store.
+plugin-hostd-store-tests runs them over the reader of <plugin-hostd/pqdb.h>
+that --reader names, with the stores its --writer writes, so a reader is
+tested against this daemon without building it; with neither, over the test
+double installed beside them.
 Its documentation is on openmixer.org.
 
 %prep
@@ -164,12 +186,12 @@ sed -i 's,LDFLAGS += -s,LDFLAGS +=,g' Makefile
 
 # PREFIX at the build too: the probe compiles in where its lock preload is installed
 %make_build PREFIX=%{_prefix}
-%make_build PREFIX=%{_prefix} tests/fake-host
+%make_build PREFIX=%{_prefix} tests/fake-host store-tests
 
 %install
 
 %make_install PREFIX=%{_prefix}
-# the format tables, as the package plugin-hostd of omx-contract's contract directory (docs/formats.md)
+# the words, as the package plugin-hostd of omx-contract's contract directory
 %make_build install-contract DESTDIR=%{buildroot} PREFIX=%{_prefix}
 
 # the verb table is checked against mod-host's README, which a build does not have
@@ -186,6 +208,8 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 # the probe's lock preload, which the runner preloads into the measured child
 %dir %{_libexecdir}/plugin-hostd
 %{_libexecdir}/plugin-hostd/probe-lock.so
+# its data directory (plugin-hostd-contract owned it while it shipped the preset schema there)
+%dir %{_datadir}/plugin-hostd
 # the measurement protocol the runner takes with --protocol
 %{_datadir}/plugin-hostd/probe-protocol.json
 %{_mandir}/man1/plugin-hostd.1*
@@ -196,13 +220,33 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %files tests
 %license COPYING
 %doc README.md
+%dir %{_libexecdir}/plugin-hostd/tests
 %{_libexecdir}/plugin-hostd/tests/fake-host
+%dir %{_libexecdir}/plugin-hostd/tests/lib
 %{_libexecdir}/plugin-hostd/tests/lib/protocol.sh
+# the store tests (make store-tests): the runner, the two test builds, the reader's double, the shims and the suite's files
+%{_libexecdir}/plugin-hostd/tests/plugin-hostd-store-tests
+%{_libexecdir}/plugin-hostd/tests/qualcost-test
+%{_libexecdir}/plugin-hostd/tests/plugin-hostd-test
+%{_libexecdir}/plugin-hostd/tests/libpqdb-double.so
+%{_libexecdir}/plugin-hostd/tests/slow-fsync.so
+%{_libexecdir}/plugin-hostd/tests/waitid-count.so
+%{_libexecdir}/plugin-hostd/tests/open-count.so
+%{_libexecdir}/plugin-hostd/tests/daemon_test.py
+%{_libexecdir}/plugin-hostd/tests/harness.py
+%{_libexecdir}/plugin-hostd/tests/declared.py
+%{_libexecdir}/plugin-hostd/tests/qual_fixture.py
+%{_libexecdir}/plugin-hostd/tests/scan_fixture.py
+%{_libexecdir}/plugin-hostd/tests/format_tables.py
+%{_libexecdir}/plugin-hostd/tests/store_tests.py
+%dir %{_libexecdir}/plugin-hostd/bench
+%{_libexecdir}/plugin-hostd/bench/scenarios.json
 
 %files devel
 %license COPYING
 %doc README.md
-%{_includedir}/plugin-hostd/plugin_hostd_vocabulary.h
+%{_includedir}/plugin-hostd/vocabulary.h
+%{_includedir}/plugin-hostd/pqdb.h
 %{_datadir}/pkgconfig/plugin-hostd.pc
 %{_datadir}/plugin-hostd/probe-output.schema.json
 
@@ -210,24 +254,82 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %license COPYING
 %doc README.md
 # the package plugin-hostd of the contract directory (its MANIFEST.json, which names the domains) and the domains
-# nested under its name (contract.d/plugin-hostd: clap, grouping, history, lv2: the format tables and the words this
-# tree renders its vocabulary from): one directory, <contractdir>/plugin-hostd/, since a package and what shares its
+# nested under its name (contract.d/plugin-hostd: grouping, history: the words this tree renders its vocabulary from;
+# the format tables are omx-clap-contract's since 0.26.0): one directory, <contractdir>/plugin-hostd/, since a package and what shares its
 # name share it (omx-contract docs/contract-dir.md)
 %{omx_contract_dir}/plugin-hostd/
 # the domain machine (contract.d/machine), installed by omx-contract's installer in its domain mode: the loader reads
 # <contractdir>/machine/
 %{omx_contract_dir}/machine/
-# the domain qualification (contract.d/qualification), what a qualification measures and records, the same way
-%{omx_contract_dir}/qualification/
-# the schema of a preset file (docs/presets.md): a contract, which a program that writes presets for this daemon reads
-# at build or run time without the development package (owner 2026-12-03: omx-plugins checks its presets against it)
-%dir %{_datadir}/plugin-hostd
-%{_datadir}/plugin-hostd/preset.schema.json
-
 %changelog
+* Sun Dec 20 2026 Pau Aliagas <linuxnow@gmail.com> - 0.26.1-1
+- The installed protocol headers are found under its includedir, the tests
+  package installs after the variables its prerequisites name, and the
+  qualification domain is plugin-qualification-contract's to hold; 0.26.0 was
+  tagged before these fixes.
+
+* Mon Dec 14 2026 Pau Aliagas <linuxnow@gmail.com> - 0.26.0-1
+- The naming standard, an incompatible change: the rendered vocabulary
+  header is vocabulary.h under plugin-hostd/, the machine codes header is
+  guarded by its path, and the headers, pc files, libraries and packages of
+  the lower layers are spelled by their standard names; omx-contract's
+  headers are read under <omx-contract/> (omx-contract 0.29.0).
+- plugin-hostd-tests ships the store tests, built with the daemon: the
+  cost test, the test daemon and the daemon suite's tests that write a
+  qualification store, with plugin-hostd-store-tests to run them over the
+  reader --reader names and the stores its --writer writes. A test build
+  reads its reader's name from PQDB_TEST_SONAME; the packaged daemon reads
+  no variable for it.
+- The CLAP and LV2 format tables leave plugin-hostd-contract (owner ruling
+  2026-12-17): they are omx-clap's domains omx-clap/clap and omx-clap/lv2,
+  installed by omx-clap-contract 0.42.0. describe reads them at
+  <contractdir>/omx-clap/<format>/<format>.json and plugin-hostd requires
+  omx-clap-contract; plugin-hostd-contract no longer ships
+  contract.d/plugin-hostd/clap or contract.d/plugin-hostd/lv2.
+- The schema of the org.openmixer.preset file leaves too (owner ruling
+  2026-12-18): it is omx-clap's domain omx-clap/preset, in omx-clap-contract
+  0.42.0, with its test and fixtures; /usr/share/plugin-hostd/
+  preset.schema.json is no longer installed. The daemon's own refusal of a
+  malformed preset file (PRESET_INVALID) is unchanged.
+- plugin-hostd-contract no longer ships the domain qualification: plugin-
+  qualification-contract owns it (qualification recut W2), and plugin-hostd
+  requires it (packaging/deps.txt)
+
+* Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.25.0-1
+- identity: every CLAP address is read and written through
+  plugin-hostd-protocol's codec; the identity ratchet holds the tree.
+- plugin-hostd-probe keeps a step record's fromRate: a crash on reactivation
+  is named by the rates it died between (probe output 2.1)
+- A ~ folder of lv2_path is put under $HOME when the settings are merged, so
+  lilv's ~/.lv2, now in the declared default list (plugin-hostd-protocol's domain
+  search-paths), is searched; a bundle only in a multiarch LV2 folder or in
+  ~/.lv2 is found by the default search (tests/multiarch_test.c, CSD-02).
+- With the n36 fixes GitHub devel took after 0.24.0 (never tagged), merged
+  here: MIDI 2.0 input through the daemon (#363); the LV2 pin holds the
+  lv2:binary a Turtle file the manifest names (#397); a rack longer than its
+  worker's chain goes on in a next segment; under auto, a plugin with no rack
+  runs in the shared worker of its binary, and a worker runs several chains
+  (#400); instance_info answers the true state of an instance held bypassed;
+  pins and the qualification store are read when loading, never by the idle
+  tick; exported functions state and check their contract.
+
 * Thu Dec 10 2026 Pau Aliagas <linuxnow@gmail.com> - 0.24.0-1
 - Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
   #391 #395 #408 #409 #413 #450 #455 #470 #482
+
+* Wed Dec 09 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.13-1
+- planner: a sibling grouping domain, the plugins one chain shares
+  placed together (#483)
+- MPE stage 2 (#467)
+- perturbation contract (#466)
+- omx-contract h (#330)
+- preset round trip (#446)
+- a reserved core is lent (#447)
+- an optional reader (#454)
+- the store step reads the linked record (#462)
+- Zynthian native block (#430)
+- a held bench row names its cause (#438)
+- placement load fixes (#421, #422)
 
 * Sat Dec 05 2026 Pau Aliagas <linuxnow@gmail.com> - 0.23.12-1
 - probe: describe and panel give the scan the clap file's own name, decoded

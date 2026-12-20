@@ -31,7 +31,10 @@
  *                               adapter's (mod-host is given it bare), and the fake answers it as omx-clap-host does:
  *                               "adapter_midi", "adapter_missing", "adapter_wide" or "adapter_unrealised" in it is a
  *                               plugin the adapter refuses, "resp -102 <hosting code>" and "<uri>: <hosting code>" on
- *                               stderr; "adapter_nocode" is a refusal that names no code, "resp -102" alone;
+ *                               stderr ("adapter_missing" names the two buf-size features after its code, as the
+ *                               MOD pitch shifters' refusal does, "adapter_long" 24 made-up features, a line longer
+ *                               than an event's stack buffer); "adapter_nocode" is a refusal that names no code,
+ *                               "resp -102" alone;
  *                               "absent" in it is a plugin no bundle of the world holds, "resp -101" and no code;
  *                               "abort_on_mod_host" in a bare uri aborts, as a plugin that dies in instantiate does
  *   param_set <n> crash <v>     v other than 0 aborts 30 ms after the reply (FAKE_CRASH_AFTER_MS to say another), as a
@@ -160,13 +163,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <mod-host.h>
+#include <plugin-hostd-protocol/errors.h>
+#include <plugin-hostd-protocol/mod_host.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
-#include <protocol.h>
-#include <socket.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <plugin-hostd-protocol/commands.h>
+#include <plugin-hostd-protocol/socket.h>
+#include <plugin-hostd-protocol/utils.h>
 
 #include "../src/verbs.h"
 
@@ -315,13 +318,25 @@ static const char *adapter_refusal(const char *uri)
 {
     static const char *const refusal[][2] = {
         { "adapter_midi", "hosting.features.midi-in-fed-empty" },
-        { "adapter_missing", "hosting.features.missing" },
+        /* omx-clap-core !7: the code, then the URI of each required feature the adapter does not offer, in URI order */
+        { "adapter_missing", "hosting.features.missing http://lv2plug.in/ns/ext/buf-size#fixedBlockLength "
+                             "http://lv2plug.in/ns/ext/buf-size#powerOf2BlockLength" },
         { "adapter_wide", "hosting.topology.wider-than-strip" },
         { "adapter_unrealised", "hosting.no-realisation" },
         { "adapter_nocode", "" },
     };
+    static char lots[1536];
     size_t n;
 
+    /* a refusal naming more than an event's stack buffer holds: the code and 24 features, about 1.3 kB */
+    if (strstr(uri, "adapter_long"))
+    {
+        int k, at = snprintf(lots, sizeof(lots), "hosting.features.missing");
+
+        for (k = 0; k < 24; k++)
+            at += snprintf(lots + at, sizeof(lots) - (size_t)at, " http://example.org/ns/fake-feature#required-%02d", k);
+        return lots;
+    }
     for (n = 0; n < sizeof(refusal) / sizeof(refusal[0]); n++)
         if (strstr(uri, refusal[n][0]))
             return refusal[n][1];
@@ -430,13 +445,15 @@ static void load_plugin(const char *uri)
     size_t n, k = 0;
 
     swap_paths();
-    if (!strncmp(uri, "clap:", 5))
+    /* the worker's word is the address with its path as it is (phd_clap_address_plain); a stray encoded byte is read
+     * leniently, a bare '%' kept, as a worker opens the file it is named */
+    if (!strncmp(uri, PHD_CLAP_URI_PREFIX, strlen(PHD_CLAP_URI_PREFIX)))
     {
-        hash = strrchr(uri, '#');
+        hash = strrchr(uri, PHD_CLAP_ID_SEPARATOR[0]);
         n = hash ? (size_t)(hash - uri) : strlen(uri);
-        for (size_t c = 5; c < n && k + 1 < sizeof(path); c++)
+        for (size_t c = strlen(PHD_CLAP_URI_PREFIX); c < n && k + 1 < sizeof(path); c++)
         {
-            if (uri[c] == '%' && c + 2 < n && isxdigit((unsigned char)uri[c + 1]) && isxdigit((unsigned char)uri[c + 2]))
+            if (uri[c] == PHD_IDENTITY_ESCAPE[0] && c + 2 < n && isxdigit((unsigned char)uri[c + 1]) && isxdigit((unsigned char)uri[c + 2]))
             {
                 char hex[3] = { uri[c + 1], uri[c + 2], 0 };
 

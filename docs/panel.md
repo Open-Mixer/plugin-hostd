@@ -2,7 +2,7 @@ The panel a plugin publishes, served to a host
 ==============================================
 
 A plugin of omx-plugins states how its panel is laid out through the CLAP extension
-`org.openmixer.panel-description/1` (omx-clap-core's `src/omx_clap_ext.h`, omx-plugins' `include/omx_panel_description.h`):
+`org.openmixer.panel-description/1` (omx-clap-core's `include/omx-clap/ext.h`, omx-plugins' `include/omx_panel_description.h`):
 its family, a fingerprint, and five tables, the sections, the controls (each with its parameter, section, widget and
 visibility rule), the roles, the displays and the placement defaults. A host that draws the panel itself, such as
 Zynthian's engine, reads it from the daemon with `panel_get`.
@@ -80,7 +80,7 @@ each of those fields (docs/formats.md#what-a-table-drops), so the descriptor car
 ## The format tables stay strict
 
 A scan scope or field the format table has no row for is refused, and the add of that plugin answers `-531` for its
-panel. A new scope or field of omx-clap-scan therefore needs its row in the domain `plugin-hostd/clap` (`contract.d/plugin-hostd/clap/clap.json`) first, with the rule
+panel. A new scope or field of omx-clap-scan therefore needs its row in omx-clap's domain `omx-clap/clap` (omx-clap's `contract.d/omx-clap/clap/clap.json`) first, with the rule
 that says whether the descriptor carries it or drops it; a daemon is not to learn a scope by ignoring what it does not
 know. Whether a refusal that costs one plugin its whole panel should rise to a single, higher-altitude refusal is a
 design question of its own; until it is decided the tables stay strict.

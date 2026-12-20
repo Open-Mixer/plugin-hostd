@@ -1,2 +1,17 @@
 usr/libexec/plugin-hostd/tests/fake-host
 usr/libexec/plugin-hostd/tests/lib/protocol.sh
+usr/libexec/plugin-hostd/tests/plugin-hostd-store-tests
+usr/libexec/plugin-hostd/tests/qualcost-test
+usr/libexec/plugin-hostd/tests/plugin-hostd-test
+usr/libexec/plugin-hostd/tests/libpqdb-double.so
+usr/libexec/plugin-hostd/tests/slow-fsync.so
+usr/libexec/plugin-hostd/tests/waitid-count.so
+usr/libexec/plugin-hostd/tests/open-count.so
+usr/libexec/plugin-hostd/tests/daemon_test.py
+usr/libexec/plugin-hostd/tests/harness.py
+usr/libexec/plugin-hostd/tests/declared.py
+usr/libexec/plugin-hostd/tests/qual_fixture.py
+usr/libexec/plugin-hostd/tests/scan_fixture.py
+usr/libexec/plugin-hostd/tests/format_tables.py
+usr/libexec/plugin-hostd/tests/store_tests.py
+usr/libexec/plugin-hostd/bench/scenarios.json

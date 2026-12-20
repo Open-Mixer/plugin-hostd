@@ -26,9 +26,9 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <host-errors.h>
-#include <socket.h>
-#include <utils.h>
+#include <plugin-hostd-protocol/errors.h>
+#include <plugin-hostd-protocol/socket.h>
+#include <plugin-hostd-protocol/utils.h>
 
 #include "conf.h"
 #include "confine.h"
@@ -46,8 +46,9 @@
 #include "verbs.h"
 #include "writer.h"
 
+/* the version is packaging/plugin-hostd.spec's Version:, passed by the Makefile (-DVERSION): no copy here */
 #ifndef VERSION
-#define VERSION "0.24.0"
+#error "VERSION is passed by the Makefile from packaging/plugin-hostd.spec"
 #endif
 
 #define SOCKET_DEFAULT_PORT     PHD_DEFAULT_COMMAND_PORT
@@ -198,7 +199,7 @@ static void term_signal(int sig)
 }
 
 /* --pin-files: the files a pin of `uri` must hold, as an add collects them before it hashes them (pins_check), so a
- * qualifier takes the list from here and never works it out again (plugin-qualify#228). "root <dir>" then one
+ * qualifier takes the list from here and never works it out again (plugin-qualification#228). "root <dir>" then one
  * "file <name>" a line, names relative to the root; 0, 1 when the plugin's files cannot be collected (the reason on
  * stderr), 2 for a uri of no format. */
 static int print_pin_files(const char *uri)
@@ -253,7 +254,7 @@ static void print_list(const char *list)
     putchar('\n');
 }
 
-/* --search-path (plugin-qualify#9): the directories the daemon searches with these settings, from the code it searches
+/* --search-path (plugin-qualification#9): the directories the daemon searches with these settings, from the code it searches
  * with, so a qualifier scans exactly them. One "<key> TAB <source> TAB <value>" a line: lv2_path and clap_path with their
  * source (file, env, default), lv2_extra (file, or default for none), then lv2 and clap, the lists as searched (lv2_path
  * followed by lv2_extra; "~" expanded) under the source "effective". */

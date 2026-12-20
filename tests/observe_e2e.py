@@ -11,10 +11,11 @@ import os, re, subprocess, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 from harness import Daemon, check, run_tests, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
-STRESS = "clap:%s#org.plugin-hostd.test.stress" % os.environ["STRESS_CLAP"]
+STRESS = clap_address(os.environ["STRESS_CLAP"], "org.plugin-hostd.test.stress")
 JACKD = os.environ.get("JACK_SERVER") == "jackd"
 TESTS = []
 

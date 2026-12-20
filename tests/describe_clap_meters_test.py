@@ -14,7 +14,7 @@
 # panel over the recorded omx-clap-scan --json of the same plugin (clap-comp-scan.json, its gain reduction bar naming
 # meterIds [0, null]): the reply's meters are exactly the descriptor's meters[] rows of the ids its displays index,
 # the same keys in the same order and the same values, so a reader reads one meter shape from both files.
-# Sabotage: drop one meter or contract row of the domain plugin-hostd/clap and the describe is refused or a value goes.
+# Sabotage: drop one meter or contract row of the domain omx-clap/clap and the describe is refused or a value goes.
 #   describe_clap_meters_test.py   PROBE is the runner (default ./plugin-hostd-probe); the schema as describe_test.py
 import json, os, subprocess, sys, tempfile
 

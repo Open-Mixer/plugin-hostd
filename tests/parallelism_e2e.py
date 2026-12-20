@@ -18,10 +18,11 @@ import ctypes, json, os, platform, re, statistics, subprocess, sys, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import Daemon, Fail, check, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
-STRESS = "clap:%s#org.plugin-hostd.test.stress" % os.environ["STRESS_CLAP"]
+STRESS = clap_address(os.environ["STRESS_CLAP"], "org.plugin-hostd.test.stress")
 SERVER = os.environ.get("JACK_SERVER", "pipewire")
 N = int(os.environ.get("PAR_N", "8"))
 HOG = float(os.environ.get("PAR_HOG_US", "400"))

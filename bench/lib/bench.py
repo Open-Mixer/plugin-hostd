@@ -25,6 +25,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import soundness  # noqa: E402
 import native  # noqa: E402
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 BENCH = os.path.dirname(HERE)
 CLK_TCK = os.sysconf("SC_CLK_TCK")
 PAGE_KB = os.sysconf("SC_PAGE_SIZE") // 1024
@@ -1234,7 +1235,7 @@ def package_version(pkg):
 # the packages a run records beside the hosts' programs (review 2026-12-02, §3.3 Versions): the libraries the hosts run
 # on and the qualification store the daemon reads; each recorded with the channel it came from
 LIBRARY_PACKAGES = ("omx-clap-core", "libomx-clap1", "omx-dsp", "libomx-dsp1", "plugin-qualify",
-                    "plugin-qualification-db", "plugin-qualification-records", "omx-plugins-clap", "omx-plugins-lv2")
+                    "plugin-qualification-db", "plugin-qualification-db-base", "omx-plugins-clap", "omx-plugins-lv2")
 
 
 def program_version(name):
@@ -1351,7 +1352,7 @@ def _jalv_scratch():
 
 
 def _search_paths():
-    """tools/search-paths.py: the lists plugin-hostd searches, written once in plugin-hostd-protocol's plugin-hostd/search_paths.h"""
+    """tools/search-paths.py: the lists plugin-hostd searches, written once in plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h"""
     import importlib.util
     # SEARCH_PATHS_TOOL names it for a copy of bench/ that lives outside the checkout (bench/tests/sabotage.sh)
     path = os.environ.get("SEARCH_PATHS_TOOL") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..",
@@ -1374,7 +1375,7 @@ def clap_uri(spec):
     fname, pid = spec.split("#", 1)
     for d in clap_dirs():
         if os.path.exists(os.path.join(d, fname)):
-            return "clap:%s#%s" % (os.path.join(d, fname), pid), os.path.join(d, fname)
+            return clap_address(os.path.join(d, fname), pid), os.path.join(d, fname)
     return None, None
 
 
@@ -1532,6 +1533,19 @@ def pin_key(uri):
     return uri[len("lv2:"):] if uri.startswith("lv2:") else uri
 
 
+LEARN_WAIT_S = 15
+
+
+def learned_all(store, uris):
+    """whether the pin store at path store holds a line for each of uris (the daemon's key: pin_key)"""
+    try:
+        with open(store) as f:
+            have = {line.split()[1] for line in f if line.startswith("pin_set ") and len(line.split()) > 1}
+    except OSError:
+        return False
+    return all(pin_key(u) in have for u in uris)
+
+
 def set_verdicts(store, verdicts):
     """the daemon's pin store with a verdict on the line of each uri in verdicts ({uri: word}), replacing any it had;
     the other lines as they were. Failed when a uri has no line: the daemon never learned it"""
@@ -1551,6 +1565,23 @@ def set_verdicts(store, verdicts):
 
 
 # ---------------------------------------------------------------- hosts
+
+
+# The machine's qualification store, which a root plugin-hostd reads its pins from (pins-from-the-store): the bench's own
+# pin store rows (first-use: learn_pins, and the plan rows' verdicts) run their daemon where those directories are empty,
+# so it learns every plugin and holds the verdicts the row declares, as on 2026-12-08 before the Pi's store pinned them
+# (plugin-hostd#2: the store had pinned the Guitarix trio, nothing was learned, learn_pins found no pin store)
+MACHINE_STORES = ("/var/lib/omx/qualification", "/usr/share/omx/qualification")
+
+
+def own_store(argv):
+    """argv run in a mount namespace of its own, a private empty tmpfs over each machine store directory that exists
+    (root only: unshare -m; under another user the daemon opens the user's store, the bench's own already)"""
+    if os.geteuid() != 0 or not shutil.which("unshare"):
+        return argv
+    script = 'for d in "$@"; do case $d in --) shift; break;; esac; [ -d "$d" ] && mount -t tmpfs bench-own-store "$d"; ' \
+             'shift; done; exec "$@"'
+    return ["unshare", "-m", "--propagation", "private", "sh", "-c", script, "sh"] + list(MACHINE_STORES) + ["--"] + argv
 
 
 class Host:
@@ -1575,7 +1606,10 @@ class Host:
             conf = os.path.join(self.workdir, "plugin-hostd.conf")
             with open(conf, "w") as f:
                 f.write("".join(line + "\n" for line in self.conf))
-            self.proc = self.procs.spawn(["plugin-hostd", "-n", "-p", str(self.port), "-c", conf], "H2", self.env)
+            argv = ["plugin-hostd", "-n", "-p", str(self.port), "-c", conf]
+            if "pin_mode first-use" in self.conf:
+                argv = own_store(argv)
+            self.proc = self.procs.spawn(argv, "H2", self.env)
         elif self.key == "H3":
             self.proc = self.procs.spawn(["mod-host", "-n", "-p", str(self.port)], "H3", self.env)
         if self.key != "H4":
@@ -1651,20 +1685,35 @@ class Host:
             time.sleep(0.01)
 
     def pooled_all(self, insts, pool_max, name=POOL_NAME, others=0):
-        """every instance in the workers of pool:<name>: ceil(N / pool_max) of them, the first pool:<name>, each
-        overflow pool:<name>#2, #3 (plugin-hostd's pool_config), and `others` workers beside them; or Failed (a daemon
-        before pools reads pool:<name> as a client name and gives each add a worker of its own). Returns the workers.
-        Pre: pool_max >= 1"""
+        """every instance in the workers of pool:<name>, each holding at most pool_max, the first pool:<name>, each
+        overflow pool:<name>#2, #3 (plugin-hostd's pool_config), and `others` workers beside them, all up. plugin-hostd
+        keeps a pool per worker row (worker_list's format: a CLAP member and an LV2 one of the same pool run in two
+        workers, pool_worker), so a row holding N of them runs ceil(N / pool_max) workers; cvp16 (12 CLAP, 4 LV2) is
+        three, not two (Pi 2026-12-15, "3 workers up of 2 wanted"). Failed after READY_LIMIT_S (a daemon before pools
+        reads pool:<name> as a client name and gives each add a worker of its own). Returns the workers.
+
+        PRE: pool_max >= 1 (ValueError). POST: the workers of worker_list, shaped as above."""
         if pool_max < 1:
             raise ValueError("pooled_all: pool_max %r" % (pool_max,))
-        want = -(-len(insts) // pool_max)
-        ws = self.wait_workers(want + others, "pool")
-        holders = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]
-        held = sorted(i for w in holders for i in w[5])
-        if len(holders) != want or held != sorted(insts) or any(len(w[5]) > pool_max for w in holders):
-            raise Failed("pool: the workers are %s holding %s, not %d of pool:%s holding %s at most %d each" % (
-                [w[4] for w in ws], [w[5] for w in ws], want, name, sorted(insts), pool_max))
-        return ws
+        end = time.monotonic() + READY_LIMIT_S
+        while True:
+            ws = self.workers()
+            holders = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]
+            rows = {}
+            for w in holders:
+                rows.setdefault(w[2], []).append(w)
+            shaped = (sorted(i for w in holders for i in w[5]) == sorted(insts)
+                      and all(len(w[5]) <= pool_max for w in holders)
+                      and all(len(hs) == -(-sum(len(w[5]) for w in hs) // pool_max) for hs in rows.values()))
+            if shaped and len(ws) == len(holders) + others and all(w[3] == "up" for w in ws):
+                assert all(len(w[5]) <= pool_max for w in holders)
+                return ws
+            if time.monotonic() > end:
+                raise Failed("pool: after %.0f s the workers are %s %s holding %s, not pool:%s holding %s at most %d "
+                             "each, ceil(n / %d) per row, beside %d others" % (
+                                 READY_LIMIT_S, [w[4] for w in ws], [w[3] for w in ws], [w[5] for w in ws], name,
+                                 sorted(insts), pool_max, pool_max, others))
+            time.sleep(0.01)
 
     def idle_worker(self, uri, name=POOL_NAME):
         """one empty worker: a plugin added into pool:<name> and removed again, the pool's worker left holding
@@ -1701,29 +1750,6 @@ class Host:
         self.wait_workers(len(segments) + others, "plan")
         return segments
 
-    def declare_pool(self, insts, uris, alone, name=POOL_NAME, pool_max=POOL_MAX, chain=1, others=0, pooled_before=()):
-        """plan, then the members the plan left alone that the pins would let share (every segment of one that is not
-        an `alone` instance) leave their workers for the pool: remove and add again with the pool's place. A strip
-        planned after another (`chain` 2, its `others` workers up, `pooled_before` its pooled members) joins the same
-        pool when `name` is the same (--pool shared). Returns (segments, pooled instances of this strip)"""
-        segments = self.declare_plan(insts, chain, others)
-        pooled = [seg[0] for seg in segments if len(seg) == 1 and seg[0] not in alone]
-        if len(pooled) < 2:
-            raise Failed("the plan left %d shareable member(s) alone: a pool needs two" % len(pooled))
-        for i in pooled:
-            reply = self.ctl.cmd("remove %d" % i)
-            if reply != "resp 0":
-                raise Failed("remove %d answered '%s'" % (i, reply))
-            self.add(uris[i], i, "pool:" + name)
-        everyone = list(pooled_before) + pooled
-        want_pool = -(-len(everyone) // pool_max)
-        prior_pool = -(-len(pooled_before) // pool_max) if pooled_before else 0
-        ws = self.wait_workers(others - prior_pool + len(segments) - len(pooled) + want_pool, "pool")
-        holder = [w for w in ws if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]
-        if len(holder) != want_pool or sorted(i for w in holder for i in w[5]) != sorted(everyone):
-            raise Failed("pool:%s holds %s, not %s" % (name, [w[5] for w in holder], everyone))
-        return segments, pooled
-
     def add(self, uri, inst, placement=None, params=None, rack=1):
         """add one plugin with its controls set (`params`, symbol -> value: jalv takes them as -c at start, as Zynthian
         starts it; the other hosts as param_set right after the add, which add_ms counts); returns the client name.
@@ -1750,9 +1776,10 @@ class Host:
             words = reply.split()
             if words[:2] == ["resp", str(inst)]:
                 self.replies.append("%d %s" % (inst, " ".join(words[2:]) or "-"))
-            elif placement == "place=auto" and words[:1] == ["resp"]:
-                # a daemon before #354 takes no `to <rack>`: its own default placement (policy_set) is what a
-                # controller that does not choose gets there
+            elif placement == "place=auto" and reply == "resp -902":
+                # a daemon before #354 takes no `to <rack>` (-902, a line it does not know): its own default placement
+                # (policy_set) is what a controller that does not choose gets there. Any other refusal of auto is the
+                # daemon's and fails the row below: read as "predates", cvp16's -501 hid a planner fault (2026-12-15)
                 self.predates_place = True
                 line = "add %s %d default" % (uri, inst)
                 reply = self.ctl.cmd(line)
@@ -2303,6 +2330,11 @@ class Runner:
         return POOL_NAME if getattr(self.args, "pool", "shared") == "shared" else "%s%d" % (POOL_NAME, k + 1)
 
     def row(self, s, hkey, mode, rate, frames, stress=False, var=None):
+        """one run of scenario s on host hkey in mode at rate/frames: the daemon's conf (a grouping scenario's
+        `unshared` plugins pinned isolated by uri), the adds, the measure, the teardown.
+        PRE: s is a scenario with an id; rate and frames are positive.
+        POST: a row of s's id whose status is ok, unsupported or failed, every process it started stopped."""
+        assert s.get("id") and rate > 0 and frames > 0, "row: %r %r/%r" % (s.get("id"), rate, frames)
         var = dict.fromkeys(VARIANT_KEYS) if var is None else var
         if hkey in native.ROWS:
             r = native.ROWS[hkey](self, sys.modules[__name__], s, mode, rate, frames, stress)
@@ -2341,7 +2373,8 @@ class Runner:
                 raise Refused("only plugin-hostd plans, pools and places")
             if grouping:
                 alone = {i for i, k in enumerate(keys) if k in s.get("unshared", [])}
-            conf = self.host_conf(wd, uris, alone, mode, var, grouping)
+            # alone holds instance numbers (the adds read them); the pin store is keyed by uri (plugin-hostd#25)
+            conf = self.host_conf(wd, uris, {uris[i] for i in alone}, mode, var, grouping)
             if grouping and mode in ("plan", "pool", "auto") and alone:
                 notes.append("pins: in-process, isolated for %s" % ", ".join(
                     dict.fromkeys(self.cat.name(keys[i]) for i in sorted(alone))))
@@ -2392,7 +2425,7 @@ class Runner:
                 host.idle_worker(uris[0])
                 clients, insts = [], []
             else:
-                clients = [host.add(uri, i, self.placement(hkey, mode, grouping, strip_of[i]),
+                clients = [host.add(uri, i, self.placement(hkey, mode, grouping, strip_of[i], i in alone),
                                     self.cat.plugins[k].get("params"), rack=strip_of[i] + 1)
                            for (uri, _, _), i, k in zip(picks, insts, keys)]
             if host.predates_place:
@@ -2413,32 +2446,27 @@ class Runner:
                     if reply != "resp 0":
                         raise Failed("chain answered '%s'" % reply)
                     self.chain_formed(host, strip, k + 1)
-            elif mode == "pool-add" and insts or (mode == "pool" and not grouping and insts):
-                # every plugin added into a pool: one worker process (two and more past pool_max), each plugin its
-                # own JACK client, as mod-host and omx-clap-host hold a board
-                names = list(dict.fromkeys(self.pool_name(k) for k in range(len(strips))))
+            elif mode in ("pool-add", "pool") and insts:
+                # every plugin added into a pool: one worker process per row (two and more past pool_max), each plugin
+                # its own JACK client, as mod-host and omx-clap-host hold a board. In the grouping family the members
+                # the pins isolate are added own and the rest into the pool, as the planner's pool would hold them: the
+                # plan verb is an observer that moves nothing (planner design v2.1 slice (a)), so a pool declared
+                # after a plan never formed ("plan: 16 workers up of 2 wanted", Pi 2026-12-15)
+                alone_here = [i for i in insts if mode == "pool" and grouping and i in alone]
+                pooled = [i for i in insts if i not in alone_here]
+                names = list(dict.fromkeys(self.pool_name(strip_of[i]) for i in pooled))
                 for name in names:
-                    mine = [i for i in insts if self.pool_name(strip_of[i]) == name]
-                    others = sum(-(-len([i for i in insts if self.pool_name(strip_of[i]) == o]) // pm)
-                                 for o in names if o != name)
-                    host.pooled_all(mine, pm, name, others)
+                    mine = [i for i in pooled if self.pool_name(strip_of[i]) == name]
+                    host.pooled_all(mine, pm, name, len(host.workers()) - len(
+                        [w for w in host.workers() if w[4] == "pool:" + name or w[4].startswith("pool:%s#" % name)]))
+                if alone_here:
+                    notes.append("pool: %s added own (isolated)" % ",".join(map(str, alone_here)))
             elif mode == "plan":
                 segs_all = []
                 for k, strip in enumerate(strips):
                     # the members of this strip run one worker each until it is planned
                     segs_all += host.declare_plan(strip, k + 1, len(host.workers()) - len(strip), not grouping)
                 notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segs_all))
-            elif mode == "pool":
-                segs_all, pooled_all = [], []
-                for k, strip in enumerate(strips):
-                    name = self.pool_name(k)
-                    before = pooled_all if name == self.pool_name(0) and k else []
-                    others = len(host.workers()) - len(strip)  # this strip's members run one worker each until now
-                    segs, pooled = host.declare_pool(strip, uris, alone, name, pm, k + 1, others, before)
-                    segs_all += segs
-                    pooled_all += pooled
-                notes.append("plan: " + ";".join(",".join(map(str, g)) for g in segs_all)
-                             + "; pool:%s holds " % POOL_NAME + ",".join(map(str, pooled_all)))
             add_ms = (time.monotonic() - t0) * 1000 if insts else None
             if host.replies:
                 r["placement_reply"] = list(host.replies)
@@ -2599,21 +2627,23 @@ class Runner:
             for p in sources:
                 self.procs.stop(p)
             self.assert_only_jack("after %s %s %d/%d" % (s["id"], hkey, rate, frames))
+        assert r["id"] == s["id"] and r["status"] in ("ok", "unsupported", "failed"), r["status"]
         return r
 
-    def placement(self, hkey, mode, grouping, strip):
+    def placement(self, hkey, mode, grouping, strip, isolated=False):
         """the placement word of an add on plugin-hostd for the row's mode: own for one worker each, chain:1 into the
-        chain, pool:<name> for pool-add, place=pool:<name> (the #354 line) for a pool outside the grouping family,
-        place=auto for the daemon's own choice; None for the modes whose shape is declared after the adds (chain,
-        plan, the grouping pool) and for the other hosts"""
+        chain, pool:<name> for pool-add, place=pool:<name> (the #354 line) for a pool, own for a member of the
+        grouping family's pool its pins isolate (`isolated`), place=auto for the daemon's own choice; None for the
+        modes whose shape is declared after the adds (chain, plan) and for the other hosts"""
         if hkey != "H2":
             return None
         if mode == "auto":
             return "place=auto"
         if mode == "pool-add":
             return "pool:" + self.pool_name(strip)
-        if mode == "pool" and not grouping:
-            return "place=pool:" + self.pool_name(strip)
+        if mode == "pool":
+            # the grouping family's isolated member runs alone, as the pins say (pooled_all's `others`)
+            return "own" if grouping and isolated else "place=pool:" + self.pool_name(strip)
         return {"individual": "own", "chain-add": "chain:1"}.get(mode)
 
     def host_conf(self, wd, uris, alone, mode, var, grouping):
@@ -2661,6 +2691,11 @@ class Runner:
                 host.start()
                 for i, uri in enumerate(key):
                     host.add(uri, i, "own")
+                # the daemon writes its store on a thread of its own: the host is stopped once every plugin's line is
+                # in it (up to LEARN_WAIT_S), not before (a store read too soon lacked the first plugin's line)
+                end = time.monotonic() + LEARN_WAIT_S
+                while time.monotonic() < end and not learned_all(store, key):
+                    time.sleep(0.2)
             finally:
                 host.stop()
             with open(store) as f:

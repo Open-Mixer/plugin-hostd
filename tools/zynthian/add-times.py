@@ -30,9 +30,10 @@ import sys
 import tempfile
 import threading
 import time
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 LV2 = ["urn:openmixer:comp", "urn:openmixer:delay", "urn:openmixer:drive"]
-CLAP = ["clap:/usr/lib/clap/omx-%s.clap#org.openmixer.%s" % (k, k) for k in ("comp", "delay", "drive")]
+CLAP = [clap_address("/usr/lib/clap/omx-%s.clap" % k, "org.openmixer.%s" % k) for k in ("comp", "delay", "drive")]
 HOSTS = [("mod-host", None), ("omx-clap-host", None), ("plugin-hostd", "grouped"), ("plugin-hostd", "own")]
 
 

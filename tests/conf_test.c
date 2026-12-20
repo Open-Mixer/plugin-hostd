@@ -54,6 +54,7 @@ int main(void)
     unsetenv("LV2_PATH");
     unsetenv("CLAP_PATH");
     conf_defaults(&conf);
+    check(starts_with_dirs(conf.lv2_path, "~/.lv2:/usr/lib/lv2"), "the LV2 default starts at lilv's ~/.lv2, then /usr/lib/lv2");
     for (k = 0; k < 4; k++)
     {
         int at = where(conf.lv2_path, zynthian[k]);
@@ -71,7 +72,14 @@ int main(void)
     check(starts_with_dirs(conf.clap_path, "~/.clap:/usr/lib/clap"),
           "clap_path defaults to ~/.clap, then /usr/lib/clap");
     check(!*conf.lv2_extra, "lv2_extra is empty by default");
-    check(conf_merge_extra(&conf) == 0 && where(conf.lv2_path, "/usr/lib/lv2") == 0, "no extra leaves lv2_path as it is");
+    {
+        char home[] = "/home/conf-test", want[] = "/home/conf-test/.lv2:/usr/lib/lv2";
+
+        setenv("HOME", home, 1);
+        check(conf_merge_extra(&conf) == 0 && starts_with_dirs(conf.lv2_path, want),
+              "no extra leaves lv2_path as it is, but for the ~ folder, which is under $HOME");
+        check(!strchr(conf.lv2_path, '~'), "no ~ is left in lv2_path: the bundle search opens a folder as written");
+    }
 
     setenv("LV2_PATH", "/site/lv2", 1);
     conf_defaults(&conf);

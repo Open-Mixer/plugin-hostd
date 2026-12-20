@@ -8,7 +8,7 @@ export DEB_BUILD_MAINT_OPTIONS = hardening=+all
 override_dh_auto_build:
 	# PREFIX at the build too: the probe compiles in where its lock preload is installed
 	dh_auto_build -- PREFIX=/usr
-	dh_auto_build -- PREFIX=/usr tests/fake-host
+	dh_auto_build -- PREFIX=/usr tests/fake-host store-tests
 
 override_dh_auto_install:
 	dh_auto_install -- PREFIX=/usr
@@ -21,7 +21,12 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	$(MAKE) test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 endif
 
-# the shell protocol client is sourced, never run: no execute bit
+# what is read, never run, has no execute bit under libexec, where dh_fixperms sets it on every file: the shell
+# protocol client (sourced), the store suite's modules (imported by tests/store_tests.py, the one script of them) and
+# the planner gates' table (lintian: executable-not-elf-or-script, which the build fails on)
+T = debian/plugin-hostd-tests/usr/libexec/plugin-hostd
 override_dh_fixperms:
 	dh_fixperms
-	chmod 0644 debian/plugin-hostd-tests/usr/libexec/plugin-hostd/tests/lib/protocol.sh
+	chmod 0644 $(T)/tests/lib/protocol.sh $(T)/bench/scenarios.json \
+	  $(T)/tests/daemon_test.py $(T)/tests/harness.py $(T)/tests/declared.py $(T)/tests/scan_fixture.py \
+	  $(T)/tests/format_tables.py

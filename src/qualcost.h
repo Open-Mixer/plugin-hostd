@@ -18,7 +18,7 @@
 
 #include <stddef.h>
 
-#include <plugin-qualification-db/pqdb.h>
+#include <plugin-hostd/pqdb.h>
 
 /** The scope the daemon reads the store in: the system's when it runs as root (a system service), the user's otherwise.
  * @return the scope pqdb_open is given

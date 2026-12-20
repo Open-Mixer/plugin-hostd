@@ -1,43 +1,44 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# panel_get on the wire, against the installed scanner and real plugins (docs/panel.md): the daemon, this tree's probe
-# and the installed omx-clap-scan (omx-clap-core 0.31.2 or later), the add answered by the fake worker. For a plugin that
-# publishes a panel (PANEL_CLAP, default omx-plugins' omx-delay) panel_get answers the path of a file whose panel is the
-# object omx-clap-scan --json prints for it, its bytes as the scan wrote them; for one that publishes none (NO_PANEL_CLAP,
-# default omx-clap-host-tests' fake compressor) the panel is null. descriptor_get answers beside it for both. The
+# panel_get on the wire, against the installed scanner and omx-clap-host-tests' fixture plugins (docs/panel.md): the
+# daemon, this tree's probe and the installed omx-clap-scan, the add answered by the fake worker. For a plugin that
+# publishes a panel (PANEL_CLAP, default the fixtures' curve plugin) panel_get answers the path of a file whose panel is
+# the object omx-clap-scan --json prints for it, its bytes as the scan wrote them; for one that publishes none
+# (NO_PANEL_CLAP, default the fixtures' fake compressor) the panel is null. descriptor_get answers beside it for both. The
 # probe reads this tree's clap table (a wrapper adds --table), since the installed one may predate the panel rows.
-# The descriptors carry what omx-clap-scan 0.31.2 added to the dump (docs/formats.md#the-field-dump): the delay's
-# parameter contract in its controls and the compressor's meters in meters[], each as omx-clap-scan --json prints it
-# for the installed file.
+# The descriptors carry what omx-clap-scan adds to the dump (docs/formats.md#the-field-dump): the curve plugin's
+# parameter contract in its controls and the compressor's meters in meters[], each as omx-clap-scan --json prints it for
+# the installed file.
+# It ran on omx-plugins' omx-delay until 2026-12-17, which made this CI install omx-plugins; it checks this daemon's
+# protocol, so it is this repository's test, on fixtures (owner ruling 2026-12-17: a test lives in the repo of what it
+# checks, not of the fixture plugin it uses; Open-Mixer/plugin-hostd#28). A fixture that is not installed fails the
+# test, naming it: omx-clap-host-tests is a build dependency with a floor.
 #
 #   panel_wire.py   PLUGIN_HOSTD, FAKE_HOST, PROBE (default ./plugin-hostd, ./tests/fake-host, ./plugin-hostd-probe);
-#                   OMX_CLAP_SCAN (default omx-clap-scan on PATH); PANEL_CLAP and NO_PANEL_CLAP as <file>#<id>
+#                   OMX_CLAP_SCAN (default omx-clap-scan on PATH); OMX_CLAP_HOST_TESTS (default
+#                   /usr/libexec/omx-clap-host/tests); PANEL_CLAP and NO_PANEL_CLAP as <file>#<id>
 import json, os, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import format_tables
 import harness
 from harness import Daemon, check, resp, run_tests, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", os.path.join(ROOT, "plugin-hostd")))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "fake-host")))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
 SCAN = os.environ.get("OMX_CLAP_SCAN", "omx-clap-scan")
-PANEL_CLAP = os.environ.get("PANEL_CLAP", "/usr/lib/clap/omx-delay.clap#org.openmixer.delay")
-NO_PANEL_CLAP = os.environ.get("NO_PANEL_CLAP", "/usr/libexec/omx-clap-host/tests/fake_compressor.clap"
-                               "#org.omx-clap-host.test.compressor")
+FIXTURES = os.environ.get("OMX_CLAP_HOST_TESTS", "/usr/libexec/omx-clap-host/tests")
+PANEL_CLAP = os.environ.get("PANEL_CLAP", os.path.join(FIXTURES, "fake_curve.clap") + "#org.omx-clap-host.test.curve")
+NO_PANEL_CLAP = os.environ.get("NO_PANEL_CLAP", os.path.join(FIXTURES, "fake_compressor.clap")
+                               + "#org.omx-clap-host.test.compressor")
 WRAPPER = """#!/bin/sh
 # this tree's probe; describe reads this tree's clap table
 if [ "$1" = describe ]; then shift; exec %(probe)s describe --table %(table)s "$@"; fi
 exec %(probe)s "$@"
 """
 TESTS = []
-
-
-def in_order(wanted, keys):
-    """every key of wanted is in keys, in the same order, whatever else keys holds between them"""
-    it = iter(keys)
-    return all(any(k == w for k in it) for w in wanted)
 
 
 def test(fn):
@@ -83,9 +84,11 @@ def panel_get_answers_the_scans_panel_and_null_for_a_plugin_that_publishes_none(
         f.write(WRAPPER % {"probe": PROBE, "table": format_tables.path("clap")})
     os.chmod(wrapper, 0o755)
     descriptors = os.path.join(tmp, "descriptors")
+    for target in (PANEL_CLAP, NO_PANEL_CLAP):
+        check(os.path.isfile(target.rsplit("#", 1)[0]), "the fixture %s is installed (omx-clap-host-tests)" % target)
     d = Daemon(EXE, FAKE, conf={"probe": wrapper, "descriptor_dir": descriptors})
     try:
-        with_panel, without = "clap:" + PANEL_CLAP, "clap:" + NO_PANEL_CLAP
+        with_panel, without = clap_address(PANEL_CLAP), clap_address(NO_PANEL_CLAP)
         text, plugin = scanned(PANEL_CLAP)
         check(isinstance(plugin.get("panel"), dict), "the scan prints a panel for %s" % PANEL_CLAP)
         _, bare = scanned(NO_PANEL_CLAP)
@@ -99,17 +102,18 @@ def panel_get_answers_the_scans_panel_and_null_for_a_plugin_that_publishes_none(
         check(descriptor is not None and os.path.basename(path) == os.path.basename(descriptor)
               and os.path.dirname(path) == os.path.join(os.path.dirname(descriptor), "panels"),
               "the panel is filed under the descriptor's name in panels/: %s, %s" % (path, descriptor))
-        # the parameter contract the installed omx-delay offers, in its descriptor as the scan prints it: the version
-        # and the fingerprint in the bag, each entry's symbol, scale and step in a control
-        (desc, bag), contract = described(descriptor), plugin.get("param_contract")
+        # the parameter contract the curve plugin offers, in its descriptor as the scan prints it: the version and the
+        # fingerprint in the bag, each entry's symbol, scale and step in a control
+        (desc, bag), offered = described(descriptor), plugin
+        contract = offered.get("param_contract")
         check(isinstance(contract, dict), "the scan prints the parameter contract of %s" % PANEL_CLAP)
         check(bag.get("omx_clap_plugin_param_contract_ext.version") == dumped(contract["version"])
               and bag.get("omx_clap_plugin_param_contract_ext.fingerprint") == contract["fingerprint"],
               "the descriptor carries the contract's version and fingerprint: %s" % contract)
-        check(plugin["params"] and all("contract" in p for p in plugin["params"]),
+        check(offered["params"] and all("contract" in p for p in offered["params"]),
               "the scan prints a contract entry for each parameter of %s" % PANEL_CLAP)
         by_symbol = {c.get("symbol"): c for c in desc.get("controls", [])}
-        for p in plugin["params"]:
+        for p in offered["params"]:
             e = p["contract"]
             c = by_symbol.get(e["symbol"])
             check(c is not None, "a control answers to the contract's symbol %s" % e["symbol"])
@@ -141,17 +145,25 @@ def panel_get_answers_the_scans_panel_and_null_for_a_plugin_that_publishes_none(
         check(doc["panel"]["sections"] and isinstance(doc["panel"]["roles"], (list, dict)),
               "sections and roles: %d sections" % len(doc["panel"]["sections"]))
 
-        # fixed values of omx-delay, held here so the test does not rest on the scanner agreeing with itself: the
-        # sections "delay" and "taps" (the taps came in 0.17.0), in that order, among any others a later omx-delay
-        # adds; Time is parameter 0, a knob of section 0; Pingpong is parameter 4, a switch of section 0
+        # fixed values of the curve plugin's panel (omx-clap's tests/fake_curve.c), held here so the test does not rest on
+        # the scanner agreeing with itself: the sections "dynamics" and "eq", in that order; threshold (0) a fader and
+        # ratio (1) a knob of section 0; band 1's on (8) a switch of section 1 and band 1's gain (6) a knob of section 1
+        # shown while band 1 is on (visibleParamId 8, mask 2); one role, threshold, on parameter 0
         sections = doc["panel"]["sections"]
-        check(in_order(["delay", "taps"], [s["key"] for s in sections]) and sections[0]["key"] == "delay",
-              "omx-delay has the sections 'delay' and 'taps', in that order: %s" % sections)
+        check([s["key"] for s in sections] == ["dynamics", "eq"],
+              "the curve plugin has the sections 'dynamics' and 'eq', in that order: %s" % sections)
         by_param = {c["paramId"]: c for c in controls}
-        check(by_param.get(0, {}).get("section") == 0 and by_param[0]["widget"] == "knob",
-              "control 0 (Time) is a knob of section 0: %s" % by_param.get(0))
-        check(by_param.get(4, {}).get("section") == 0 and by_param[4]["widget"] == "switch",
-              "control 4 (Pingpong) is a switch of section 0: %s" % by_param.get(4))
+        check(by_param.get(0, {}).get("section") == 0 and by_param[0]["widget"] == "fader",
+              "control 0 (threshold) is a fader of section 0: %s" % by_param.get(0))
+        check(by_param.get(1, {}).get("section") == 0 and by_param[1]["widget"] == "knob",
+              "control 1 (ratio) is a knob of section 0: %s" % by_param.get(1))
+        check(by_param.get(8, {}).get("section") == 1 and by_param[8]["widget"] == "switch",
+              "control 8 (band 1 on) is a switch of section 1: %s" % by_param.get(8))
+        check(by_param.get(6, {}).get("section") == 1 and by_param[6]["widget"] == "knob"
+              and by_param[6]["visibleParamId"] == 8 and by_param[6]["visibleMask"] == "2",
+              "control 6 (band 1 gain) is a knob of section 1 shown while band 1 is on: %s" % by_param.get(6))
+        check(doc["panel"]["roles"] == [{"role": "threshold", "index": 0, "paramId": 0}],
+              "one role, threshold, on parameter 0: %s" % doc["panel"]["roles"])
 
         path = wait_for(lambda: answered_path(d, "panel_get", without), "panel_get of %s" % without, timeout=60)
         check('"panel": null' in open(path).read(), "the file of %s carries \"panel\": null" % without)

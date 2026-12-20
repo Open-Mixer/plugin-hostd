@@ -20,14 +20,14 @@
 #ifndef PLUGIN_HOSTD_QUALIFICATION_WORDS_H
 #define PLUGIN_HOSTD_QUALIFICATION_WORDS_H
 /** @file
- * @brief The qualification words the probe and the schema generator write, read from the qualification domain, which plugin-hostd owns.
+ * @brief The qualification words the probe and the schema generator write, read from the qualification domain, which plugin-qualification owns.
  *
- * The qualification domain (contract.d/qualification/qualification.json, items QUALIFICATION_*) is plugin-qualify's:
+ * The qualification domain (CONTRACTDIR/qualification/qualification.json, items QUALIFICATION_*) is plugin-qualification-contract's:
  * this package ships no copy and no render of it. It is read once at start-up through the C loader of omx-contract
- * (libomx-domain, through domain_words_open), never in a real-time path, and refused loudly by name when it is absent or invalid.
+ * (libomx-contract-domain, through domain_words_open), never in a real-time path, and refused loudly by name when it is absent or invalid.
  */
 #include "domain_words.h"
-#include <omxcontract/omx_domain.h>
+#include <omx-contract/domain.h>
 #include <stddef.h>
 
 /** the domain's name */

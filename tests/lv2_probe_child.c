@@ -291,6 +291,9 @@ int main(int argc, char **argv)
         printf(",\"cost\":{\"stimulus\":\"noise\",\"blockFrames\":%u,\"warmupBlocks\":64,\"percentile\":95,\"perRate\":{\"%.0f\":"
                "{\"nsPerSampleMedian\":1.5,\"nsPerSampleP95\":2.5,\"nsPerSampleMin\":1,\"nsPerSampleMax\":9,\"blocks\":512}}}", block, rate);
     }
+    /* the state check's object, as lv2_measure prints it after its measurement: PROBE_CHILD_STATE_RESTORE (none when unset) */
+    if (getenv("PROBE_CHILD_STATE_RESTORE"))
+        printf(",\"stateRestore\":%s", getenv("PROBE_CHILD_STATE_RESTORE"));
     printf("}\n");
     return 0;
 }

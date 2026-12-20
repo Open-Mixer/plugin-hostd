@@ -21,14 +21,14 @@
 #ifndef PLUGIN_HOSTD_DOMAIN_WORDS_H
 #define PLUGIN_HOSTD_DOMAIN_WORDS_H
 /** @file domain_words.h
- * @brief The one read of a contract domain through omx-contract's C loader (libomx-domain), for the words this package
+ * @brief The one read of a contract domain through omx-contract's C loader (libomx-contract-domain), for the words this package
  * writes that a domain declares.
  *
  * A reader opens its domain once at start-up, never in a real-time path, and refuses to start by name when the domain is
  * absent or invalid; it asks the domain for no version. No function here reads the environment: a command-line tool passes
  * OMX_CONTRACT_PATH as @c dirs (its test entry), a library entry passes NULL.
  */
-#include <omxcontract/omx_domain.h>
+#include <omx-contract/domain.h>
 #include <stddef.h>
 
 /**

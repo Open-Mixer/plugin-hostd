@@ -12,6 +12,7 @@ import concurrent.futures, hashlib, json, os, shutil, signal, socket, subprocess
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.path.abspath(os.environ.get("ALLOC_SWEEP_DAEMON", "tests/plugin-hostd-alloc-fail"))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
@@ -47,7 +48,7 @@ def sha(path):
 
 
 def clap_uri(tmp, n):
-    return "clap:%s/clap/omx-%d.clap#org.openmixer.%d" % (tmp, n, n)
+    return clap_address("%s/clap/omx-%d.clap" % (tmp, n), "org.openmixer.%d" % n)
 
 
 def scenario(tmp, layout):
@@ -95,8 +96,8 @@ def one_run(site=None, nth=1, every_after=False):
             write("%s/lv2/%s.lv2/manifest.ttl" % (tmp, name), (MANIFEST % uri).encode())
             write("%s/lv2/%s.lv2/pinned.so" % (tmp, name), b"lv2 binary " + name.encode())
             write("%s/lv2/%s.lv2/pinned.ttl" % (tmp, name), (PLUGIN_TTL % uri).encode())
-        # a qualification store: read through libplugin-qualification-db whenever a plan or an estimate asks the plugin's cost
-        qual_fixture.build(qual_fixture.schema_path(), "%s/qualification.sqlite" % tmp,
+        # a qualification store: read through the reader (the test double, tests/pqdb_double.c) whenever a plan or an estimate asks the plugin's cost
+        qual_fixture.build("%s/qualification.sqlite" % tmp,
                            [("a", "org.openmixer.4", 48000, 256, 1000, 2000, "-", "-", "-", "-")])
         layout = subprocess.check_output([FAKE, "-L"], text=True).strip()
         cmds = scenario(tmp, layout)

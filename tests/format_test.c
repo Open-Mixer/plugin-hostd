@@ -33,9 +33,9 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#include <host-errors.h>
+#include <plugin-hostd-protocol/errors.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "conf.h"
 #include "formats.h"
@@ -143,6 +143,33 @@ static void rejected_row(const format_t *f, const char *what)
     check(formats_count() == before, "a refused row leaves the table as it was");
 }
 
+/* the reason of an adapter refusal is the whole reply line after the error code: omx-clap-core names the features it
+ * is missing after hosting.features.missing, and the reason is that line, never its first word. A line longer than the
+ * buffer keeps the whole words that fit, never a word cut */
+static void the_refusal_reason_is_the_whole_line(void)
+{
+    static const char pair[] = "hosting.features.missing http://lv2plug.in/ns/ext/buf-size#fixedBlockLength "
+                               "http://lv2plug.in/ns/ext/buf-size#powerOf2BlockLength";
+    char why[PHD_LINE_MAX], small[64], line[PHD_LINE_MAX];
+
+    snprintf(line, sizeof(line), "resp -102 %s\n", pair);
+    lv2_refusal_reason(line, why, sizeof(why));
+    check(strcmp(why, pair) == 0, "the reason is the whole line after the code, each feature it names kept");
+    lv2_refusal_reason("resp -102 hosting.features.midi-in-fed-empty\r\n", why, sizeof(why));
+    check(strcmp(why, "hosting.features.midi-in-fed-empty") == 0, "a code alone is the reason, the line end left out");
+    lv2_refusal_reason("resp -102 hosting.features.missing  a\tb  \n", why, sizeof(why));
+    check(strcmp(why, "hosting.features.missing  a\tb") == 0, "the line as the worker wrote it, its trailing blanks left out");
+    lv2_refusal_reason("resp -102", why, sizeof(why));
+    check(strcmp(why, PHD_WORD_NONE) == 0, "a refusal that names nothing has no reason");
+    lv2_refusal_reason("resp -102   \n", why, sizeof(why));
+    check(strcmp(why, PHD_WORD_NONE) == 0, "blanks alone are no reason");
+    lv2_refusal_reason(line, small, sizeof(small));
+    check(strcmp(small, "hosting.features.missing") == 0, "a line too long for the buffer keeps its whole words, no URI cut");
+    lv2_refusal_reason("resp -102 http://lv2plug.in/ns/ext/buf-size#powerOf2BlockLength-and-more-than-sixty-four-bytes", small,
+                       sizeof(small));
+    check(strcmp(small, PHD_WORD_NONE) == 0, "a first word too long for the buffer is no reason rather than a cut one");
+}
+
 static void capabilities_are_required(void)
 {
     format_t f;
@@ -229,6 +256,7 @@ int main(int argc, char **argv)
     snprintf(store, sizeof(store), "%s/pins", root);
 
     capabilities_are_required();
+    the_refusal_reason_is_the_whole_line();
 
     index = formats_register(&f);
     check(index == formats_count() - 1 && index >= 2, "the third format joins the table");

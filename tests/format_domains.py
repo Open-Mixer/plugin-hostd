@@ -2,21 +2,26 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
-# The format tables are the domains plugin-hostd/clap and plugin-hostd/lv2 (contract.d/plugin-hostd/<format>/<format>.json),
-# the sorting pass row V19 in omx-contract's mapping-table kind, and their unit and meaning pairs the owners' (M5, #215):
-#   a. each domain is a header ($id, info.x-owner plugin-hostd) over its one item PLUGIN_HOSTD_<F>_MAP, x-kind map,
+# The format tables are omx-clap's domains omx-clap/clap and omx-clap/lv2 (<contractdir>/omx-clap/<format>/<format>.json,
+# omx-clap-contract 0.42.0; owner ruling 2026-12-17: they were this tree's plugin-hostd/clap and plugin-hostd/lv2), the
+# sorting pass row V19 in omx-contract's mapping-table kind, and their unit and meaning pairs the owners' (M5, #215):
+#   a. each domain is a header ($id, info.x-owner omx-clap) over its one item OMX_CLAP_<F>_MAP, x-kind map,
 #      x-format the format, a oneOf of one row per source field, const = title = the field, x-code its place; its rows, in
-#      the data form, are those of ca2bd900's sheet byte for byte (their sha256, canonical) but the M5 rows
+#      the data form, are those of ca2bd900's sheet as 63fe294b's naming standard renamed them, byte for byte (their
+#      sha256, canonical), but the M5 rows
 #   b. the M5 rows (a unit lookup; an LV2 designation lookup, param:* and lv2:enabled) write the same word through
 #      unit-id or designation-meaning and carry no values: the pair is the owner's published mapping
-#   c. data/formats is gone, and `make install_vocabulary_domains` into a scratch contract directory puts the documents at
-#      <contractdir>/plugin-hostd/<f>/<f>.json and nothing under <contractdir>/plugin-hostd/formats
+#   c. one owner per file: data/formats and contract.d/plugin-hostd/<f> are gone, and `make install-contract` into a
+#      scratch directory puts nothing at <contractdir>/plugin-hostd/<f> (nor plugin-hostd/formats): the table is
+#      omx-clap-contract's alone; and describe with no --table reads <contractdir>/omx-clap/<f>/<f>.json, the same
+#      descriptor as with --table naming it
 #   d. plugin-hostd-probe describe reads the domain document; the old data shape (a formatMap item at the top), the
 #      sheet form and a map with no rows are refused, exit 2, naming the missing map
 #   e. the pairs follow the owner: describe over a contract directory whose plugin-db lv2 domain maps units:db to dBu,
 #      whose omx-param-contract swaps the codes db and dbu, writes dBu where the installed owners give dB; an owner's
 #      domain lacking the mapping item is refused naming the item; a M5 row that carries values is refused
-# Environment: PROBE, MAKE, CONTRACTDIR (the installed contract directory, default pkg-config's) (make test-format-domains).
+# Environment: PROBE, MAKE, CONTRACTDIR (the installed contract directory, default pkg-config's), FORMAT_TABLES_DIR (the
+# tables from an omx-clap checkout instead: the default-path check is then not run, said) (make test-format-domains).
 import hashlib
 import json
 import os
@@ -29,9 +34,10 @@ import format_tables
 
 ROOT = format_tables.ROOT
 PROBE = os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe"))
-# ca2bd900's rows less the M5 rows: count, M5 count, sha256 of the rest (canonical JSON)
-GOLDEN = {"clap": (373, 1, "9eb880d5099b8e7deebc66c7d30efa051c12874913bdeb02ccc3df58dfc1462e"),
-          "lv2": (458, 29, "09e2d5d6f4287448ef7e72fede628c1b7688d63e5a759144561135ba743e6a92")}
+# ca2bd900's rows as the naming standard renamed them (63fe294b, the tree's last own copy before the tables moved to
+# omx-clap) less the M5 rows: count, M5 count, sha256 of the rest (canonical JSON)
+GOLDEN = {"clap": (373, 1, "2327a5a619752be8e2f32223f0e8f19c5de9e5a0b151730bede2a170152bbeb2"),
+          "lv2": (458, 29, "44c1177068df719692f78923dcb287f7c4388832127a21e35fc9672ac30151bc")}
 M5 = {"clap": {"omx_clap_param_contract_entry.unit": "unit-id"},
       "lv2": dict([(k, "designation-meaning") for k in ("lv2:enabled", "param:attack", "param:bypass", "param:cutoffFrequency",
                    "param:decay", "param:delay", "param:frequency", "param:gain", "param:hold", "param:ratio", "param:release",
@@ -64,8 +70,8 @@ for fmt, (count, nm5, want) in GOLDEN.items():
     doc = format_tables.load(fmt)
     item = format_tables.item(doc, fmt)
     ones = item.get("oneOf") or []
-    check(doc.get("$id") == "https://openmixer.org/contract/plugin-hostd/" + fmt and doc["info"].get("x-owner") == "plugin-hostd",
-          "%s: the document is the domain plugin-hostd/%s, owned by plugin-hostd" % (fmt, fmt))
+    check(doc.get("$id") == "https://openmixer.org/contract/omx-clap/" + fmt and doc["info"].get("x-owner") == "omx-clap",
+          "%s: the document is the domain omx-clap/%s, owned by omx-clap" % (fmt, fmt))
     check(list(doc["components"]["schemas"]) == [format_tables.ITEMS[fmt]] and item.get("x-kind") == "map"
           and item.get("x-format") == fmt and "x-value" not in item,
           "%s: one item %s, x-kind map of format %s" % (fmt, format_tables.ITEMS[fmt], fmt))
@@ -74,23 +80,24 @@ for fmt, (count, nm5, want) in GOLDEN.items():
     rows = {k: dict(r) for k, r in format_tables.rows(doc, fmt).items()}
     rest = {k: r for k, r in rows.items() if k not in M5[fmt]}
     check(len(rows) == count and len(rows) - len(rest) == nm5 and digest(rest) == want,
-          "%s: its %d rows less the %d M5 rows are those of ca2bd900 (%d, %s)" % (fmt, count, nm5, len(rows), digest(rest)[:12]))
+          "%s: its %d rows less the %d M5 rows are those of ca2bd900 as 63fe294b named them (%d, %s)" % (fmt, count, nm5, len(rows), digest(rest)[:12]))
     bad = [k for k, tr in M5[fmt].items()
            if (rows.get(k, {}).get("word") or {}).get("transform") != tr or "values" in (rows.get(k, {}).get("word") or {})]
     check(not bad, "%s: the M5 rows read the owner's mapping (unit-id, designation-meaning) and carry no values (%s)"
           % (fmt, ", ".join(bad[:6]) or "all"))
 check(not os.path.exists(os.path.join(ROOT, "data", "formats")), "data/formats is gone: one source per table")
+check(not any(os.path.exists(os.path.join(ROOT, "contract.d", "plugin-hostd", f)) for f in GOLDEN),
+      "contract.d/plugin-hostd/clap and /lv2 are gone: the tables are omx-clap's")
 
 with tempfile.TemporaryDirectory(prefix="format-domains-") as tmp:
-    r = subprocess.run([os.environ.get("MAKE", "make"), "--no-print-directory", "-C", ROOT, "install_vocabulary_domains", "DESTDIR=" + tmp],
+    r = subprocess.run([os.environ.get("MAKE", "make"), "--no-print-directory", "-C", ROOT, "install-contract", "DESTDIR=" + tmp],
                        capture_output=True, text=True)
-    cdir = None
-    for root, dirs, files in os.walk(tmp):
-        if root.endswith("/plugin-hostd/clap") and "clap.json" in files:
-            cdir = os.path.dirname(os.path.dirname(root))
-    check(r.returncode == 0 and cdir is not None and all(os.path.isfile(os.path.join(cdir, "plugin-hostd", f, f + ".json")) for f in GOLDEN),
-          "install puts <contractdir>/plugin-hostd/<format>/<format>.json (%s)" % (r.stderr.strip()[-200:] or cdir))
-    check(not any("/plugin-hostd/formats" in root for root, _, _ in os.walk(tmp)), "and nothing under plugin-hostd/formats")
+    pkg = [root for root, _, files in os.walk(tmp) if root.endswith("/plugin-hostd") and "MANIFEST.json" in files]
+    owned = [os.path.relpath(os.path.join(root, f), tmp) for root, _, files in os.walk(tmp) for f in files
+             if any(("/plugin-hostd/" + g + "/") in os.path.join(root, f) or ("/plugin-hostd/formats" in root) for g in GOLDEN)]
+    check(r.returncode == 0 and pkg and not owned,
+          "one owner per file: install-contract installs plugin-hostd's package and no format table (%s)"
+          % (r.stderr.strip()[-200:] if r.returncode else ", ".join(owned) or "none"))
 
     FIELDS = os.path.join(ROOT, "tests", "fixtures", "fields")
     CASES = {"clap": ("clap-comp.tsv", "clap:omx-comp.clap#org.openmixer.comp"),
@@ -112,6 +119,16 @@ with tempfile.TemporaryDirectory(prefix="format-domains-") as tmp:
     for f, g in good.items():
         check(g.returncode == 0 and "dB" in units(g), "%s: describe over the domain document answers, a unit dB among its controls (%d: %s)"
               % (f, g.returncode, g.stderr.strip()[:200]))
+    if os.environ.get("FORMAT_TABLES_DIR"):
+        print("note the default table path is not checked: FORMAT_TABLES_DIR reads the tables from a checkout")
+    else:
+        for f in GOLDEN:
+            dump, target = CASES[f]
+            d = subprocess.run([PROBE, "describe", "--contract-dir", fixture_dir, "--fields-from", os.path.join(FIELDS, dump),
+                                target], capture_output=True, text=True, timeout=60)
+            check(d.returncode == 0 and d.stdout == good[f].stdout,
+                  "%s: describe with no --table reads omx-clap's installed %s/%s.json, the descriptor --table gives (%d: %s)"
+                  % (f, f, f, d.returncode, d.stderr.strip()[:200]))
     old = {"PLUGIN_HOSTD_CLAP_MAP": dict(kind="formatMap", format="clap", rows={k: dict(r) for k, r in format_tables.rows(format_tables.load("clap"), "clap").items()})}
     sheet = format_tables.load("clap")
     it = format_tables.item(sheet, "clap")

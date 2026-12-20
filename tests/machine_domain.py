@@ -27,7 +27,7 @@ arms 1 to 8.
    domain whose family codes are swapped is refused by item at the call.
 
 Environment: OMX_CONTRACT (the command, default omx-contract), INSTALL_CONTRACT_DIR (the installer, default found by
-pkg-config), DOMAIN_CFLAGS and DOMAIN_LIBS (the loader, default pkg-config libomx-domain), CC. Exit 0 all green, 1 a
+pkg-config), DOMAIN_CFLAGS and DOMAIN_LIBS (the loader, default pkg-config omx-contract-domain), CC. Exit 0 all green, 1 a
 FAIL line. Arms 3, 5 and 6 also take PROBE (default ./plugin-hostd-probe), PROBE_CHILD (tests/probe-child), STRESS_CLAP
 (tests/stress.clap) and GEN (tools/protocol-gen), built by make test-machine-domain.
 """
@@ -106,8 +106,7 @@ def arm1(doc):
     if doc is None:
         return
     before = len(failures)
-    # the machine domain staged alone: contract.d holds the qualification domain (which names other owners' domains) and
-    # the vocabulary domains under plugin-hostd/ (read beside the package plugin-hostd), which a directory read alone refuses
+    # the machine domain staged alone: contract.d holds the vocabulary domains under plugin-hostd/ (read beside the package plugin-hostd), which a directory read alone refuses
     alone = machine_alone()
     r = run(OMX + ["validate", "--contract-dir", alone])
     if r.returncode != 0:
@@ -165,7 +164,7 @@ def arm4(doc):
     for name in marked:
         if not any(name in open(os.path.join(ROOT, f), errors="replace").read() for f in glob.glob(os.path.join(ROOT, "src", "*.c"))):
             fail("arm 4: %s is marked x-c-codes and no file of src/ names it" % name)
-    r = run(OMX + ["render", "--target", "c", "--package", "machine", "--contract-dir", machine_alone(), "--out", "include/plugin-hostd", "--check"])
+    r = run(OMX + ["render", "--target", "c", "--package", "machine", "--contract-dir", machine_alone(), "--out", "include", "--check"])
     if r.returncode != 0:
         fail("arm 4: omx-contract render --check: %s" % (r.stderr.strip() or r.stdout.strip()))
     if len(failures) == before:
@@ -187,13 +186,13 @@ def arm7():
         for rel in ("machine/machine.json", "machine/catalogs/ca.json"):
             if not os.path.isfile(os.path.join(installed, rel)):
                 fail("arm 7: %s is not installed under %s" % (rel, pc))
-        cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-        libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+        cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+        libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
         exe = os.path.join(tmp, "machine_domain_open")
         cc = shlex.split(os.environ.get("CC", "cc")) + ["-Wall", "-Wextra", "-Werror", "-o", exe, "tests/machine_domain_open.c"]
         b = run(cc + shlex.split(cflags) + shlex.split(libs))
         if b.returncode != 0:
-            fail("arm 7: tests/machine_domain_open.c does not build (a loader is needed, libomx-domain): %s" % b.stderr.strip()[-200:])
+            fail("arm 7: tests/machine_domain_open.c does not build (a loader is needed, libomx-contract-domain): %s" % b.stderr.strip()[-200:])
             return
         o = run([exe, installed, "MACHINE_CORE_BANDS", "1-2", "MACHINE_CORE_BANDS.1-2", "ca"])
         if o.returncode != 0:
@@ -243,7 +242,7 @@ def with_qualification(contract_dir):
     # this checkout's qualification domain alone (contract.d holds the machine domain too, which an absent or renamed one
     # under test is not to find), then the installed domains the generator reads (plugin-db's, the pin domain)
     tmp = os.path.dirname(PROBE_ONLY[0])
-    return ":".join([contract_dir, PROBE_ONLY[0], contract_views.domain_only(tmp, "qualification"),
+    return ":".join([contract_dir, PROBE_ONLY[0], contract_views.domain_only(tmp, "qualification", qualification_source.source_dir()),
                      contract_views.installed_without(tmp, ("machine", "probe", "qualification"))])
 
 
@@ -304,8 +303,8 @@ def arm5(tmp):
     # the daemon reads no path and no variable for the contract (main.c reads other variables, so the name is checked)
     if "OMX_CONTRACT_PATH" in open(os.path.join(ROOT, "src", "main.c")).read():
         fail("arm 5: src/main.c names OMX_CONTRACT_PATH: the daemon reads the installed contract directory only")
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     contract = os.environ.get("CONTRACT_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract"]).stdout.strip()
     exe = os.path.join(tmp, WORDS_OPEN)
     cc = shlex.split(os.environ.get("CC", "cc")) + ["-Wall", "-Wextra", "-Werror", "-std=gnu99", "-D_GNU_SOURCE", "-Isrc", "-Iinclude", "-o", exe,
@@ -435,8 +434,8 @@ GOLDEN_COUNTS = "6,5,4"
 
 def words_open(dirs, tmp):
     """the call: tests/machine_words_open.c over machine_words_open(dirs); the process, or None when it does not build"""
-    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "libomx-domain"]).stdout.strip()
-    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "libomx-domain"]).stdout.strip()
+    cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
+    libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
     contract = os.environ.get("CONTRACT_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract"]).stdout.strip()
     exe = os.path.join(tmp, WORDS_OPEN + "-9")
     if not os.path.exists(exe):

@@ -27,7 +27,7 @@
 
 #include <sys/types.h>
 
-#include <plugin-db/plugin_db_constants.h>
+#include <plugin-db/constants.h>
 
 #include "formats.h"
 
@@ -82,6 +82,10 @@ int pins_changed(void);
  * The files are collected (format->pin_collect) and hashed, and the qualification store's records of the plugin whose
  * file list is exactly them give the pin (qualcost_pin); it replaces the store's earlier pin of the uri, and no record
  * leaves it none. pins_check does this first; a caller that asks pins_verdict before any pins_check does it itself.
+ *
+ * PRE: format and uri are not NULL.
+ * POST: 1 with the store's pin of uri kept (replacing any earlier one) when the store has a record whose file list is
+ *       exactly the files format->pin_collect gives; 0 with no store pin of uri kept otherwise.
  *
  * @param format the plugin's format.
  * @param uri the plugin.

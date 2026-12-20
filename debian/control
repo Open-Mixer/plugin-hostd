@@ -2,15 +2,15 @@ Source: plugin-hostd
 Section: sound
 Priority: optional
 Maintainer: Pau Aliagas <linuxnow@gmail.com>
-Build-Depends: debhelper-compat (= 13), libplugin-hostd-protocol-dev, libomx-contract-dev, libomx-domain-dev, libplugin-qualification-db-dev, libsqlite3-dev (>= 3.37.0~), libomx-panel-store-dev, omx-panel-store <!nocheck>, omx-clap-contract <!nocheck>, plugin-db-contract <!nocheck>, omx-clap-host-tests <!nocheck>, libomxdsp-dev, omx-contract <!nocheck>, plugin-hostd-protocol-contract <!nocheck>, plugin-db-dev, libcjson-dev, lv2-dev, libjack-jackd2-dev | libjack-dev, pkgconf, python3, python3-plugin-hostd-protocol <!nocheck>, python3-plugin-hostd-client <!nocheck>
+Build-Depends: debhelper-compat (= 13), libplugin-hostd-protocol-dev, libomx-contract-dev, libomx-contract-domain-dev, libsqlite3-dev (>= 3.37.0~), libomx-panel-db-dev, omx-panel-db <!nocheck>, omx-clap-contract <!nocheck>, plugin-qualification-contract <!nocheck>, plugin-db-contract <!nocheck>, omx-clap-host-tests <!nocheck>, libomxdsp-dev, omx-contract <!nocheck>, plugin-hostd-protocol-contract <!nocheck>, plugin-db-dev, libcjson-dev, lv2-dev, libjack-jackd2-dev | libjack-dev, pkgconf, python3, python3-plugin-hostd-protocol <!nocheck>, python3-plugin-hostd-client <!nocheck>
 Standards-Version: 4.6.2
 Homepage: https://github.com/Open-Mixer/plugin-hostd
 Rules-Requires-Root: no
 
 Package: plugin-hostd
 Architecture: any
-Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), ${shlibs:Depends}, ${misc:Depends}
-Recommends: omx-clap-host, libplugin-qualification-db0, plugin-qualification-records
+Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), omx-clap-contract, plugin-qualification-contract (>= 0.26.0~), ${shlibs:Depends}, ${misc:Depends}
+Recommends: omx-clap-host, libplugin-qualification-db0, plugin-qualification-db-base
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
 # runs a published benchmark installs mod-host (and jalv) itself.
@@ -30,14 +30,22 @@ Description: run LV2 and CLAP plugins so that one crash cannot stop the show
 
 Package: plugin-hostd-tests
 Architecture: any
-Depends: plugin-hostd (= ${binary:Version}), ${shlibs:Depends}, ${misc:Depends}
-Description: stand-in plugin worker to test a program that drives plugin-hostd
+Depends: plugin-hostd (= ${binary:Version}), plugin-hostd-dev (= ${source:Version}), python3,
+ python3-plugin-hostd-client, python3-plugin-hostd-protocol, ${shlibs:Depends}, ${misc:Depends}
+Description: stand-in plugin worker, and plugin-hostd's store tests
  A small worker that speaks the same protocol as mod-host and omx-clap-host
  and can be made to die on cue, so a program that talks to plugin-hostd can
  be tested against a real daemon without a plugin, a JACK server or any
  audio. Run it with -L to print the layout it reports. It is installed in
  /usr/libexec/plugin-hostd/tests, away from the directories programs run
  from.
+ .
+ Beside it are plugin-hostd's store tests, built with the daemon: the cost
+ test and every test of the daemon suite that writes a qualification store.
+ plugin-hostd-store-tests runs them over the reader of <plugin-hostd/pqdb.h>
+ that --reader names, with the stores its --writer writes, so a reader is
+ tested against this daemon without building it; with neither, over the
+ test double installed beside them.
  .
  Its documentation is on openmixer.org.
 
@@ -46,7 +54,8 @@ Section: libdevel
 Architecture: all
 Depends: plugin-hostd-contract (= ${source:Version}), libplugin-hostd-protocol-dev, plugin-db-dev, ${misc:Depends}
 Description: C headers to drive plugin-hostd from your own controller
- The words of the grouping planner and the running history,
+ The words of the grouping planner and the running history, the interface
+ the qualification store's reader implements (pqdb.h),
  and the schemas of the probe output and of a preset file. The protocol a
  controller speaks (the verbs, error codes, feedback events and settings) is
  declared in libplugin-hostd-protocol-dev, which this package depends on:
@@ -57,11 +66,10 @@ Description: C headers to drive plugin-hostd from your own controller
 Package: plugin-hostd-contract
 Architecture: all
 Depends: omx-clap-contract, plugin-db-contract, omx-contract, plugin-hostd-protocol-contract, ${misc:Depends}
-Description: plugin-hostd's format tables, read at run time
- plugin-hostd's package of omx-contract's contract directory: the format
- tables a scan maps a CLAP or LV2 plugin through (the domains
- plugin-hostd/clap and plugin-hostd/lv2), the keys of the running history and
- the reasons a plan gives for a plugin it leaves alone (the domains
+Description: plugin-hostd's words in the contract directory, read at run time
+ plugin-hostd's package of omx-contract's contract directory: the keys of the
+ running history and the reasons a plan gives for a plugin it leaves alone
+ (the domains
  plugin-hostd/history and plugin-hostd/grouping), under
  /usr/share/omx-contract/contract.d/plugin-hostd. A program that reads
  them at run time depends on this package, never on the development one.

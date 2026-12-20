@@ -18,6 +18,7 @@ HISTORY_TEST = tests/history-test
 PROC_TEST = tests/proc-test
 PROC_TERM_TEST = tests/proc-term-test
 CONF_TEST = tests/conf-test
+MULTIARCH_TEST = tests/multiarch-test
 PLANNER_TEST = tests/planner-test
 PLACEMENT_TEST = tests/placement-test
 QUALCOST_TEST = tests/qualcost-test
@@ -48,6 +49,7 @@ PROTOCOL_RUNNER = $(shell $(PKG_CONFIG) --variable=runner plugin-hostd-protocol)
 PROTOCOL_PAGE = $(shell $(PKG_CONFIG) --variable=protocoldoc plugin-hostd-protocol)
 PROTOCOL_JSON = $(shell $(PKG_CONFIG) --variable=protocoljson plugin-hostd-protocol)
 MODHOST_JSON = $(shell $(PKG_CONFIG) --variable=modhostjson plugin-hostd-protocol)
+IDENTITY_RATCHET ?= $(shell $(PKG_CONFIG) --variable=identityratchet plugin-hostd-protocol)
 else
 PROTOCOL_LIB = $(PROTOCOL_DIR)/libplugin-hostd-protocol.so
 PROTOCOL_CFLAGS = -I$(PROTOCOL_DIR)/include
@@ -58,14 +60,18 @@ PROTOCOL_RUNNER = $(PROTOCOL_DIR)/tests/host_scenarios.c
 PROTOCOL_PAGE = $(PROTOCOL_DIR)/doc/protocol.md
 PROTOCOL_JSON = $(PROTOCOL_DIR)/protocol/plugin-hostd.json
 MODHOST_JSON = $(PROTOCOL_DIR)/protocol/mod-host.json
+IDENTITY_RATCHET ?= $(PROTOCOL_DIR)/tools/identity-ratchet.py
 endif
 
-# The declared protocol is plugin-hostd-protocol's (0.5.0 or later, before 0.6), never this tree's: <plugin-hostd/protocol.h> and
+# The declared protocol is plugin-hostd-protocol's (0.5.0 or later, before 0.6), never this tree's: <plugin-hostd-protocol/surface.h> and
 # the headers it includes are found through PROTOCOL_CFLAGS, after this tree's -Iinclude (which holds the
 # vocabulary of data/, and in a scratch tree of tests/sabotage.py a changed copy of the protocol headers); the JSON of
 # protocol.h (PROTOCOL_JSON) and mod-host's (MODHOST_JSON) are its files. make check-no-protocol-copy fails when a copy
 # of any of them is back in this tree.
-PROTOCOL_INCLUDE = $(firstword $(foreach d,$(patsubst -I%,%,$(filter -I%,$(PROTOCOL_CFLAGS))),$(if $(wildcard $(d)/plugin-hostd/protocol.h),$(d))))
+# The installed package's includedir comes first: pkg-config's Cflags drop a system directory such as /usr/include,
+# where the headers are since the naming standard, so the -I list alone names no directory there.
+PROTOCOL_INCLUDEDIR = $(shell $(PKG_CONFIG) --variable=includedir plugin-hostd-protocol 2>/dev/null)
+PROTOCOL_INCLUDE = $(firstword $(foreach d,$(PROTOCOL_INCLUDEDIR) $(patsubst -I%,%,$(filter -I%,$(PROTOCOL_CFLAGS))),$(if $(wildcard $(d)/plugin-hostd-protocol/surface.h),$(d))))
 # what is built from them depends on them, and on a scratch copy of them in include/plugin-hostd/ where one is
 PROTOCOL_HEADERS = $(wildcard include/plugin-hostd/*.h $(PROTOCOL_INCLUDE)/plugin-hostd/*.h)
 
@@ -74,32 +80,30 @@ PROTOCOL_HEADERS = $(wildcard include/plugin-hostd/*.h $(PROTOCOL_INCLUDE)/plugi
 CONTRACT_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-contract 2>/dev/null)
 # omx-dsp's rendered definitions (omx-dsp-devel, libomxdsp-dev): the probe runner's default rates are its ORACLE_FLOOR_RATES
 # (the oracle rates left omx-contract for omx-dsp); its include directory only, none of its floating-point flags
-OMXDSP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags-only-I omxdsp 2>/dev/null)
+OMXDSP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags-only-I omx-dsp 2>/dev/null)
 
-# the qualification store's reader, plugin-qualification-db (<plugin-qualification-db/pqdb.h>): pkg-config when it is installed, a
-# checkout of it otherwise (PQDB_DIR, its library built in place). Its DDL builds the fixtures of the tests: the installed
-# one (pkg-config --variable=schema), else PQDB_SCHEMA, else the checkout's schema/qualification.sql; the daemon reads the store through the library only, never a file of records
-PQDB_DIR ?= ../plugin-db-qualification
-ifeq ($(shell $(PKG_CONFIG) --exists plugin-qualification-db && echo true), true)
-PQDB_CFLAGS = $(shell $(PKG_CONFIG) --cflags plugin-qualification-db)
-PQDB_LIBS = $(shell $(PKG_CONFIG) --libs plugin-qualification-db)
-PQDB_SCHEMA ?= $(shell $(PKG_CONFIG) --variable=schema plugin-qualification-db)
-PQDB_RPATH =
-else
-PQDB_CFLAGS = -I$(PQDB_DIR)/include
-PQDB_LIBS = -L$(PQDB_DIR) -lplugin-qualification-db -Wl,-rpath,$(abspath $(PQDB_DIR))
-PQDB_SCHEMA ?= $(PQDB_DIR)/schema/qualification.sql
-PQDB_RPATH = -Wl,-rpath,$(abspath $(PQDB_DIR))
-endif
-# the daemon is NOT linked with the reader (plugin-hostd#454; owner 2026-12-06: the reader and the records are optional):
-# src/pqdb_load.c loads PQDB_SONAME when the store is first asked for, and with no reader installed every plugin has no
-# verdict from the store and is qualified when it is added (PQDB_SONAME, the reader's soname). The header is still the reader's own, <pqdb.h>
+# the qualification store's interface is this tree's own, <plugin-hostd/pqdb.h> (include/plugin-hostd/pqdb.h, shipped in
+# plugin-hostd-devel; owner ruling 2026-12-17, plugin-hostd#26): plugin-qualification-db implements it, and neither this
+# build nor its tests name a package of the reader. The daemon is NOT linked with the reader (plugin-hostd#454; owner
+# 2026-12-06: the reader and the records are optional): src/pqdb_load.c loads PQDB_SONAME when the store is first asked
+# for, and with no reader installed every plugin has no verdict from the store and is qualified when it is added.
+# The test builds load PQDB_TEST_SONAME instead: the test double of the reader (tests/pqdb_double.c), which reads the
+# fixtures of tests/qual_fixture.py. plugin-qualification-db's CI runs the same tests as the reader against the daemon:
+# PQDB_TEST_SONAME=libplugin-qualification-db.so.0 and QUAL_FIXTURE_WRITER naming its own writer of a real store
+PQDB_DOUBLE = tests/libpqdb-double.so
+PQDB_TEST_SONAME ?= $(abspath $(PQDB_DOUBLE))
+# the variable PQDB_TEST_SONAME names the reader at run time too (src/pqdb_load.c, PQDB_SONAME_ENV; test builds only,
+# tests/no_test_seam.py holds the packaged daemon to none)
+PQDB_TEST_DEF = -DPQDB_SONAME='"$(PQDB_TEST_SONAME)"' -DPQDB_SONAME_ENV='"PQDB_TEST_SONAME"'
 
-# the descriptions store's reader, omx-panel's libomx-panel-store (<omx-panel/omx_panel_store.h>, omx-panel-store-devel,
-# libomx-panel-store-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
-# build with no store library has no description_get to answer. Its command, omx-panel-store, writes the tests' stores
-PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-store)
-PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-store)
+$(PQDB_DOUBLE): tests/pqdb_double.c include/plugin-hostd/pqdb.h
+	$(CC) -Iinclude $(CFLAGS) -Werror -shared -o $@ tests/pqdb_double.c $(CJSON_LIBS)
+
+# the descriptions store's reader, omx-panel's libomx-panel-db (<omx-panel/db.h>, omx-panel-db-devel,
+# libomx-panel-db-dev): the daemon reads a plugin's port groups and its key through it (src/descriptions.c). Required: a
+# build with no store library has no description_get to answer. Its command, omx-panel-db, writes the tests' stores
+PANEL_STORE_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-panel-db)
+PANEL_STORE_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-panel-db)
 
 # CLAP headers for the test plugin: pkg-config when clap-devel is installed, CLAP_CFLAGS=-I<dir> otherwise
 CLAP_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags clap 2>/dev/null)
@@ -123,21 +127,24 @@ endif
 # <plugin-db/pin.h>: the pins, the layout digests, and what its SHA-256 links (plugin-db.pc requires libcrypto)
 PIN_CFLAGS := $(shell $(PKG_CONFIG) --cflags plugin-db)
 PIN_LIBS := $(shell $(PKG_CONFIG) --libs plugin-db)
-INCS = -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(DOMAIN_CFLAGS) $(PQDB_CFLAGS) $(PANEL_STORE_CFLAGS)
+INCS = -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(DOMAIN_CFLAGS) $(PANEL_STORE_CFLAGS)
 
-# the machine domain (contract.d/machine/) and the qualification domain (contract.d/qualification/) are
-# read at start-up through omx-contract's C loader (libomx-domain) (src/domain_words.c, src/machine.c,
+# the machine domain (contract.d/machine/) and the qualification domain (plugin-qualification-contract's, installed) are
+# read at start-up through omx-contract's C loader (libomx-contract-domain) (src/domain_words.c, src/machine.c,
 # src/qualification_words.c); of the machine domain only the codes of the items marked x-c-codes (the band counts and the
 # family ids of src/machine.h) are rendered, include/plugin-hostd/machine_codes.h. The probe and the generator read OMX_CONTRACT_PATH (their test entry: a ':' list, the first
 # directory holding the domain wins) and the daemon the installed contract directory only; the tests of this tree run the
 # CLIs over this checkout's own documents, the installed contract directory after it
-DOMAIN_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags libomx-domain 2>/dev/null)
-DOMAIN_LIBS ?= $(shell $(PKG_CONFIG) --libs libomx-domain 2>/dev/null)
+DOMAIN_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-contract-domain 2>/dev/null)
+DOMAIN_LIBS ?= $(shell $(PKG_CONFIG) --libs omx-contract-domain 2>/dev/null)
 INSTALLED_CONTRACT_DIR := $(shell $(PKG_CONFIG) --variable=contractdir omx-contract 2>/dev/null)
 # the caller's own OMX_CONTRACT_PATH, before this checkout's contract.d joins it: what a recipe that stages the package
 # plugin-hostd itself reads beside its staging (the checkout's contract.d/plugin-hostd/ holds the nested domains and no
 # MANIFEST.json, so as a contract directory it is a package with no manifest)
 CALLER_CONTRACT_PATH := $(strip $(OMX_CONTRACT_PATH))
+# the qualification domain is plugin-qualification-contract's: its document as the loader finds it, in the caller's
+# OMX_CONTRACT_PATH first, else the installed contract directory; this checkout holds no copy
+QUALIFICATION_DOC := $(firstword $(foreach d,$(subst :, ,$(CALLER_CONTRACT_PATH)) $(INSTALLED_CONTRACT_DIR),$(wildcard $(d)/qualification/qualification.json)))
 export OMX_CONTRACT_PATH := $(strip $(OMX_CONTRACT_PATH)$(if $(strip $(OMX_CONTRACT_PATH)),:)$(CURDIR)/contract.d$(if $(INSTALLED_CONTRACT_DIR),:$(INSTALLED_CONTRACT_DIR)))
 
 LDFLAGS += -Wl,--no-undefined
@@ -149,7 +156,7 @@ OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
 # (render-verbs below); the daemon's verbs and reply codes are rendered in plugin-hostd-protocol, beside protocol.h
-RENDERED = include/plugin-hostd/plugin_hostd_vocabulary.h
+RENDERED = include/plugin-hostd/vocabulary.h
 # the error words of the extension errors: every refusal number the protocol declares a code for, written at build time
 # from plugin-hostd-protocol's JSON of the protocol (beside PROTOCOL_JSON) and never committed (src/session.c)
 .DEFAULT_GOAL := all
@@ -161,26 +168,27 @@ $(REPLY_WORDS): $(dir $(PROTOCOL_JSON))plugin-hostd-protocol.json tools/reply-wo
 all: $(PROG) $(PROBE) $(PROBE_LOCK)
 
 $(PROG): $(OBJ) $(PROTOCOL_LIB)
-	$(CC) $(OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_RPATH) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@  # READER-LINK-MARK
+	$(CC) $(OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@  # READER-LINK-MARK
 
 # the test build of the daemon, never installed or packaged: src/main.c compiled with OMX_CONTRACTDIR, the one directory it
 # reads the machine domain from (the packaged daemon reads the installed contract directory only, no path and no
-# environment variable). TEST_CONTRACT_TREE is the checkout's contract.d/machine and contract.d/qualification (whose
-# groupable codes the store's reader reads at open) installed as the loader reads them;
+# environment variable). TEST_CONTRACT_TREE is the checkout's contract.d/machine installed as the loader reads it, and
+# the installed qualification domain (QUALIFICATION_DOC, whose groupable codes the store's reader reads at open) beside it;
 # tests/contract-empty holds no domain, for the refusal arm of tests/machine_domain.py
 TEST_CONTRACT_TREE = $(CURDIR)/tests/contract-tree
 TEST_CONTRACT_EMPTY = $(CURDIR)/tests/contract-empty
-TEST_OBJ = $(filter-out src/main.o,$(OBJ)) src/main-test.o
-TEST_OBJ_EMPTY = $(filter-out src/main.o,$(OBJ)) src/main-test-empty.o
+TEST_OBJ = $(filter-out src/main.o src/pqdb_load.o,$(OBJ)) src/main-test.o src/pqdb_load-test.o
+TEST_OBJ_EMPTY = $(filter-out src/main.o src/pqdb_load.o,$(OBJ)) src/main-test-empty.o src/pqdb_load-test.o
 PROG_TEST = tests/plugin-hostd-test
 PROG_TEST_EMPTY = tests/plugin-hostd-test-empty
 
-$(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(wildcard contract.d/qualification/*)
+$(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(QUALIFICATION_DOC)
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "$@: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
+	@test -n "$(QUALIFICATION_DOC)" || { echo "$@: no qualification/qualification.json in OMX_CONTRACT_PATH or $(INSTALLED_CONTRACT_DIR): install plugin-qualification-contract" >&2; exit 1; }
 	@test -f "$(CONTRACTDIR)/lv2/lv2.json" || { echo "$@: no $(CONTRACTDIR)/lv2/lv2.json: install plugin-db-contract (the LV2 unit ids a port's unit reads)" >&2; exit 1; }
 	rm -rf $@
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(TEST_CONTRACT_TREE) $(PROG)
-	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/qualification $(TEST_CONTRACT_TREE) $(PROG)
+	cp -r $(patsubst %/,%,$(dir $(QUALIFICATION_DOC))) $(TEST_CONTRACT_TREE)/
 	# plugin-db's domain lv2 as installed, whose LV2_UNIT_IDS give a port's unit its standard id (src/lv2.c, #215 M5)
 	mkdir -p $(TEST_CONTRACT_TREE)/lv2 && cp $(CONTRACTDIR)/lv2/lv2.json $(TEST_CONTRACT_TREE)/lv2/
 	# plugin-db's domain plugin-db as installed: a records base older than the store's reader is migrated on open, and
@@ -200,11 +208,15 @@ src/main-test.o: src/main.c $(TEST_CONTRACT_TREE)
 src/main-test-empty.o: src/main.c $(TEST_CONTRACT_EMPTY)
 	$(CC) $(INCS) $(CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_EMPTY)"' -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
 
-$(PROG_TEST): $(TEST_OBJ) $(PROTOCOL_LIB)
-	$(CC) $(TEST_OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+# the reader of the test builds: the double (PQDB_TEST_SONAME), never the installed library
+src/pqdb_load-test.o: src/pqdb_load.c include/plugin-hostd/pqdb.h
+	$(CC) $(INCS) $(CFLAGS) $(PQDB_TEST_DEF) -c -o $@ src/pqdb_load.c
 
-$(PROG_TEST_EMPTY): $(TEST_OBJ_EMPTY) $(PROTOCOL_LIB)
-	$(CC) $(TEST_OBJ_EMPTY) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+$(PROG_TEST): $(TEST_OBJ) $(PROTOCOL_LIB) $(PQDB_DOUBLE)
+	$(CC) $(TEST_OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+
+$(PROG_TEST_EMPTY): $(TEST_OBJ_EMPTY) $(PROTOCOL_LIB) $(PQDB_DOUBLE)
+	$(CC) $(TEST_OBJ_EMPTY) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
 
 # the probe runner: it loads no plugin and links nothing of the daemon or of the protocol library
 # describe reads the installed table of a format by default (docs/formats.md)
@@ -227,8 +239,17 @@ endif
 # the declared protocol is compiled into every object
 $(OBJ) src/main-test.o src/main-test-empty.o: $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS)
 
+# the daemon's --version is the spec's Version: (VERSION above), passed in, never written in src/main.c; a raise
+# rebuilds it. VERSION_DEF is the flag where a recipe runs it, VERSION_DEF_Q inside a double-quoted flag list a test script
+# splits (as OMX_CONTRACTDIR is passed there): every compile of src/main.c takes one, the test daemons that compile each
+# source in a loop and the sabotages that compile main.c again too
+VERSION_DEF = -DVERSION='"$(VERSION)"'
+VERSION_DEF_Q = -DVERSION='\"$(VERSION)\"'
+src/main.o src/main-test.o src/main-test-empty.o: INCS += $(VERSION_DEF)
+src/main.o src/main-test.o src/main-test-empty.o: packaging/plugin-hostd.spec
+
 # the host class of the history is the probe's machine class: the machine domain's band words; the JSON string literals of the
-# daemon and the probe are spelled by omx-contract's one writer, <omxcontract/omx_json_write.h> (check-no-json-escape-loop)
+# daemon and the probe are spelled by omx-contract's one writer, <omx-contract/json_write.h> (check-no-json-escape-loop)
 src/machine.o src/json.o src/transforms.o: INCS += $(CONTRACT_CFLAGS)
 
 src/descriptors.o: src/descriptors.h src/describe.h src/json.h src/formats.h src/supervisor.h
@@ -248,24 +269,24 @@ DATADIR = $(PREFIX)/share
 INCLUDEDIR = $(PREFIX)/include
 LIBEXECDIR = $(PREFIX)/libexec
 
-install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_machine_domain install_qualification_domain install_vocabulary_domains install_tests
+install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_machine_domain install_vocabulary_domains install_tests
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROG) $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROBE) $(DESTDIR)$(BINDIR)
 	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd
 	install -m 644 $(PROBE_LOCK) $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/probe-lock.so
 
-# what this tree declares beside the protocol (the protocol itself is plugin-hostd-protocol's): the schemas of the probe
-# output and of a preset file, the pin header and the vocabulary of data/, their pkg-config file, and the pins_dir other
+# what this tree declares beside the protocol (the protocol itself is plugin-hostd-protocol's): the schema of the probe
+# output (the preset file's is omx-clap's domain omx-clap/preset since 0.26.0, owner ruling 2026-12-18), the pin header and the vocabulary of data/, their pkg-config file, and the pins_dir other
 # packages drop their pins in
 install_protocol:
 	install -d $(DESTDIR)$(DATADIR)/plugin-hostd
 	install -m 644 protocol/probe-output.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-output.schema.json
-	install -m 644 protocol/preset.schema.json $(DESTDIR)$(DATADIR)/plugin-hostd/preset.schema.json
 	install -m 644 protocol/probe-protocol.json $(DESTDIR)$(DATADIR)/plugin-hostd/probe-protocol.json
 	install -d $(DESTDIR)$(DATADIR)/plugin-hostd/pins.d
 	install -d $(DESTDIR)$(INCLUDEDIR)/plugin-hostd
 	install -m 644 $(RENDERED) $(DESTDIR)$(INCLUDEDIR)/plugin-hostd/
+	install -m 644 include/plugin-hostd/pqdb.h $(DESTDIR)$(INCLUDEDIR)/plugin-hostd/
 	install -d $(DESTDIR)$(DATADIR)/pkgconfig
 	sed -e 's,@PREFIX@,$(PREFIX),g' -e 's,@VERSION@,$(VERSION),g' protocol/plugin-hostd.pc.in > $(DESTDIR)$(DATADIR)/pkgconfig/plugin-hostd.pc
 	chmod 644 $(DESTDIR)$(DATADIR)/pkgconfig/plugin-hostd.pc
@@ -273,38 +294,29 @@ install_protocol:
 # the domain machine (contract.d/machine: its document and its catalogs), installed to <contractdir>/machine/ by the
 # domain mode of omx-contract's installer and by nothing else, no copy of ours: plugin-hostd-contract ships it.
 # INSTALL_CONTRACT_DIR (below) names the installer: omx-contract's own when installed, a checkout's otherwise
-.PHONY: test-omx-plugins-round-trip install_machine_domain
+.PHONY: install_machine_domain
 install_machine_domain:
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_machine_domain: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
 	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(DESTDIR)$(CONTRACTDIR) $(PROG)
 
-# the domain qualification (contract.d/qualification: what a qualification measures and records, with its catalogs; plugin-qualify's
-# up to its 1.4.0), installed to <contractdir>/qualification/ the same way: plugin-hostd-contract ships it, and the probe and the
-# schema generator refuse to start without it (78)
-.PHONY: install_qualification_domain
-install_qualification_domain:
-	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_qualification_domain: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
-	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/qualification $(DESTDIR)$(CONTRACTDIR) $(PROG)
-
-# the domains the vocabulary renders (VOCABULARY_DOMAINS: plugin-hostd/grouping, plugin-hostd/history) and the domains of the
-# format tables (FORMAT_DOMAINS: plugin-hostd/clap, plugin-hostd/lv2, each a sheet whose value is the map { format, rows }
-# of docs/formats.md), installed to <contractdir>/<domain>/ the same way: plugin-hostd-contract ships them, and a reader
-# of the words (plugin-hostd-protocol's clients) or of the tables (omx-plugins' generators) reads them there
-FORMAT_DOMAINS = plugin-hostd/clap plugin-hostd/lv2
-# the top-level domains of this tree (installed by install_machine_domain and install_qualification_domain), the ones its MANIFEST.json names
-OWNER_DOMAINS = machine qualification
+# the domains the vocabulary renders (VOCABULARY_DOMAINS: plugin-hostd/grouping, plugin-hostd/history), installed to
+# <contractdir>/<domain>/ the same way: plugin-hostd-contract ships them, and a reader of the words (plugin-hostd-protocol's
+# clients) reads them there. The format tables of docs/formats.md are omx-clap's domains omx-clap/clap and omx-clap/lv2
+# (owner ruling 2026-12-17), installed by omx-clap-contract: describe reads them there, never from this tree
+# the top-level domains of this tree (installed by install_machine_domain), the ones its MANIFEST.json names
+OWNER_DOMAINS = machine
 .PHONY: install_vocabulary_domains
 install_vocabulary_domains:
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_vocabulary_domains: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
-	for d in $(VOCABULARY_DOMAINS) $(FORMAT_DOMAINS); do sh $(INSTALL_CONTRACT_DIR) --domain contract.d/$$d $(DESTDIR)$(CONTRACTDIR) $(PROG) || exit 1; done
+	for d in $(VOCABULARY_DOMAINS); do sh $(INSTALL_CONTRACT_DIR) --domain contract.d/$$d $(DESTDIR)$(CONTRACTDIR) $(PROG) || exit 1; done
 
 # the package plugin-hostd of omx-contract's contract directory, <contractdir>/plugin-hostd/: a MANIFEST.json
 # naming this version and no file (this tree's contract is domains alone: the install script's --owner form), which is
 # also what tells omx-contract's reader that the directory <contractdir>/plugin-hostd/ holds the domains
 # plugin-hostd/<name> and is no domain of its own. The manifest lists the owner's top-level domains (OWNER_DOMAINS): the
-# reader takes a domain name of one segment there, so plugin-hostd/clap and the other nested domains are not listed.
-# plugin-hostd-contract ships it with the domains, and install-contract installs them too (the machine, qualification,
-# vocabulary and format domains): it is the whole of plugin-hostd-contract, which is what the contract-bootstrap action
+# reader takes a domain name of one segment there, so plugin-hostd/grouping and the other nested domains are not listed.
+# plugin-hostd-contract ships it with the domains, and install-contract installs them too (the machine and vocabulary
+# domains): it is the whole of plugin-hostd-contract, which is what the contract-bootstrap action
 # (Open-Mixer/.github#230) builds alone from it for a sibling's build. contractdir and the
 # install script are omx-contract-devel's; a checkout of omx-contract (OMX_CONTRACT_DIR) stands in for the script when
 # it is not installed. The contract directory has no schema-major level: the package is <contractdir>/plugin-hostd/,
@@ -313,7 +325,7 @@ CONTRACTDIR = $(or $(shell $(PKG_CONFIG) --variable=contractdir omx-contract 2>/
 INSTALL_CONTRACT_DIR = $(firstword $(wildcard $(shell $(PKG_CONFIG) --variable=datadir omx-contract 2>/dev/null)/install-contract-dir.sh) $(wildcard $(OMX_CONTRACT_DIR)/tools/install-contract-dir.sh))
 
 .PHONY: install-contract
-install-contract: install_machine_domain install_qualification_domain install_vocabulary_domains
+install-contract: install_machine_domain install_vocabulary_domains
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install-contract: no install-contract-dir.sh: install omx-contract-devel, or set OMX_CONTRACT_DIR to a checkout" >&2; exit 1; }
 	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $(DESTDIR)$(CONTRACTDIR) $(OWNER_DOMAINS)
 
@@ -326,12 +338,12 @@ install-contract: install_machine_domain install_qualification_domain install_vo
 check-contract-dir:
 	@command -v $(OMX_CONTRACT) >/dev/null || { echo "$@: no $(OMX_CONTRACT) command: install omx-contract 3.2.0 or later" >&2; exit 1; }
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
-	$(MAKE) --no-print-directory install_machine_domain install_qualification_domain install_vocabulary_domains install-contract DESTDIR=$$tmp >/dev/null; \
+	$(MAKE) --no-print-directory install_machine_domain install_vocabulary_domains install-contract DESTDIR=$$tmp >/dev/null; \
 	OMX_CONTRACT_PATH=$$tmp$(CONTRACTDIR)$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) $(OMX_CONTRACT) validate --installed
 
 # the words of this tree's domains (VOCABULARY_DOMAINS), rendered by omx-contract as the package installs them, beside the packages of
 # OMX_CONTRACT_PATH and of the installed contract directory: the C names the planner and the history read
-# (plugin_hostd_vocabulary.h). `make render-verbs` writes them and records the omx-contract that rendered them
+# (vocabulary.h). `make render-verbs` writes them and records the omx-contract that rendered them
 # (RENDERED_WITH), `make check-rendered` fails on any drift. A package build sets RENDERED_COMPARE=recorded: with
 # another omx-contract than the recorded one installed the render is not compared and the check says so, so a tag
 # builds the same after the channel moves on (#120); the default compares always. The daemon's verbs are
@@ -350,8 +362,8 @@ test-history-domain:
 test-grouping-domain: tests/planner-test
 	OMX_CONTRACT='$(OMX_CONTRACT)' INSTALL_CONTRACT_DIR='$(INSTALL_CONTRACT_DIR)' \
 	  CC='$(CC)' CFLAGS='$(CFLAGS) $(INCS)' python3 tests/grouping_domain.py
-# the format tables are the domains plugin-hostd/clap and plugin-hostd/lv2: sheets holding their rows as data/formats did, installed
-# to <contractdir>/plugin-hostd/<format>/, and read by describe from the domain's document (tests/format_domains.py)
+# the format tables are omx-clap's domains omx-clap/clap and omx-clap/lv2 (omx-clap-contract), read by describe from
+# <contractdir>/omx-clap/<format>/<format>.json; this tree installs none of them (tests/format_domains.py)
 .PHONY: test-format-domains
 test-format-domains: $(PROBE)
 	PROBE=./$(PROBE) MAKE='$(MAKE)' python3 tests/format_domains.py
@@ -371,7 +383,7 @@ render-verbs check-rendered:
 	for d in $(OWNER_DOMAINS); do sh $(INSTALL_CONTRACT_DIR) --domain contract.d/$$d $$tmp $(PROG) >/dev/null; done; \
 	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $$tmp $(OWNER_DOMAINS) >/dev/null; \
 	OMX_CONTRACT_PATH=$$tmp$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) \
-	  $(OMX_CONTRACT) render --target c --package $(PROG) --installed $(foreach d,$(VOCABULARY_DOMAINS),--with-domain contract.d/$(d)) --out include/plugin-hostd $(if $(filter check-rendered,$@),--check); \
+	  $(OMX_CONTRACT) render --target c --package $(PROG) --installed $(foreach d,$(VOCABULARY_DOMAINS),--with-domain contract.d/$(d)) --out include $(if $(filter check-rendered,$@),--check); \
 	if [ $@ = render-verbs ]; then test -n "$$renderer" || { echo "$@: pkg-config names no omx-contract version" >&2; exit 1; }; \
 	  echo "$$renderer" > $(RENDERED_WITH); fi
 
@@ -386,7 +398,7 @@ check-machine-codes:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; cp -r contract.d/machine $$tmp/; \
 	$(OMX_CONTRACT) validate --contract-dir $$tmp; \
 	$(OMX_CONTRACT) fmt --check --contract-dir $$tmp; \
-	$(OMX_CONTRACT) render --target c --package machine --contract-dir $$tmp --out include/plugin-hostd --check
+	$(OMX_CONTRACT) render --target c --package machine --contract-dir $$tmp --out include --check
 
 # the machine domain is a valid document, the codes header is its render, and the installed tree opens through the
 # loader (tests/machine_domain.py; DOMAIN_CFLAGS and DOMAIN_LIBS name a loader that pkg-config does not find)
@@ -400,12 +412,12 @@ test-machine-domain: $(PROBE) $(PROG_TEST) $(PROG_TEST_EMPTY) tools/protocol-gen
 .PHONY: test-probe-domain
 test-probe-domain: $(PROBE) tools/protocol-gen tests/probe-child tests/stress.clap
 	OMX_CONTRACT='$(OMX_CONTRACT)' INSTALL_CONTRACT_DIR='$(INSTALL_CONTRACT_DIR)' PROBE=./$(PROBE) GEN=./tools/protocol-gen \
-	  PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd/protocol.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_domain.py
+	  PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd-protocol/surface.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_domain.py
 
 # the probe words are plugin-hostd-protocol's domain and this tree reads them from there (tests/probe_owner_test.py)
 .PHONY: test-probe-owner
 test-probe-owner:
-	PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd/protocol.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_owner_test.py
+	PROTOCOL_HEADER='$(PROTOCOL_INCLUDE)/plugin-hostd-protocol/surface.h' DOMAIN_CFLAGS='$(DOMAIN_CFLAGS)' DOMAIN_LIBS='$(DOMAIN_LIBS)' python3 tests/probe_owner_test.py
 
 # plugin-db's words are read from plugin-db's own headers, never plugin-hostd-protocol's copy (#250, plugin-db#34):
 # tests/plugin_db_words_home.py, with its sabotage arms
@@ -427,17 +439,82 @@ test-format-coverage:
 	python3 tests/format_coverage.py --contract-dir $(CONTRACTDIR) lv2
 	python3 tests/format_coverage.py --contract-dir $(CONTRACTDIR) --self-test
 
+# THE STORE TESTS plugin-hostd-tests SHIPS (owner ruling 2026-12-17, "ship prebuilt tests"; and its ruling 3b: the reader's
+# own CI never checks out or compiles a sibling's source). The qualcost test and the test daemon are built here for their
+# installed place: the reader is the one the variable PQDB_TEST_SONAME names at run time (src/pqdb_load.c,
+# PQDB_SONAME_ENV), the installed double (tests/pqdb_double.c) when it is unset; the contract directory is the installed
+# one (no OMX_CONTRACTDIR, TEST_CONTRACT_TREE NULL); the fixture writer is the installed tests/qual_fixture.py, or the
+# module QUAL_FIXTURE_WRITER names. $(TESTSDIR)/plugin-hostd-store-tests (its --help) runs them, and the store
+# tests of the daemon suite (PLUGIN_HOSTD_TESTS=store, derived by tests/store_tests.py), over the reader --reader names:
+# plugin-qualification-db's CI points it at the reader it has just built
+TESTSDIR = $(LIBEXECDIR)/plugin-hostd/tests
+STORE_TESTS_BUILD = tests/installed
+STORE_TESTS_DEF = -DPQDB_SONAME='"$(TESTSDIR)/libpqdb-double.so"' -DPQDB_SONAME_ENV='"PQDB_TEST_SONAME"'
+STORE_TESTS_BIN = $(STORE_TESTS_BUILD)/qualcost-test $(STORE_TESTS_BUILD)/plugin-hostd-test $(STORE_TESTS_BUILD)/plugin-hostd-store-tests
+# the files of the daemon suite its store tests read (bench/scenarios.json, the planner gates' table, is installed beside)
+STORE_TESTS_PY = tests/daemon_test.py tests/harness.py tests/declared.py tests/qual_fixture.py tests/scan_fixture.py \
+                 tests/format_tables.py tests/store_tests.py
+STORE_TESTS_SHIMS = $(SLOW_FSYNC) $(WAITID_COUNT) $(OPEN_COUNT)
+STORE_TESTS_OBJ = $(filter-out src/main.o src/pqdb_load.o,$(OBJ)) $(STORE_TESTS_BUILD)/main.o $(STORE_TESTS_BUILD)/pqdb_load.o
+
+$(STORE_TESTS_BUILD)/main.o: src/main.c packaging/plugin-hostd.spec
+	@mkdir -p $(@D)
+	$(CC) $(INCS) $(VERSION_DEF) $(CFLAGS) -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
+
+$(STORE_TESTS_BUILD)/pqdb_load.o: src/pqdb_load.c include/plugin-hostd/pqdb.h
+	@mkdir -p $(@D)
+	$(CC) $(INCS) $(CFLAGS) $(STORE_TESTS_DEF) -c -o $@ src/pqdb_load.c
+
+$(STORE_TESTS_BUILD)/plugin-hostd-test: $(STORE_TESTS_OBJ) $(PROTOCOL_LIB)
+	$(CC) $(STORE_TESTS_OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+
+$(STORE_TESTS_BUILD)/qualcost-test: tests/qualcost_test.c src/qualcost.c src/qualcost.h src/pqdb_load.c src/json.c src/json.h include/plugin-hostd/pqdb.h $(PROTOCOL_HEADERS) $(RENDERED)
+	@mkdir -p $(@D)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror $(STORE_TESTS_DEF) \
+	    -DQUAL_FIXTURE='"$(TESTSDIR)/qual_fixture.py"' -DTEST_CONTRACT_TREE=NULL \
+	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
+
+$(STORE_TESTS_BUILD)/plugin-hostd-store-tests: tests/plugin-hostd-store-tests.in
+	@mkdir -p $(@D)
+	sed -e 's|@TESTSDIR@|$(TESTSDIR)|g' -e 's|@PQDB_H@|$(INCLUDEDIR)/plugin-hostd/pqdb.h|g' \
+	    -e 's|@PROBE@|$(BINDIR)/plugin-hostd-probe|g' -e 's|@VERSION@|$(VERSION)|g' $< > $@
+	chmod 755 $@
+
+.PHONY: store-tests check-tests-package
+store-tests: $(STORE_TESTS_BIN) $(STORE_TESTS_SHIMS) $(PQDB_DOUBLE) $(FAKE)
+
+# (after STORE_TESTS_BIN and STORE_TESTS_SHIMS: make expands a rule's prerequisites as it reads it, so a rule above
+# their definitions depends on nothing of them and install copies files never built)
 # the fake worker and the shell protocol client (lib/protocol.sh), for a program that drives plugin-hostd: away from $(BINDIR), where nothing runs it by chance.
 # The Python client is the protocol's, python3-plugin-hostd-client (plugin-hostd-protocol issue 45): no copy here
-install_tests: $(FAKE)
-	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/tests
-	install -m 755 $(FAKE) $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/tests/fake-host
-	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/tests/lib
-	install -m 644 tests/lib/protocol.sh $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/tests/lib
+install_tests: $(FAKE) $(STORE_TESTS_BIN) $(STORE_TESTS_SHIMS) $(PQDB_DOUBLE)
+	install -d $(DESTDIR)$(TESTSDIR)
+	install -m 755 $(FAKE) $(DESTDIR)$(TESTSDIR)/fake-host
+	install -d $(DESTDIR)$(TESTSDIR)/lib
+	install -m 644 tests/lib/protocol.sh $(DESTDIR)$(TESTSDIR)/lib
+	# the store tests (STORE_TESTS_BIN below): the runner, the two test builds, the double, the shims and the suite's files
+	install -m 755 $(STORE_TESTS_BIN) $(DESTDIR)$(TESTSDIR)
+	install -m 755 $(PQDB_DOUBLE) $(STORE_TESTS_SHIMS) $(DESTDIR)$(TESTSDIR)
+	install -m 644 $(STORE_TESTS_PY) $(DESTDIR)$(TESTSDIR)
+	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/bench
+	install -m 644 bench/scenarios.json $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/bench
 
+# every file install_tests installs has one owner in the spec and in debian, the runner among them
+# (tests/tests_package_files.py), and the store tests are derived from the daemon suite (tests/store_tests.py)
+check-tests-package: store-tests
+	python3 tests/store_tests.py --self-test
+	python3 tests/store_tests.py tests/daemon_test.py > /dev/null
+	python3 tests/tests_package_files.py --self-test
+	@set -e; t=$$(mktemp -d); trap 'rm -rf $$t' EXIT; $(MAKE) -s install_tests DESTDIR=$$t PREFIX=/usr >/dev/null; \
+	  python3 tests/tests_package_files.py $$t
+
+# the man pages carry @VERSION@ in their .TH line: the spec's Version: is written in at install and in the published
+# reference, never kept by hand (MAN_SUBST)
+MAN_PAGES = $(wildcard doc/*.1)
+MAN_SUBST = sed -e 's,@VERSION@,$(VERSION),g'
 install_man:
 	install -d $(DESTDIR)$(MANDIR)
-	install -m 644 doc/*.1 $(DESTDIR)$(MANDIR)
+	for f in $(MAN_PAGES); do $(MAN_SUBST) $$f > $(DESTDIR)$(MANDIR)/$${f##*/} && chmod 644 $(DESTDIR)$(MANDIR)/$${f##*/} || exit 1; done
 
 # The declared protocol is plugin-hostd-protocol's: no copy of its tables, its JSON, its headers or their generators is
 # back in this tree, and no header here declares what protocol.h declares (tests/no_protocol_copy.py, with its
@@ -447,7 +524,7 @@ check-no-protocol-copy:
 	python3 tests/no_protocol_copy.py --self-test
 
 # The JSON string literals of the daemon and the probe are spelled by omx-contract's one writer,
-# <omxcontract/omx_json_write.h>: no C file of this tree carries an escape loop of its own (tests/no_json_escape_loop.py,
+# <omx-contract/json_write.h>: no C file of this tree carries an escape loop of its own (tests/no_json_escape_loop.py,
 # with its --self-test, which plants each shape of loop in a scratch tree and must see it red)
 check-no-json-escape-loop:
 	python3 tests/no_json_escape_loop.py
@@ -549,8 +626,8 @@ fuzz-corpus-check:
 
 # clean rule
 clean:
-	@rm -f src/*.o $(REPLY_WORDS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST)
-	@rm -rf build $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs
+	@rm -f src/*.o $(REPLY_WORDS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
+	@rm -rf build $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs $(STORE_TESTS_BUILD)
 
 # the daemon against workers that are not plugin hosts at all (tests/fake-host speaks the same protocol and can be
 # made to die on cue): placement, forwarding, ledger, replay, attribution, the storm bound; no jack, no plugin
@@ -565,14 +642,35 @@ test-no-sha256-copy:
 	  echo "FAIL the sabotage arm: a planted SHA-256 is not found"; exit 1; fi
 	@echo "ok   SHA-256 is libcrypto's, and a planted copy is found"
 
-test: test-plugin-db-words-home test-bounded-install test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-ci-guards check-sabotage-fixtures test-socket check-preset-schema check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat
+# make test's prerequisites, and the groups CI runs as suites of their own (CI protocol rule 2):
+# ci.yml runs `make $$(make -s print-test-words)`, `... print-test-soak` and `... print-test-rest`, and the three together are
+# every prerequisite of test (print-test-rest is TEST_ALL less the other two, read when it runs, so a rule's `TEST_ALL +=`
+# further down is in it). The order of test is TEST_ALL's, as it was. .omx/test-select maps paths to these suites.
+# TEST_WORDS: the vocabulary, contract, domain and descriptor words, and the generated files that carry them
+TEST_WORDS = test-plugin-db-words-home test-format-coverage test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-schema-ids test-install-schemas
+# TEST_SOAK: the socket soak, the allocation sweeps and the timing under load
+TEST_SOAK = test-socket test-alloc test-alloc-sweep test-timing-load
+TEST_ALL = test-plugin-db-words-home test-bounded-install test-pi-chain-on-debs test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-no-reader-build-dep check-tests-package check-ci-guards check-sabotage-fixtures test-socket check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat check-identity test-verbs-contract
+test: $(TEST_ALL)
+.PHONY: test-verbs-contract print-test-words print-test-soak print-test-rest
+test-verbs-contract:
 	PROTOCOL_DIR=$(PROTOCOL_DIR) PROTOCOL_PAGE=$(PROTOCOL_PAGE) python3 tests/verbs_contract.py
+print-test-words:
+	@echo $(TEST_WORDS)
+print-test-soak:
+	@echo $(TEST_SOAK)
+print-test-rest:
+	@echo $(filter-out $(TEST_WORDS) $(TEST_SOAK),$(TEST_ALL))
 
 # the protocol clients plugin-hostd-tests ships (tests/lib/), against a peer that frames by NUL, and their sabotage
 # every package manager step in CI bounded: a hung mirror is a fast red naming it, never a hang to the job's timeout
 .PHONY: test-bounded-install
 test-bounded-install:
 	python3 tests/bounded_install_test.py
+
+.PHONY: test-pi-chain-on-debs
+test-pi-chain-on-debs:
+	python3 tests/pi_chain_on_debs_test.py
 
 .PHONY: test-protocol-lib
 test-protocol-lib:
@@ -590,7 +688,7 @@ test-ready-connect: $(PROG_TEST) $(FAKE)
 # the same test against a daemon whose ready line goes out before its sockets exist: it must fail (issue 238)
 .PHONY: test-ready-connect test-ready-connect-sabotage
 test-ready-connect-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE)
-	python3 tests/ready_connect_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
+	python3 tests/ready_connect_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) $(VERSION_DEF_Q) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
 
 # who reaches the ports: 127.0.0.1 by default, other addresses only when asked (tests/bind_test.py), and the same test
 # against a daemon built with each guard taken out, which must fail
@@ -598,23 +696,23 @@ test-ready-connect-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE)
 test-bind: $(PROG_TEST) $(FAKE)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/bind_test.py
 test-bind-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE) $(OBJ)
-	python3 tests/bind_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
+	python3 tests/bind_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) $(VERSION_DEF_Q) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
 
-# the property ledger keyed per instance and symbol (tests/property_ledger_test.py, omx-clap-core#15), and the same test
+# the property ledger keyed per instance and symbol (tests/property_ledger_test.py, omx-clap#15), and the same test
 # against a daemon built with the key losing the symbol, losing the instance, appending, or keeping nothing: each must fail
 .PHONY: test-property-ledger test-property-ledger-sabotage
 test-property-ledger: $(PROG_TEST) $(FAKE)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/property_ledger_test.py
 test-property-ledger-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE)
-	python3 tests/property_ledger_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(TEST_OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
+	python3 tests/property_ledger_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) $(VERSION_DEF_Q) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(TEST_OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
 
 # the same without the verb table, which is read from the protocol page (PROTOCOL_PAGE)
 test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(OPEN_COUNT)
 	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/daemon_test.py
 
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
-# ask and description_changed, over a store of each test's own written with the installed omx-panel-store command
-# (tests/description_test.py). Required here: a build host with no omx-panel-store fails it rather than skipping it
+# ask and description_changed, over a store of each test's own written with the installed omx-panel-db command
+# (tests/description_test.py). Required here: a build host with no omx-panel-db fails it rather than skipping it
 test-description: $(PROG_TEST) $(FAKE)
 	DESCRIPTION_TEST_REQUIRED=1 PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/description_test.py
 
@@ -629,17 +727,11 @@ test-timing-load:
 test-verbs-declared: $(PROG_TEST) $(PROBE) $(FAKE)
 	PLUGIN_HOSTD=./$(PROG_TEST) PROBE=./$(PROBE) FAKE_HOST=./$(FAKE) python3 tests/verbs_declared.py
 
-# panel_get on the wire against the installed omx-clap-scan (omx-clap-core 0.20.0 or later) and real plugins: one that
-# publishes a panel (omx-plugins-clap's omx-delay) and one that publishes none (omx-clap-host-tests' fake compressor)
+# panel_get on the wire against the installed omx-clap-scan and omx-clap-host-tests' fixture plugins (OMX_CLAP_HOST_TESTS,
+# below): its curve plugin publishes a panel and a parameter contract, its fake compressor no panel. A test lives in the
+# repo of what it checks (owner ruling 2026-12-17): never on a product's plugins
 test-panel-wire: $(PROG_TEST) $(PROBE) $(FAKE)
-	PLUGIN_HOSTD=./$(PROG_TEST) PROBE=./$(PROBE) FAKE_HOST=./$(FAKE) python3 tests/panel_wire.py
-
-# the round trip of the PUBLISHED omx-plugins through this probe (owner 2026-12-03: omx-plugins no longer builds against
-# plugin-hostd, so its round trip is ours): every installed descriptor against describe of both installed faces,
-# red on a word read otherwise, a describe that fails, or nothing installed; its self-test arms first
-test-omx-plugins-round-trip: $(PROBE)
-	python3 tests/omx_plugins_round_trip.py --self-test
-	PROBE=./$(PROBE) python3 tests/omx_plugins_round_trip.py
+	OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) PLUGIN_HOSTD=./$(PROG_TEST) PROBE=./$(PROBE) FAKE_HOST=./$(FAKE) python3 tests/panel_wire.py
 
 $(FAKE): tests/fake_host.c src/verbs.h $(PROTOCOL_LIB)
 	$(CC) $(INCS) $(CFLAGS) -Werror -o $@ $< $(PROTOCOL_LIBS) $(PIN_LIBS) -lm
@@ -677,7 +769,7 @@ test-format: $(FORMAT_TEST) $(FAKE)
 FORMAT_OBJ = $(filter-out src/main.o src/verbs.o,$(OBJ))
 
 $(FORMAT_TEST): tests/format_test.c $(FORMAT_OBJ) $(PROTOCOL_LIB)
-	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/format_test.c $(FORMAT_OBJ) $(PROTOCOL_LIBS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm
+	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/format_test.c $(FORMAT_OBJ) $(PROTOCOL_LIBS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm
 
 
 # the running history (src/history.c, the grouping-planner design note): its line grammar, its file, what its
@@ -719,9 +811,14 @@ test-proc-term: $(PROC_TERM_TEST)
 $(PROC_TERM_TEST): tests/proc_term_test.c src/proc.c src/confine.c src/conf.c src/proc.h src/confine.h src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/proc_term_test.c src/proc.c src/confine.c src/conf.c -pthread $(PIN_LIBS) $(CJSON_LIBS) -lm
 
-# the search settings (src/conf.c, plugin-hostd-protocol's plugin-hostd/search_paths.h): the default lists, $LV2_PATH, lv2_extra, $CLAP_PATH
-test-conf: $(CONF_TEST)
+# a plugin only in a multiarch LV2 folder (or ~/.lv2) is found by the default search: the settings' default list into proc.c's bundle search
+$(MULTIARCH_TEST): tests/multiarch_test.c src/proc.c src/confine.c src/conf.c src/proc.h src/confine.h src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
+	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/multiarch_test.c src/proc.c src/confine.c src/conf.c -pthread $(PIN_LIBS) $(CJSON_LIBS) -lm
+
+# the search settings (src/conf.c, plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h): the default lists, $LV2_PATH, lv2_extra, $CLAP_PATH
+test-conf: $(CONF_TEST) $(MULTIARCH_TEST)
 	./$(CONF_TEST)
+	./$(MULTIARCH_TEST)
 	python3 tests/search_paths_once.py
 
 $(CONF_TEST): tests/conf_test.c src/conf.c src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
@@ -733,13 +830,14 @@ test-planner: $(PLANNER_TEST) $(QUALCOST_TEST)
 	./$(PLANNER_TEST)
 	./$(QUALCOST_TEST)
 
-# the fixtures are built from plugin-qualification-db's schema (tests/qual_fixture.py); the word check of the unknown-word arm
-# reads this checkout's machine domain, installed as the loader reads it
-$(QUALCOST_TEST): tests/qualcost_test.c tests/qual_fixture.py src/qualcost.c src/qualcost.h src/json.c src/json.h $(PROTOCOL_HEADERS) $(RENDERED) $(TEST_CONTRACT_TREE)
-	$(CC) -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(PQDB_CFLAGS) $(CFLAGS) -Werror \
-	    -DQUAL_SCHEMA='"$(abspath $(PQDB_SCHEMA))"' -DQUAL_FIXTURE='"$(abspath tests/qual_fixture.py)"' \
+# the fixtures are tests/qual_fixture.py's, read by the reader of the test builds (PQDB_TEST_SONAME: the double, or the
+# real reader in plugin-qualification-db's CI) through src/pqdb_load.c, as the daemon reads the store; the word check of
+# the unknown-word arm reads this checkout's machine domain, installed as the loader reads it
+$(QUALCOST_TEST): tests/qualcost_test.c tests/qual_fixture.py src/qualcost.c src/qualcost.h src/pqdb_load.c src/json.c src/json.h include/plugin-hostd/pqdb.h $(PQDB_DOUBLE) $(PROTOCOL_HEADERS) $(RENDERED) $(TEST_CONTRACT_TREE)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror $(PQDB_TEST_DEF) \
+	    -DQUAL_FIXTURE='"$(abspath tests/qual_fixture.py)"' \
 	    -DQUALCOST_SOURCE='"$(abspath src/qualcost.c)"' -DTEST_CONTRACT_TREE='"$(TEST_CONTRACT_TREE)"' \
-	    -o $@ tests/qualcost_test.c src/qualcost.c src/json.c $(PIN_LIBS) $(PQDB_LIBS) $(CJSON_LIBS) -lm
+	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 
 $(PLANNER_TEST): tests/planner_test.c src/planner.c src/planner.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -Isrc $(CFLAGS) -Werror -o $@ tests/planner_test.c src/planner.c $(PIN_LIBS)
@@ -777,18 +875,18 @@ $(RELAY_TEST): tests/relay_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(
 ALLOC_SWEEP_DAEMON = tests/plugin-hostd-alloc-fail
 $(ALLOC_SWEEP_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/alloc_fail.c tests/alloc_fail.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(PROTOCOL_LIB)
 	mkdir -p tests/alloc-fail-objs
-	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE -include tests/alloc_fail.h -c -o tests/alloc-fail-objs/$$(basename $$f .c).o $$f || exit 1; done
+	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(VERSION_DEF) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE $(PQDB_TEST_DEF) -include tests/alloc_fail.h -c -o tests/alloc-fail-objs/$$(basename $$f .c).o $$f || exit 1; done
 	$(CC) $(CFLAGS) -c -o tests/alloc-fail-objs/alloc_fail.o tests/alloc_fail.c
-	$(CC) tests/alloc-fail-objs/*.o $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
+	$(CC) tests/alloc-fail-objs/*.o $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -ldl -o $@
 
 # a refused plan over a longer one: the daemon's joint world cannot be built, and a pointer array ends against a guard page
 PLAN_REFUSED_DAEMON = tests/plugin-hostd-plan-refused
 $(PLAN_REFUSED_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/world_refuse.c tests/guard_calloc.c tests/guard_calloc.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(PROTOCOL_LIB)
 	mkdir -p tests/plan-refused-objs
-	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE -include tests/guard_calloc.h -c -o tests/plan-refused-objs/$$(basename $$f .c).o $$f || exit 1; done
+	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(VERSION_DEF) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE $(PQDB_TEST_DEF) -include tests/guard_calloc.h -c -o tests/plan-refused-objs/$$(basename $$f .c).o $$f || exit 1; done
 	$(CC) $(CFLAGS) -c -o tests/plan-refused-objs/guard_calloc.o tests/guard_calloc.c
 	$(CC) $(CFLAGS) -c -o tests/plan-refused-objs/world_refuse.o tests/world_refuse.c
-	$(CC) tests/plan-refused-objs/*.o $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -ldl -o $@
+	$(CC) tests/plan-refused-objs/*.o $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -ldl -o $@
 
 .PHONY: test-plan-refused
 test-plan-refused: $(PLAN_REFUSED_DAEMON) $(FAKE)
@@ -799,7 +897,7 @@ test-plan-refused: $(PLAN_REFUSED_DAEMON) $(FAKE)
 .PHONY: test-alloc-sweep
 test-alloc-sweep: $(ALLOC_SWEEP_DAEMON) $(FAKE)
 	ALLOC_SWEEP_DAEMON=./$(ALLOC_SWEEP_DAEMON) FAKE_HOST=./$(FAKE) python3 tests/alloc_sweep.py
-	FAKE_HOST=./$(FAKE) python3 tests/alloc_sweep_sabotage.py "$(CC)" "$(CFLAGS) $(INCS) $(CONTRACT_CFLAGS)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)" tests/alloc-fail-objs
+	FAKE_HOST=./$(FAKE) python3 tests/alloc_sweep_sabotage.py "$(CC)" "$(CFLAGS) $(INCS) $(VERSION_DEF_Q) $(CONTRACT_CFLAGS)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)" tests/alloc-fail-objs
 
 # the relay's gesture table, lv2.c's refusal and pick tables, and the verbs' copies and answer when memory runs out:
 # each is built with its allocation calls renamed, so the test picks the one that fails
@@ -817,7 +915,7 @@ $(LV2_ALLOC_TEST): tests/lv2_alloc_test.c src/lv2.c src/formats.h src/domain_wor
 
 $(VERBS_ALLOC_TEST): tests/verbs_alloc_test.c src/verbs.c src/verbs.h $(FORMAT_OBJ) $(PROTOCOL_LIB)
 	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -Dstrndup=alloc_test_strndup -Dstrdup=alloc_test_strdup \
-	  -Dcalloc=alloc_test_calloc -Dfree=alloc_test_free -o $@ tests/verbs_alloc_test.c $(FORMAT_OBJ) $(PROTOCOL_LIBS) -pthread -lm $(PIN_LIBS) $(DOMAIN_LIBS) $(PQDB_LIBS) $(PANEL_STORE_LIBS) $(CJSON_LIBS)
+	  -Dcalloc=alloc_test_calloc -Dfree=alloc_test_free -o $@ tests/verbs_alloc_test.c $(FORMAT_OBJ) $(PROTOCOL_LIBS) -pthread -lm $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS)
 
 tests/stress.clap: tests/stress_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
@@ -834,9 +932,9 @@ JACK_SERVER ?= pipewire
 # given, mod-host with an LV2 bundle (LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM name the plugin); with omx-clap-host's
 # meter fixtures (FAKE_COMPRESSOR_CLAP, JACK_METER_SOURCE) the meters reach the controller through the daemon
 # the reply curve_points must give, from omx-dsp's omx_curve_points_marked (header only) in the protocol's reply row (its
-# PHD_WORD_NONE for no mark): the real instances' curves are held
-# to it in tests/jack_e2e.py
-OMXDSP_TEST_CFLAGS = $(shell $(PKG_CONFIG) --cflags omxdsp 2>/dev/null)
+# PHD_WORD_NONE for no mark): the curves of omx-clap-host-tests' curve plugin (FAKE_CURVE_CLAP), real instances behind the
+# real worker, are held to it in tests/jack_e2e.py
+OMXDSP_TEST_CFLAGS = $(shell $(PKG_CONFIG) --cflags omx-dsp 2>/dev/null)
 tests/curve_reply: tests/curve_reply.c
 	@test -n "$(OMXDSP_TEST_CFLAGS)" || { echo "tests/curve_reply needs omx-dsp-devel" >&2; exit 1; }
 	$(CC) -std=gnu99 -Wall -Wextra -Werror -O2 $(OMXDSP_TEST_CFLAGS) $(PROTOCOL_CFLAGS) -o $@ $< -lm
@@ -911,7 +1009,7 @@ bench-parallelism: $(PROG_TEST) tests/stress.clap tests/jack_levels
 	JACK_E2E_PY=parallelism_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
 	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
 
-# omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap-core#277: a lower layer tests
+# omx-clap-host behind this daemon, the tests that came from omx-clap-core (omx-clap#277: a lower layer tests
 # against nothing above it, so the tests that need this daemon live here): layout pinning with require_pins 1
 # (tests/clap-host/hostd_pin_e2e.sh) and a chain's crash drill (tests/clap-host/hostd_chain_e2e.sh), each over jack in a
 # PipeWire of its own, against the INSTALLED omx-clap-host (OMX_CLAP_HOST) and the fixtures omx-clap-host-tests installs
@@ -919,7 +1017,7 @@ bench-parallelism: $(PROG_TEST) tests/stress.clap tests/jack_levels
 # plugin-db's headers, preprocessed here.
 OMX_CLAP_HOST_TESTS ?= /usr/libexec/omx-clap-host/tests
 HASH := \#
-phd_declared = $(shell printf '$(HASH)include <plugin-hostd/protocol.h>\n$(HASH)include <plugin-db/pin.h>\n%s\n' $(1) | $(CC) $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -E -P - | tail -n 1 | sed -e 's/^[("]//' -e 's/[)"]$$//')
+phd_declared = $(shell printf '$(HASH)include <plugin-hostd-protocol/surface.h>\n$(HASH)include <plugin-db/pin.h>\n%s\n' $(1) | $(CC) $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -E -P - | tail -n 1 | sed -e 's/^[("]//' -e 's/[)"]$$//')
 CLAP_HOST_PIN_DECLARED = $(foreach n,OMX_REPLY_HOST_PIN_ABSENT_RESP OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP OMX_REPLY_HOST_PIN_LAYOUT_MISMATCH_RESP OMX_VERB_PIN_EXPECT OMX_VERB_PIN_SET OMX_VERB_PIN_CLEAR PHD_PIN_LAYOUT_SCHEME PHD_READY_LINE OMX_REPLY_HOST_NO_PARAM_CONTRACT_RESP PHD_EVENT_REMOTE_PAGES_CHANGED PHD_PIN_MODE_STRICT,$(n)='$(call phd_declared,$(n))')
 CLAP_HOST_CHAIN_DECLARED = $(foreach n,PHD_READY_LINE OMX_VERB_CHAIN PHD_EVENT_CHAIN_FORMED PHD_EVENT_INSTANCE_QUARANTINED OMX_VERB_WORKER_LIST PHD_PLACE_CHAIN_PREFIX,$(n)='$(call phd_declared,$(n))')
 
@@ -928,7 +1026,7 @@ CLAP_HOST_MPE_DECLARED = $(foreach n,PHD_READY_LINE,$(n)='$(call phd_declared,$(
 CLAP_HOST_UMP_DECLARED = $(foreach n,PHD_READY_LINE,$(n)='$(call phd_declared,$(n))')
 
 .PHONY: test-clap-host test-clap-host-pin test-clap-host-chain test-clap-host-store test-clap-host-mpe test-clap-host-ump
-test-clap-host: test-clap-host-pin test-clap-host-chain test-clap-host-store
+test-clap-host: test-clap-host-pin test-clap-host-chain
 test-clap-host-pin: $(PROG_TEST)
 	$(CLAP_HOST_PIN_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_pin_e2e.sh
@@ -938,15 +1036,18 @@ test-clap-host-chain: $(PROG_TEST)
 # MPE through the daemon's worker under a private JACK2 on the dummy driver, the Zynthian path (#460): an instrument the
 # daemon hosts gets an MPE zone's bends, pressure and controller 74 as note expressions on the right note ids (the
 # worker's note trace), merged for a MIDI plugin, raw for an MPE one, Surge XT's two pitches bent apart; 48, 96 and
-# 192 kHz. Needs jackd and an omx-clap-host with the note trace (omx-clap-core#322): desk only until a released
+# 192 kHz. Needs jackd and an omx-clap-host with the note trace (omx-clap#322): desk only until a released
 # omx-clap-host carries them
 test-clap-host-mpe: $(PROG_TEST)
 	$(CLAP_HOST_MPE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_mpe_e2e.sh
 
-# an add whose pin comes from a records base older than the store's reader starts a worker and a JACK client (#373)
+# an add whose pin comes from a records base older than the store's reader starts a worker and a JACK client (#373): the
+# REAL reader's migration of a real records base against this daemon, so plugin-qualification-db's CI runs it (plugin-hostd#26),
+# with PQDB_TEST_SONAME naming the reader and QUAL_FIXTURE_WRITER its writer of a real store; refused by name without them
 test-clap-host-store: $(PROG_TEST)
-	$(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
+	@test -n "$(QUAL_FIXTURE_WRITER)" -a "$(PQDB_TEST_SONAME)" != "$(abspath $(PQDB_DOUBLE))" || { echo "test-clap-host-store: the reader's migration against the daemon: needs PQDB_TEST_SONAME (the real reader) and QUAL_FIXTURE_WRITER (its writer of a real store); plugin-qualification-db's CI runs it" >&2; exit 2; }
+	QUAL_FIXTURE_WRITER=$(QUAL_FIXTURE_WRITER) $(CLAP_HOST_STORE_DECLARED) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) \
 	    ./tests/clap-host/hostd_store_base_e2e.sh
 
 # MIDI 2.0 input on Zynthian's stack through this daemon (plugin-hostd#363): jackd's dummy driver, the daemon with
@@ -988,7 +1089,7 @@ tests/host_scenarios: $(PROTOCOL_RUNNER) $(PROTOCOL_LIB)
 tests/jack_levels: tests/jack_levels.c
 	$(CC) $(shell $(PKG_CONFIG) --cflags jack) $(CFLAGS) -Werror -o $@ $< $(shell $(PKG_CONFIG) --libs jack) $(PIN_LIBS) -lm
 
-# what <plugin-hostd/protocol.h> (plugin-hostd-protocol's) declares, written out in this tree's pages: docs/guide.md and the
+# what <plugin-hostd-protocol/surface.h> (plugin-hostd-protocol's) declares, written out in this tree's pages: docs/guide.md and the
 # man page between their markers, and the probe output's schema. The JSON of the protocol and mod-host's are
 # plugin-hostd-protocol's (PROTOCOL_JSON, MODHOST_JSON)
 GEN = tools/protocol-gen
@@ -1037,6 +1138,13 @@ BIN ?= $(PROG)
 check-no-test-seam: $(BIN)
 	python3 tests/no_test_seam.py $(BIN)
 
+# the build and the tests name no package of plugin-qualification-db (owner ruling 2026-12-17, plugin-hostd#26): the
+# store's interface is <plugin-hostd/pqdb.h>, the tests read its double, and a BuildRequires of the reader would make
+# the release cycle plugin-hostd <-> plugin-qualification-db again
+.PHONY: check-no-reader-build-dep
+check-no-reader-build-dep:
+	python3 tests/no_reader_build_dep.py
+
 # no dependency carries a typed version: the spec and debian/control name packages only, and a relation that must exist
 # is generated (soname dependencies, ${shlibs:Depends}, = %{version}-%{release} between this spec's own packages).
 # Open-Mixer/.github's deps-render refuses any ceiling (CI runs it as that action): locally name a checkout of it,
@@ -1053,32 +1161,38 @@ check-no-moved-packages:
 	python3 tests/no_moved_packages.py
 
 # the words of the protocol are read from the domain plugin-hostd-protocol (tests/declared_domain.py)
+# a plugin's key (urn:clap:<id>) and address (clap:<path>#<id>) are plugin-hostd-protocol's grammar, formatted and read
+# by its codec only (C phd_clap_*, Python clap_*): the protocol's identity ratchet over this whole tree, sources, tests,
+# tools and benches, with no allow-list, after its own sabotage arms. No ratchet installed is red by name.
+.PHONY: check-identity
+check-identity:
+	@test -n "$(IDENTITY_RATCHET)" && test -f "$(IDENTITY_RATCHET)" || { echo "check-identity: no identity ratchet ($(IDENTITY_RATCHET)): install plugin-hostd-protocol-devel >= 0.23.0, or set IDENTITY_RATCHET" >&2; exit 1; }
+	python3 $(IDENTITY_RATCHET) --self-test
+	python3 $(IDENTITY_RATCHET) .
+
 test: check-declared-domain
+TEST_ALL += check-declared-domain
 check-declared-domain:
 	python3 tests/declared_domain.py
 
 # a workflow step the runner may be unable to run fails where it cannot run it (#107)
-# the org.openmixer.preset file (docs/presets.md) holds to protocol/preset.schema.json, and a broken one does not
-check-preset-schema:
-	python3 tests/preset_format.py
 
 # every committed schema names its $$id under https://openmixer.org/schema/plugin-hostd/ (omx-contract#106)
 check-schema-ids:
 	python3 tests/schema_ids.py
 
-# make install into a scratch DESTDIR carries both schemas the development package ships (#145); the protocol's is
-# plugin-hostd-protocol's
+# make install into a scratch DESTDIR carries the schema the development package ships (#145) and not the preset file's,
+# which is omx-clap's domain omx-clap/preset (owner ruling 2026-12-18); the protocol's is plugin-hostd-protocol's
 test-install-schemas: all
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
 	$(MAKE) --no-print-directory install DESTDIR=$$tmp PREFIX=/usr >/dev/null; \
-	for f in probe-output.schema.json preset.schema.json; do \
-	  test -s $$tmp/usr/share/plugin-hostd/$$f || { echo "not installed: usr/share/plugin-hostd/$$f"; exit 1; }; \
-	done; \
-	echo "install carries the two schemas"
+	test -s $$tmp/usr/share/plugin-hostd/probe-output.schema.json || { echo "not installed: usr/share/plugin-hostd/probe-output.schema.json"; exit 1; }; \
+	! find $$tmp -name 'preset.schema.json' -o -path '*/omx-clap/preset/*' | grep . || { echo "installed: a preset schema, which is omx-clap-contract's alone"; exit 1; }; \
+	echo "install carries the probe's schema and no preset schema"
 
 # The contract ratchet (omx-contract's omx-contract-ratchet, docs/contract-ratchet.md there; never a copy here): every
 # exported C function a change touches carries a doc comment with PRE: and POST: lines and checks its PRE (assert, or
-# <omxcontract/omx_check.h>'s OMXC_PRE; OMXC_RT_PRE on the audio thread, compiled out under NDEBUG), and every public
+# <omx-contract/check.h>'s OMXC_PRE; OMXC_RT_PRE on the audio thread, compiled out under NDEBUG), and every public
 # Python function its docstring with both lines. Judged against the merge base with origin/devel (CONTRACT_BASE names
 # another); only touched functions, never old code.
 OMX_CONTRACT_RATCHET ?= omx-contract-ratchet
@@ -1108,7 +1222,7 @@ docs-site: check-doxygen
 	mkdir -p $(DOCS_OUT)/api $(DOCS_OUT)/doc $(DOCS_OUT)/docs
 	cp -a build/doxygen/html/. $(DOCS_OUT)/api/
 	cp README.md BUILDING.md COPYING $(DOCS_OUT)/
-	cp doc/*.1 $(DOCS_OUT)/doc/
+	for f in $(MAN_PAGES); do $(MAN_SUBST) $$f > $(DOCS_OUT)/doc/$${f##*/} || exit 1; done
 	cp -a docs/. $(DOCS_OUT)/docs/
 
 # ruff's own ratchet on the Python plugin-hostd-tests ships (tests/lib): D and the default rules (ruff.toml), findings
@@ -1140,12 +1254,12 @@ check-sabotage-fixtures:
 test-vocabulary:
 	python3 tests/vocabulary_derived.py
 
-# the qualification words are this tree's domain (contract.d/qualification), read by the probe through the C loader: no render of it here, the
+# the qualification words are plugin-qualification-contract's domain, read by the probe through the C loader: no render of it here, the
 # probe's words follow a changed copy, an absent or too old domain is refused by name
 test-qualification-domain: $(PROBE) tests/probe-child tests/stress.clap
 	PROBE=./$(PROBE) python3 tests/qualification_domain.py
 
-# the domain is plugin-hostd's: its document and catalogs hold the golden words and install as the loader reads them
+# the domain is plugin-qualification's: this checkout holds no copy of it, and the packaging requires and builds against the installed one
 .PHONY: test-qualification-domain-owned
 test-qualification-domain-owned:
 	python3 tests/qualification_domain_owned.py
@@ -1198,15 +1312,15 @@ test-contract: $(PROBE)
 	PARAM_CONTRACT_PATH='$(CURDIR)/tests/fixtures/contract.d' PROBE=./$(PROBE) CJSON_CFLAGS='$(CJSON_CFLAGS)' CJSON_LIBS='$(CJSON_LIBS)' python3 tests/contract_derived.py
 
 # Declaration perturbation everywhere (owner 2026-12-06): OMX_CONTRACT_INC names an include directory holding omx-contract's headers
-# (omxcontract/*.h) and omx-dsp's definitions (omxdsp/omxdsp_definitions.h) with declared values moved, written by the
+# (omx-contract/*.h) and omx-dsp's definitions (omx-dsp/definitions.h) with declared values moved, written by the
 # ONE mover, the console's declaration rule table (its nightly perturbation run calls this target on the
 # unmoved and the moved directory). The probe and the generator are built in a scratch copy of this tree with that
 # directory before the installed headers, and what they write must carry its ORACLE_FLOOR_RATES and STANDARD_QUANTA:
 # a value typed here instead of read goes red. It says which of those two the directory moved (none: a green proves
 # nothing here). The tree is never written.
 perturb-contract:
-	@test -n "$(OMX_CONTRACT_INC)" && test -f "$(OMX_CONTRACT_INC)/omxcontract/omx_contract.h" \
-	  || { echo "perturb-contract: OMX_CONTRACT_INC must name an include directory holding omxcontract/omx_contract.h" >&2; exit 2; }
+	@test -n "$(OMX_CONTRACT_INC)" && test -f "$(OMX_CONTRACT_INC)/omx-contract/numbers.h" \
+	  || { echo "perturb-contract: OMX_CONTRACT_INC must name an include directory holding omx-contract/numbers.h" >&2; exit 2; }
 	@set -e; inc=$$(cd '$(OMX_CONTRACT_INC)' && pwd); tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	tar -C '$(CURDIR)' --exclude=.git -cf - . | tar -C "$$tmp" -xf -; rm -f "$$tmp/$(PROBE)" "$$tmp/$(GEN)"; \
 	$(MAKE) -C "$$tmp" --no-print-directory CONTRACT_CFLAGS="-I$$inc $(CONTRACT_CFLAGS)" OMXDSP_CFLAGS="-I$$inc $(OMXDSP_CFLAGS)" $(PROBE) $(GEN); \
@@ -1222,7 +1336,7 @@ test-perturb-contract:
 	$(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/unmoved"; \
 	$(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/moved"; \
 	rc=0; $(MAKE) --no-print-directory perturb-contract OMX_CONTRACT_INC="$$tmp/missing" >/dev/null 2>&1 || rc=$$?; \
-	test "$$rc" = 2 || { echo "test-perturb-contract: a directory without omx_contract.h was not refused with exit 2 (rc $$rc)" >&2; exit 1; }; \
+	test "$$rc" = 2 || { echo "test-perturb-contract: a directory without omx-contract/numbers.h was not refused with exit 2 (rc $$rc)" >&2; exit 1; }; \
 	echo "test-perturb-contract: ok"
 
 # the probe output: its three fixtures validate and five broken copies of the first are refused
@@ -1251,7 +1365,7 @@ test-consumer:
 test-consumer-errors:
 	MAKE="$(MAKE)" sh tests/consumer_errors_test.sh
 
-# --pin-files: the files a pin holds as an add collects them, the list plugin-qualify takes (plugin-qualify#228)
+# --pin-files: the files a pin holds as an add collects them, the list plugin-qualify takes (plugin-qualification#228)
 test-pin-files: $(PROG_TEST)
 	sh tests/pin_files_test.sh ./$(PROG_TEST)
 
@@ -1261,7 +1375,7 @@ test-bundle-rule: $(PROG_TEST) $(SCANDIR_LISTING)
 	sh tests/bundle_rule_test.sh ./$(PROG_TEST) ./$(SCANDIR_LISTING)
 
 # --search-path: the LV2 and CLAP directories the daemon searches and their sources, the lists plugin-qualify scans
-# (plugin-qualify#9)
+# (plugin-qualification#9)
 test-search-path: $(PROG_TEST)
 	sh tests/search_path_test.sh ./$(PROG_TEST)
 
@@ -1278,9 +1392,10 @@ test-no-backcompat:
 # the reader is optional (plugin-hostd#454): the daemon names no libplugin-qualification-db among its NEEDED libraries, and
 # with no reader installed an open refuses by name (qualification-db.absent), which the daemon reads as no store
 test: test-reader-optional
+TEST_ALL += test-reader-optional
 test-reader-optional: $(PROG)
 	! readelf -d $(PROG) | grep -q 'NEEDED.*libplugin-qualification-db' || { echo "$(PROG) links the qualification reader: it must load it (src/pqdb_load.c)"; exit 1; }
-	$(CC) -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(PQDB_CFLAGS) $(CFLAGS) -Werror -DPQDB_SONAME='"libplugin-qualification-db-absent.so.0"' \
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -DPQDB_SONAME='"libplugin-qualification-db-absent.so.0"' \
 	    -o tests/reader_absent_test tests/reader_absent_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(PROTOCOL_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 	./tests/reader_absent_test
 
@@ -1288,7 +1403,7 @@ test-reader-optional: $(PROG)
 # first (tests/sabotage_fixtures.py reads make's database and is red on one missing). Last in the file, because a rule's
 # prerequisites are expanded where the rule stands: $(LV2_FIXTURE), named on the sabotage rule above its definition, was
 # empty there, and the LV2 fixture was built only by the tests that ran before it in one job.
-SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) \
+SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) $(MULTIARCH_TEST) \
 	$(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so \
 	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
 sabotage: $(SABOTAGE_FIXTURES)

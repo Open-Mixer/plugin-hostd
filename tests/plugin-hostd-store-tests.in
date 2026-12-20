@@ -1,0 +1,61 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
+#
+# plugin-hostd-store-tests @VERSION@: plugin-hostd's store tests, run over a reader of <plugin-hostd/pqdb.h>.
+#
+# Usage: plugin-hostd-store-tests [--reader LIBRARY --writer FILE.py]
+#
+# The tests are plugin-hostd's own, built when plugin-hostd was and installed by plugin-hostd-tests (owner ruling
+# 2026-12-17, "ship prebuilt tests"): the qualcost test (the figures, the cells, the memory, the refusals by name) and
+# every test of the daemon suite that writes a qualification store (pins, no figures, reloads, placement, the planner
+# gates), against the test daemon and fake-host. The reader they load is the one --reader names: the shared library a
+# consumer has just built, such as plugin-qualification-db's build/libplugin-qualification-db.so.0. --writer names the
+# Python module that writes a real store for that reader (its build() and build_pins(), the arguments of
+# @TESTSDIR@/qual_fixture.py); the two go together. With neither, the reader is the test double installed beside the
+# tests and the stores are its JSON: a run that checks the tests themselves, never a reader.
+#
+# Exit: 0 every test passed; 1 a test failed (each FAIL line names it); 2 the run could not start (a refusal says why).
+set -u
+TESTS=@TESTSDIR@
+reader= writer=
+while [ $# -gt 0 ]; do
+    case $1 in
+        --reader) reader=${2:?--reader names a library}; shift 2 ;;
+        --writer) writer=${2:?--writer names a Python file}; shift 2 ;;
+        -h|--help) sed -n '5,18s/^# \{0,1\}//p' "$0"; exit 0 ;;
+        *) echo "plugin-hostd-store-tests: unknown argument '$1' (--help)" >&2; exit 2 ;;
+    esac
+done
+if [ -n "$reader" ] && [ -z "$writer" ] || [ -z "$reader" ] && [ -n "$writer" ]; then
+    echo "plugin-hostd-store-tests: --reader and --writer go together: a reader reads the stores its own writer writes" >&2
+    exit 2
+fi
+if [ -n "$reader" ]; then
+    case $reader in /*) ;; *) reader=$PWD/$reader ;; esac
+    case $writer in /*) ;; *) writer=$PWD/$writer ;; esac
+    [ -f "$reader" ] || { echo "plugin-hostd-store-tests: no reader at $reader" >&2; exit 2; }
+    [ -f "$writer" ] || { echo "plugin-hostd-store-tests: no writer at $writer" >&2; exit 2; }
+    PQDB_TEST_SONAME=$reader QUAL_FIXTURE_WRITER=$writer
+    export PQDB_TEST_SONAME QUAL_FIXTURE_WRITER
+else
+    unset PQDB_TEST_SONAME QUAL_FIXTURE_WRITER
+    reader="$TESTS/libpqdb-double.so (the test double)"
+fi
+# the schema version the fixtures are written at is the installed header's (plugin-hostd-devel), never a number kept here
+PQDB_H=@PQDB_H@ PROBE=@PROBE@
+export PQDB_H PROBE
+[ -f "$PQDB_H" ] || { echo "plugin-hostd-store-tests: no $PQDB_H: install plugin-hostd-devel" >&2; exit 2; }
+echo "plugin-hostd-store-tests: the reader $reader"
+
+failed=0
+"$TESTS/qualcost-test"
+st=$?
+[ $st -le 1 ] || { echo "plugin-hostd-store-tests: the qualcost test did not run (exit $st)" >&2; exit 2; }
+[ $st -eq 0 ] || failed=1
+PLUGIN_HOSTD=$TESTS/plugin-hostd-test FAKE_HOST=$TESTS/fake-host PLUGIN_HOSTD_TESTS=store python3 "$TESTS/daemon_test.py" || failed=1
+if [ $failed -ne 0 ]; then
+    echo "plugin-hostd-store-tests: FAILED over $reader"
+    exit 1
+fi
+echo "plugin-hostd-store-tests: ok over $reader"

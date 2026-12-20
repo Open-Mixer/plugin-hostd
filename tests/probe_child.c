@@ -38,6 +38,7 @@
  * clap-qualify writes none, so the runner makes its steps from the line. PROBE_CHILD_MEMORY puts a footprint at every
  * rate, its figures made from the rate as the cost's are, and PROBE_CHILD_NO_MEMORY_RATE a reason in place of it at that
  * rate. PROBE_CHILD_HOG_MB touches that many MiB before the plugin runs, so the kernel holds them against the limit.
+ * PROBE_CHILD_STATE_RESTORE is the line's stateRestore object, as clap-qualify's state check prints it (none when unset).
  * PROBE_CHILD_CONFINEMENT names a file to write the confinement the process runs under: its NoNewPrivs and Seccomp lines
  * of /proc/self/status and every descriptor it holds, with what each names. */
 
@@ -252,7 +253,7 @@ static void put_rates(const char *rates, long quantum, unsigned notes)
                    "\"warmupNsPerSampleMedian\":%g,\"blocks\":256", ns, ns + 1, ns - 1, ns + 4, ns + 2);
         if (instrument && notes)
             printf(",\"voices\":{\"held\":%u,\"basis\":\"probe\"}", notes);
-        /* the curve plugin-qualify#203 asks for: the cost at each count up to the notes held, one malformed entry dropped */
+        /* the curve plugin-qualification#203 asks for: the cost at each count up to the notes held, one malformed entry dropped */
         if (instrument && notes && r != unmeasured && getenv("PROBE_CHILD_VOICE_CURVE"))
         {
             static const unsigned counts[] = { 1, 8, 16, 32, 64 };
@@ -365,6 +366,20 @@ int main(int argc, char **argv)
     plugin->activate(plugin, (double)rate, 1, (uint32_t)quantum);
     plugin->start_processing(plugin);
     record("latency", rate, quantum, t0);
+    /* PROBE_CHILD_REACTIVATE_CRASH=<from>,<to>: the record a prober writes as the plugin dies on activating the one instance
+     * again at <to> after <from> (clap-qualify's crash record), then the death itself */
+    if (getenv("PROBE_CHILD_REACTIVATE_CRASH"))
+    {
+        long from = atol(getenv("PROBE_CHILD_REACTIVATE_CRASH")), to = atol(strchr(getenv("PROBE_CHILD_REACTIVATE_CRASH"), ',') + 1);
+        char line[320];
+
+        snprintf(line, sizeof(line), "{\"step\":\"reactivate\",\"outcome\":\"probe.crashed\",\"elapsedMs\":%ld,\"rate\":%ld,"
+                 "\"fromRate\":%ld,\"quantum\":%ld,\"detail\":\"deactivate, then activate at %ld Hz after %ld Hz\"}\n",
+                 now_ms() - t0, to, from, quantum, to, from);
+        if (write(3, line, strlen(line)) < 0)
+            _exit(2);
+        abort();
+    }
     {
         clap_audio_buffer_t in = { in_ch, NULL, 2, 0, 0 }, out = { out_ch, NULL, 2, 0, 0 };
         clap_input_events_t events_in = { NULL, no_events_size, no_events_get };
@@ -376,7 +391,10 @@ int main(int argc, char **argv)
     plugin->stop_processing(plugin);
     plugin->deactivate(plugin);
     plugin->destroy(plugin);
-    printf("{\"id\":\"%s\",\"format\":\"clap\",\"hostExtensions\":[],\"clap\":{\"headlessOk\":true,", id);
+    printf("{\"id\":\"%s\",\"format\":\"clap\",\"hostExtensions\":[],", id);
+    if (getenv("PROBE_CHILD_STATE_RESTORE"))
+        printf("\"stateRestore\":%s,", getenv("PROBE_CHILD_STATE_RESTORE"));
+    printf("\"clap\":{\"headlessOk\":true,");
     put_rates(rates, quantum, hold ? hold : notes);
     printf("}\n");
     return 0;

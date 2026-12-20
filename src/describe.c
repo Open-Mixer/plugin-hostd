@@ -22,6 +22,8 @@
 #include <unistd.h>
 
 #include <plugin-db/pin.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <omx-contract/check.h>
 
 #include "describe.h"
 #include "pages.h"
@@ -409,14 +411,21 @@ static int owner_pairs(const table_t *t, row_t *r, const char *tr)
     return 0;
 }
 
+/** A format table, the map item of omx-clap's domain omx-clap/clap or omx-clap/lv2, parsed into t: its format and one row
+ * per source field, each row's class, word, transform and pairs (docs/formats.md).
+ * PRE: text and t are not NULL.
+ * POST: 0 with t->format "clap" or "lv2" and t->n rows, each with its source field; -1 with the refusal named (refuse()). */
 static int load_table(const char *text, table_t *t)
 {
-    cJSON *doc = jparse(text), *items, *item = NULL, *rows;
+    cJSON *doc, *items, *item = NULL, *rows;
     size_t i, k;
+
+    OMXC_PRE(text != NULL && t != NULL);
+    doc = jparse(text);
 
     if (doc == NULL || !cJSON_IsObject(doc))
         return refuse("the table is not one JSON object");
-    /* the table is the map item of a domain (plugin-hostd/clap, plugin-hostd/lv2): components.schemas holds one item
+    /* the table is the map item of a domain (omx-clap/clap, omx-clap/lv2): components.schemas holds one item
      * whose x-kind is map (omx-contract's mapping-table kind), its x-format the format and its oneOf one row per source
      * field (const the field, x-term or x-from, x-word, x-extension or x-dropped) */
     items = jget(jget(doc, "components"), "schemas");
@@ -492,6 +501,7 @@ static int load_table(const char *text, table_t *t)
         else
             return refuse("row %s: no class", r->key);
     }
+    OMXC_POST(t->format != NULL && t->n > 0 && t->rows[0].key != NULL);
     return 0;
 }
 
@@ -994,6 +1004,19 @@ static int by_index(const void *a, const void *b)
     return x < y ? -1 : x > y;
 }
 
+/* a travel that states no minimum or no maximum (LV2 makes both optional; eq10q's gate states neither on its out_vu_ctl
+ * meter), which no descriptor control can hold: "minimum" or "maximum" for the one it lacks, NULL for any other control */
+static const char *travel_lacks(const entry_t *e)
+{
+    const char *kind = kind_of(e);
+
+    if (kind == NULL || strcmp(kind, "\"travel\""))
+        return NULL;
+    if (get(e, "controls[].travel.min") == NULL)
+        return "minimum";
+    return get(e, "controls[].travel.max") == NULL ? "maximum" : NULL;
+}
+
 static int put_control(sb_t *b, const entry_t *e, const char *format, const char *from, int first)
 {
     const char *id = get(e, "controls[].id"), *name = get(e, "controls[].name"), *kind = kind_of(e);
@@ -1085,8 +1108,7 @@ static int put_control(sb_t *b, const entry_t *e, const char *format, const char
     {
         const char *unit = get(e, "controls[].travel.unit"), *scale = scale_of(e);
 
-        if (min == NULL || max == NULL)
-            return refuse("%s is a travel that states no %s", e->scope, min ? "maximum" : "minimum");
+        /* a travel with no minimum or no maximum never reaches here: write_descriptor leaves it out (travel_lacks) */
         sb_printf(b, ", \"travel\": {\"min\": %s, \"max\": %s, \"unit\": %s", min, max, unit ? unit : "\"unknown\"");
         if (def)
             sb_printf(b, ", \"default\": %s", def);
@@ -1276,12 +1298,43 @@ static int put_meter(sb_t *b, const entry_t *e, int first)
     return 0;
 }
 
+/* an LV2 plugin whose bundle's manifest.ttl describes it whole names no other data file (rdfs:seeAlso), as DrumGizmo's
+ * does: its data file is that manifest, in the bundle its binary is in (the dump's lv2:binary, <bundle directory>/<file>).
+ * The literal written into `buf`, or NULL when the binary names no file of a bundle */
+static const char *manifest_of(const scan_t *s, char *buf, size_t size)
+{
+    const char *binary = NULL, *slash;
+    sb_t lit = { 0 };
+    size_t i;
+
+    for (i = 0; i < s->nbag; i++)
+        if (!strcmp(s->bag[i].key, "lv2:binary") && s->bag[i].n == 1)
+            binary = s->bag[i].v[0];
+    if (binary == NULL || strstr(binary, "://") || binary[0] == '/' || (slash = strchr(binary, '/')) == NULL
+        || strchr(slash + 1, '/') || slash == binary)
+        return NULL;
+    sb_printf(&lit, "%.*s/manifest.ttl", (int)(slash - binary), binary);
+    buf[0] = '\0';
+    if (lit.s)
+    {
+        sb_t q = { 0 };
+
+        sb_str(&q, lit.s);
+        if (q.s && strlen(q.s) < size)
+            snprintf(buf, size, "%s", q.s);
+        free(q.s);
+    }
+    free(lit.s);
+    return buf[0] ? buf : NULL;
+}
+
 static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_t *b)
 {
     entry_t *g = &s->e[0], *plugin = NULL, **controls = calloc(s->n, sizeof(entry_t *)), **ports = calloc(s->n, sizeof(entry_t *));
     entry_t **meters = calloc(s->n, sizeof(entry_t *));
     size_t i, nc = 0, np = 0, nm = 0;
     const char *v, *from, *uri = !strcmp(t->format, "lv2") ? target + 4 : NULL;
+    char manifest[PATH_MAX + 32];
     int first;
 
     for (i = 1; i < s->n; i++)
@@ -1307,7 +1360,9 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
     }
     (void)plugin;
     qsort(controls, nc, sizeof(entry_t *), by_index);
-    if ((from = get(g, "source.from")) == NULL)
+    if ((from = get(g, "source.from")) == NULL && uri)
+        from = manifest_of(s, manifest, sizeof(manifest));
+    if (from == NULL)
         return refuse("the dump states no %s", uri ? "data file (rdfs:seeAlso)" : "file (clap_entry)");
     if (uri == NULL && (v = get(g, "plugin.id")) == NULL)
         return refuse("the dump states no plugin id (clap_plugin_descriptor.id)");
@@ -1337,10 +1392,25 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
     SBL(b, ", \"features\": ");
     put_list(b, g, "plugin.features");
     SBL(b, "},\n  \"controls\": [");
-    for (i = 0, first = 1; i < nc; i++, first = 0)
+    /* one control the descriptor cannot hold is left out of it, named on stderr, and the plugin keeps its descriptor
+     * (validate per entry): the instance still runs it at the value the plugin gives it */
+    for (i = 0, first = 1; i < nc; i++)
+    {
+        const char *lacks = travel_lacks(controls[i]);
+
+        if (lacks)
+        {
+            const char *sym = get(controls[i], "controls[].id");
+
+            fprintf(stderr, "describe: %s: %s (%s) is a travel that states no %s: left out of the controls\n", target,
+                    controls[i]->scope, sym ? sym : "no id", lacks);
+            continue;
+        }
         if (put_control(b, controls[i], t->format, from, first))
             return -1;
-    sb_printf(b, "%s,\n  \"ports\": [", nc ? "\n  ]" : "]");
+        first = 0;
+    }
+    sb_printf(b, "%s,\n  \"ports\": [", first ? "]" : "\n  ]");
     if (!strcmp(t->format, "lv2"))
     {
         qsort(ports, np, sizeof(entry_t *), by_index);
@@ -1468,7 +1538,12 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
 
 const char *describe_format(const char *target)
 {
-    if (!strncmp(target, "clap:", 5) && strchr(target + 5, '#') && target[5] != '#' && strchr(target, '#')[1])
+    char path[PATH_MAX];
+    const char *id;
+
+    OMXC_PRE(target != NULL);
+    /* a CLAP target is an address with an id, read by the protocol's codec */
+    if (phd_clap_address_parse(target, path, sizeof(path), &id) == 0 && id)
         return "clap";
     if (!strncmp(target, "lv2:", 4) && target[4])
         return "lv2";
@@ -1477,11 +1552,21 @@ const char *describe_format(const char *target)
 
 const char *describe_id(const char *target)
 {
-    const char *format = describe_format(target);
+    const char *format;
+
+    OMXC_PRE(target != NULL);
+    format = describe_format(target);
 
     if (format == NULL)
         return NULL;
-    return !strcmp(format, "clap") ? strrchr(target, '#') + 1 : target + 4;
+    if (!strcmp(format, "clap"))
+    {
+        char path[PATH_MAX];
+        const char *id;
+
+        return phd_clap_address_parse(target, path, sizeof(path), &id) == 0 ? id : NULL;
+    }
+    return target + 4;
 }
 
 int describe_dump(const char *table_text, const char *dump_text, const char *target, const char *roles_dir, sb_t *out,

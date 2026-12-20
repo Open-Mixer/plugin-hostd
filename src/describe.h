@@ -44,12 +44,20 @@ void describe_owners(const char *dirs);
 
 /** @brief the format of a target, clap:\<path\>#\<id\> or lv2:\<uri\>
  *
+ * PRE: target is not NULL.
+ * POST: "clap" exactly when the protocol's codec reads target as a CLAP address with an id (phd_clap_address_parse),
+ *       else "lv2" for lv2: and a non-empty uri, else NULL; a static string, nothing written.
+ *
  * @param target the target, NUL-terminated.
  * @return "clap", "lv2", or NULL.
  */
 const char *describe_format(const char *target);
 
 /** @brief the plugin id a target names: the CLAP id after its last '#', or the LV2 URI
+ *
+ * PRE: target is not NULL.
+ * POST: NULL exactly when describe_format(target) is NULL; else a pointer into target: the codec's id of a CLAP address,
+ *       the text after lv2: of an LV2 target.
  *
  * @param target the target, NUL-terminated.
  * @return a pointer into target, or NULL.

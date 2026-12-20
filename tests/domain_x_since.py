@@ -4,7 +4,8 @@
 # directory rule): never a version above the document's own, never a package's or omx-contract's release. A domain's
 # version is the version of its vocabulary, never the package's (owner, 2026-11-25): it started again at 0.1.0 and
 # rises only when that domain's own words or items change. The domains plugin-hostd owns are held to the versions that
-# added each item, every one of them 0.1.0 at the reset (SINCE below).
+# added each item, every one of them 0.1.0 at the reset (SINCE below). The qualification domain is
+# plugin-qualification-contract's since 6804739c: its versions are that package's to hold, not this tree's.
 #
 # An item a domain gains later is added to SINCE with the version that adds it, or this check is red.
 #
@@ -30,54 +31,6 @@ SINCE = {
         "MACHINE_CLOCK_BANDS": "0.1.0",
         "MACHINE_ARCHES": "0.1.0",
         "MACHINE_FAMILIES": "0.1.0",
-    },
-    "qualification": {
-        "QUALIFICATION_MEASUREMENT_DIMENSIONS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_UNMEASURED_KINDS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_UNMEASURED_REASONS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_LATENCY_METHODS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_COST_METHODS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_LATENCY_SCALING": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_LATENCY_SCALING_NOTES": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_LATENCY_EXCLUSIONS": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_VOICE_BASES": "0.1.0",
-        "QUALIFICATION_MEASUREMENT_VERDICT_RATINGS": "0.1.0",
-        "QUALIFICATION_RESOURCE_MEMORY_PHASES": "0.1.0",
-        "QUALIFICATION_RESOURCE_UNMEASURED_REASONS": "0.1.0",
-        "QUALIFICATION_RESOURCE_BUDGET_SCOPES": "0.1.0",
-        "QUALIFICATION_RESOURCE_HOST_ISOLATIONS": "0.1.0",
-        "QUALIFICATION_RESOURCE_HOST_LATENCY_HANDLING": "0.1.0",
-        "QUALIFICATION_RESOURCE_THREAD_SCHEDULING": "0.1.0",
-        "QUALIFICATION_HOST_CLASSES": "0.1.0",
-        "QUALIFICATION_SET_TIERS": "0.1.0",
-        "QUALIFICATION_HOST_PROFILES": "0.1.0",
-        "QUALIFICATION_SYNC_SETTINGS": "0.1.0",
-        "QUALIFICATION_OFFERS": "0.1.0",
-        "QUALIFICATION_PACKAGE_FORMATS": "0.1.0",
-        "QUALIFICATION_PACKAGE_DISTROS": "0.1.0",
-        "QUALIFICATION_PACKAGE_ARCHES": "0.1.0",
-        "QUALIFICATION_VERDICT_HOSTINGS": "0.1.0",
-        "QUALIFICATION_VERDICT_ARMS": "0.1.0",
-        "QUALIFICATION_REASON_PARAMS": "0.1.0",
-        "QUALIFICATION_REASON_PARAM_WORDS": "0.1.0",
-        "QUALIFICATION_RECORD_TIERS": "0.1.0",
-        "QUALIFICATION_MEMORY_LIMIT_MECHANISMS": "0.1.0",
-        "QUALIFICATION_NOTE_SWEEP_DIALECTS": "0.1.0",
-        "QUALIFICATION_RUN_STEPS": "0.1.0",
-        "QUALIFICATION_STEP_RESULTS": "0.1.0",
-        "QUALIFICATION_GROUPABLE_CONDITIONAL_CODES": "0.1.2",
-        "QUALIFICATION_NO_FIGURES_REASONS": "0.1.2",
-        "QUALIFICATION_STEP_CODES": "0.1.0",
-        "QUALIFICATION_REJUDGE_OWES": "0.1.0",
-        "QUALIFICATION_REJUDGE_MEASUREMENTS": "0.1.0",
-        "QUALIFICATION_ADAPTER_HOSTS": "0.1.0",
-        "QUALIFICATION_PIN_VERDICTS": "0.1.0",
-        "QUALIFICATION_HISTORY_MOVES": "0.1.0",
-        "QUALIFICATION_HISTORY_REASONS": "0.1.0",
-        "QUALIFICATION_HISTORY_BLOCKERS": "0.1.0",
-        "QUALIFICATION_ADAPTER_CODE_KINDS": "0.1.0",
-        "QUALIFICATION_MEMORY_BOUND_OUTCOMES": "0.1.0",
-        "QUALIFICATION_UNIT_PROVENANCES": "0.1.0",
     },
 }
 

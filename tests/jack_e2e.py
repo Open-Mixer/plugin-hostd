@@ -6,10 +6,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from declared import variable
 import harness
 from harness import Daemon, Fail, alive, check, resp, run_tests, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
-STRESS = "clap:%s#org.plugin-hostd.test.stress" % os.environ["STRESS_CLAP"]
+STRESS = clap_address(os.environ["STRESS_CLAP"], "org.plugin-hostd.test.stress")
 LEVELS = os.environ["JACK_LEVELS"]
 MOD_HOST = os.environ.get("MOD_HOST")
 LV2_DIR = os.environ.get("LV2_DIR")
@@ -22,6 +23,10 @@ COMPRESSOR = os.environ.get("FAKE_COMPRESSOR_CLAP")
 METER_SOURCE = os.environ.get("JACK_METER_SOURCE")
 HOST_SCENARIOS = os.environ.get("HOST_SCENARIOS")
 FAKE_CLAP = os.environ.get("FAKE_CLAP")      # omx-clap-host's tests/fake.clap: its passthrough reads clap.track-info
+# omx-clap-host's curve plugin (tests/fake_curve.clap): a compressor's four parameters and 32 EQ bands that keep their
+# values, and the oracle of curve_points' reply (tests/curve_reply.c)
+CURVE_CLAP = os.environ.get("FAKE_CURVE_CLAP")
+CURVE_REPLY = os.environ.get("CURVE_REPLY")
 SCENARIOS = os.environ.get("SCENARIOS")
 TESTS = []
 LEVEL, CRASH = 3, 0
@@ -82,9 +87,9 @@ with open(variable("table")) as f:
     NODE_METADATA = {r["name"]: r for r in json.load(f)["node_metadata"]}
 PRETTY_NAME = NODE_METADATA["pretty_name"]["key"]
 INSTANCE_KEY = NODE_METADATA["instance"]["key"]
-# the longest label node_label takes (plugin-hostd#35), PHD_NODE_LABEL_MAX of the protocol.h the daemon is built with
+# the longest label node_label takes (plugin-hostd#35), PHD_NODE_LABEL_MAX of the surface.h the daemon is built with
 import declared
-with open(os.path.join(declared.include_dir(), "plugin-hostd", "protocol.h")) as f:
+with open(os.path.join(declared.include_dir(), "plugin-hostd-protocol", "surface.h")) as f:
     CONSTANT_LABEL_MAX = int(re.search(r"^#define PHD_NODE_LABEL_MAX (\d+)$", f.read(), re.M).group(1))
 
 
@@ -309,7 +314,7 @@ def clap_file_whose_name_holds_a_space_is_opened_by_the_real_worker_from_its_enc
     try:
         spaced = os.path.join(d.tmp, "stress plugin.clap")
         shutil.copyfile(os.environ["STRESS_CLAP"], spaced)
-        uri = "clap:%s#org.plugin-hostd.test.stress" % spaced.replace(" ", "%20")
+        uri = clap_address(spaced, "org.plugin-hostd.test.stress")
         d.expect("add %s 0" % uri, "resp 0")
         check(has_ports(0), "the plugin of the spaced file is in the graph")
         d.expect("param_set 0 %d 0.75" % LEVEL, "resp 0")
@@ -323,26 +328,27 @@ def clap_file_whose_name_holds_a_space_is_opened_by_the_real_worker_from_its_enc
         d.close()
 
 
-# omx-plugins' CLAP bundles (omx-plugins-clap) and the oracle of curve_points' reply (tests/curve_reply.c)
-OMX_CLAP_DIR = os.environ.get("OMX_PLUGINS_CLAP_DIR", "/usr/lib/clap")
-CURVE_REPLY = os.environ.get("CURVE_REPLY")
+# the curve verbs on real instances: what the worker draws for a binding is omx_curve_points over the values it holds.
+# They ran on omx-plugins' omx-comp, omx-eq8 and omx-eq32 until 2026-12-17; they check this daemon's protocol, so they
+# run here on omx-clap-host-tests' curve plugin (owner ruling 2026-12-17: a test lives in the repo of what it checks, not
+# of the fixture plugin it uses; Open-Mixer/plugin-hostd#28). Its parameter ids: 0 threshold, 1 ratio, 2 knee,
+# 3 makeup, then band b (from 1) at 4 + 5 (b - 1): type, freq, gain, q, on.
 CURVE_RATE = os.environ.get("CURVE_RATE", "48000")
-EQ8_SHAPES = "bell|lowshelf|highshelf|notch|allpass1|allpass2"
-EQ_SHAPE_OF = EQ8_SHAPES.split("|")
+EQ_SHAPES = "bell|lowshelf|highshelf|notch|allpass1|allpass2"
+COMP_IDS = {"threshold": "0", "ratio": "1", "knee": "2", "makeup": "3"}
 
 
-def omx_uri(name, ident):
-    return "clap:%s/%s.clap#org.openmixer.%s" % (OMX_CLAP_DIR, name, ident)
+def band_id(b, word):
+    return str(4 + 5 * (b - 1) + ("type", "freq", "gain", "q", "on").index(word))
 
 
-OMX_DECLARATIONS = os.environ.get("OMX_PLUGINS_DECLARATIONS", "/usr/share/omx-contract/contract.d/omx-plugins/plugins")
-
-
-def clap_ids(name):
-    """a CLAP parameter is reached by its id: each control's symbol to it, from the plugin's installed declaration"""
-    import json
-    with open(os.path.join(OMX_DECLARATIONS, name + ".json")) as f:
-        return {c["symbol"]: str(c["id"]) for c in json.load(f)["controls"] if "id" in c}
+def eq_terms(bands):
+    terms = []
+    for b in range(1, bands + 1):
+        terms += [("band_type.%d" % (b - 1), band_id(b, "type"), "", EQ_SHAPES), ("band_freq.%d" % (b - 1), band_id(b, "freq"), "Hz", ""),
+                  ("band_gain.%d" % (b - 1), band_id(b, "gain"), "dB", ""), ("band_q.%d" % (b - 1), band_id(b, "q"), "", ""),
+                  ("band_on.%d" % (b - 1), band_id(b, "on"), "", "")]
+    return terms
 
 
 def curve_oracle(kind, family, points, terms, values):
@@ -375,40 +381,38 @@ def values_of(d, inst, terms):
     return dict(zip(syms, r.split()[2:]))
 
 
-if CURVE_REPLY and all(os.path.exists(os.path.join(OMX_CLAP_DIR, n + ".clap")) for n in ("omx-comp", "omx-eq8", "omx-eq32")):
+if CURVE_CLAP and CURVE_REPLY:
     @test
-    def omx_eq_and_omx_comp_curves_are_omx_curve_points_over_their_values_and_survive_a_kill():
+    def dynamics_and_eq_curves_are_omx_curve_points_over_their_values_and_survive_a_kill():
         """curve_bind and curve_points on real instances through the daemon: the reply is omx_curve_points over the
         param_get values, bit for bit as written; a 32-band binding in three lines answers as one; the binding comes back
         with the worker after a SIGKILL; each refusal by its code"""
         d = daemon()
-        comp_id, eq8_id, eq32_id = clap_ids("omx-comp"), clap_ids("omx-eq8"), clap_ids("omx-eq32")
+        uri = clap_address(CURVE_CLAP, "org.omx-clap-host.test.curve")
         try:
-            d.expect("add %s 0" % omx_uri("omx-comp", "comp"), "resp 0")
-            d.expect("add %s 1" % omx_uri("omx-eq8", "eq8"), "resp 1")
-            d.expect("add %s 2" % omx_uri("omx-eq32", "eq32"), "resp 2")
-            comp = [("threshold", comp_id["thresholdDb"], "dB", ""), ("ratio", comp_id["ratio"], "ratio", ""),
-                    ("knee", comp_id["kneeDb"], "dB", ""), ("makeup", comp_id["makeupDb"], "dB", "")]
-            for sym, v in (("thresholdDb", -24.5), ("ratio", 4.0), ("kneeDb", 6.0), ("makeupDb", 2.25)):
-                d.expect("param_set 0 %s %s" % (comp_id[sym], v), "resp 0")
+            for inst in range(3):
+                d.expect("add %s %d" % (uri, inst), "resp %d" % inst)
+            comp = [("threshold", COMP_IDS["threshold"], "dB", ""), ("ratio", COMP_IDS["ratio"], "ratio", ""),
+                    ("knee", COMP_IDS["knee"], "dB", ""), ("makeup", COMP_IDS["makeup"], "dB", "")]
+            for sym, v in (("threshold", -24.5), ("ratio", 4.0), ("knee", 6.0), ("makeup", 2.25)):
+                d.expect("param_set 0 %s %s" % (COMP_IDS[sym], v), "resp 0")
             d.expect(bind_line(0, 0, "transfer_curve", "dynamics", comp), "resp 0")
-            eq8 = []
-            for b in range(1, 9):
-                eq8 += [("band_type.%d" % (b - 1), eq8_id["b%d_type" % b], "", EQ8_SHAPES), ("band_freq.%d" % (b - 1), eq8_id["b%d_freq" % b], "Hz", ""),
-                        ("band_gain.%d" % (b - 1), eq8_id["b%d_gain" % b], "dB", ""), ("band_q.%d" % (b - 1), eq8_id["b%d_q" % b], "", ""),
-                        ("band_on.%d" % (b - 1), eq8_id["b%d_on" % b], "", "")]
-            for b, (ty, g, q) in enumerate([(1, 4.5, 0.75), (0, -6.0, 2.0), (0, 3.0, 1.5), (3, 0.0, 8.0), (0, 1.25, 1.0),
-                                            (0, -2.5, 4.0), (0, 0.5, 0.5), (2, -3.0, 0.75)], 1):
-                for sym, v in (("b%d_type" % b, ty), ("b%d_gain" % b, g), ("b%d_q" % b, q), ("b%d_on" % b, 1)):
-                    d.expect("param_set 1 %s %s" % (eq8_id[sym], v), "resp 0")
+            # the values reached the plugin: a curve over values that never moved would match its oracle as well
+            held_values = values_of(d, 0, comp)
+            check([float(held_values[COMP_IDS[k]]) for k in ("threshold", "ratio", "knee", "makeup")] == [-24.5, 4.0, 6.0, 2.25],
+                  "the instance holds the values set: %s" % held_values)
+            eq8 = eq_terms(8)
+            for b, (ty, f, g, q) in enumerate([(1, 80, 4.5, 0.75), (0, 200, -6.0, 2.0), (0, 500, 3.0, 1.5), (3, 1000, 0.0, 8.0),
+                                               (0, 2000, 1.25, 1.0), (0, 4000, -2.5, 4.0), (0, 8000, 0.5, 0.5),
+                                               (2, 12000, -3.0, 0.75)], 1):
+                for word, v in (("type", ty), ("freq", f), ("gain", g), ("q", q), ("on", 1)):
+                    d.expect("param_set 1 %s %s" % (band_id(b, word), v), "resp 0")
             d.expect(bind_line(1, 0, "eq_response", "eq", eq8), "resp 0")
-            eq32 = []
+            eq32 = eq_terms(32)
             for b in range(1, 33):
-                eq32 += [("band_type.%d" % (b - 1), eq32_id["b%d_type" % b], "", EQ8_SHAPES), ("band_freq.%d" % (b - 1), eq32_id["b%d_freq" % b], "Hz", ""),
-                         ("band_gain.%d" % (b - 1), eq32_id["b%d_gain" % b], "dB", ""), ("band_q.%d" % (b - 1), eq32_id["b%d_q" % b], "", ""),
-                         ("band_on.%d" % (b - 1), eq32_id["b%d_on" % b], "", "")]
-                d.expect("param_set 2 %s %s" % (eq32_id["b%d_gain" % b], ((b * 5) % 25 - 12) / 2), "resp 0")
-                d.expect("param_set 2 %s 1" % eq32_id["b%d_on" % b], "resp 0")
+                d.expect("param_set 2 %s %s" % (band_id(b, "freq"), round(25 * 1.24 ** (b - 1), 3)), "resp 0")
+                d.expect("param_set 2 %s %s" % (band_id(b, "gain"), ((b * 5) % 25 - 12) / 2), "resp 0")
+                d.expect("param_set 2 %s 1" % band_id(b, "on"), "resp 0")
             for k in range(3):
                 d.expect(bind_line(2, 0, "eq_response", "eq", eq32[k * 54:(k + 1) * 54]), "resp 0")
             cases = [(0, "transfer_curve", "dynamics", 41, comp), (1, "eq_response", "eq", 128, eq8),
@@ -421,7 +425,8 @@ if CURVE_REPLY and all(os.path.exists(os.path.join(OMX_CLAP_DIR, n + ".clap")) f
                     check(got == want and got.startswith("resp 0 "),
                           "%s: curve_points %d is omx_curve_points over its values: %.120r vs %.120r" % (why, inst, got, want))
             held("as bound")
-            d.expect("param_set 0 %s 2.0" % comp_id["ratio"], "resp 0")
+            d.expect("param_set 0 %s 2.0" % COMP_IDS["ratio"], "resp 0")
+            check(float(values_of(d, 0, comp)[COMP_IDS["ratio"]]) == 2.0, "the instance holds the ratio changed")
             held("a ratio changed on the instance")
             d.expect("curve_points 2 0 %d" % (256 - 3 * 32 + 1), "resp -539")
             _, w = d.holder(2)
@@ -432,10 +437,10 @@ if CURVE_REPLY and all(os.path.exists(os.path.join(OMX_CLAP_DIR, n + ".clap")) f
             d.expect("curve_points 0 7 41", "resp -537")
             d.expect("curve_points 0 0 1", "resp -539")
             d.expect("curve_points 9 0 41", "resp -3")
-            d.expect("curve_bind 0 1 transfer_curve reverb threshold=%s:dB" % comp_id["thresholdDb"], "resp -536")
-            d.expect("curve_bind 0 1 transfer_curve dynamics threshold=%s:Hz" % comp_id["thresholdDb"], "resp -538")
+            d.expect("curve_bind 0 1 transfer_curve reverb threshold=%s:dB" % COMP_IDS["threshold"], "resp -536")
+            d.expect("curve_bind 0 1 transfer_curve dynamics threshold=%s:Hz" % COMP_IDS["threshold"], "resp -538")
             # a unit is a standard unit id (Hz, dB, ...): the old lower-case code word is no unit, refused the same way
-            d.expect("curve_bind 0 1 transfer_curve dynamics threshold=%s:db" % comp_id["thresholdDb"], "resp -538")
+            d.expect("curve_bind 0 1 transfer_curve dynamics threshold=%s:db" % COMP_IDS["threshold"], "resp -538")
             d.expect("curve_bind 0 1 transfer_curve dynamics threshold=nope:dB", "resp -103")
             d.expect("curve_bind 0 1 transfer_curve dynamics threshold", "resp -902")
         finally:
@@ -471,7 +476,7 @@ if COMPRESSOR and METER_SOURCE:
         the same meters again, once each"""
         d = daemon()
         src = None
-        uri = "clap:%s#org.omx-clap-host.test.compressor" % COMPRESSOR
+        uri = clap_address(COMPRESSOR, "org.omx-clap-host.test.compressor")
         try:
             d.expect("add %s 0" % uri, "resp 0")
             d.expect("add %s#org.omx-clap-host.test.compressor-std 1" % uri.split("#")[0], "resp 1")
@@ -556,7 +561,7 @@ if FAKE_CLAP:
         the host's remote_controls.changed comes back on the daemon's feedback port"""
         log = os.path.join(tempfile.mkdtemp(), "fake.log")
         d = daemon(env={"FAKE_LOG": log})
-        uri = "clap:%s#org.omx-clap-host.test.passthrough" % FAKE_CLAP
+        uri = clap_address(FAKE_CLAP, "org.omx-clap-host.test.passthrough")
 
         def told():
             if not os.path.exists(log):

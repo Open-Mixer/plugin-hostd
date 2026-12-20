@@ -76,10 +76,11 @@
 
 #include <linux/capability.h>
 
-#include <omxdsp/omxdsp_definitions.h>
-#include <omxcontract/omx_vocabulary.h>
+#include <omx-dsp/definitions.h>
+#include <omx-contract/vocabulary.h>
+#include <omx-contract/check.h>
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 #if PHD_PROBE_FORMAT_MAJOR != 2
 /* the cost unit is "nsPerSample", omx-contract's RESOURCE_UNITS id: that is format 2 (plugin-hostd#269), so a header
  * of another major would write a document its schema refuses */
@@ -91,6 +92,9 @@
 #define PROBE_VERSION "unknown"
 #endif
 #define LINE_MAX_BYTES (4 * 1024 * 1024)
+/* the most of a child's stdout the runner keeps: a field dump is megabytes for a plugin of thousands of parameters (LSP
+ * Multi-Sampler x48's is 4.7 MB, 13 068 of them). A child that writes more is said to (run_t.out_over), never read cut */
+#define OUT_MAX_BYTES (64 * 1024 * 1024)
 #define MAX_STEPS 256
 #define MAX_POINTS 64
 
@@ -206,12 +210,13 @@ typedef struct
 {
     char step[24];
     long rate, quantum;
+    long from_rate; /* a reactivation: the rate the instance was activated at before rate (0 none) */
     const char *outcome;
     long elapsed_ms;
     char signal[16];
     int exit_status; /* -1 none */
     char hosting_code[64]; /* the hosting code of a step that says why a figure is absent */
-    char detail[256];
+    char detail[1024]; /* a state check's carries its reproducer, a path and an id */
 } step_t;
 
 typedef struct
@@ -1091,6 +1096,7 @@ typedef struct
     int out_fd, steps_fd;
     sb_t out, steps;
     int out_eof, steps_eof;
+    int out_over, steps_over; /* the child wrote more than the runner keeps of that stream: what was kept is cut */
     int status, exited;
     int killed_by_deadline, cancelled;
     int leftovers;
@@ -1105,7 +1111,9 @@ static void set_nonblock(int fd)
     fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) | O_NONBLOCK);
 }
 
-static void pump(int *fd, int *eof, sb_t *b)
+/* what the child wrote on `fd` so far, kept in `b` up to `max` bytes; past that the stream is still drained, so the child
+ * never blocks on it, and *over says that `b` is cut */
+static void pump(int *fd, int *eof, sb_t *b, size_t max, int *over)
 {
     char buf[8192];
 
@@ -1115,8 +1123,10 @@ static void pump(int *fd, int *eof, sb_t *b)
 
         if (n > 0)
         {
-            if (b->len + (size_t)n <= LINE_MAX_BYTES)
+            if (!*over && b->len + (size_t)n <= max)
                 sb_put(b, buf, (size_t)n);
+            else
+                *over = 1;
             continue;
         }
         if (n == 0)
@@ -1131,13 +1141,16 @@ static void take_step_records(run_t *r)
     char *line = r->steps.s, *end;
     size_t used = 0;
 
+    // a record that never ends within LINE_MAX_BYTES is outside the grammar, and the bytes past it were not kept
+    if (r->steps_over)
+        r->protocol_error = 1;
     if (line == NULL)
         return;
     while ((end = memchr(line, '\n', r->steps.len - used)))
     {
         cJSON *n;
         const char *name, *outcome;
-        double rate = 0, quantum = 0, elapsed = 0;
+        double rate = 0, quantum = 0, elapsed = 0, from_rate = 0;
 
         *end = '\0';
         n = *line ? jparse(line) : NULL;
@@ -1154,10 +1167,12 @@ static void take_step_records(run_t *r)
             jnum(n, "rate", &rate);
             jnum(n, "quantum", &quantum);
             jnum(n, "elapsedMs", &elapsed);
+            jnum(n, "fromRate", &from_rate);
             s = add_step(name, outcome, (long)elapsed);
             r->records++;
             s->rate = (long)rate;
             s->quantum = (long)quantum;
+            s->from_rate = (long)from_rate;
             if (jstr(n, "detail"))
                 set_detail(s, "%s", jstr(n, "detail"));
         }
@@ -1354,8 +1369,8 @@ static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, 
             p[np].fd = r->steps_fd, p[np++].events = POLLIN;
         rc = poll(p, (nfds_t)np, np ? (int)(left < 50 ? left : 50) : 20);
         (void)rc;
-        pump(&r->out_fd, &r->out_eof, &r->out);
-        pump(&r->steps_fd, &r->steps_eof, &r->steps);
+        pump(&r->out_fd, &r->out_eof, &r->out, OUT_MAX_BYTES, &r->out_over);
+        pump(&r->steps_fd, &r->steps_eof, &r->steps, LINE_MAX_BYTES, &r->steps_over);
         take_step_records(r);
         w = waitpid(r->pid, &r->status, WNOHANG);
         if (w == r->pid)
@@ -1379,8 +1394,8 @@ static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, 
             r->exited = 1;
         }
     }
-    pump(&r->out_fd, &r->out_eof, &r->out);
-    pump(&r->steps_fd, &r->steps_eof, &r->steps);
+    pump(&r->out_fd, &r->out_eof, &r->out, OUT_MAX_BYTES, &r->out_over);
+    pump(&r->steps_fd, &r->steps_eof, &r->steps, LINE_MAX_BYTES, &r->steps_over);
     take_step_records(r);
     /* whatever the plugin left behind goes now, in its own session or not */
     {
@@ -1398,7 +1413,7 @@ static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, 
         }
         reap_all(200);
     }
-    pump(&r->out_fd, &r->out_eof, &r->out);
+    pump(&r->out_fd, &r->out_eof, &r->out, OUT_MAX_BYTES, &r->out_over);
     close(r->out_fd);
     close(r->steps_fd);
     if (r->measuring)
@@ -1421,11 +1436,43 @@ static void iso_time(time_t t, char *out, size_t size)
     snprintf(out + strlen(out), size - strlen(out), "%.3s:%.2s", zone, zone + 3);
 }
 
+/* what the runner was asked to run (run.request): the rates in the order the child was given them, the quantum and the
+ * blocks. A crash that a later rate set off is only replayed by the same sequence (lsp-plugins 1.2.26 dies at 44100 Hz
+ * after the sequence 44100,48000,96000,192000 and not after 192000,44100 alone, 2026-12-10), so this, with the plugin's
+ * file and id, is the reproducer. An LV2 run measures one rate, `lv2_rate`. */
+static void put_request(sb_t *b, const options_t *o, long lv2_rate)
+{
+    const char *p = o->rates;
+    int first = 1;
+
+    sb_printf(b, ",\n    \"request\": {\"rates\": [");
+    if (lv2_rate > 0)
+        sb_printf(b, "%ld", lv2_rate);
+    else
+        while (p && *p)
+        {
+            char *end;
+            long v = strtol(p, &end, 10);
+
+            if (end == p)
+                break;
+            sb_printf(b, "%s%ld", first ? "" : ", ", v);
+            first = 0;
+            p = *end == ',' ? end + 1 : end;
+        }
+    sb_printf(b, "], \"quantum\": %u", o->quantum);
+    if (o->blocks)
+        sb_printf(b, ", \"blocks\": %u", o->blocks);
+    sb_printf(b, "}");
+}
+
 static void put_step(sb_t *b, const step_t *s)
 {
     sb_printf(b, "{\"step\": \"%s\"", s->step);
     if (s->rate)
         sb_printf(b, ", \"rate\": %ld", s->rate);
+    if (s->from_rate)
+        sb_printf(b, ", \"fromRate\": %ld", s->from_rate);
     if (s->quantum)
         sb_printf(b, ", \"quantum\": %ld", s->quantum);
     sb_printf(b, ", \"outcome\": \"%s\", \"elapsedMs\": %ld", s->outcome, s->elapsed_ms);
@@ -1687,6 +1734,8 @@ static void add_lv2_figure_step(const char *name, const cJSON *map, long rate, u
     s->quantum = quantum;
 }
 
+static void add_state_restore_step(const cJSON *sr, unsigned quantum);
+
 /* lv2_measure's passes as today's LV2 hosting pass runs them: the pin (--pin, nothing instantiated), then one measurement
  * at `rate` in blocks of the run's quantum, PHD_PROBE_LV2_LIFECYCLES instantiate/destroy cycles and
  * PHD_PROBE_LV2_REPEATS swept rt-safety runs. Each pass is a child of its own under the same limits and the one wall
@@ -1765,6 +1814,7 @@ static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set
         else
             add_lv2_figure_step(STEP(COST), jget(jget(*measure, "cost"), "perRate"), rate, o->quantum,
                                 "hosting.cost.unmeasured-at-rate-and-quantum");
+        add_state_restore_step(jget(*measure, "stateRestore"), o->quantum);
     }
     else if (*measure && jbool(*measure, "found", 0))
     {
@@ -1774,6 +1824,61 @@ static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set
     }
     *outcome = child_end(STEP(LIFECYCLE), o, r, complete);
     return 0;
+}
+
+/* The step state-restore from the child's `stateRestore` (plugin-qualify's state-restore.h): a state saved with every
+ * parameter away from its default, restored into a fresh instance at the same rate and at another, every parameter and a
+ * short render compared. Its outcome is the child's word in the probe domain's: lost is probe.state-lost, a death in it
+ * probe.crashed (the signal named), a child killed at its bound probe.timeout; the detail names the stage, what did not
+ * come back and the one-line reproducer. A line with none, as a memory-only run prints, did not take the check; a word
+ * outside the child's grammar is probe.child-protocol. */
+static void add_state_restore_step(const cJSON *sr, unsigned quantum)
+{
+    static const struct
+    {
+        const char *word;
+        int outcome;
+    } OUTCOMES[] = {
+        {"ok", PROBE_OUTCOME_OK},           {"lost", PROBE_OUTCOME_STATE_LOST},
+        {"crashed", PROBE_OUTCOME_CRASHED}, {"timeout", PROBE_OUTCOME_TIMEOUT},
+        {"not-attempted", PROBE_OUTCOME_NOT_ATTEMPTED},
+    };
+    const char *word = jstr(sr, "outcome"), *stage = jstr(sr, "stage"), *detail = jstr(sr, "detail"), *repro = jstr(sr, "reproducer");
+    double rate = 0, stage_rate = 0, params = 0, properties = 0;
+    step_t *s;
+    size_t k;
+
+    if (sr == NULL)
+    {
+        s = add_step(STEP(STATE_RESTORE), OUT(NOT_ATTEMPTED), 0);
+        set_detail(s, "the child's line carries no state check");
+        return;
+    }
+    for (k = 0; word && k < sizeof(OUTCOMES) / sizeof(*OUTCOMES); k++)
+        if (!strcmp(word, OUTCOMES[k].word))
+            break;
+    if (word == NULL || k == sizeof(OUTCOMES) / sizeof(*OUTCOMES))
+    {
+        s = add_step(STEP(STATE_RESTORE), OUT(CHILD_PROTOCOL), 0);
+        set_detail(s, "the child's state check ended in a word outside its grammar: %s", word ? word : "none");
+        return;
+    }
+    s = add_step(STEP(STATE_RESTORE), g_probe.outcome[OUTCOMES[k].outcome], 0);
+    jnum(sr, "rate", &rate);
+    jnum(sr, "stageRate", &stage_rate);
+    jnum(sr, "params", &params);
+    jnum(sr, "properties", &properties);
+    s->rate = (long)(stage_rate > 0 ? stage_rate : rate);
+    s->quantum = quantum;
+    if (OUTCOMES[k].outcome == PROBE_OUTCOME_CRASHED && jstr(sr, "signal"))
+        snprintf(s->signal, sizeof(s->signal), "%s", jstr(sr, "signal"));
+    if (OUTCOMES[k].outcome == PROBE_OUTCOME_OK)
+        set_detail(s, "%.0f parameters and %.0f stored properties came back at both rates; render %s", params, properties,
+                   jstr(sr, "render") ? jstr(sr, "render") : "not-compared");
+    else if (OUTCOMES[k].outcome == PROBE_OUTCOME_NOT_ATTEMPTED)
+        set_detail(s, "%s", detail ? detail : "the child did not take the state check");
+    else
+        set_detail(s, "%s: %s; reproducer: %s", stage ? stage : "unknown stage", detail ? detail : "no detail", repro ? repro : "none");
 }
 
 static void put_count(sb_t *b, const cJSON *o, const char *from, const char *to)
@@ -1931,7 +2036,7 @@ static void put_voice_curve(sb_t *b, const cJSON *curve, double percentile)
 }
 
 /* the cost arm's figures at one rate, as that rate's point carries them: nanoseconds per sample, and for an instrument
- * the notes it held and, when the child timed several counts, the cost at each (voiceCurve, plugin-qualify#203); a rate
+ * the notes it held and, when the child timed several counts, the cost at each (voiceCurve, plugin-qualification#203); a rate
  * the arm did not time (an unmeasuredReason in place of the figures) gets no cost, never a neighbour's */
 static void put_cost(sb_t *b, const cJSON *cost, const char *rate)
 {
@@ -2051,23 +2156,16 @@ static int read_file(const char *path, sb_t *b)
  * percent-encoded or out cannot hold it, why then naming it. */
 static int clap_child_target(const char *target, int as_uri, char *out, size_t size, char *why, size_t why_size)
 {
-    const char *hash = strrchr(target, '#');
-    char encoded[PATH_MAX], path[PATH_MAX];
-    size_t n = (size_t)(hash - (target + 5));
+    char path[PATH_MAX];
+    const char *id;
 
-    if (n >= sizeof(encoded))
+    /* the address read by the protocol's codec: the path decoded, the id after the last '#' */
+    if (phd_clap_address_parse(target, path, sizeof(path), &id) != 0)
     {
-        snprintf(why, why_size, "the path of %s is longer than %d bytes", target, PATH_MAX - 1);
+        snprintf(why, why_size, "the path of %s is not percent-encoded, or longer than %d bytes", target, PATH_MAX - 1);
         return -1;
     }
-    memcpy(encoded, target + 5, n);
-    encoded[n] = '\0';
-    if (phd_pin_path_decode(encoded, path, sizeof(path)) != 0)
-    {
-        snprintf(why, why_size, "the path of %s is not percent-encoded", target);
-        return -1;
-    }
-    if ((as_uri ? snprintf(out, size, "clap:%s%s", path, hash) : snprintf(out, size, "%s", path)) >= (int)size)
+    if ((as_uri ? phd_clap_address_plain(target, out, size) : (snprintf(out, size, "%s", path) >= (int)size ? -1 : 0)) != 0)
     {
         snprintf(why, why_size, "the decoded path of %s is too long", target);
         return -1;
@@ -2075,8 +2173,26 @@ static int clap_child_target(const char *target, int as_uri, char *out, size_t s
     return 0;
 }
 
-/* plugin-hostd-probe describe: the field dump of a plugin, made by omx-clap-scan --fields in a child under the runner's
- * limits or read from a recorded dump, through its format's table (docs/formats.md#the-descriptor-describe-writes) */
+/* A clap: target the protocol's codec does not read (describe_format() NULL): a refusal that names it, exit 2, never the
+ * bare usage text, since the target is the one argument and the user asks why it is not taken.
+ * PRE: verb and target are not NULL.
+ * POST: 1 with one line on stderr naming verb and target when target starts with clap: and describe_format(target) is NULL;
+ *       0 with nothing written otherwise. */
+static int clap_target_refused(const char *verb, const char *target)
+{
+    OMXC_PRE(verb != NULL && target != NULL);
+    if (strncmp(target, PHD_CLAP_URI_PREFIX, strlen(PHD_CLAP_URI_PREFIX)) != 0 || describe_format(target) != NULL)
+        return 0;
+    fprintf(stderr, RUNNER_NAME ": %s: %s: not a clap:<path>#<id> address: its path is not percent-encoded, or it names "
+                    "no id\n", verb, target);
+    return 1;
+}
+
+/** plugin-hostd-probe describe: the field dump of a plugin, made by omx-clap-scan --fields in a child under the runner's
+ * limits or read from a recorded dump, through its format's table (docs/formats.md#the-descriptor-describe-writes): the
+ * --table given, else omx-clap's domain omx-clap/<format> where omx-clap-contract installs it.
+ * PRE: argc >= 2 and argv holds argc arguments, the program and the verb first.
+ * POST: 0 with the descriptor (or its pages) written to stdout; 2, 3 or 78 with the reason on stderr. */
 static int describe_main(int argc, char **argv)
 {
     options_t o = { .child = DESCRIBE_CHILD, .wall_s = 60, .cpu_s = 50, .files = 256, .data_bytes = 4LL << 30,
@@ -2086,6 +2202,7 @@ static int describe_main(int argc, char **argv)
     sb_t table_text = { 0 }, dump = { 0 }, out = { 0 };
     int a, pages = 0;
 
+    OMXC_PRE(argc >= 2 && argv != NULL);
     for (a = 2; a < argc && argv[a][0] == '-';)
     {
         if (!strcmp(argv[a], "--pages"))
@@ -2106,11 +2223,13 @@ static int describe_main(int argc, char **argv)
             break;
         a += 2;
     }
+    if (a + 1 == argc && argv[a][0] != '-' && clap_target_refused("describe", argv[a]))
+        return 2;
     if (a + 1 != argc || argv[a][0] == '-' || (format = describe_format(argv[a])) == NULL || o.wall_s <= 0)
     {
         fprintf(stderr, "usage: " RUNNER_NAME " describe [options] clap:<path>#<id> | lv2:<uri>\n"
                         "  --table FILE         the format's table (default " PROBE_CONTRACTDIR
-                        "/plugin-hostd/<format>/<format>.json)\n"
+                        "/omx-clap/<format>/<format>.json)\n"
                         "  --fields-from FILE   a recorded field dump, in place of running the child\n"
                         "  --contract-dir DIR   the contract directory whose role tables give a CLAP control its\n"
                         "                       meaning, and whose format owners' domains give a unit or a\n"
@@ -2138,7 +2257,8 @@ static int describe_main(int argc, char **argv)
     }
     if (table == NULL)
     {
-        snprintf(path, sizeof(path), PROBE_CONTRACTDIR "/plugin-hostd/%s/%s.json", format, format);
+        /* the format tables are omx-clap's domains omx-clap/<format> (omx-clap-contract; owner ruling 2026-12-17) */
+        snprintf(path, sizeof(path), PROBE_CONTRACTDIR "/omx-clap/%s/%s.json", format, format);
         table = path;
     }
     if (read_file(table, &table_text) != 0)
@@ -2187,6 +2307,12 @@ static int describe_main(int argc, char **argv)
                     : WIFSIGNALED(r.status) ? probe_signal_word(&g_probe, WTERMSIG(r.status)) : "it exited non-zero");
             return 3;
         }
+        if (r.out_over)
+        {
+            fprintf(stderr, RUNNER_NAME ": describe: %s --fields %s made a dump past the %d bytes the runner keeps\n", o.child,
+                    target, OUT_MAX_BYTES);
+            return 3;
+        }
         dump = r.out;
         if (dump.s == NULL)
             sb_put(&dump, "", 0);
@@ -2207,7 +2333,12 @@ static int describe_main(int argc, char **argv)
         return 2;
     }
     fputs(out.s, stdout);
-    return fflush(stdout) == 0 ? 0 : 2;
+    {
+        int rc = fflush(stdout) == 0 ? 0 : 2;
+
+        OMXC_POST(rc == 0 || rc == 2);
+        return rc;
+    }
 }
 
 /* plugin-hostd-probe panel: the panel a CLAP plugin publishes, the object omx-clap-scan --json prints for it, run in a
@@ -2230,6 +2361,8 @@ static int panel_main(int argc, char **argv)
         else
             break;
     }
+    if (a + 1 == argc && argv[a][0] != '-' && clap_target_refused("panel", argv[a]))
+        return 2;
     if (a + 1 != argc || argv[a][0] == '-' || (format = describe_format(argv[a])) == NULL || o.wall_s <= 0)
     {
         fprintf(stderr, "usage: " RUNNER_NAME " panel [options] clap:<path>#<id> | lv2:<uri>\n"
@@ -2271,6 +2404,12 @@ static int panel_main(int argc, char **argv)
             fprintf(stderr, RUNNER_NAME ": panel: %s --json %s made no scan (%s)\n", o.child, path,
                     r.killed_by_deadline ? "the wall clock ran out" : r.cancelled ? "cancelled"
                     : WIFSIGNALED(r.status) ? probe_signal_word(&g_probe, WTERMSIG(r.status)) : "it exited non-zero");
+            return 3;
+        }
+        if (r.out_over)
+        {
+            fprintf(stderr, RUNNER_NAME ": panel: %s --json %s made a scan past the %d bytes the runner keeps\n", o.child, path,
+                    OUT_MAX_BYTES);
             return 3;
         }
         scan = r.out;
@@ -2715,6 +2854,7 @@ int main(int argc, char **argv)
                 else
                     set_detail(x, "the notes played uncounted: %s", no_interposer_reason());
             }
+            add_state_restore_step(jget(line, "stateRestore"), o.quantum);
         }
         /* a cost the child timed under a percentile other than the 95th is not read: the run says so */
         if (line && clap && cost_percentile_other(cost) != 95)
@@ -2750,6 +2890,7 @@ int main(int argc, char **argv)
             sb_str(&doc, g_dropped_preload);
         }
         sb_printf(&doc, "},\n    \"via\": \"runner\"");
+        put_request(&doc, &o, lv2_uri ? lv2_rate : 0);
         put_realtime(&doc);
         put_memory_lock(&doc);
         sb_printf(&doc, "\n  },\n  \"plugin\": {\"format\": \"%s\", \"id\": ", lv2_uri ? "lv2" : "clap");

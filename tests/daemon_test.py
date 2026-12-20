@@ -9,6 +9,7 @@ import qual_fixture
 import scan_fixture
 from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
+from plugin_hostd_protocol import clap_address, pin_key  # the protocol's codec of a plugin's address
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./plugin-hostd"))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
@@ -1683,23 +1684,13 @@ def worker_env_reaches_new_and_running_workers():
         d.close()
 
 
-def held_cannot_lower():
-    """whether a process under RLIMIT_NICE 0 is refused a nice below its own: true unless this identity has
-    CAP_SYS_NICE, which no rlimit binds; asked of the kernel in a child under that limit"""
-    r = subprocess.run([sys.executable, "-c", "import os, resource\n"
-                        "resource.setrlimit(resource.RLIMIT_NICE, (0, 0))\n"
-                        "try:\n    os.setpriority(os.PRIO_PROCESS, 0, os.getpriority(os.PRIO_PROCESS, 0) - 1)\n"
-                        "except PermissionError:\n    raise SystemExit(0)\nraise SystemExit(1)"])
-    return r.returncode == 0
-
-
 @test
 def a_nice_the_daemon_cannot_apply_is_logged():
     """the not-applied branch, made to happen on any host: a daemon started under RLIMIT_NICE 0 cannot give a worker
     a nice below its own, and says so. worker_env_reaches_new_and_running_workers sees that branch only where the
     test's identity cannot lower a nice (a container's root); a desk whose audio group may lower one (RLIMIT_NICE 39
     from limits.d) applies every nice there, and a removed log line went unseen (#68)"""
-    if not held_cannot_lower():
+    if not harness.held_cannot_lower():
         print("skip a_nice_the_daemon_cannot_apply_is_logged: this identity has CAP_SYS_NICE, which RLIMIT_NICE does not bind")
         return
     own = os.getpriority(os.PRIO_PROCESS, 0)
@@ -2151,7 +2142,7 @@ def a_clap_instance_is_routed_to_its_worker_and_its_reply_passed_through():
 
 @test
 def every_property_set_is_replayed_the_latest_per_symbol_after_the_state():
-    """the ledger keeps property_set per instance and symbol (replace-keyed, omx-clap-core#15): a respawned worker gets
+    """the ledger keeps property_set per instance and symbol (replace-keyed, omx-clap#15): a respawned worker gets
     back every symbol it was given, each its latest value, in the order the symbols were first set, after the
     checkpoint's state_load, and a checkpoint drops none of them; a refused set is not kept, a removed instance's are
     gone"""
@@ -2817,7 +2808,7 @@ class Plugins:
         self.clap = os.path.join(self.dir, folder, "omx-fault.clap")
         os.makedirs(os.path.dirname(self.clap))
         write(self.clap, b"clean pad build")
-        self.clap_uri = "clap:%s#org.openmixer.fault" % self.clap
+        self.clap_uri = clap_address(self.clap, "org.openmixer.fault")
         self.lv2_dir = os.path.join(self.dir, "lv2")
         self.bundle = os.path.join(self.lv2_dir, "pinned.lv2")
         os.makedirs(self.bundle)
@@ -2898,7 +2889,7 @@ def a_clap_directory_bundle_pins_and_loads_by_its_one_object():
     os.makedirs(bundle)
     obj = os.path.join(bundle, "Bundled.clap")
     write(obj, b"bundle object")
-    uri = "clap:%s#org.openmixer.fault" % bundle
+    uri = clap_address(bundle, "org.openmixer.fault")
     d = p.daemon()
     try:
         d.expect("pin_set %s Bundled.clap/Bundled.clap=%s %s" % (uri, sha(obj), fake_layout()), "resp 0")
@@ -3549,7 +3540,7 @@ def other_clap(p):
     """a second CLAP beside the first, for a uri that is not the one under test"""
     path = os.path.join(os.path.dirname(p.clap), "omx-other.clap")
     write(path, b"another clean build")
-    return path, "clap:%s#org.openmixer.other" % path
+    return path, clap_address(path, "org.openmixer.other")
 
 
 def add_answer(p, conf, inst=0, uri=None):
@@ -3680,7 +3671,7 @@ def store_pin(p, rating, digest=None, layout=None, **kw):
 
 def put_store(path, records, no_figures=()):
     """the store the test build of the daemon reads, written whole and renamed over the earlier one"""
-    qual_fixture.build_pins(qual_fixture.schema_path(), path, records, no_figures=no_figures)
+    qual_fixture.build_pins(path, records, no_figures=no_figures)
 
 
 def no_figures_of(p, reason, digest=None):
@@ -3726,7 +3717,7 @@ def under_strict_a_plugin_whose_files_a_store_record_holds_is_admitted_with_no_p
 @test
 def under_first_use_the_store_places_a_plugin_by_its_verdict():
     """first-use: a record that says in-process (suitable) lets the plugin share a worker, even with an isolated step
-    that ran it alone, which never stands over in-process (store spec 3.7, plugin-db-qualification#131); one whose
+    that ran it alone, which never stands over in-process (store spec 3.7, plugin-qualification-db#131); one whose
     isolated step stands (no verdict word beside it) says isolated, and it gets a worker of its own; a learned pin is
     not needed for either"""
     p = Plugins()
@@ -4637,7 +4628,7 @@ def first_use_learns_a_binary_linked_out_of_a_bundle_in_the_search_path_by_the_f
         write(real_clap, b"a clap the package installs elsewhere")
         link = os.path.join(p.dir, "clap", "linked.clap")
         os.symlink(real_clap, link)
-        linked_uri = "clap:%s#org.openmixer.fault" % link
+        linked_uri = clap_address(link, "org.openmixer.fault")
         d = p.daemon(conf={"pin_mode": "first-use"})
         try:
             d.expect("add %s 0" % LV2_URI, "resp 0")
@@ -5147,6 +5138,11 @@ def an_add_that_kills_its_worker_answers_its_code_and_is_named_by_an_event():
         programs.close()
 
 
+# what a refusal names after its code, as the fake answers it (omx-clap-core !7: the features it is missing)
+NAMED = {"adapter_missing": "http://lv2plug.in/ns/ext/buf-size#fixedBlockLength "
+                            "http://lv2plug.in/ns/ext/buf-size#powerOf2BlockLength"}
+
+
 @test
 def the_code_of_a_refusal_is_the_one_on_the_reply_of_its_own_add():
     # one pool worker, one log: each refusal is named by its own reply, never by what an earlier one wrote on stderr
@@ -5155,15 +5151,35 @@ def the_code_of_a_refusal_is_the_one_on_the_reply_of_its_own_add():
         d.expect("add lv2:urn:test:fine 0 pool:fx", "resp 0")
         for i, (uri, code) in enumerate((("adapter_wide", "hosting.topology.wider-than-strip"),
                                          ("adapter_nocode", "-"),
+                                         # what the refusal names after its code is kept, whole, after the lv2_worker
                                          ("adapter_missing", "hosting.features.missing"),
                                          ("adapter_unrealised", "hosting.no-realisation"),
                                          ("adapter_nocode", "-")), 1):
             mark = d.mark()
             d.expect("add lv2:urn:test:%s %d pool:fx" % (uri, i), resp("LV2_ADAPTER_REFUSED"))
             event = d.wait_event("lv2_adapter_refused ", since=mark)
-            check(event == "lv2_adapter_refused urn:test:%s %s omx-clap-host" % (uri, code), "the event of %s: %r" % (uri, event))
+            named = NAMED.get(uri)
+            want = "lv2_adapter_refused urn:test:%s %s omx-clap-host%s" % (uri, code, " " + named if named else "")
+            check(event == want, "the event of %s: %r" % (uri, event))
         w = d.holder(0)[1]
         check(w["inst"] == [0] and w["fmt"] == "lv2-clap", "the pool worker lived through the refusals: %s" % d.workers())
+    finally:
+        d.close()
+        programs.close()
+
+
+@test
+def a_refusal_naming_more_than_a_kilobyte_is_said_whole():
+    """the event of a refusal is never cut: a reason longer than the daemon's stack line is said to its last word"""
+    d, programs, log = lv2_run(lv2_worker="omx-clap-host")
+    try:
+        mark = d.mark()
+        d.expect("add lv2:urn:test:adapter_long 0", resp("LV2_ADAPTER_REFUSED"))
+        event = d.wait_event("lv2_adapter_refused ", since=mark)
+        named = " ".join("http://example.org/ns/fake-feature#required-%02d" % k for k in range(24))
+        want = "lv2_adapter_refused urn:test:adapter_long hosting.features.missing omx-clap-host %s" % named
+        check(len(want) > 1024, "positive control: the event is longer than the stack line (%d)" % len(want))
+        check(event == want, "the event is whole: %d bytes of %d, ends %r" % (len(event), len(want), event[-40:]))
     finally:
         d.close()
         programs.close()
@@ -6294,7 +6310,7 @@ def a_safety_conflict_is_refused_by_name_and_moves_nothing():
 
 @test
 def a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why():
-    """omx-clap-core#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
+    """omx-clap#299: the chain's worker refuses a member it cannot run in series (an instrument, which has no audio
     input; a plugin wider than the walk). That is no safety conflict, so the add is not lost: under place=chain and under
     auto the plugin runs own, the reply says own with chain-refused:<the worker's code>, and the chain runs on with its
     other members. Refused as the first member of an empty rack (the order line), and as a member that joins a running
@@ -6651,9 +6667,10 @@ def place_moves_a_running_plugin_and_says_the_restart():
 
 # ---------------------------------------------------------------- pinned LV2 plugins in a shared worker (#421)
 
-def lv2_rack(p, n, rating="suitable", decoys=2):
+def lv2_rack(p, n, rating="suitable", decoys=2, more=()):
     """n LV2 bundles fx<k>.lv2 of their own (urn:test:fx:<k>, a binary each), and decoy bundles on the same path no add
-    names; a store record of each plugin with the rating given; the uris, and the store's path"""
+    names; a store record of each plugin with the rating given, and the records `more` beside them; the uris, and the
+    store's path"""
     store = os.path.join(p.dir, "qualification.sqlite")
     scheme, _, hexd = fake_layout().partition(":")
     uris, records = [], []
@@ -6668,7 +6685,7 @@ def lv2_rack(p, n, rating="suitable", decoys=2):
             uris.append(uri)
             files = [(f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
             records.append({"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": rating})
-    put_store(store, records)
+    put_store(store, records + list(more))
     return uris, store
 
 
@@ -6714,6 +6731,40 @@ def pinned_lv2_plugins_share_a_chain_and_a_pool_whose_world_grows_by_each_member
             check(world_of(d, 11) == ["fx1.lv2", "fx2.lv2", "fx3.lv2"], "the pool's world: %s" % world_of(d, 11))
             i, where, why = placed(d.send("add %s 21 to 7" % uris[0]))
             check(where != "own" and "not-qualified-shared" not in why, "auto shares it: %s %s" % (where, why))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def auto_places_a_rack_of_clap_and_lv2_members_of_one_program_in_one_worker_as_chain_does():
+    """the bench's cvp16 (comp, calf, delay, drive x4; Pi 2026-12-15): under require_pins and first-use, a rack whose
+    members alternate CLAP and LV2 plugins run by one program (clap and lv2-clap, omx-clap-host) is one class to the
+    planner (plan_class), and the chain verb runs it in one worker of the row that narrows its world. auto must place
+    every member (never answer a refusal the controller has to work around) and use no more workers than that chain:
+    the planner gate auto <= min(chain, pool) by worker count. Before the fix the first LV2 member after a CLAP head
+    answered -501 (world_admit: the CLAP-row worker cannot narrow an LV2 world) and the bench re-added it own: 5 workers"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2, more=[store_pin(p, "suitable")])
+        order = [p.clap_uri, uris[0], p.clap_uri, p.clap_uri, uris[1], p.clap_uri, p.clap_uri, uris[0]]
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+        try:
+            for k, uri in enumerate(order, 1):
+                reply = d.send("add %s %d to 5 place=auto" % (uri, k))
+                check(reply.split()[:2] == ["resp", str(k)], "auto places member %d (%s): %s" % (k, uri, reply))
+                i, where, why = placed(reply)
+                check(where == "chain", "member %d joins the rack's chain: %s %s" % (k, where, why))
+            for k in range(1, len(order) + 1):
+                d.wait_up(k)
+            holders = {d.holder(k)[0] for k in range(1, len(order) + 1)}
+            check(len(holders) == 1, "auto runs the rack in one worker, as the chain verb does: %s" % d.workers())
+            _, w = d.holder(1)
+            check(w["fmt"] == "lv2-clap" and sorted(w["inst"]) == list(range(1, len(order) + 1)),
+                  "the worker is of the row that narrows its world, every member in it: %s" % w)
+            check(world_of(d, 1) == ["fx1.lv2", "fx2.lv2"], "its world is the LV2 members' bundles: %s" % world_of(d, 1))
         finally:
             d.close()
     finally:
@@ -6814,7 +6865,7 @@ def plan_of(d, plan):
 
 def clap_n(p, n):
     """the uri of the n-th plugin of one file: five plugins in one .clap, each with a pin of its own"""
-    return "clap:%s#org.openmixer.fault.%d" % (p.clap, n)
+    return clap_address(p.clap, "org.openmixer.fault.%d" % n)
 
 
 def pin_n(p, n, verdict=None):
@@ -6823,13 +6874,13 @@ def pin_n(p, n, verdict=None):
 
 def put_cell(d, name, plugin_id, rate, quantum, median, p95, declared="-", measured="-", first="-", per="-"):
     """a cell in the qualification store of the daemon d, as the test build of the daemon reads it: the file
-    <tmp>/qualification.sqlite (PLUGIN_HOSTD_TEST_QUALIFICATION_STORE of harness.Daemon), rebuilt from the DDL of plugin-qualification-db with every cell put so far. A
+    <tmp>/qualification.sqlite (PLUGIN_HOSTD_TEST_QUALIFICATION_STORE of harness.Daemon), rebuilt with every cell put so far (tests/qual_fixture.py). A
     cell of the same name replaces the earlier one (as a record file of that name did), and each name is a binary of its own."""
     cells = d.__dict__.setdefault("qual_cells", {})
     cells[name] = [format(len(cells) + 1, "x") if name not in cells else cells[name][0], plugin_id, rate, quantum, median, p95,
                    declared, measured, first, per]
     store = os.path.join(d.tmp, "qualification.sqlite")
-    qual_fixture.build(qual_fixture.schema_path(), store + ".new", list(cells.values()))
+    qual_fixture.build(store + ".new", list(cells.values()))
     os.replace(store + ".new", store)
 
 
@@ -7906,6 +7957,194 @@ def under_require_pins_a_chain_of_a_clap_and_an_lv2_member_sees_the_lv2_members_
 
 
 
+# ---------------------------------------------------------------- the planner gates (plugin-hostd#22)
+# Owner 2026-12-15: "Check if there are real planner faults. This should be standard tests we run every time to detect the
+# possible errors." Every scenario of the Pi planner bench set, read from bench/scenarios.json (the one list: a scenario
+# renamed or dropped there is red here), is added three ways on the fake host, under the pins the bench writes (in-process,
+# isolated for a scenario's `unshared`): `place=auto` into one rack, the chain verb over the same members, and a pool. On a
+# FIXED cost model, never a measured CPU, the gate the planner design holds every bench row to is asserted:
+#   1. auto places every member: no refusal a controller has to work around (cvp16 answered -501, #20)
+#   2. (checked after 3) model(auto) <= min(model(chain), model(pool)); model = sum of the members' costs + workers x GATE_WORKER_COST +
+#      hops x GATE_HOP_COST, a hop being two members in a row of the signal order run by two workers (a JACK hop between
+#      processes, the cost the Pi measured on cvp16: 5 workers, 14.45 % against chain's 13.41 % at 96k)
+#   3. workers(auto) <= the design's bound: one worker for the rack's chain (one class, PHD_WORKER_CHAINS_CEILING is never
+#      reached by one rack) and one per isolated member, and every isolated member alone in its worker. On these five
+#      one-rack scenarios chain is the cheapest placement and meets the bound, so a placement over the bound is also over
+#      gate 2: gate 3 is checked first so its arms red at it; gate 2 stands on its own once a scenario's bound is above
+#      chain's count (several racks)
+#   4. plan and apply of the whole set within GATE_APPLY_S (grp16 never ran on the Pi, every cell timed out: off the Pi its
+#      apply is held to a bound)
+# Each assertion has a sabotage arm in tests/sabotage.py.
+GATE_SCENARIOS = ("cvp16", "cvc16", "tp10", "pedal7", "grp16")
+GATE_PLUGIN_COST = 0.02     # a fraction of one core, every member the same: the gate compares placements, not plugins
+GATE_WORKER_COST = 0.010    # one worker process: its wake-up and its JACK client's cycle
+GATE_HOP_COST = 0.004       # one hop of the signal between two workers
+GATE_APPLY_S = 30.0         # adds of the whole set up to every member up, on the fake host under the suite's load
+BENCH_TABLE = os.path.join(ROOT, "bench", "scenarios.json")
+
+
+def gate_scenario(sid):
+    """(scenario, its members' plugin keys in order) of the bench table"""
+    with open(BENCH_TABLE) as f:
+        table = json.load(f)
+    s = [x for x in table["scenarios"] if x["id"] == sid]
+    check(len(s) == 1, "the bench table holds scenario %s once: %s" % (sid, [x["id"] for x in table["scenarios"]]))
+    s = s[0]
+    keys = [s["plugins"][k % len(s["plugins"])] for k in range(s.get("count", len(s["plugins"])))]
+    return s, keys, table["plugins"]
+
+
+class GatePlugins:
+    """one fake plugin file per bench key: a CLAP file for a key the bench runs as CLAP on plugin-hostd (bench.py
+    for_host: a clap build and the scenario not lv2), else an LV2 bundle; a qualification store record of each, suitable,
+    isolated for the scenario's `unshared`; the uri each add names"""
+
+    def __init__(self, s, keys, catalog):
+        self.p = Plugins()
+        self.store = os.path.join(self.p.dir, "qualification.sqlite")
+        scheme, _, hexd = fake_layout().partition(":")
+        self.uri, records = {}, []
+        for key in dict.fromkeys(keys):
+            name = re.sub(r"[^a-z0-9]", "", key.lower())
+            steps = [("isolated", "isolated")] if key in s.get("unshared", []) else None
+            if s.get("format") != "lv2" and "clap" in catalog[key]:
+                path = os.path.join(self.p.dir, "clap", "gate-%s.clap" % name)
+                write(path, ("gate clap %s" % key).encode())
+                cid = "org.gate.%s" % name
+                self.uri[key] = clap_address(path, cid)
+                r = {"format": "clap", "uri": cid, "files": [(os.path.basename(path), sha(path))], "layout": (scheme, hexd),
+                     "rating": "suitable"}
+            else:
+                uri = "urn:test:gate:%s" % name
+                bundle = os.path.join(self.p.lv2_dir, "gate-%s.lv2" % name)
+                os.makedirs(bundle)
+                write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+                write(os.path.join(bundle, "pinned.so"), ("gate lv2 %s" % key).encode())
+                write(os.path.join(bundle, "pinned.ttl"), b"lv2:port [ lv2:index 0 ; lv2:symbol \"gain\" ] .")
+                self.uri[key] = uri
+                files = [(f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
+                r = {"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": "suitable"}
+            if steps:
+                # an isolated step stands only beside no verdict word (under_first_use_the_store_places_a_plugin_by_its_verdict)
+                r["steps"], r["rating"] = steps, "unknown"
+            records.append(r)
+        put_store(self.store, records)
+        self.isolated = {k for k in keys if k in s.get("unshared", [])}
+
+    def daemon(self):
+        return self.p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                             env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": self.store})
+
+    def close(self):
+        self.p.close()
+
+
+def gate_measure(d, n, started):
+    """(workers, hops, seconds to every member up) of members 1..n, the signal running 1 -> n"""
+    for k in range(1, n + 1):
+        d.wait_up(k)
+    took = time.monotonic() - started
+    holder = {k: d.holder(k)[0] for k in range(1, n + 1)}
+    hops = sum(1 for k in range(1, n) if holder[k] != holder[k + 1])
+    return len(set(holder.values())), hops, took
+
+
+def gate_model(n, workers, hops):
+    return n * GATE_PLUGIN_COST + workers * GATE_WORKER_COST + hops * GATE_HOP_COST
+
+
+def gate_run(g, keys, mode):
+    """add the members the way `mode` places them; (workers, hops, seconds, model, the auto replies)"""
+    n, replies = len(keys), []
+    d = g.daemon()
+    try:
+        started = time.monotonic()
+        if mode == "auto":
+            for k, key in enumerate(keys, 1):
+                reply = d.send("add %s %d to 1 place=auto" % (g.uri[key], k))
+                replies.append(reply)
+                check(reply.split()[:2] == ["resp", str(k)], "gate 1, auto places member %d (%s): %s" % (k, key, reply))
+        elif mode == "chain":
+            for k, key in enumerate(keys, 1):
+                reply = d.send("add %s %d place=own" % (g.uri[key], k))
+                check(reply.split()[:3] == ["resp", str(k), "own"], "member %d added own: %s" % (k, reply))
+            shared = [k for k, key in enumerate(keys, 1) if key not in g.isolated]
+            if len(shared) > 1:
+                mark = d.mark()
+                d.expect("chain 1 %s" % " ".join(map(str, shared)), "resp 0")
+                d.wait_event("chain_formed 1 ", since=mark)
+        else:
+            for k, key in enumerate(keys, 1):
+                reply = d.send("add %s %d place=pool:fx" % (g.uri[key], k))
+                if key in g.isolated:
+                    check(reply.split()[:2] != ["resp", str(k)] or "own" in reply, "an isolated member never pools: %s" % reply)
+                    if reply.split()[:2] != ["resp", str(k)]:
+                        reply = d.send("add %s %d place=own" % (g.uri[key], k))
+                        check(reply.split()[:3] == ["resp", str(k), "own"], "isolated member %d own: %s" % (k, reply))
+                else:
+                    check(reply.split()[:2] == ["resp", str(k)], "member %d pools: %s" % (k, reply))
+        workers, hops, took = gate_measure(d, n, started)
+        return workers, hops, took, gate_model(n, workers, hops), d.workers()
+    finally:
+        d.close()
+
+
+def planner_gate(sid):
+    s, keys, catalog = gate_scenario(sid)
+    g = GatePlugins(s, keys, catalog)
+    try:
+        got = {m: gate_run(g, keys, m) for m in ("auto", "chain", "pool")}
+        line = ", ".join("%s %d workers %d hops %.3f" % (m, w, h, c) for m, (w, h, _, c, _) in got.items())
+        sys.stderr.write("planner gate %s: %s; apply %s s\n" % (sid, line, "/".join("%.1f" % v[2] for v in got.values())))
+        bound = 1 + len([k for k in keys if k in g.isolated])
+        check(got["auto"][0] <= bound, "gate 3, %s: auto runs %d workers, the design's bound is %d (%s)"
+              % (sid, got["auto"][0], bound, line))
+        alone = [k for k, key in enumerate(keys, 1) if key in g.isolated]
+        shared = [k for k, w in got["auto"][4].items() if len(w["inst"]) > 1 and set(w["inst"]) & set(alone)]
+        check(not shared, "gate 3, %s: an isolated member shares its worker under auto: %s" % (sid, got["auto"][4]))
+        best = min(got["chain"][3], got["pool"][3])
+        check(got["auto"][3] <= best + 1e-9, "gate 2, %s: auto %.3f > min(chain, pool) %.3f by the model (%s; auto ran %s)"
+              % (sid, got["auto"][3], best, line, got["auto"][4]))
+        for m, (_, _, took, _, _) in got.items():
+            check(took <= GATE_APPLY_S, "gate 4, %s: %s placed %d members in %.1f s, over %.0f s" % (sid, m, len(keys), took,
+                                                                                                   GATE_APPLY_S))
+    finally:
+        g.close()
+
+
+@test
+def planner_gate_cvp16():
+    planner_gate("cvp16")
+
+
+@test
+def planner_gate_cvc16():
+    planner_gate("cvc16")
+
+
+@test
+def planner_gate_tp10():
+    planner_gate("tp10")
+
+
+@test
+def planner_gate_pedal7():
+    planner_gate("pedal7")
+
+
+@test
+def planner_gate_grp16():
+    planner_gate("grp16")
+
+
+@test
+def planner_gates_cover_every_scenario_of_the_pi_bench_set():
+    """the gates name every scenario the Pi bench runs (ops pi-planner-bench) and the bench table holds each of them"""
+    for sid in GATE_SCENARIOS:
+        check(("planner_gate_" + sid) in {n for n, _ in TESTS}, "a gate test for %s" % sid)
+        gate_scenario(sid)
+
+
 # ---------------------------------------------------------------- descriptors
 
 def Scan():
@@ -7939,7 +8178,7 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
     path = os.path.join(os.path.dirname(s.clap), "Surge XT.clap")
     os.rename(s.clap, path)
     s.clap = path
-    uri = "clap:%s#%s" % (path.replace(" ", "%20"), CLAP_ID)
+    uri = clap_address(path, CLAP_ID)
     pin = "pin_set %s Surge%%20XT.clap=%s %s" % (uri, sha(path), fake_layout())
     store = os.path.join(s.dir, "pins")
     pins_dir = os.path.join(s.dir, "pins.d")
@@ -7954,7 +8193,7 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
         # plugin-hostd#414: the probe is given the uri as it is written and decodes it once itself; a daemon that
         # decoded it first would decode a file named a%2520b.clap twice
         check(s.scans() == [uri], "the probe is given the uri as written, %s: %s" % (uri, s.scans()))
-        check(['add "clap:%s#%s" 0' % (path, CLAP_ID)] == [c for c in sent_to(env["FAKE_LOG"]) if c.startswith("add ")],
+        check(['add "%s" 0' % pin_key(clap_address(path, CLAP_ID))] == [c for c in sent_to(env["FAKE_LOG"]) if c.startswith("add ")],
               "the worker is given the decoded path, one quoted word: %s" % sent_to(env["FAKE_LOG"]))
         write(path, b"another build")
         d.expect("add %s 1" % uri, resp("PIN_BINARY_MISMATCH"))
@@ -7981,7 +8220,7 @@ def a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by
     with open(store) as f:
         saved = f.read()
     # the key is the path decoded, one quoted word, whichever spelling the add used
-    check(saved.startswith('pin_set "clap:%s#%s" Surge%%20XT.clap=%s ' % (path, CLAP_ID, sha(path))),
+    check(saved.startswith('pin_set "%s" Surge%%20XT.clap=%s ' % (pin_key(clap_address(path, CLAP_ID)), sha(path))),
           "the store holds the pin: %r" % saved)
     d = s.daemon(conf=conf, env=env)
     try:
@@ -8003,7 +8242,7 @@ def a_clap_file_whose_name_holds_a_space_is_added_bare_quoted_or_encoded_and_pin
     path = os.path.join(os.path.dirname(s.clap), "Surge XT.clap")
     os.rename(s.clap, path)
     s.clap = path
-    raw = "clap:%s#%s" % (path, CLAP_ID)
+    raw = pin_key(clap_address(path, CLAP_ID))  # the plain spelling, its path as it is (the protocol's pin key)
     store = os.path.join(s.dir, "pins")
     env = {"FAKE_LOG": os.path.join(s.dir, "commands.log")}
     learn = {"require_pins": 1, "pin_mode": "first-use", "pin_store": store, "clap_path": s.dir}
@@ -8043,8 +8282,8 @@ def a_pin_and_an_add_that_spell_a_clap_path_differently_are_one_pin():
     path = os.path.join(os.path.dirname(s.clap), "Surge XT.clap")
     os.rename(s.clap, path)
     s.clap = path
-    raw = "clap:%s#%s" % (path, CLAP_ID)
-    encoded = "clap:%s#%s" % (path.replace(" ", "%20"), CLAP_ID)
+    raw = pin_key(clap_address(path, CLAP_ID))  # the plain spelling, its path as it is (the protocol's pin key)
+    encoded = clap_address(path, CLAP_ID)
     files = "Surge%%20XT.clap=%s %s" % (sha(path), fake_layout())
     conf = {"require_pins": 1, "pin_mode": "strict", "pin_store": os.path.join(s.dir, "pins")}
     d = s.daemon(conf=conf, env={"FAKE_LOG": os.path.join(s.dir, "commands.log")})
@@ -8842,9 +9081,11 @@ if os.environ.get("PLUGIN_HOSTD_WORLD_REFUSE"):
 def a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line():
     """the protocol's word is a bare word or a quoted one (a path may hold spaces): add, pin_set and the pin lines read
     "clap:/p/My Plugins/x.clap#id" as one word, the quotes are no part of the uri, and what the daemon writes (the worker's
-    add, the store) is that word quoted again"""
+    add, the store) is that word quoted again. The plain spelling, its path as it is (the codec's pin_key): the codec's
+    own address (p.clap_uri) encodes the space and is one bare word already"""
     p = Plugins(folder="My Plugins")
-    quoted = '"%s"' % p.clap_uri
+    quoted = '"%s"' % pin_key(p.clap_uri)
+    check(" " in quoted, "the uri this test quotes holds the folder's space: %s" % quoted)
     try:
         d = p.daemon(conf={"pin_mode": "strict"})
         try:
@@ -8927,7 +9168,7 @@ def in_flight(mark):
 def third_clap(p):
     path = os.path.join(os.path.dirname(p.clap), "omx-third.clap")
     write(path, b"a third clean build")
-    return path, "clap:%s#org.openmixer.third" % path
+    return path, clap_address(path, "org.openmixer.third")
 
 
 @test
@@ -9060,5 +9301,16 @@ def while_a_promised_write_waits_the_daemon_still_supervises_and_reports_at_once
         d.close()
         p.close()
 
+
+# PLUGIN_HOSTD_TESTS=store runs the store tests alone (tests/store_tests.py derives them from this file): what
+# plugin-hostd-store-tests runs over a consumer's reader. Any other value is refused by name, never read as "all"
+if os.environ.get("PLUGIN_HOSTD_TESTS"):
+    import store_tests
+    if os.environ["PLUGIN_HOSTD_TESTS"] != "store":
+        sys.exit("PLUGIN_HOSTD_TESTS=%s: the one set is 'store'" % os.environ["PLUGIN_HOSTD_TESTS"])
+    with open(os.path.abspath(__file__), encoding="utf-8") as _f:
+        _store = set(store_tests.names(_f.read()))
+    TESTS[:] = [t for t in TESTS if t[0] in _store]
+    print("the store tests: %d of this suite's tests write a qualification store" % len(TESTS), flush=True)
 
 sys.exit(run_tests(TESTS))

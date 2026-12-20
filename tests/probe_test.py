@@ -14,6 +14,7 @@ except ImportError:
 
 import format_tables
 import scan_fixture
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
@@ -120,6 +121,36 @@ def a_crash_keeps_the_steps_before_it():
     check(steps[3]["outcome"] == "probe.crashed" and steps[3]["signal"] == "SIGABRT", "the step it died in: %s" % steps[3])
     check(doc["run"]["outcome"] == "probe.crashed" and not doc["run"]["complete"], "the run: %s" % doc["run"])
     check(doc["crash"]["signal"] == "SIGABRT", "the crash block names the signal")
+
+
+@test
+def a_crash_on_reactivation_keeps_the_step_it_died_in_and_the_rate_it_came_from():
+    """the prober names the step it died in (reactivate, the rate pair) before the plugin kills it: the document keeps that
+    record beside the child's end, so the crash is judged by its step (owner ruling 2026-12-10, plugin-hostd-protocol#1)"""
+    code, doc, _, _, _ = run(env={"PROBE_CHILD_REACTIVATE_CRASH": "192000,44100"})
+    check(code == 1, "exit status %d, a crash is 1" % code)
+    check(doc is not None, "no document after a crash")
+    valid(doc)
+    died = [s for s in doc["steps"] if s["step"] == "reactivate"]
+    check(len(died) == 1, "one reactivate step: %s" % doc["steps"])
+    if died:
+        check(died[0]["outcome"] == "probe.crashed" and died[0].get("rate") == 44100 and died[0].get("fromRate") == 192000
+              and died[0].get("quantum") == 256, "the step it died in, its rate and the rate before: %s" % died[0])
+    end = [s for s in doc["steps"] if s["step"] == "lifecycle"]
+    check(bool(end) and end[-1].get("signal") == "SIGABRT", "the child's end names the signal: %s" % end)
+    check(doc["run"]["outcome"] == "probe.crashed" and doc["crash"]["signal"] == "SIGABRT", "the run: %s" % doc["run"])
+
+
+@test
+def the_document_says_what_the_runner_was_asked_to_run_so_a_crash_can_be_replayed():
+    """run.request: the rates in the order the child was given them, the quantum and the blocks. A crash a rate sequence
+    sets off is replayed by that sequence only (lsp-plugins 1.2.26, 2026-12-10), so the document carries it, a crash's too"""
+    _, doc, _, _, _ = run(rates="96000,48000", extra=("--blocks", "8"))
+    valid(doc)
+    check(doc["run"].get("request") == {"rates": [96000, 48000], "quantum": 256, "blocks": 8}, "request %s" % doc["run"].get("request"))
+    _, crashed, _, _, _ = run(env={"PROBE_CHILD_REACTIVATE_CRASH": "192000,44100"}, rates="44100,192000")
+    valid(crashed)
+    check(crashed["run"].get("request") == {"rates": [44100, 192000], "quantum": 256}, "a crash's request %s" % crashed["run"].get("request"))
 
 
 @test
@@ -417,7 +448,7 @@ def an_instrument_point_carries_the_notes_it_held_and_an_untimed_rate_has_no_cos
                              env={"PROBE_CHILD_INSTRUMENT": "1", "PROBE_CHILD_UNMEASURED_RATE": str(untimed)})
     check(code == 0, "exit status %d" % code)
     valid(doc)
-    check(doc["formatVersion"] == "2.0", "formatVersion %s" % doc["formatVersion"])
+    check(doc["formatVersion"] == "2.1", "formatVersion %s" % doc["formatVersion"])
     check([g["rate"] for g in doc["grid"]] == rates, "a point per rate %s: %s" % (rates, [g["rate"] for g in doc["grid"]]))
     for g in doc["grid"]:
         if g["rate"] == untimed:
@@ -433,7 +464,7 @@ def an_instrument_point_carries_the_notes_it_held_and_an_untimed_rate_has_no_cos
     valid(doc)
     check(doc["grid"][0]["cost"]["voices"] == {"held": 8, "basis": "probe"}, "--hold 8 is the count held: %s" % doc["grid"][0])
     check(all("voiceCurve" not in g.get("cost", {}) for g in doc["grid"]), "a child that times one count gives no curve: %s" % doc["grid"])
-    # plugin-qualify#203: the cost at each count held, carried into each point; an entry that is not a count and its
+    # plugin-qualification#203: the cost at each count held, carried into each point; an entry that is not a count and its
     # two figures is left out
     code, doc, _, _, _ = run(rates=None, extra=("--probe-notes", "32"),
                              env={"PROBE_CHILD_INSTRUMENT": "1", "PROBE_CHILD_VOICE_CURVE": "1", "PROBE_CHILD_UNMEASURED_RATE": str(untimed)})
@@ -620,7 +651,7 @@ def a_clap_child_runs_under_the_interposer_beside_it():
     check(ns == {"applicable": True, "dialect": "clap", "allocations": 3, "locks": 0, "syscalls": 0}, "noteSweep %s" % ns)
     for name in ("rt-safety", "note-sweep"):
         s = step(doc, name)
-        check(s is not None and s["outcome"] == "probe.ok", "the %s step: %s" % (name, s))
+        check(s.get("outcome") is not None and s["outcome"] == "probe.ok", "the %s step: %s" % (name, s))
 
 
 @test
@@ -887,6 +918,23 @@ def cap_sys_nice():
     return False
 
 
+def in_initial_user_namespace():
+    """PRE: none. POST: True when /proc/self/uid_map is the one identity line 0 0 4294967295 (or absent: a kernel with
+    no user namespaces), the test of the probe's own in_initial_user_namespace(); False in rootless podman, unshare -r
+    or PrivateUsers=yes, where CapEff may show CAP_SYS_NICE that sched_setscheduler does not honour"""
+    try:
+        rows = [l.split() for l in open("/proc/self/uid_map") if l.strip()]
+    except FileNotFoundError:
+        return True
+    return rows == [["0", "0", "4294967295"]]
+
+
+def cap_sys_nice_honoured():
+    """PRE: none. POST: True when the kernel honours this process's CAP_SYS_NICE for SCHED_FIFO, which is the probe's
+    has_cap_sys_nice(): in CapEff AND in the initial user namespace; the grant run.realtime must then name is cap"""
+    return cap_sys_nice() and in_initial_user_namespace()
+
+
 def cap_sys_resource():
     for l in open("/proc/self/status"):
         if l.startswith("CapEff:"):
@@ -934,10 +982,11 @@ def applied(doc, name):
 def with_the_grant_the_measurement_runs_fifo_at_the_highest_priority():
     hard = resource.getrlimit(resource.RLIMIT_RTPRIO)[1]
     prefix = []
-    if not cap_sys_nice() and hard != resource.RLIM_INFINITY and hard < FIFO_MAX:
+    if not cap_sys_nice_honoured() and hard != resource.RLIM_INFINITY and hard < FIFO_MAX:
         if not cap_sys_resource():
-            cannot("no CAP_SYS_NICE and an RLIMIT_RTPRIO hard limit of %d, below %d; the rlimit arm measures the grant "
-                   "there is" % (hard, FIFO_MAX))
+            cannot("no CAP_SYS_NICE the kernel honours (%s) and an RLIMIT_RTPRIO hard limit of %d, below %d; the rlimit "
+                   "arm measures the grant there is" % ("held in a user namespace, so not honoured" if cap_sys_nice()
+                                                        else "not held", hard, FIFO_MAX))
         # a process holding CAP_SYS_RESOURCE (root in a container) grants the highest priority as LimitRTPRIO= does
         prefix = ["prlimit", "--rtprio=%d:%d" % (FIFO_MAX, FIFO_MAX), "--"]
     why = kernel_grants(prefix, FIFO_MAX)
@@ -946,7 +995,7 @@ def with_the_grant_the_measurement_runs_fifo_at_the_highest_priority():
     doc, seen = rt_run(prefix)
     rt = doc["run"]["realtime"]
     check(rt["class"] == "fifo" and rt["priority"] == FIFO_MAX and rt["requested"] == FIFO_MAX
-          and rt["grantedBy"] == ("cap" if cap_sys_nice() else "rlimit"), "run.realtime %s" % rt)
+          and rt["grantedBy"] == ("cap" if cap_sys_nice_honoured() else "rlimit"), "run.realtime %s" % rt)
     check(rt["observed"] == {"policy": "fifo", "priority": FIFO_MAX}, "the kernel's word: %s" % rt.get("observed"))
     check(seen["policy"] == "fifo" and seen["priority"] == FIFO_MAX, "the child's own scheduler: %s" % seen)
     check(doc["offer"]["realtime"] == "fifo", "offer.realtime %s" % doc["offer"]["realtime"])
@@ -1034,7 +1083,7 @@ def a_describe_child_keeps_the_memory_lock_and_rt_time_the_runner_was_started_wi
     memlock = 2 << 20 if hard == resource.RLIM_INFINITY else min(hard, 2 << 20)
     # the fake child is no scanner: describe refuses its output, and its limits are what is read
     subprocess.run(["prlimit", "--memlock=%d:%d" % (memlock, memlock), "--", PROBE, "describe", "--table",
-                    format_tables.path("clap"), "--child", CHILD, "--wall-s", "5", "clap:%s#%s" % (CLAP, ID)],
+                    format_tables.path("clap"), "--child", CHILD, "--wall-s", "5", clap_address(CLAP, ID)],
                    env=dict(os.environ, PROBE_CHILD_LIMITS=seen), capture_output=True, text=True, timeout=30)
     check(os.path.exists(seen), "the describe child did not run")
     got = json.load(open(seen))
@@ -1197,6 +1246,65 @@ def a_protocol_beside_a_shaping_flag_or_off_its_grid_or_of_another_version_is_re
                                (("--protocol", os.path.join(work, "none.json")), None, "not a JSON document")):
         code, doc, _, _, err = run(rates=rates, extra=extra)
         check(code == 2 and doc is None and word in err, "%s: exit %d, document %s, %s" % (extra, code, doc is not None, err))
+
+
+LOST = {"outcome": "lost", "stage": "params", "rate": 48000, "otherRate": 96000, "stageRate": 48000, "params": 2, "properties": 0,
+        "render": "not-compared", "param": "tilt (id 13)", "saved": -0.26, "restored": 0,
+        "detail": "tilt (id 13) did not come back at params: saved -0.26, restored 0",
+        "reproducer": "clap-qualify --state-restore --rates 48000,96000 --block 256 /x/state-drops-param.clap org.x.state"}
+
+
+@test
+def a_clap_state_that_did_not_come_back_is_the_step_state_restore_lost_with_its_stage_and_reproducer():
+    code, doc, _, _, err = run(env={"PROBE_CHILD_NO_RECORDS": "1", "PROBE_CHILD_STATE_RESTORE": json.dumps(LOST)})
+    check(doc is not None, "no document: exit %d %s" % (code, err))
+    valid(doc)
+    s = step(doc, "state-restore") or {}
+    check(s.get("outcome") is not None and s["outcome"] == "probe.state-lost", "the state-restore step: %s" % s)
+    check(s["rate"] == 48000 and s["quantum"] == 256, "at the stage's rate and the run's quantum: %s" % s)
+    check(s["detail"] == "params: %s; reproducer: %s" % (LOST["detail"], LOST["reproducer"]), "the stage, what and the reproducer: %s" % s)
+    check(code == 1 and doc["run"]["outcome"] == "probe.state-lost" and not doc["run"]["complete"],
+          "a lost state ends the run by its outcome: exit %d run %s" % (code, doc["run"]))
+
+
+@test
+def a_clap_state_that_came_back_is_an_ok_step_and_a_line_without_one_says_it_took_none():
+    ok = {"outcome": "ok", "rate": 48000, "otherRate": 96000, "params": 3, "properties": 0, "render": "same", "renderMaxDiff": 0}
+    code, doc, _, _, err = run(env={"PROBE_CHILD_NO_RECORDS": "1", "PROBE_CHILD_STATE_RESTORE": json.dumps(ok)})
+    check(doc is not None, "no document: exit %d %s" % (code, err))
+    valid(doc)
+    s = step(doc, "state-restore") or {}
+    check(s.get("outcome") is not None and s["outcome"] == "probe.ok" and "3 parameters" in s["detail"] and "render same" in s["detail"], "ok: %s" % s)
+    check(code == 0 and doc["run"]["outcome"] == "probe.ok", "the run ends well: exit %d %s" % (code, doc["run"]))
+    code, doc, _, _, err = run(env={"PROBE_CHILD_NO_RECORDS": "1"})
+    s = step(doc, "state-restore") or {}
+    check(s.get("outcome") is not None and s["outcome"] == "probe.not-attempted" and "no state check" in s["detail"], "none: %s" % s)
+    check(code == 0 and doc["run"]["outcome"] == "probe.ok", "a check not taken is no failure: exit %d %s" % (code, doc["run"]))
+
+
+@test
+def a_clap_state_check_the_plugin_died_in_is_probe_crashed_with_its_signal_and_a_word_outside_the_grammar_is_refused():
+    crashed = dict(LOST, outcome="crashed", stage="restore", signal="SIGABRT", detail="the plugin died of signal 6 in the restore stage")
+    del crashed["param"], crashed["saved"], crashed["restored"]
+    code, doc, _, _, err = run(env={"PROBE_CHILD_NO_RECORDS": "1", "PROBE_CHILD_STATE_RESTORE": json.dumps(crashed)})
+    valid(doc)
+    s = step(doc, "state-restore") or {}
+    check(s["outcome"] == "probe.crashed" and s["signal"] == "SIGABRT" and s["detail"].startswith("restore: "), "crashed: %s" % s)
+    check(doc["run"]["outcome"] == "probe.crashed", "the run: %s" % doc["run"])
+    code, doc, _, _, err = run(env={"PROBE_CHILD_NO_RECORDS": "1", "PROBE_CHILD_STATE_RESTORE": json.dumps(dict(LOST, outcome="gone"))})
+    s = step(doc, "state-restore") or {}
+    check(s["outcome"] == "probe.child-protocol" and "gone" in s["detail"], "outside the grammar: %s" % s)
+
+
+@test
+def an_lv2_state_that_did_not_come_back_is_the_step_state_restore_lost():
+    lost = dict(LOST, param="urn:x#trim", reproducer="LV2_PATH=/x lv2_measure --state-restore urn:x 96000 256", rate=96000, stageRate=96000)
+    code, doc, _, _, err = run_lv2(env={"PROBE_CHILD_STATE_RESTORE": json.dumps(lost)})
+    check(doc is not None, "no document: exit %d %s" % (code, err))
+    valid(doc)
+    s = step(doc, "state-restore") or {}
+    check(s.get("outcome") is not None and s["outcome"] == "probe.state-lost" and s["rate"] == 96000 and lost["reproducer"] in s["detail"], "lv2: %s" % s)
+    check(code == 1 and doc["run"]["outcome"] == "probe.state-lost", "the run: exit %d %s" % (code, doc["run"]))
 
 
 for t in tests:

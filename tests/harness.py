@@ -390,3 +390,13 @@ def run_tests(tests):
             % (len(warned), "" if len(warned) == 1 else "s", "it" if len(warned) == 1 else "them")) if warned else ""
     print("%s (%d failed%s)" % ("plugin-hostd tests FAILED" if failed else "plugin-hostd tests ok", failed, warn))
     return 1 if failed else 0
+
+
+def held_cannot_lower():
+    """whether a process under RLIMIT_NICE 0 is refused a nice below its own: true unless this identity has
+    CAP_SYS_NICE, which no rlimit binds; asked of the kernel in a child under that limit"""
+    r = subprocess.run([sys.executable, "-c", "import os, resource\n"
+                        "resource.setrlimit(resource.RLIMIT_NICE, (0, 0))\n"
+                        "try:\n    os.setpriority(os.PRIO_PROCESS, 0, os.getpriority(os.PRIO_PROCESS, 0) - 1)\n"
+                        "except PermissionError:\n    raise SystemExit(0)\nraise SystemExit(1)"])
+    return r.returncode == 0

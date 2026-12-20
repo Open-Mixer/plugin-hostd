@@ -66,14 +66,19 @@ def sh(cmd, timeout=30):
 
 
 def lv2_path():
+    """The image's LV2_PATH.
+    PRE: none (a missing envars file falls back to plugin-hostd's default list).
+    POST: the LV2_PATH the image's envars file exports, else the default list of tools/search-paths.py, ':'-joined."""
     with open(ENVARS) as f:
         for line in f:
             m = re.match(r'^export LV2_PATH="?([^"\n]*)"?', line)
             if m:
                 return m.group(1)
-    # the plugin-hostd default (plugin-hostd-protocol's plugin-hostd/search_paths.h), when the image has no envars file
+    # the plugin-hostd default (plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h), when the image has no envars file
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "search-paths.py")
-    return subprocess.run([sys.executable, "-I", path, "lv2"], capture_output=True, text=True, check=True).stdout.replace("\n", ":").strip(":")
+    out = subprocess.run([sys.executable, "-I", path, "lv2"], capture_output=True, text=True, check=True).stdout.replace("\n", ":").strip(":")
+    assert "\n" not in out, "one ':'-joined list"
+    return out
 
 
 def chain_members(c):

@@ -44,7 +44,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#include <plugin-db/plugin_db_vocabulary.h>
+#include <plugin-db/vocabulary.h>
 
 #include "confine.h"
 #include "proc.h"
@@ -740,7 +740,7 @@ static int manifest_prefixed(const char *text, const char *uri)
 /* MANIFEST_NAMES when the bundle's manifest names the plugin, and MANIFEST_REALISES when the bundle also holds a plugin
  * binary: in the manifest, or in a Turtle file the manifest links, as lilv reads both (eq10q's sapistaEQv2.lv2 and
  * lv2-stereo-mixer name lv2:binary only in their linked file). A bundle that only adds to a plugin, such as a generated
- * MOD GUI or a GTK UI bridge whose manifest holds a ui:binary, names it too and cannot run it (plugin-qualify#274) */
+ * MOD GUI or a GTK UI bridge whose manifest holds a ui:binary, names it too and cannot run it (plugin-qualification#274) */
 enum { MANIFEST_NOT, MANIFEST_NAMES, MANIFEST_REALISES };
 
 unsigned long proc_manifest_reads;

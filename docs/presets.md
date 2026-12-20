@@ -1,7 +1,9 @@
 # Presets in the host
 
 Presets in the host, as this tree builds it. The schema is
-[protocol/preset.schema.json](../protocol/preset.schema.json); `tests/preset_format.py` holds it to the examples below.
+omx-clap's domain `omx-clap/preset` (omx-clap-contract, `<contractdir>/omx-clap/preset/preset.json`, the sheet
+`OMX_CLAP_PRESET_SCHEMA`; owner ruling 2026-12-18: it was this tree's `protocol/preset.schema.json`), and omx-clap's
+`tests/preset_format.py` holds it to the examples below.
 
 ## Who owns what
 

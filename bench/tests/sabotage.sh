@@ -307,6 +307,20 @@ break_unit native-generated scenarios.zynthian.json '"id": "zy-helm",' '"id": "z
     Page.test_the_checked_in_family_is_what_the_saved_page_generates test_native.py
 green "native unit tests as they are" python3 -I "$here/tests/test_native.py"
 
+# --- the unshared plugins' pins: a row that hands plan_conf instance numbers again pins every plugin in-process
+# (plugin-hostd#25), and the row's own test sees it
+cp -r "$here" "$work/unshared"
+python3 -I - "$work/unshared/lib/bench.py" <<'EOF'
+import sys
+p = sys.argv[1]
+s = open(p).read()
+old = "self.host_conf(wd, uris, {uris[i] for i in alone}, mode, var, grouping)"
+assert s.count(old) == 1, "the sabotage did not land: " + old
+open(p, "w").write(s.replace(old, "self.host_conf(wd, uris, alone, mode, var, grouping)"))
+EOF
+red "pins: the unshared plugin pinned in-process" "clap:/p.clap#drive.*in-process" \
+    python3 -I "$work/unshared/tests/test_bench.py" UnsharedPins
+
 # --- the teardown
 if [ "${1:-}" = "--teardown" ]; then
     sabotage() {  # sabotage <name> <old> <new>: a copy of bench/ with one line of the runner changed

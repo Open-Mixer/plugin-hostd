@@ -24,6 +24,7 @@ import harness
 from desc_store_fixture import Store, have_command
 from harness import Daemon, check, resp, run_tests, wait_for
 from scan_fixture import sha, write
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./tests/plugin-hostd-test"))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
@@ -120,7 +121,7 @@ class World:
         self.clap = os.path.join(self.dir, "clap", "described.clap")
         os.makedirs(os.path.dirname(self.clap))
         write(self.clap, b"a clap build")
-        self.clap_uri = "clap:%s#%s" % (self.clap, CLAP_ID)
+        self.clap_uri = clap_address(self.clap, CLAP_ID)
         self.lv2_uri = "lv2:" + UNGROUPED
         self.scanner = self.exe("scanner", SCANNER)
         self.descriptors = os.path.join(self.dir, "descriptors")
@@ -326,7 +327,7 @@ def a_clap_plugin_is_asked_for_with_the_descriptor_its_scan_wrote_and_no_generat
             mark = d.mark()
             d.expect("add %s 0" % w.clap_uri, "resp 0")
             d.wait_event("description_changed %s" % w.clap_uri, since=mark)
-            target = "clap:%s#%s" % (w.clap, CLAP_ID)
+            target = clap_address(w.clap, CLAP_ID)
             got = [l.split(" nice=")[0].split(" --under-load")[0] for l in w.asked()]
             want = ["plugin-qualify-sync --plugin %s" % target,
                     "omx-panel describe --plugin %s --descriptor %s --sha256 %s --store" % (target, w.descriptor(), sha(w.clap))]
@@ -344,7 +345,7 @@ def a_clap_plugin_a_layer_holds_asks_nothing_once_its_descriptor_is_in_place():
     is the key a layer holds asks nothing; its entry is readable then, and the clients are told"""
     w = World()
     try:
-        target = "clap:%s#%s" % (w.clap, CLAP_ID)
+        target = clap_address(w.clap, CLAP_ID)
         written = os.path.join(w.dir, "descriptor.json")
         write(written, ('{"plugin":{"id":"%s","version":"1"},"controls":[]}' % target).encode())
         w.store.put(sha(w.clap), "clap", CLAP_ID, w.store.source("clap", written))
@@ -494,6 +495,6 @@ def with_plugin_qualify_sync_absent_ask_unknown_1_logs_the_reason_once_and_auto_
 
 if __name__ == "__main__":
     if not have_command():
-        print("skipping description_test: omx-panel-store is not installed (omx-panel-store, from omx-panel)", file=sys.stderr)
+        print("skipping description_test: omx-panel-db is not installed (omx-panel-db, from omx-panel)", file=sys.stderr)
         sys.exit(77 if os.environ.get("DESCRIPTION_TEST_REQUIRED") else 0)
     sys.exit(run_tests(TESTS))

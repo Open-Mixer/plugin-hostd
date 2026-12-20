@@ -80,7 +80,7 @@ class Tree:
             self.uris.append(uri)
             self.binaries.append(os.path.join(bundle, name + ".so"))
         self.store = os.path.join(self.dir, "qualification.sqlite")
-        qual_fixture.build_pins(qual_fixture.schema_path(), self.store, records)
+        qual_fixture.build_pins(self.store, records)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)

@@ -14,7 +14,10 @@ daemon reads, and its own scan finds the seam in a copy that has it planted.
 """
 import sys
 
-SEAMS = (b"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE", b"PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE")
+# the test double of the store's reader (tests/libpqdb-double.so, plugin-hostd#26): a daemon that names it would load the
+# double in place of the installed reader; and the variable the test builds read the reader's name from (PQDB_SONAME_ENV,
+# src/pqdb_load.c): a daemon that reads it would load whatever library the environment names
+SEAMS = (b"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE", b"PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE", b"libpqdb-double", b"PQDB_TEST_SONAME")
 CONTROL = b"PLUGIN_HOSTD_CONF"
 
 
@@ -24,7 +27,7 @@ def check(data):
         return False, "the scan cannot see the daemon's own strings (no %s): nothing is proved" % CONTROL.decode()
     for seam in SEAMS:
         if seam in data:
-            return False, "the daemon carries the test seam %s: it was built with OMX_QUALIFICATION_TEST_STORE" % seam.decode()
+            return False, "the daemon carries the test seam %s: it was built with a test define (OMX_QUALIFICATION_TEST_STORE, PQDB_TEST_SONAME)" % seam.decode()
     return True, ""
 
 

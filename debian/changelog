@@ -1,9 +1,89 @@
+plugin-hostd (0.26.1) unstable; urgency=medium
+
+  * The installed protocol headers are found under its includedir, the tests
+    package installs after the variables its prerequisites name, and the
+    qualification domain is plugin-qualification-contract's to hold; 0.26.0
+    was tagged before these fixes.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 20 Dec 2026 13:30:00 +0100
+
+plugin-hostd (0.26.0) unstable; urgency=medium
+
+  * The naming standard, an incompatible change: the rendered vocabulary
+    header is vocabulary.h under plugin-hostd/, the machine codes header is
+    guarded by its path, and the headers, pc files, libraries and packages
+    of the lower layers are spelled by their standard names;
+    omx-contract's headers are read under <omx-contract/> (omx-contract
+    0.29.0).
+  * plugin-hostd-tests ships the store tests, built with the daemon: the
+    cost test, the test daemon and the daemon suite's tests that write a
+    qualification store, with plugin-hostd-store-tests to run them over the
+    reader --reader names and the stores its --writer writes. A test build
+    reads its reader's name from PQDB_TEST_SONAME; the packaged daemon
+    reads no variable for it.
+  * The CLAP and LV2 format tables leave plugin-hostd-contract (owner ruling
+    2026-12-17): they are omx-clap's domains omx-clap/clap and omx-clap/lv2,
+    installed by omx-clap-contract 0.42.0. describe reads them at
+    <contractdir>/omx-clap/<format>/<format>.json and plugin-hostd depends on
+    omx-clap-contract; plugin-hostd-contract no longer ships
+    contract.d/plugin-hostd/clap or contract.d/plugin-hostd/lv2.
+  * The schema of the org.openmixer.preset file leaves too (owner ruling
+    2026-12-18): it is omx-clap's domain omx-clap/preset, in
+    omx-clap-contract 0.42.0, with its test and fixtures;
+    /usr/share/plugin-hostd/preset.schema.json is no longer installed. The
+    daemon's own refusal of a malformed preset file (PRESET_INVALID) is
+    unchanged.
+
+  * plugin-hostd-contract no longer ships the domain qualification: plugin-
+    qualification-contract owns it (qualification recut W2), and plugin-
+    hostd requires it (packaging/deps.txt)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Mon, 14 Dec 2026 08:28:47 +0100
+
+plugin-hostd (0.25.0) unstable; urgency=medium
+
+  * identity: every CLAP address is read and written through
+    plugin-hostd-protocol's codec; the identity ratchet holds the tree.
+  * plugin-hostd-probe keeps a step record's fromRate: a crash on
+    reactivation is named by the rates it died between (probe output 2.1)
+  * A ~ folder of lv2_path is put under $HOME, so lilv's ~/.lv2 of the declared
+    default list is searched; a bundle only in a multiarch LV2 folder or in
+    ~/.lv2 is found by the default search (CSD-02).
+  * With the n36 fixes GitHub devel took after 0.24.0 (never tagged),
+    merged here: MIDI 2.0 input through the daemon (#363); the LV2 pin
+    holds the lv2:binary a Turtle file the manifest names (#397); a rack
+    longer than its worker's chain goes on in a next segment; under auto, a
+    plugin with no rack runs in the shared worker of its binary, and a
+    worker runs several chains (#400); instance_info answers the true state
+    of an instance held bypassed; pins and the qualification store are read
+    when loading, never by the idle tick; exported functions state and
+    check their contract.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Thu, 10 Dec 2026 23:50:00 +0100
+
 plugin-hostd (0.24.0) unstable; urgency=medium
 
   * Wave devel-wave-2026-12-07-n36, one train: Open-Mixer/plugin-hostd #371
     #391 #395 #408 #409 #413 #450 #455 #470 #482
 
  -- Pau Aliagas <linuxnow@gmail.com>  Thu, 10 Dec 2026 06:48:39 +0100
+
+plugin-hostd (0.23.13) unstable; urgency=medium
+
+  * planner: a sibling grouping domain, the plugins one chain shares
+    placed together (#483)
+  * MPE stage 2 (#467)
+  * perturbation contract (#466)
+  * omx-contract h (#330)
+  * preset round trip (#446)
+  * a reserved core is lent (#447)
+  * an optional reader (#454)
+  * the store step reads the linked record (#462)
+  * Zynthian native block (#430)
+  * a held bench row names its cause (#438)
+  * placement load fixes (#421, #422)
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Wed, 09 Dec 2026 22:30:00 +0000
 
 plugin-hostd (0.23.12) unstable; urgency=medium
 

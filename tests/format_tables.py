@@ -1,17 +1,38 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
-# The format tables of this tree, as the tests read them: the domains plugin-hostd/clap and plugin-hostd/lv2
-# (contract.d/plugin-hostd/<format>/<format>.json), each holding one item of omx-contract's mapping-table kind, x-kind map
-# (omx-contract#191): x-format the format, and a oneOf of one row per source field. rows() gives them in the data form
+# The format tables, as the tests read them: omx-clap's domains omx-clap/clap and omx-clap/lv2 (owner ruling 2026-12-17:
+# they were this tree's plugin-hostd/clap and plugin-hostd/lv2, and omx-clap-contract 0.42.0 owns them now), each holding
+# one item of omx-contract's mapping-table kind, x-kind map (omx-contract#191): x-format the format, and a oneOf of one
+# row per source field. They are read where omx-clap-contract installs them, <contractdir>/omx-clap/<format>/<format>.json
+# (CONTRACTDIR, else pkg-config's contractdir of omx-contract), or from FORMAT_TABLES_DIR (a directory holding
+# <format>/<format>.json, an omx-clap checkout's contract.d/omx-clap). rows() gives them in the data form
 # docs/formats.md names them by ({ <source field>: { term, from, word, extension, dropped, doc } }), and an edit of that
 # view (a row set or popped, a key of a row set or popped, a word's keys changed) is an edit of the map item.
 import json
 import os
+import subprocess
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOMAINS = os.path.join(ROOT, "contract.d", "plugin-hostd")
-ITEMS = {"clap": "PLUGIN_HOSTD_CLAP_MAP", "lv2": "PLUGIN_HOSTD_LV2_MAP"}
+ITEMS = {"clap": "OMX_CLAP_CLAP_MAP", "lv2": "OMX_CLAP_LV2_MAP"}
+
+
+def domains():
+    """The directory holding omx-clap's format tables, <format>/<format>.json.
+    PRE: FORMAT_TABLES_DIR, CONTRACTDIR or pkg-config's omx-contract names a directory.
+    POST: that directory, holding clap/clap.json and lv2/lv2.json; SystemExit naming omx-clap-contract when it does not."""
+    d = os.environ.get("FORMAT_TABLES_DIR")
+    if not d:
+        cdir = os.environ.get("CONTRACTDIR") or subprocess.run(
+            [os.environ.get("PKG_CONFIG", "pkg-config"), "--variable=contractdir", "omx-contract"],
+            capture_output=True, text=True).stdout.strip()
+        d = os.path.join(cdir, "omx-clap") if cdir else ""
+    if not d or not all(os.path.isfile(os.path.join(d, f, f + ".json")) for f in ITEMS):
+        raise SystemExit("format_tables: no format tables under %r: install omx-clap-contract 0.42.0 or later, or set "
+                         "FORMAT_TABLES_DIR to an omx-clap checkout's contract.d/omx-clap" % d)
+    return d
+
+
 # a row's data-form key, and the map row's key it is (omx-contract's rebuild writes them in this order)
 KEYS = (("term", "x-term"), ("from", "x-from"), ("word", "x-word"), ("extension", "x-extension"),
         ("dropped", "x-dropped"), ("doc", "description"))
@@ -20,7 +41,7 @@ X = dict(KEYS)
 
 def path(fmt):
     """The domain document of a format's table."""
-    return os.path.join(DOMAINS, fmt, fmt + ".json")
+    return os.path.join(domains(), fmt, fmt + ".json")
 
 
 def load(fmt):

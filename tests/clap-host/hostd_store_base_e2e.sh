@@ -3,7 +3,7 @@
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
 #
 # an add whose pin comes from a records base OLDER than the store's reader starts a worker and a JACK client
-# (plugin-hostd#373, plugin-db-qualification#122): on the Zynthian Pi, records 0.1.4 left the base at user_version 2
+# (plugin-hostd#373, plugin-qualification-db#122): on the Zynthian Pi, records 0.1.4 left the base at user_version 2
 # under reader 0.1.7, which reads 4. The store was refused, no plugin had a verdict, and under first-use every add answered
 # its id and went bypassed (R-112): no worker, no JACK client, and Zynthian's add failed. Here the store is that base, one
 # record of fake.clap at its whole-file (file/1) digest with its layout pin and an omx-clap-host verdict of suitable, and
@@ -90,7 +90,8 @@ pin=$("$layout_pin" "$clap" "$id")
 
 # the records base at 2: one record of these very files, at their whole-file digest, the verdict suitable
 store=$runtime/qualification.sqlite
-python3 "$tests/qual_fixture.py" "$(python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import qual_fixture; print(qual_fixture.schema_path())' "$tests")" \
+# (the reader's own writer of a real store, QUAL_FIXTURE_WRITER: plugin-qualification-db's CI runs this, plugin-hostd#26)
+python3 "${QUAL_FIXTURE_WRITER:?the writer of a real store: plugin-qualification-db's CI runs this test}" \
     "$store" --pin "clap,$id,fake.clap,$whole,$pin,suitable" --records-at-2
 [ "$(python3 -c 'import sqlite3, sys; print(sqlite3.connect(sys.argv[1]).execute("PRAGMA user_version").fetchone()[0])' "$store")" = 2 ]
 step $? "the store is a records base at user_version 2 with one record of fake.clap"

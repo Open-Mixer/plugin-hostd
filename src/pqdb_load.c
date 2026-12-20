@@ -7,7 +7,7 @@
 
 /*
  * The qualification store's reader, loaded when it is first asked for (plugin-hostd#454; owner ruling 2026-12-06: the
- * records and plugin-db-qualification are OPTIONAL for plugin-hostd, which qualifies in real time when a verdict is
+ * records and plugin-qualification-db are OPTIONAL for plugin-hostd, which qualifies in real time when a verdict is
  * missing, so neither may block its promotion, release or install).
  *
  * The daemon is not linked with libplugin-qualification-db: these definitions of the pqdb_* functions it calls load
@@ -25,11 +25,35 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <plugin-qualification-db/pqdb.h>
+#include <omx-contract/check.h>
+#include <plugin-hostd/pqdb.h>
 
 #ifndef PQDB_SONAME
 #define PQDB_SONAME "libplugin-qualification-db.so.0"
 #endif
+
+/* The test builds only (PQDB_SONAME_ENV, defined by the Makefile's test rules and never by the packaged daemon's, which
+ * tests/no_test_seam.py holds): the variable it names, when set, names the reader to load instead of PQDB_SONAME, so the
+ * store tests plugin-hostd-tests installs run over the reader a consumer has just built (plugin-hostd-store-tests
+ * --reader; owner ruling 2026-12-17, "ship prebuilt tests"). The packaged daemon reads no variable for its reader. */
+#ifdef PQDB_SONAME_ENV
+#include <stdlib.h>
+#endif
+
+/** the reader to load. PRE: none. POST: a non-empty name: the variable's value in a test build that names one, else
+ * PQDB_SONAME. */
+static const char *reader_soname(void)
+{
+    const char *name = PQDB_SONAME;
+#ifdef PQDB_SONAME_ENV
+    const char *named = getenv(PQDB_SONAME_ENV);
+
+    if (named && *named)
+        name = named;
+#endif
+    OMXC_POST(name != NULL && *name != '\0');
+    return name;
+}
 
 static struct
 {
@@ -50,29 +74,37 @@ static char g_why[200];
 
 #define PQDB_ABSENT "qualification-db.absent"
 
-/* resolves one function into *slot; 0, or -1 with g_why naming it */
+/** resolves one function into *slot. PRE: h is an open library, name and slot are not NULL. POST: 0 and *slot the
+ * function, or -1 with g_why naming the library and the function. */
 static int resolve(void *h, const char *name, void *slot)
 {
-    void *f = dlsym(h, name);
+    void *f;
 
+    OMXC_PRE(h != NULL && name != NULL && slot != NULL);
+    f = dlsym(h, name);
     if (!f)
     {
-        snprintf(g_why, sizeof(g_why), "%s has no %s", PQDB_SONAME, name);
+        snprintf(g_why, sizeof(g_why), "%s has no %s", reader_soname(), name);
+        OMXC_POST(g_why[0] != '\0');
         return -1;
     }
     memcpy(slot, &f, sizeof(f));
     return 0;
 }
 
+/** PRE: none (run once, under pthread_once). POST: R.handle is set exactly when every function resolved; else g_why says
+ * why. */
 static void load(void)
 {
-    void *h = dlopen(PQDB_SONAME, RTLD_NOW | RTLD_LOCAL);
+    const char *soname = reader_soname();
+    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
 
     if (!h)
     {
         const char *e = dlerror();
 
-        snprintf(g_why, sizeof(g_why), "%s", e ? e : PQDB_SONAME ": not found");
+        snprintf(g_why, sizeof(g_why), "%s%s", e ? e : soname, e ? "" : ": not found");
+        OMXC_POST(R.handle == NULL && g_why[0] != '\0');
         return;
     }
     if (resolve(h, "pqdb_open", &R.open) || resolve(h, "pqdb_open_at", &R.open_at) || resolve(h, "pqdb_close", &R.close) ||
@@ -81,9 +113,11 @@ static void load(void)
         resolve(h, "pqdb_changed", &R.changed))
     {
         dlclose(h);
+        OMXC_POST(R.handle == NULL && g_why[0] != '\0');
         return;
     }
     R.handle = h;
+    OMXC_POST(R.handle != NULL);
 }
 
 static int loaded(void)
@@ -108,12 +142,22 @@ static int absent(pqdb **out, pqdb_error *err)
 
 int pqdb_open(pqdb_scope scope, pqdb **out, pqdb_error *err)
 {
-    return loaded() ? R.open(scope, out, err) : absent(out, err);  /* READER-OPTIONAL-MARK */
+    int st;
+
+    OMXC_PRE(out != NULL);
+    st = loaded() ? R.open(scope, out, err) : absent(out, err);  /* READER-OPTIONAL-MARK */
+    OMXC_POST(st != 0 || *out != NULL);
+    return st;
 }
 
 int pqdb_open_at(const char *base, const char *user, const char *contract_dir, pqdb **out, pqdb_error *err)
 {
-    return loaded() ? R.open_at(base, user, contract_dir, out, err) : absent(out, err);
+    int st;
+
+    OMXC_PRE(base != NULL && out != NULL);
+    st = loaded() ? R.open_at(base, user, contract_dir, out, err) : absent(out, err);
+    OMXC_POST(st != 0 || *out != NULL);
+    return st;
 }
 
 void pqdb_close(pqdb *db)
@@ -124,33 +168,49 @@ void pqdb_close(pqdb *db)
 
 const char *pqdb_code(int status)
 {
-    if (loaded())
-        return R.code(status);
-    return status ? PQDB_ABSENT : NULL;
+    const char *name = loaded() ? R.code(status) : status ? PQDB_ABSENT : NULL;
+
+    OMXC_POST(status != 0 || name == NULL);
+    return name;
 }
 
 int pqdb_each(const pqdb *db, const pqdb_query *q, int (*each)(const pqdb_result *, void *), void *ctx)
 {
+    OMXC_PRE(db != NULL && q != NULL && each != NULL);
     return db && loaded() ? R.each(db, q, each, ctx) : 0;
 }
 
 int pqdb_files(const pqdb *db, const pqdb_result *r, int (*each)(const char *, const char *, void *), void *ctx)
 {
+    OMXC_PRE(db != NULL && r != NULL && each != NULL);
     return db && loaded() ? R.files(db, r, each, ctx) : -1;
 }
 
 int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class, pqdb_pin *out)
 {
-    return db && loaded() ? R.pin_of(db, r, host, history_class, out) : -1;
+    int st;
+
+    OMXC_PRE(db != NULL && r != NULL && host != NULL && out != NULL);
+    st = db && loaded() ? R.pin_of(db, r, host, history_class, out) : -1;
+    OMXC_POST(st != 1 || (out->verdict == NULL && out->pool == NULL));
+    return st;
 }
 
 int pqdb_no_figures_of(const pqdb *db, const char *format, const char *uri, const char *host, int n,
                        const char *const *path, const char *const *sha256, const char **reason)
 {
-    return db && loaded() ? R.no_figures_of(db, format, uri, host, n, path, sha256, reason) : 0;
+    int got;
+
+    OMXC_PRE(db != NULL && format != NULL && uri != NULL && host != NULL && (n <= 0 || (path != NULL && sha256 != NULL)));
+    got = db && loaded() ? R.no_figures_of(db, format, uri, host, n, path, sha256, reason) : 0;
+    OMXC_POST(got != 1 || reason == NULL || *reason != NULL);
+    return got;
 }
 
 int pqdb_changed(const pqdb *db)
 {
-    return db && loaded() ? R.changed(db) : 0;
+    int changed = db && loaded() ? R.changed(db) : 0;
+
+    OMXC_POST(changed == 0 || changed == 1);
+    return changed;
 }

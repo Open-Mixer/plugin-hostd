@@ -26,6 +26,7 @@ import tempfile
 import threading
 import time
 import types
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", os.path.join(ROOT, "plugin-hostd")))
@@ -145,9 +146,17 @@ S = CHAIN = PROC = None
 
 
 def uri_of(name, lv2):
+    """The address the chain adds a member by.
+
+    PRE: name is a non-empty str (checked); under E2E the variable it reads is set (CHAIN_LV2_URI, or CHAIN_CLAP_URI, or
+         FAULT_CLAP_URI for the member fault), a KeyError naming it otherwise.
+    POST: under E2E that variable's value; else lv2:urn:zyn:<name> for an LV2 member, and for a CLAP one the protocol
+          codec's clap_address("fake", name); nothing is written.
+    """
+    assert isinstance(name, str) and name, "uri_of: a member's name, not %r" % (name,)
     if E2E:
         return os.environ["CHAIN_LV2_URI"] if lv2 else os.environ["FAULT_CLAP_URI" if name == "fault" else "CHAIN_CLAP_URI"]
-    return ("lv2:urn:zyn:%s" if lv2 else "clap:fake#%s") % name
+    return "lv2:urn:zyn:%s" % name if lv2 else clap_address("fake", name)
 
 
 class fake_engine:
@@ -646,10 +655,14 @@ def audio_ports(client, output):
 
 
 def chain_lv2_path():
-    """CHAIN_LV2_PATH, else plugin-hostd's default list (plugin-hostd-protocol's plugin-hostd/search_paths.h)"""
+    """CHAIN_LV2_PATH, else plugin-hostd's default list (plugin-hostd-protocol's plugin-hostd-protocol/search_paths.h).
+    PRE: none.
+    POST: CHAIN_LV2_PATH when set, else the directories of the default list that exist, ':'-joined."""
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "search-paths.py")
-    return os.environ.get("CHAIN_LV2_PATH") or ":".join(subprocess.run(
+    out = os.environ.get("CHAIN_LV2_PATH") or ":".join(subprocess.run(
         [sys.executable, "-I", path, "lv2", "--existing"], capture_output=True, text=True, check=True).stdout.split())
+    assert isinstance(out, str) and "\n" not in out, "one ':'-joined list"
+    return out
 
 
 class reference:

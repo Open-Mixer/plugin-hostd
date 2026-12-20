@@ -11,7 +11,7 @@ set -euo pipefail
 here=$(cd "$(dirname "$0")/.." && pwd)
 t=$(mktemp -d); trap 'rm -rf "$t"' EXIT
 fail=0
-record=include/plugin-hostd/plugin_hostd_vocabulary.h.rendered-with
+record=include/plugin-hostd/vocabulary.h.rendered-with
 mkdir -p "$t/bin" "$t/tree"
 real_pc=$(command -v pkg-config)
 cat > "$t/bin/pkg-config" <<S
@@ -24,7 +24,7 @@ cat > "$t/bin/omx-contract" <<'S'
 #!/bin/bash
 # render: --check reports a drift when $DRIFT=1; a write writes nothing
 case " $* " in
-  *" --check "*) if [ "${DRIFT:-0}" = 1 ]; then echo "omx-contract render --check: plugin_hostd_vocabulary.h differs"; exit 1; fi
+  *" --check "*) if [ "${DRIFT:-0}" = 1 ]; then echo "omx-contract render --check: vocabulary.h differs"; exit 1; fi
                  echo "omx-contract render --target c --check: 1 files byte-identical"; exit 0 ;;
   *) echo "omx-contract render --target c: wrote 1 files"; exit 0 ;;
 esac

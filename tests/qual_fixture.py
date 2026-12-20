@@ -1,88 +1,63 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
-"""Build a qualification store fixture from plugin-qualification-db's schema/qualification.sql.
+"""Build a qualification store fixture for the test builds of the daemon.
 
-Usage: qual_fixture.py <schema.sql> <out.sqlite> [options] [cell ...]
+Usage: qual_fixture.py <out> [options] [cell ...]
 
-The schema is the library's installed DDL (pkg-config --variable=schema plugin-qualification-db), else PQDB_SCHEMA, else the
-checkout's schema/qualification.sql (the Makefile takes it in that order); its fractional reason params and adapter params
-tables are the correction of plugin-db-qualification 1d8b2e2f2, which a cell needs none of: they take no placeholder row.
+The test builds read the store through tests/libpqdb-double.so, a double of plugin-hostd's own <plugin-hostd/pqdb.h>
+(tests/pqdb_double.c; owner ruling 2026-12-17, plugin-hostd#26: neither the build nor the tests of plugin-hostd name a
+package of plugin-qualification-db). The fixture is that double's JSON: what the reader answers, stated, never the
+store's schema. QUAL_FIXTURE_WRITER=<file.py> hands every build to that module's build/build_pins instead (same
+arguments): plugin-qualification-db's CI names its own writer of a real store there, with PQDB_TEST_SONAME naming the
+real reader, and runs these tests as the reader against the daemon.
 
-  --user-version N   PRAGMA user_version (default: the PQDB_SCHEMA_VERSION of the library's own header, the version its
-                     reader reads; 0 is a file that is no store)
-  --bad-word         a record whose mc_arch is in no item of the machine domain, with the word check of it recorded
+  --user-version N   the store's user_version (default: PQDB_SCHEMA_VERSION of include/plugin-hostd/pqdb.h, the version
+                     the reader reads; 0 is a file that is no store)
+  --bad-word         a record whose word no item of its domain holds (the open is refused as word-unknown)
   --pin F,URI,FILE,SHA256,LAYOUT,RATING
                      a record that gives a pin (build_pins) instead of cells: format, the CLAP id or LV2 URI, its one
                      file and that file's digest, its layout (scheme:sha256) and the omx-clap-host verdict's rating
-  --records-at-2     the store as the records package 0.1.4 shipped it, at user_version 2 (as_records_at_2)
   cell               sha256,uri,rate,quantum,median,p95,declared,measured,firstkb,perkb  ("-" is NULL)
 
-A cell is one grid point of one plugin binary (its sha256 is a hex digit or digits repeated to 64 characters) on one host class; its record
-is made once per sha256 and uri. Every column the schema needs and a cell does not name takes a plain placeholder.
+A cell is one grid point of one plugin binary (its sha256 is a hex digit or digits repeated to 64 characters) on one host
+class; its record is made once per sha256 and uri.
 """
+import importlib.util
 import json
 import os
 import re
-import sqlite3
-import subprocess
 import sys
 
-PLACEHOLDER = {"TEXT": "x", "INTEGER": 0, "REAL": 0.0}
-
-
-def schema_path():
-    """The DDL of the store: the installed one (pkg-config --variable=schema plugin-qualification-db), else PQDB_SCHEMA."""
-    try:
-        path = subprocess.run(["pkg-config", "--variable=schema", "plugin-qualification-db"], capture_output=True, text=True,
-                              check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        path = ""
-    return path if path and os.path.exists(path) else os.environ["PQDB_SCHEMA"]
-
-
-def header_path():
-    """The library's header <plugin-qualification-db/pqdb.h>: under the installed includedir (pkg-config), else PQDB_HEADER,
-    else the checkout of it beside this one (the Makefile's PQDB_DIR)."""
-    try:
-        inc = subprocess.run(["pkg-config", "--variable=includedir", "plugin-qualification-db"], capture_output=True, text=True,
-                             check=True).stdout.strip()
-    except (OSError, subprocess.CalledProcessError):
-        inc = ""
-    path = os.path.join(inc, "plugin-qualification-db", "pqdb.h") if inc else ""
-    if path and os.path.exists(path):
-        return path
-    if os.environ.get("PQDB_HEADER"):
-        return os.environ["PQDB_HEADER"]
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    return os.path.join(os.environ.get("PQDB_DIR", os.path.join(root, "..", "plugin-db-qualification")), "include",
-                        "plugin-qualification-db", "pqdb.h")
+DOUBLE_FORMAT = "plugin-hostd/pqdb-double/1"
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 
 def schema_version():
-    """The user_version the library's reader reads: its header's PQDB_SCHEMA_VERSION, never a number kept here (a fixture at 1
-    is refused as schema-other by a reader at 2, plugin-db-qualification 519c68e6c)."""
-    with open(header_path(), encoding="utf-8") as f:
+    """The user_version the reader reads: PQDB_SCHEMA_VERSION of plugin-hostd's own header, never a number kept here: the
+    checkout's, or the installed one PQDB_H names (plugin-hostd-store-tests names plugin-hostd-devel's)"""
+    path = os.environ.get("PQDB_H") or os.path.join(ROOT, "include", "plugin-hostd", "pqdb.h")
+    with open(path, encoding="utf-8") as f:
         m = re.search(r"^#define PQDB_SCHEMA_VERSION (\d+)\b", f.read(), re.M)
     if not m:
-        raise SystemExit("%s declares no PQDB_SCHEMA_VERSION" % header_path())
+        raise SystemExit("%s declares no PQDB_SCHEMA_VERSION" % path)
     return int(m.group(1))
+
+
+def _writer():
+    """The module QUAL_FIXTURE_WRITER names (the reader's own writer of a real store), or None for the double's JSON."""
+    path = os.environ.get("QUAL_FIXTURE_WRITER")
+    if not path:
+        return None
+    spec = importlib.util.spec_from_file_location("qual_fixture_writer", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def sha(letter):
     """The 64-hex sha256 a plugin binary of this letter (or hex digits) has: it repeated up to 64 characters."""
     return (letter * 64)[:64]
-
-
-def fill(db, table, given):
-    """Insert a row of table: the given columns, and a placeholder for every NOT NULL column without a default."""
-    row = dict(given)
-    for _cid, name, kind, notnull, default, _pk in db.execute(f"PRAGMA table_info({table})"):
-        if name not in row and notnull and default is None:
-            row[name] = PLACEHOLDER[kind]
-    cols = ",".join(row)
-    cur = db.execute(f"INSERT INTO {table} ({cols}) VALUES ({','.join('?' * len(row))})", list(row.values()))
-    return cur.lastrowid
 
 
 def num(text):
@@ -91,134 +66,90 @@ def num(text):
     return None if text == "-" else float(text) if "." in text else int(text)
 
 
-def build(schema, out, cells, user_version=None, bad_word=False):
-    """Write the store fixture out from the DDL of schema; cells are sequences of the ten cell fields (strings)."""
-    if user_version is None:
-        user_version = schema_version()
-    db = sqlite3.connect(out)
-    with open(schema, encoding="utf-8") as f:
-        db.executescript(f.read())
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("INSERT INTO store_info (one, user_layer, record_schema, built_from) VALUES (1, 0, ?, ?)",
-               ("plugin-qualify.qualification-record/1", "0" * 40))
-    if bad_word:
-        # the version of the machine domain the store says it was written under: this tree's document's
-        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "contract.d", "machine", "machine.json"),
-                  encoding="utf-8") as f:
-            machine = json.load(f)["info"]["version"]
-        db.execute("INSERT INTO store_domain (domain, version) VALUES ('machine', ?)", (machine,))
-        db.execute("INSERT INTO word_check (tbl, col, domain, item) VALUES ('record', 'mc_arch', 'machine', 'MACHINE_ARCHES')")
-    set_id = fill(db, "record_set", {"host_class": "x86-64", "name": "fixture", "tier": "reference"})
-    plugins, records, ords = {}, {}, {}
-    for letter, uri, rate, quantum, median, p95, declared, measured, first, per in cells:
-        key = (letter, uri)
-        if key not in plugins:
-            plugins[key] = fill(db, "plugin", {"sha256": sha(letter), "format": "clap", "uri": uri})
-            given = {"plugin_id": plugins[key], "set_id": set_id, "host_class": "x86-64", "offer": "default",
-                     "name": uri + "@1", "probe_sha256": sha("0")}
-            if bad_word:
-                given["mc_arch"] = "not-an-arch"
-            records[key] = fill(db, "record", given)
-            ords[key] = 0
-        rid = records[key]
-        fill(db, "cell", {"record_id": rid, "ord": ords[key], "rate": int(rate), "quantum": int(quantum),
-                          "outcome": "probe.ok", "cost_median": num(median), "cost_percentile_p": 95,
-                          "cost_percentile_value": num(p95), "latency_declared_frames": num(declared),
-                          "latency_measured_frames": num(measured), "mem_first_instance_kb": num(first),
-                          "mem_per_instance_kb": num(per)})
-        ords[key] += 1
-        fill(db, "claim", {"record_id": rid, "plugin_id": plugins[key], "offer": "default", "host_class": "x86-64",
-                           "rate": int(rate), "quantum": int(quantum)})
-    db.commit()
-    db.execute(f"PRAGMA user_version = {user_version}")
-    db.commit()
-    db.close()
-
-
-def build_pins(schema, out, records, user_version=None, no_figures=()):
-    """Write a store fixture of records that give pins (docs/pins-from-the-store.md): each record a
-    dict of format, uri (the CLAP id or the LV2 URI), files [(path, sha256)] in byte order of the path (the first is the
-    binary), layout (scheme, sha256), rating (the omx-clap-host verdict's), and optionally measured (1), reasons
-    [(rating, code)], steps [(step, result)], history [(history class, [(host, measured, adjusted)])], unpinnable,
-    host_class (x86-64). One cell, 48000/256, claimed. Written to a
-    temporary file renamed over out, as the store's writer replaces a layer"""
-    if user_version is None:
-        user_version = schema_version()
-    tmp = out + ".new"
-    if os.path.exists(tmp):
-        os.unlink(tmp)
-    db = sqlite3.connect(tmp)
-    with open(schema, encoding="utf-8") as f:
-        db.executescript(f.read())
-    db.execute("PRAGMA foreign_keys = ON")
-    db.execute("INSERT INTO store_info (one, user_layer, record_schema, built_from) VALUES (1, 0, ?, ?)",
-               ("plugin-qualify.qualification-record/1", "0" * 40))
-    set_id = fill(db, "record_set", {"host_class": "x86-64", "name": "fixture", "tier": "reference"})
-    for n, r in enumerate(records):
-        files = r["files"]
-        cls = r.get("host_class", "x86-64")
-        pid = fill(db, "plugin", {"sha256": files[0][1], "format": r["format"], "uri": r["uri"]})
-        rid = fill(db, "record", {"plugin_id": pid, "set_id": set_id, "host_class": cls, "offer": "default",
-                                  "name": "%s@%d" % (r["uri"], n), "probe_sha256": sha("0"), "binary_path": files[0][0],
-                                  "layout_scheme": r["layout"][0], "layout_sha256": r["layout"][1],
-                                  "unpinnable": r.get("unpinnable")})
-        for o, (path, digest) in enumerate(sorted(files)):
-            fill(db, "record_file", {"record_id": rid, "ord": o, "path": path, "sha256": digest})
-        fill(db, "verdict", {"record_id": rid, "ord": 0, "host": "omx-clap-host", "measured": r.get("measured", 1),
-                             "rating": r["rating"], "qualified": 1 if r["rating"] == "suitable" else 0,
-                             "hosting": "isolated", "arm": "run"})
-        for o, (rating, code) in enumerate(r.get("reasons", ())):
-            fill(db, "reason", {"record_id": rid, "verdict_ord": 0, "ord": o, "dimension": "rtSafety", "rating": rating,
-                                "code": code})
-        for o, (step, result) in enumerate(r.get("steps", ())):
-            fill(db, "run_step", {"record_id": rid, "ord": o, "step": step, "result": result})
-        for h, (klass, verdicts) in enumerate(r.get("history", ())):
-            fill(db, "record_history", {"record_id": rid, "ord": h, "host_class": klass, "file": "history", "at": "x", "found": 1})
-            for o, (host, measured, adjusted) in enumerate(verdicts):
-                fill(db, "history_verdict", {"record_id": rid, "history_ord": h, "ord": o, "host": host, "measured": measured,
-                                             "adjusted": adjusted, "move": "demote", "reason": "history.crashed"})
-        fill(db, "cell", {"record_id": rid, "ord": 0, "rate": 48000, "quantum": 256, "outcome": "probe.ok"})
-        fill(db, "claim", {"record_id": rid, "plugin_id": pid, "offer": "default", "host_class": cls, "rate": 48000,
-                           "quantum": 256})
-    # a quick check that ran and ended with no figures: (format, uri, host, reason, [(path, sha256)])
-    for fmt, uri, host, reason, files in no_figures:
-        nf = fill(db, "no_figures", {"format": fmt, "uri": uri, "host": host, "reason": reason, "at": "2026-11-28T00:00:00Z"})
-        for o, (path, digest) in enumerate(sorted(files)):
-            fill(db, "no_figures_file", {"nf_id": nf, "ord": o, "path": path, "sha256": digest})
-    db.commit()
-    db.execute(f"PRAGMA user_version = {user_version}")
-    db.commit()
-    db.close()
+def _write(out, doc):
+    """The fixture written to a temporary file renamed over out, as the store's writer replaces a layer."""
+    tmp = out + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(doc, f, indent=1, sort_keys=True)
     os.replace(tmp, out)
 
 
-# the domains of a records base the migration of 2 to 4 needs: it adds word_check rows of plugin-db and qualification,
-# which reference their store_domain rows (records-db.py names hosting, machine and probe too; the test build's contract
-# tree holds these two)
-RECORDS_DOMAINS = (("plugin-db", "0.1.0"), ("qualification", "0.1.2"))
+def _doc(user_version, bad_word=False):
+    return {"double": DOUBLE_FORMAT, "user_version": schema_version() if user_version is None else user_version,
+            "word_unknown": bool(bad_word), "results": [], "records": [], "no_figures": []}
 
 
-def as_records_at_2(path):
-    """The store at `path` as the records package 0.1.4 shipped it (plugin-db-qualification#122): its domains named, and
-    the DDL of user_version 2, without what 3 and 4 added (the no_figures tables and their word_check rows,
-    record_file.scheme); every digest the whole file's (file/1), as 2 knew no other"""
-    db = sqlite3.connect(path)
-    db.execute("PRAGMA foreign_keys = OFF")
-    db.executemany("INSERT OR IGNORE INTO store_domain VALUES (?, ?)", RECORDS_DOMAINS)
-    db.execute("DROP TABLE IF EXISTS no_figures_file")
-    db.execute("DROP TABLE IF EXISTS no_figures")
-    db.execute("DELETE FROM word_check WHERE tbl = 'no_figures'")
-    db.execute("ALTER TABLE record_file DROP COLUMN scheme")
-    db.commit()
-    db.execute("PRAGMA user_version = 2")
-    db.commit()
-    db.close()
+def _key(r):
+    """The reader's key order: the shadow key, then the grid point."""
+    return (r["sha256"], r["format"], r["uri"], r["offer"], r["host_class"], r["rate"], r["quantum"])
+
+
+def build(out, cells, user_version=None, bad_word=False):
+    """Write the fixture out: cells are sequences of the ten cell fields (strings), one record per sha256 and uri."""
+    w = _writer()
+    if w:
+        return w.build(out, cells, user_version=user_version, bad_word=bad_word)
+    doc = _doc(user_version, bad_word)
+    records = {}
+    for letter, uri, rate, quantum, median, p95, declared, measured, first, per in cells:
+        key = (letter, uri)
+        if key not in records:
+            records[key] = len(doc["records"])
+            doc["records"].append({"files": [], "unpinnable": 0, "verdicts": {}, "steps": {}, "history": []})
+        median, p95, declared, measured, first, per = map(num, (median, p95, declared, measured, first, per))
+        r = {"layer": "base", "sha256": sha(letter), "format": "clap", "uri": uri, "offer": "default",
+             "host_class": "x86-64", "set": "fixture", "rate": int(rate), "quantum": int(quantum), "outcome": "probe.ok",
+             "record": records[key], "depth": "full"}
+        if median is not None and p95 is not None:
+            r.update(has_cost=1, cost_median_ns=median, cost_p=95, cost_p_ns=p95)
+        if measured is not None or declared is not None:
+            r.update(has_latency=1, latency_frames=measured if measured is not None else declared)
+        if first is not None and per is not None:
+            r.update(has_memory=1, mem_first_kb=first, mem_per_instance_kb=per)
+        doc["results"].append(r)
+    doc["results"].sort(key=_key)
+    _write(out, doc)
+    return None
+
+
+def build_pins(out, records, user_version=None, no_figures=()):
+    """Write a fixture of records that give pins (docs/pins-from-the-store.md): each record a dict of format, uri (the
+    CLAP id or the LV2 URI), files [(path, sha256)] (the first is the binary), layout (scheme, sha256), rating (the
+    omx-clap-host verdict's), and optionally measured (1), reasons [(rating, code)], steps [(step, result)], history
+    [(history class, [(host, measured, adjusted)])], unpinnable, host_class (x86-64). One cell, 48000/256. no_figures:
+    the quick checks that ended with no figures, (format, uri, host, reason, [(path, sha256)])"""
+    w = _writer()
+    if w:
+        return w.build_pins(out, records, user_version=user_version, no_figures=no_figures)
+    doc = _doc(user_version)
+    for r in records:
+        files = r["files"]
+        doc["records"].append({
+            "files": [list(f) for f in sorted(files)],
+            "unpinnable": 1 if r.get("unpinnable") else 0,
+            "verdicts": {"omx-clap-host": {"rating": r["rating"], "measured": r.get("measured", 1),
+                                           "reasons": [list(x) for x in r.get("reasons", ())]}},
+            "steps": dict(r.get("steps", ())),
+            "history": [[klass, [[host, adjusted] for host, _measured, adjusted in verdicts]]
+                        for klass, verdicts in r.get("history", ())]})
+        doc["results"].append({
+            "layer": "base", "sha256": files[0][1], "format": r["format"], "uri": r["uri"], "offer": "default",
+            "host_class": r.get("host_class", "x86-64"), "set": "fixture", "binary_path": files[0][0],
+            "layout_scheme": r["layout"][0], "layout_sha256": r["layout"][1],
+            "unpinnable": 1 if r.get("unpinnable") else 0, "rate": 48000, "quantum": 256, "outcome": "probe.ok",
+            "record": len(doc["records"]) - 1, "depth": "full"})
+    doc["results"].sort(key=_key)
+    for fmt, uri, host, reason, files in no_figures:
+        doc["no_figures"].append({"format": fmt, "uri": uri, "host": host, "reason": reason,
+                                  "files": [list(f) for f in sorted(files)]})
+    _write(out, doc)
+    return None
 
 
 def main(argv):
     """Build the fixture the arguments name."""
-    schema, out, rest = argv[1], argv[2], argv[3:]
-    version, bad_word, cells, pins, at_2 = None, False, [], [], False
+    out, rest = argv[1], argv[2:]
+    version, bad_word, cells, pins = None, False, [], []
     while rest:
         arg = rest.pop(0)
         if arg == "--user-version":
@@ -229,16 +160,12 @@ def main(argv):
             fmt, uri, path, digest, layout, rating = rest.pop(0).split(",")
             scheme, _, lsha = layout.partition(":")
             pins.append({"format": fmt, "uri": uri, "files": [(path, digest)], "layout": (scheme, lsha), "rating": rating})
-        elif arg == "--records-at-2":
-            at_2 = True
         else:
             cells.append(arg.split(","))
     if pins:
-        build_pins(schema, out, pins, version)
+        build_pins(out, pins, version)
     else:
-        build(schema, out, cells, version, bad_word)
-    if at_2:
-        as_records_at_2(out)
+        build(out, cells, version, bad_word)
 
 
 if __name__ == "__main__":

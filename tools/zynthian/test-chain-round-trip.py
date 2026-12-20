@@ -30,6 +30,7 @@ import math
 import operator
 import os
 import sys
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _spec = importlib.util.spec_from_file_location("test_chain", os.path.join(HERE, "test-chain.py"))
@@ -42,9 +43,9 @@ TRIM_DB, CEILING_DB, DELAY_MS, MIX = 12.0, -6.0, 10, 0.5
 # (uri, the parameters as Zynthian writes them: symbol=value, each said as param_set by the engine)
 MEMBERS = {
     # parameter 1 trimDb, 40 compOn (omx-plugins plugins/omx-strip/generated/omx_strip_params.h)
-    "strip": ("clap:%s/omx-strip.clap#org.openmixer.strip" % CLAP_DIR, [("1", TRIM_DB), ("40", 0)]),
+    "strip": (clap_address("%s/omx-strip.clap" % CLAP_DIR, "org.openmixer.strip"), [("1", TRIM_DB), ("40", 0)]),
     # parameter 0 ceilingDb
-    "limiter": ("clap:%s/omx-limiter.clap#org.openmixer.limiter" % CLAP_DIR, [("0", CEILING_DB)]),
+    "limiter": (clap_address("%s/omx-limiter.clap" % CLAP_DIR, "org.openmixer.limiter"), [("0", CEILING_DB)]),
     "delay": ("lv2:urn:openmixer:delay", [("fxDelayTime", DELAY_MS), ("fxDelayFeedback", 0), ("mix", MIX)]),
 }
 DECLARED = ["strip", "limiter", "delay"]

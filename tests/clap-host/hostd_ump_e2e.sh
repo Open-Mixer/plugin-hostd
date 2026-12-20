@@ -16,7 +16,7 @@
 # PLUGIN_HOSTD          the daemon
 # OMX_CLAP_HOST         omx-clap-host (default the one on PATH)
 # OMX_CLAP_HOST_TESTS   omx-clap-host-tests' directory (default /usr/libexec/omx-clap-host/tests)
-# PHD_READY_LINE        the daemon's ready line (plugin-hostd/protocol.h; the Makefile passes it)
+# PHD_READY_LINE        the daemon's ready line (plugin-hostd-protocol/surface.h; the Makefile passes it)
 # JACK2_LIBDIR          a directory put first on LD_LIBRARY_PATH holding links to jack2's libjack.so.0 and libjackserver.so.0 alone, where the default
 #                       libjack is PipeWire's; never /usr/lib64 itself, which would put every installed library before the worker's own
 # JACK_E2E_PORT         the command port (default 5576); the feedback port is the next one

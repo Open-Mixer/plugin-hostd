@@ -5,7 +5,7 @@
 #include <string.h>
 
 #include <plugin-db/pin.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 static int failures;
 

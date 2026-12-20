@@ -7,6 +7,7 @@ import json, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from harness import Daemon, check, run_tests, wait_for
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
@@ -26,7 +27,7 @@ def test(fn):
 def param_ids(count):
     """the first `count` automatable 0..1 travels of the plugin outside its macros (a patch need not move a macro), as
     the scan names them: their CLAP ids in decimal"""
-    scan = json.loads(subprocess.run([PROBE, "describe", "clap:%s#%s" % (SURGE, SURGE_ID)], capture_output=True,
+    scan = json.loads(subprocess.run([PROBE, "describe", clap_address(SURGE, SURGE_ID)], capture_output=True,
                                      text=True, timeout=120, check=True).stdout)
     travels = [c for c in scan["controls"] if c.get("kind") == "travel" and c.get("automatable")
                and c["travel"]["min"] == 0 and c["travel"]["max"] == 1 and c.get("group") != ["Macros"]]

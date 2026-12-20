@@ -1,0 +1,7 @@
+# Every site that writes this repository's version, one per line (the format is in Open-Mixer/.github's
+# actions/version-sites/check.sh). ONE list, two readers: the CI job "the version agrees everywhere it is written" and
+# ops devel-bump.py, which moves every site of a raise in the same edit and refuses one that does not name the old version.
+packaging/plugin-hostd.spec	^Version:[ \t]*([0-9]+\.[0-9]+\.[0-9]+)[ \t]*$
+debian/changelog	^plugin-hostd \(([0-9]+\.[0-9]+\.[0-9]+)([~+]git[^)]*)?\) .*$
+# Generated from the spec at build, so never listed: src/main.c VERSION (-DVERSION) and the man pages .TH (@VERSION@,
+# written in by install_man and docs-site).

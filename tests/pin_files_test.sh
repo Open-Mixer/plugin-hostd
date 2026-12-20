@@ -5,7 +5,7 @@
 # plugin-hostd --pin-files <uri>: the files a pin of the plugin holds, as an add collects them (pins_check). A copy of
 # the LV2 fixture bundle whose manifest also names a presets file for the plugin, as mda Piano's and Surge XT's do: the
 # presets file is listed, the bundle's file named for another plugin only is not, a plugin in no bundle exits 1 with
-# its reason, and a CLAP uri lists its .clap file. plugin-qualify takes the list from here (plugin-qualify#228).
+# its reason, and a CLAP uri lists its .clap file. plugin-qualify takes the list from here (plugin-qualification#228).
 set -u
 daemon=${1:-./plugin-hostd}
 here=$(cd "$(dirname "$0")" && pwd)
@@ -162,7 +162,7 @@ file gui/sub.so"
 # a plugin whose lv2:binary is in the file its manifest links (rdfs:seeAlso), as eq10q's sapistaEQv2.lv2 and
 # lv2-stereo-mixer write it on Zynthian, with a GTK UI bridge bundle earlier in the path whose manifest names the plugin
 # too and holds a ui:binary (KXStudio's lv2-gtk-ui-bridge.lv2): the plugin's own bundle is the root, the UI bundle is
-# no candidate, and the binary the linked file names is listed (plugin-qualify#274: 20 records refused
+# no candidate, and the binary the linked file names is listed (plugin-qualification#274: 20 records refused
 # binary-not-in-files, their pins holding the bridge's manifest or no binary)
 mkdir -p "$work/lv2a/a-ui-bridge.lv2" "$work/lv2b/sapista-fixture.lv2"
 cat > "$work/lv2a/a-ui-bridge.lv2/manifest.ttl" <<'TTL'

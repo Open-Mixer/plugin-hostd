@@ -25,7 +25,7 @@
 #include <string.h>
 #include <unistd.h>
 
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 #include "fsutil.h"
 #include "writer.h"

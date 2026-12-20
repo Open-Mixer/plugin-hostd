@@ -24,13 +24,13 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <host-errors.h>
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/errors.h>
+#include <plugin-hostd-protocol/surface.h>
+#include <omx-contract/check.h>
 
 #include "formats.h"
 #include "pins.h"
 
-#define CLAP_PREFIX "clap:"
 #define LV2_PREFIX  "lv2:"
 
 static const char *clap_worker(const conf_t *conf)
@@ -91,30 +91,31 @@ static int bundle_object(const char *dir, char *object, size_t size)
     return snprintf(object, size, "%s", n_clap ? clap : so) >= (int)size ? -1 : 0;
 }
 
-/* clap:<path>#<id>: the .clap file is what a host loads, and a pin holds the files beside it that it names */
+/* clap:<path>#<id>: the .clap file is what a host loads, and a pin holds the files beside it that it names. The address
+ * is read by the protocol's codec (phd_clap_address_parse: the path decoded, the id after the last '#'). */
 int clap_pin_collect(const char *uri, const char *search, char *root, size_t size, names_t *files)
 {
-    const char *path = uri + strlen(CLAP_PREFIX), *hash = strrchr(path, '#'), *slash;
-    size_t len = hash ? (size_t)(hash - path) : strlen(path);
-
-    char encoded[PATH_MAX];
+    char path[PATH_MAX], *slash;
+    const char *id;
 
     (void)search;
-    snprintf(encoded, sizeof(encoded), "%.*s", (int)len, path);
-    slash = strrchr(encoded, '/');
+    OMXC_PRE(uri != NULL && root != NULL && size > 0 && files != NULL);
+    if (phd_clap_address_parse(uri, path, sizeof(path), &id) != 0)
+        return pin_refuse(uri, uri, "is not a percent-encoded path");
+    slash = strrchr(path, '/');
     if (!slash)
-        return pin_refuse(uri, encoded, "is not a path");
+        return pin_refuse(uri, path, "is not a path");
     /* the pin holds the file name as one word, percent-encoded (PHD_PIN_PATH_ESCAPE) whether the uri wrote it encoded or
      * as it is ("Surge XT.clap" is Surge%20XT.clap); the directory is the one the host opens */
     {
         char name[PATH_MAX], word[PATH_MAX * 3];
 
-        if (phd_pin_path_decode(slash + 1, name, sizeof(name)) != 0 ||
-            phd_pin_path_encode(name, word, sizeof(word)) != 0)
+        snprintf(name, sizeof(name), "%s", slash + 1);
+        if (phd_pin_path_encode(name, word, sizeof(word)) != 0)
             return pin_refuse(uri, slash + 1, "is not a percent-encoded file name");
-        encoded[slash - encoded] = '\0';
-        if (phd_pin_path_decode(encoded, root, size) != 0)
-            return pin_refuse(uri, encoded, "is not a percent-encoded path");
+        *slash = '\0';
+        if ((size_t)snprintf(root, size, "%s", path) >= size)
+            return pin_refuse(uri, path, "is not a percent-encoded path");
         {
             /* a directory bundle: the pin holds the object inside it, as <bundle>/<object> */
             char dir[PATH_MAX * 2], object[NAME_MAX + 1], oword[PATH_MAX * 3];
@@ -137,28 +138,25 @@ int clap_pin_collect(const char *uri, const char *search, char *root, size_t siz
     }
 }
 
+/* the .clap file of an address, its path decoded by the protocol's codec; an absolute path only */
 int clap_binary(const char *uri, const char *search, char *path, size_t size)
 {
-    const char *file = uri + strlen(CLAP_PREFIX), *hash = strrchr(file, '#');
-    size_t len = hash ? (size_t)(hash - file) : strlen(file);
-    char encoded[PATH_MAX];
+    const char *id;
 
     (void)search;
-    if (strncmp(uri, CLAP_PREFIX, strlen(CLAP_PREFIX)) || !len || file[0] != '/' || len >= sizeof(encoded))
-        return -1;
-    snprintf(encoded, sizeof(encoded), "%.*s", (int)len, file);
-    return phd_pin_path_decode(encoded, path, size) == 0 ? 0 : -1;
+    OMXC_PRE(uri != NULL && path != NULL && size > 0);
+    return phd_clap_address_parse(uri, path, size, &id) == 0 && path[0] == '/' ? 0 : -1;
 }
 
+/* the worker's word: the address with its path decoded and its id (phd_clap_address_plain), an absolute path only */
 int clap_plain_target(const char *uri, char *out, size_t size)
 {
     char path[PATH_MAX];
-    const char *hash = strrchr(uri, '#');
 
-    if (clap_binary(uri, NULL, path, sizeof(path)) != 0 || !hash ||
-        snprintf(out, size, CLAP_PREFIX "%s%s", path, hash) >= (int)size)
+    OMXC_PRE(uri != NULL && out != NULL && size > 0);
+    if (clap_binary(uri, NULL, path, sizeof(path)) != 0)
         return -1;
-    return 0;
+    return phd_clap_address_plain(uri, out, size);
 }
 
 /* The worker opens the path it is given: the percent-encoded form is this daemon's, one word in a pin and on the
@@ -210,7 +208,7 @@ static const format_t g_builtin[] = {
     },
     {
         .name = PHD_FORMAT_CLAP,
-        .prefix = CLAP_PREFIX,
+        .prefix = PHD_CLAP_URI_PREFIX,
         .strip_prefix = 0,
         .fallback = 0,
         .worker = clap_worker,

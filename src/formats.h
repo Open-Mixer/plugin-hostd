@@ -109,7 +109,8 @@ typedef struct FORMAT_T {
  * @param size the room in out
  * @return 0; -1 when the uri is no clap: uri of an absolute path with an id, its path is not percent-encoded, or the
  *         result does not fit
- * @pre uri and out are not NULL.
+ * PRE: uri and out are not NULL, size > 0.
+ * POST: 0 with out = phd_clap_address_plain(uri) when clap_binary(uri) is 0 and it fits; -1 otherwise.
  */
 int clap_plain_target(const char *uri, char *out, size_t size);
 
@@ -189,7 +190,10 @@ int format_route(const conf_t *conf, int format, const char *uri);
  * @param size the room in root
  * @param[in,out] files the names of the files the pin holds, added to
  * @return SUCCESS, a pin refusal with the reason on stderr, or a memory refusal
- * @pre uri starts with clap: (it is not checked); root and files are not NULL.
+ * PRE: uri, root and files are not NULL, size > 0 (that uri is a clap: address is not a PRE: one that is not is refused).
+ * POST: SUCCESS with root = the decoded directory of the .clap and one percent-encoded word added to files (the file,
+ *       or \<bundle\>/\<object\> of a directory bundle); else a pin refusal (stderr) or ERR_MEMORY_ALLOCATION, files then
+ *       holding no new name.
  */
 int clap_pin_collect(const char *uri, const char *search, char *root, size_t size, names_t *files);
 
@@ -201,7 +205,8 @@ int clap_pin_collect(const char *uri, const char *search, char *root, size_t siz
  * @param[out] path the file, decoded
  * @param size the room in path
  * @return 0, or -1 when the uri is not an absolute clap: path or the path does not decode
- * @pre uri and path are not NULL.
+ * PRE: uri and path are not NULL, size > 0; search is not read.
+ * POST: 0 exactly when phd_clap_address_parse reads uri into path and path is absolute; nothing else is written.
  */
 int clap_binary(const char *uri, const char *search, char *path, size_t size);
 
@@ -370,12 +375,16 @@ const char *lv2_route(const conf_t *conf, const char *uri);
  */
 int lv2_worker_pick(const char *uri, const char *worker);
 /**
- * @brief Reads the hosting.* code an adapter's refusal carries after the error code on its reply line.
+ * @brief Reads the reason an adapter's refusal carries after the error code on its reply line: the hosting.* code and
+ * what the refusal names after it (the required features it does not offer), the whole rest of the line.
  *
- * @param reply the adapter's reply line, "resp \<code\> \<hosting code\>"
- * @param[out] buf the third word of the line; PHD_WORD_NONE when there is none or it does not fit
+ * @param reply the adapter's reply line, "resp \<code\> \<hosting code\> [\<what it names\> ...]"
+ * @param[out] buf the line after the error code, its line end and trailing blanks left out; when it does not fit, its
+ * whole words that do; PHD_WORD_NONE when there is none or not even its first word fits
  * @param size the room in buf
- * @pre reply and buf are not NULL.
+ * PRE: reply and buf are not NULL, size > 0.
+ * POST: buf is NUL-terminated within size: the rest of reply after its first two words, its line end and trailing blanks
+ *       left out, cut back to whole words that fit; PHD_WORD_NONE (cut to size) when nothing is left or fits.
  */
 void lv2_refusal_reason(const char *reply, char *buf, size_t size);
 

@@ -29,7 +29,7 @@
 #include <stdio.h>
 #include <string.h>
 
-#include <plugin-hostd/protocol.h>
+#include <plugin-hostd-protocol/surface.h>
 
 /** @brief the size, in bytes with its NUL, of a string setting of size word */
 #define CONF_SIZE_word 32
@@ -85,10 +85,15 @@ void conf_defaults(conf_t *conf);
  * @return 0; -1 for a missing required file or a bad setting, with the reason on stderr.
  */
 int conf_load(conf_t *conf, const char *path, int required);
-/** @brief appends lv2_extra to lv2_path, so it is searched after it; once, after the file
+/** @brief appends lv2_extra to lv2_path, so it is searched after it, and puts each ~ folder of lv2_path under $HOME
+ * (the declared default names lilv's ~/.lv2); once, after the file
+ *
+ * PRE: conf is not NULL, and its lv2_path and lv2_extra are NUL-terminated within their arrays.
+ * POST: 0 with lv2_path = lv2_path[:lv2_extra] (the ':' only between two non-empty lists) and each ~ folder under $HOME;
+ *       -1 with the reason on stderr when that does not fit lv2_path, lv2_path then holding the list before the expansion.
  *
  * @param[in,out] conf the settings.
- * @return 0; -1 when the two together do not fit lv2_path, with the reason on stderr.
+ * @return 0; -1 when the two together, or the expanded list, do not fit lv2_path, with the reason on stderr.
  */
 int conf_merge_extra(conf_t *conf);
 

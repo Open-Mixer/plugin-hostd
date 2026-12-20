@@ -28,6 +28,7 @@ import sys
 import tempfile
 import time
 import hashlib
+from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 POOL_ID = "org.omx-clap-host.test.pool"
 GAIN_ID = "org.omx-clap-host.test.passthrough"
@@ -153,8 +154,8 @@ def main():
     os.makedirs(clap_dir)
     for f in (pool_clap, gain_clap):
         os.symlink(f, os.path.join(clap_dir, os.path.basename(f)))
-    pool_uri = "clap:%s#%s" % (os.path.join(clap_dir, os.path.basename(pool_clap)), POOL_ID)
-    gain_uri = "clap:%s#%s" % (os.path.join(clap_dir, os.path.basename(gain_clap)), GAIN_ID)
+    pool_uri = clap_address(os.path.join(clap_dir, os.path.basename(pool_clap)), POOL_ID)
+    gain_uri = clap_address(os.path.join(clap_dir, os.path.basename(gain_clap)), GAIN_ID)
     lay = layouts(host, (pool_uri, gain_uri), tmp)
 
     conf = os.path.join(tmp, "ph.conf")

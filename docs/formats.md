@@ -6,7 +6,7 @@ plugin-hostd turns what a CLAP or LV2 plugin states about itself into a `scanned
 
 | Layer | What | Where |
 |---|---|---|
-| L1 description | one mapping table per format, data: every field a scan reads, mapped to a descriptor word, carried in the extension bag, or dropped by a named decision | the domain `plugin-hostd/clap` (`contract.d/plugin-hostd/clap/clap.json`, `PLUGIN_HOSTD_CLAP_MAP`) and the domain `plugin-hostd/lv2` (`PLUGIN_HOSTD_LV2_MAP`), each item an `x-kind` `map` (omx-contract's mapping-table kind), one row per source field |
+| L1 description | one mapping table per format, data: every field a scan reads, mapped to a descriptor word, carried in the extension bag, or dropped by a named decision | omx-clap's domain `omx-clap/clap` (omx-clap's `contract.d/omx-clap/clap/clap.json`, `OMX_CLAP_CLAP_MAP`) and its domain `omx-clap/lv2` (`OMX_CLAP_LV2_MAP`), installed by omx-clap-contract, each item an `x-kind` `map` (omx-contract's mapping-table kind), one row per source field |
 | L2 transforms | a closed list of named functions, each with its inverse, which a table names and never defines | `src/transforms.h` (`TRANSFORMS(X)`), `src/transforms.c` |
 | L3 runtime | the field dump of one plugin, read as a host reads it | omx-clap-core's `omx-clap-scan --fields` |
 
@@ -17,14 +17,18 @@ is the proof.
 
 ## The tables
 
-Each table is a domain of the contract directory (`docs/contract-dir.md` of omx-contract, Domains): `plugin-hostd/clap` and
-`plugin-hostd/lv2`, named by their item's prefix, installed by `make install` (`install_vocabulary_domains`, with
-omx-contract-devel's `install-contract-dir.sh --domain`) to `<contractdir>/plugin-hostd/<format>/<format>.json`, beside the
-domains `plugin-hostd/grouping` and `plugin-hostd/history`. The daemon's verbs are the domain `plugin-hostd-protocol`
+Each table is a domain of the contract directory (`docs/contract-dir.md` of omx-contract, Domains): `omx-clap/clap` and
+`omx-clap/lv2`, named by their item's prefix, owned by omx-clap beside the scanner whose dump they read (owner ruling
+2026-12-17: they were this tree's `plugin-hostd/clap` and `plugin-hostd/lv2` until 0.26.0, and moved so that omx-plugins'
+generators read them with no edge to plugin-hostd). omx-clap's `make install-contract` installs them (omx-contract-devel's
+`install-contract-dir.sh --domain`) to `<contractdir>/omx-clap/<format>/<format>.json`, the path `plugin-hostd-probe
+describe` reads when no `--table` is given, and omx-clap-contract is their one package: plugin-hostd-contract ships
+none of them (`tests/format_domains.py`). This page stays their law: a row changes here first, then in omx-clap. The
+daemon's verbs are the domain `plugin-hostd-protocol`
 (`<contractdir>/plugin-hostd-protocol/plugin-hostd-protocol.json`), which plugin-hostd-protocol ships under its own name.
 The document is a domain header (`$id`
-`https://openmixer.org/contract/plugin-hostd/<format>`, `info.version`, `x-owner plugin-hostd`, `x-stability`) over one
-item, `PLUGIN_HOSTD_<FORMAT>_MAP`, of `x-kind` `map` (omx-contract `docs/contract-dir.md`, Domains; the kind ruled for a
+`https://openmixer.org/contract/omx-clap/<format>`, `info.version`, `x-owner omx-clap`, `x-stability`) over one
+item, `OMX_CLAP_<FORMAT>_MAP`, of `x-kind` `map` (omx-contract `docs/contract-dir.md`, Domains; the kind ruled for a
 mapping table by the owner on 2026-11-23, decision 1 of plugin-hostd#215, omx-contract#191): its `description` is the
 table's doc, its `x-format` the format, and its `oneOf` one row per source field, in the table's order: `const` and
 `title` the source field, `x-code` its place, what it covers (`x-term` or `x-from`), its class (`x-word`, `x-extension`
@@ -33,17 +37,13 @@ or `x-dropped`) and its `description` the row's doc. That item is what `plugin-h
 `render --with-domain` rebuilds, byte for byte, as the data form's `formatMap` (`{ kind, format, rows }`, the row keys
 `term`, `from`, `word`, `extension`, `dropped`, `doc`); this page names a row's parts by those data-form keys. The one `MANIFEST.json` of `<contractdir>/plugin-hostd/`
 (`make install-contract`) names no file and the top-level domains this tree owns; it is what tells omx-contract's reader that
-`<contractdir>/plugin-hostd/` holds domains. No copy of the tables stays under `plugin-hostd/formats/`. The noarch package plugin-hostd-contract
-(`plugin-hostd-contract` on Debian too) ships them, and a program that reads them at run time requires it.
-It requires omx-contract 3.2.0 or later (`Requires`, Debian `Depends`): the tables live in omx-contract's contract
-directory and are read against its schema, and 3.2.0 is the first whose source field takes an index
-(`omx_clap_panel_display.meter_ids[0]`), so an older omx-contract never sits beside a table it refuses.
+`<contractdir>/plugin-hostd/` holds domains. No copy of the tables stays under `plugin-hostd/formats/` or
+`plugin-hostd/<format>/`. The noarch package omx-clap-contract (the same name on Debian) ships them, and a program that
+reads them at run time requires it: plugin-hostd does (`Requires`, Debian `Depends`), since describe reads them.
 
-`make check-contract-dir` installs the package and the domains into a staging directory and runs `omx-contract validate` over it
-together with the installed contract directory (omx-contract's own tables, omx-clap-core's): red on any table the
-installed schema refuses, and red, never a skip, when the `omx-contract` command is absent. The coverage test below
-walks the schema for the words only, never for the row keys; this gate reads every key as a reader of the installed
-directory does.
+This tree's tests read the installed tables (`tests/format_tables.py`: `<contractdir>/omx-clap/`, or `FORMAT_TABLES_DIR`
+naming an omx-clap checkout's `contract.d/omx-clap`), and `tests/format_coverage.py` holds every row of them against the
+installed schema and the owners' terms. omx-clap's `make test-fields` holds every field its scanner writes to a row.
 
 A table's `rows` are keyed by the source field, and each row has exactly one class:
 
@@ -231,6 +231,9 @@ What the tables leave to `describe`:
 - an LV2 travel that states both `lv2:integer` (stepped) and `pprops:logarithmic` (log) is `log`, whatever order the
   dump lists them in;
 - an LV2 output control is `readonly`; an LV2 port that reports latency (`lv2:latency`) is no control;
+- a `travel` that states no minimum or no maximum (both optional in LV2: eq10q's gate states neither on its
+  `out_vu_ctl` meter) is no control: it is left out of `controls`, named on stderr, and the rest of the descriptor is
+  written, one entry never costing the plugin its descriptor;
 - consecutive LV2 audio ports of one direction, role and group are one port, its `channels` their count, its layout
   `mono` or `stereo` by that count;
 - a CLAP port that is not main is `aux`; a control's `unit` is `unknown` when no row sets it, its `scale` `unknown`
@@ -268,7 +271,9 @@ What the tables leave to `describe`:
 - the bag holds a field's one value as it is, two or more as a list;
 - a plugin no feature of which maps is an `audio-effect`; an LV2 plugin's `id` and `uri` are the URI asked for;
 - the links a scanned descriptor needs (`source.from`): a CLAP descriptor's own, `<file>#clap_entry`; each LV2
-  control's, `<data file>#<symbol>`, from the row of `clap_entry` and of `rdfs:seeAlso`; a character a link cannot hold
+  control's, `<data file>#<symbol>`, from the row of `clap_entry` and of `rdfs:seeAlso`; an LV2 plugin whose
+  bundle's `manifest.ttl` describes it whole names no `rdfs:seeAlso` (DrumGizmo), and its data file is then
+  `<bundle directory>/manifest.ttl`, the bundle its `lv2:binary` is in (no binary in a bundle: refused); a character a link cannot hold
   becomes `_`; `instrument` is written when the features hold it, `polyphonic` when it states more than one voice; `latency`
   is always written, `reports` false when no row sets it.
 - a word of a table that `describe` does not write is refused with the table: a new word is code here first.

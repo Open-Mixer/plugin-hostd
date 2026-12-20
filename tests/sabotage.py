@@ -17,14 +17,13 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
-# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging or a workflow and runs tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
+# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging, a workflow or the scan itself and runs the tree's tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
 # "vocabulary" breaks the probe schema, its template or a copy of omx-contract's omx-vocabulary.schema.json and runs
-# tests/vocabulary_derived.py; "presetschema" breaks
-# protocol/preset.schema.json and runs tests/preset_format.py; "pool" breaks tests/sabotage_pool.py or the port range of
+# tests/vocabulary_derived.py; "pool" breaks tests/sabotage_pool.py or the port range of
 # tests/harness.py and runs tests/sabotage_pool_test.py; "placement" breaks src/placement.c and runs tests/placement_test.c;
 # "timing" breaks how tests/harness.py reads the load, or a timing proof of tests/daemon_test.py, and runs
 # tests/timing_load_test.py (ruling 2026-11-11: a timing proof warns on a loaded node and fails on a quiet one)
-# The declared protocol is plugin-hostd-protocol's. An arm that breaks one of its headers (include/plugin-hostd/ and a
+# The declared protocol is plugin-hostd-protocol's. An arm that breaks one of its headers (include/plugin-hostd-protocol/ and a
 # name of PROTOCOL_HEADERS below) breaks a copy of the installed headers in the arm's tree, which -Iinclude finds before
 # the installed ones (tests/declared.py, overlay); an arm that breaks the domain plugin-hostd-protocol (the words of the protocol) breaks a copy of the
 # installed document, protocol-data/contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json, and renders it into that copy, as plugin-hostd-protocol renders it.
@@ -53,7 +52,7 @@ def protocol_overlay(tree, path):
         shutil.copy(declared.domain_json(), os.path.join(tree, PROTOCOL_VERBS))
         declared.render_overlay(tree, os.path.join(tree, PROTOCOL_VERBS))
         return True
-    if path.startswith("include/plugin-hostd/") and os.path.basename(path) in PROTOCOL_HEADERS:
+    if path.startswith("include/plugin-hostd-protocol/") and os.path.basename(path) in PROTOCOL_HEADERS:
         declared.overlay(tree)
         return True
     return False
@@ -84,7 +83,7 @@ SABOTAGE = [
     ('a worker killed at rpc_timeout_ms is said without its threads', 'src/proc.c',
      '    say_threads(worker, sizeof(worker), task);\n', '    worker[0] = \'\\0\';\n',
      'pool_in_flight_command_names_the_culprit_and_the_pool_stays_a_pool'),
-    # a plugin the rack's chain cannot hold runs own, never lost (omx-clap-core#299)
+    # a plugin the rack's chain cannot hold runs own, never lost (omx-clap#299)
     ('a plugin the chain refuses is lost again', 'src/supervisor.c',
      '    if (resp_code(reply) < 0 && g_chain_refusal)\n        reply = chain_refused_own(uri, id, client, reply, &d);\n', '',
      'a_plugin_the_racks_chain_cannot_hold_runs_own_and_the_reply_says_why'),
@@ -121,6 +120,31 @@ SABOTAGE = [
     ('a pool counts one audio thread for all its instances', 'src/supervisor.c',
      '    return w->ninst > 0 ? w->ninst : 1;\n', '    return 1;\n',
      'a_pool_counts_one_audio_thread_per_instance'),
+    # the planner gates (plugin-hostd#22): one arm per gate, each red at its own check
+    ('gate 1: a rack chain started by a CLAP member stays on the clap row, an LV2 member after it is refused (-501)',
+     'src/supervisor.c', '        w = worker_new(chain_start_row(fmt), place);\n', '        w = worker_new(fmt, place);\n',
+     'planner_gate_cvp16'),
+    ('the adapter row\'s chain starts in the whole search path, the LV2 member joins a world its pin does not hold in',
+     'src/supervisor.c', '    world = n || uri || w->ninst ? f->narrow_world(&g_conf, dir, uris, n) : NULL;\n',
+     '    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;\n',
+     'auto_places_a_rack_of_clap_and_lv2_members_of_one_program_in_one_worker_as_chain_does'),
+    ('gate 3: auto runs each member of a rack in a worker of its own', 'src/supervisor.c',
+     '        else if (safety || perf || rack < 0)\n            snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);\n',
+     '        else if (1)\n            snprintf(d->placed, sizeof(d->placed), "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);\n',
+     'planner_gate_cvc16'),
+    ('gate 3: every member auto places opens a segment of the rack, and a rack\'s segments never share a worker',
+     'src/supervisor.c',
+     '        if (rack_tail_full(rack, fmt))\n            seg = rack_segment_new(rack);\n',
+     '        if (1)\n            seg = rack_segment_new(rack);\n',
+     'planner_gate_tp10'),
+    ('gates 1 and 3: auto reads no isolation verdict and places an isolated member chain (its apply refuses it, -501)', 'src/supervisor.c',
+     '        case PLANNER_REASON_REFUSED:\n        case PLANNER_REASON_VERDICT_ISOLATED:\n            safety = 1;\n',
+     '        case PLANNER_REASON_REFUSED:\n            safety = 1;\n',
+     'planner_gate_grp16'),
+    ('gate 4: an auto add of a rack takes 2.5 s', 'src/supervisor.c',
+     '    sup_pins_poll();\n    decide(fwd, fmt, request, by, rack, &d);\n',
+     '    sup_pins_poll();\n    usleep(2500000);\n    decide(fwd, fmt, request, by, rack, &d);\n',
+     'planner_gate_grp16'),
     # pinned LV2 plugins in a shared worker whose world grows by each member (plugin-hostd#421)
     ('a placement is decided before the store gives the plugin its pin', 'src/supervisor.c',
      '        pins_resolve(format_at(fmt), fwd, search_of(fmt));\n', '',
@@ -203,7 +227,7 @@ SABOTAGE = [
      "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) ",
      "SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) ", "make sabotage builds every fixture", "fixtures"),
     ("the guards' matrix drops its last shard", ".github/workflows/ci.yml", "'[0, 1, 2, 3, 4]'", "'[0, 1, 2, 3]'",
-     "the sabotage shards off a pull request are cells 1 .. n", "ciguards"),
+     "the sabotage shards, on a pull request too, are cells 0 .. n", "ciguards"),
     ("the ready marker is looked for in the first page of the worker's log only", "src/proc.c",
      "while (!found && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
      "while (!found && held == 0 && (n = read(fd, buffer + held, sizeof(buffer) - 1 - held)) > 0)",
@@ -374,8 +398,8 @@ SABOTAGE = [
     ("a worker with no display is left to Qt's default platform", "src/main.c", "    phd_headless_qt();\n", "",
      "a_worker_with_no_display_gives_qt_the_offscreen_platform_and_keeps_the_users"),
     ("a pin is keyed by the uri as written again", "src/pins.c",
-     "    if (len >= sizeof(encoded) || !memchr(path, PHD_PIN_PATH_ESCAPE[0], len))\n",
-     "    if (1)\n", "a_pin_and_an_add_that_spell_a_clap_path_differently_are_one_pin"),
+     "    return phd_clap_address_plain(worker_uri, key, size) == 0 ? key : worker_uri;\n",
+     "    (void)key, (void)size;\n    return worker_uri;\n", "a_pin_and_an_add_that_spell_a_clap_path_differently_are_one_pin"),
     ("a clap file's encoded name goes to the worker", "src/formats.c",
      "        .worker_word = clap_worker_word,\n", "",
      "a_clap_file_whose_name_holds_a_space_is_added_pinned_stored_and_described_by_its_percent_encoded_path"),
@@ -578,6 +602,12 @@ SABOTAGE = [
      "a_plugin_the_adapter_refuses_answers_a_named_code_and_the_event_names_the_reason"),
     ("the adapter's reason is the error code, not the word after it", "src/lv2.c", "for (word = 0; word < 2; word++)",
      "for (word = 0; word < 1; word++)", "the_code_of_a_refusal_is_the_one_on_the_reply_of_its_own_add"),
+    ("the adapter's reason stops at the hosting code, what the refusal names after it is dropped", "src/lv2.c",
+     "    len = strcspn(at, \"\\r\\n\");", "    len = strcspn(at, \" \\t\\r\\n\");",
+     "the_code_of_a_refusal_is_the_one_on_the_reply_of_its_own_add"),
+    ("an event longer than the stack buffer is cut", "src/supervisor.c",
+     "    relay_event(whole ? whole : line);", "    relay_event(line);",
+     "a_refusal_naming_more_than_a_kilobyte_is_said_whole"),
     ("a refusal that names no code is given the last code of the worker's log", "src/lv2.c",
      "    if (len > 0 && len < size)\n        snprintf(buf, size, \"%.*s\", (int)len, at);",
      "    if (len > 0 && len < size)\n        snprintf(buf, size, \"%.*s\", (int)len, at);\n"
@@ -648,7 +678,7 @@ SABOTAGE = [
     ("a bypassed insert is promoted without the store's record of its files", "src/supervisor.c",
      "        pins_resolve(format_at(i->fmt), i->uri, search_of(i->fmt));\n", "",
      "a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112"),
-    ("pin_file is a setting again", "include/plugin-hostd/protocol.h",
+    ("pin_file is a setting again", "include/plugin-hostd-protocol/surface.h",
      "    X(pins_dir, path, PHD_DEFAULT_PINS_DIR,", "    X(pin_file, path, \"\", \"\", \"x\") \\\n    X(pins_dir, path, PHD_DEFAULT_PINS_DIR,",
      "a_settings_line_naming_pin_file_is_refused_by_name"),
     ("the daemon's history class is not the store's", "src/qualcost.c",
@@ -683,7 +713,7 @@ SABOTAGE = [
     ("a routed row's worker is not given its prefix", "src/supervisor.c",
      "format->worker_prefix ? format->worker_prefix : \"\",", "\"\",",
      "lv2_worker_omx_clap_host_runs_the_plugin_in_the_clap_program_on_the_adapter_row"),
-    ("track_info's kind is not checked", "include/plugin-hostd/protocol.h",
+    ("track_info's kind is not checked", "include/plugin-hostd-protocol/surface.h",
      "phd_track_kind(count == 5 ? word[4] : NULL) >= 0;", "1;",
      "a_clap_instance_is_routed_to_its_worker_and_its_reply_passed_through"),
     ("track_info is not replayed", "src/supervisor.c",
@@ -735,7 +765,7 @@ SABOTAGE = [
      "contract", "contract"),
     ("the generator writes an empty list for an item the domain lacks", "tools/protocol-gen.c",
      '            return 1;\n        }\n        snprintf(tokens[i]', '        }\n        snprintf(tokens[i]', "contract", "contract"),
-    ("two errors share a code", "include/plugin-hostd/plugin_hostd_protocol_vocabulary.h", "#define OMX_REPLY_HOST_NOTE_QUEUE_FULL_RESP (-517)",
+    ("two errors share a code", "include/plugin-hostd-protocol/vocabulary.h", "#define OMX_REPLY_HOST_NOTE_QUEUE_FULL_RESP (-517)",
      "#define OMX_REPLY_HOST_NOTE_QUEUE_FULL_RESP (-516)", "consumer", "consumer"),
     ("a gesture the relay has no memory to hold takes the table with it", "src/relay.c",
      "        if (held == NULL)\n            return;\n", "", "alloc_test", "alloc"),
@@ -801,6 +831,9 @@ SABOTAGE = [
     ("debian/control caps omx-clap-host-tests with a '<' ceiling", "debian/control",
      " omx-clap-host-tests <!nocheck>,", " omx-clap-host-tests <!nocheck>, omx-clap-host-tests (< 0.10) <!nocheck>,",
      "no pin anywhere", "nopins"),
+    ("the pins scan reads the preflight's .omx-preflight/ again", "tests/no_pins.py",
+     'NEVER = {".git", ".omx-preflight"}\n', 'NEVER = {".git"}\n',
+     "the scan skips the preflight's .omx-preflight/", "nopins"),
     ("a workflow pins omx-clap-core by a ref variable again", ".github/workflows/ci.yml",
      "permissions:\n  contents: read\n", "permissions:\n  contents: read\n\nenv:\n  OMX_CLAP_HOST_REF: v0.4.0\n",
      "no pin anywhere", "nopins"),
@@ -823,9 +856,9 @@ SABOTAGE = [
     ("a note's words are not checked", "src/supervisor.c",
      "    else if (phd_is_note_verb(word[0]) && !phd_note_valid(word, count))\n", "    else if (0)\n",
      "notes_reach_a_clap_worker_unchanged_and_an_effect_refuses_them"),
-    ("a negative zero is a number", "include/plugin-hostd/protocol.h", "(word[n] == '0' && (negative || word[n + 1]))",
+    ("a negative zero is a number", "include/plugin-hostd-protocol/surface.h", "(word[n] == '0' && (negative || word[n + 1]))",
      "(word[n] == '0' && (word[n + 1]))", "notes_reach_a_clap_worker_unchanged_and_an_effect_refuses_them"),
-    ("a note's velocity range is not checked", "include/plugin-hostd/protocol.h",
+    ("a note's velocity range is not checked", "include/plugin-hostd-protocol/surface.h",
      "phd_number_in(word[4], on ? 1 : 0, PHD_NOTE_VELOCITY_MAX)", "phd_number_in(word[4], 0, 1000)",
      "notes_reach_a_clap_worker_unchanged_and_an_effect_refuses_them"),
     ("a note on an LV2 instance of mod-host is answered as played", "src/supervisor.c",
@@ -1147,7 +1180,7 @@ SABOTAGE = [
      '    if (i->chain && !chain_whole(i->chain))\n        i->chain->rejoin = 1;\n',
      '',
      "a_chain_that_dies_naming_no_culprit_is_split_and_rejoins_without_the_one_that_dies_again"),
-    ("the declared floor of a chain is two again", "include/plugin-hostd/protocol.h",
+    ("the declared floor of a chain is two again", "include/plugin-hostd-protocol/surface.h",
      "#define PHD_CHAIN_MEMBERS_MIN    1\n", "#define PHD_CHAIN_MEMBERS_MIN    2\n",
      "a_chain_of_one_runs_in_a_worker_of_its_own_and_a_chain_of_none_is_refused"),
     ("the grammar of chain asks two members, not the declared floor", "src/verbs.c",
@@ -1188,7 +1221,7 @@ SABOTAGE = [
      "    for (k = 0; k < 1; k++)\n    {\n        char *bundle = proc_find_lv2_bundle(conf->lv2_path, uris[k], bundle_version);",
      "under_require_pins_a_chain_of_lv2_members_runs_in_a_world_of_the_union_of_their_bundles"),
     ("a chain's worker gets the whole lv2_path", "src/supervisor.c",
-     "    world = n ? f->narrow_world(&g_conf, dir, uris, n) : NULL;",
+     "    world = n || uri || w->ninst ? f->narrow_world(&g_conf, dir, uris, n) : NULL;",
      "    world = NULL;",
      "under_require_pins_a_chain_of_lv2_members_runs_in_a_world_of_the_union_of_their_bundles"),
     ("a worker's refusal of the order fails its replay", "src/supervisor.c",
@@ -1217,19 +1250,10 @@ SABOTAGE = [
      "        scan_failed(s, OMX_REPLY_PLUGIN_HOSTD_DIR_NOT_WRITABLE_RESP, why);\n        return;\n    }\n    log =",
      "        scan_failed(s, OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP, why);\n        return;\n    }\n    log =",
      "a_directory_that_turns_read_only_makes_the_scan_answer_its_code"),
-    ("the preset schema takes a format version it does not know", "protocol/preset.schema.json",
-     '"enum": ["org.openmixer.preset/1", "org.openmixer.preset/2"]', '"type": "string"',
-     "an unknown format version is refused", "presetschema"),
-    ("the preset schema takes a fingerprint of any scheme", "protocol/preset.schema.json",
-     '"pattern": "^omx-layout/1:[0-9a-f]{64}$"', '"pattern": "^[^:]+:[0-9a-f]{64}$"',
-     "a fingerprint of an unknown scheme is refused", "presetschema"),
-    ("the preset schema takes params+state with no state body", "protocol/preset.schema.json",
-     '"then": {"required": ["params", "state"]}', '"then": {"required": ["params"]}',
-     "params+state with the state body dropped is refused", "presetschema"),
     # the declared verbs (the domain plugin-hostd-protocol) against the daemon on its socket, and the sources against the declaration
     ("a declared format is not the grammar the daemon answers", PROTOCOL_VERBS,
      '"x-format": "chain_get %i",', '"x-format": "chain_get %i %i",', "verbs_declared", "verbs"),
-    ("a rendered code is not the one declared, so not the one the daemon answers", "include/plugin-hostd/plugin_hostd_protocol_vocabulary.h",
+    ("a rendered code is not the one declared, so not the one the daemon answers", "include/plugin-hostd-protocol/vocabulary.h",
      "#define OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_CHAIN_RESP (-522)", "#define OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_CHAIN_RESP (-101)",
      "verbs_declared", "verbs"),
     ("a number the domain host names is named again by the domain plugin-hostd-protocol", PROTOCOL_VERBS,
@@ -1240,7 +1264,7 @@ SABOTAGE = [
      '            "x-name": "invalidOperation",\n            "x-resp": -902\n          }'
      '\n        ]\n      },\n      "PLUGIN_HOSTD_PROTOCOL_DAEMON_VERBS": {',
      "verbs_declared", "verbs"),
-    ("the daemon reads another word than the one the domain host declares for the worker's xruns", "include/plugin-hostd/protocol.h",
+    ("the daemon reads another word than the one the domain host declares for the worker's xruns", "include/plugin-hostd-protocol/surface.h",
      '#define PHD_EVENT_XRUNS                   "xruns"', '#define PHD_EVENT_XRUNS                   "xrun"',
      "verbs_declared", "verbs"),
     ("the handler of a declared verb is deleted", "src/verbs.c",
@@ -1396,12 +1420,11 @@ SABOTAGE = [
      '    if (0)\n        preset_memo_keep(',
      'a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once'),
     # the search lists (#212)
-    ("the default LV2 list drops Zynthian's /usr/local multiarch folder", 'include/plugin-hostd/search_paths.h',
-     '":/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/aarch64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2"',
-     '":/usr/local/lib/x86_64-linux-gnu/lv2:/usr/local/lib/arm-linux-gnueabihf/lv2"',
+    ("the default LV2 list drops Zynthian's /usr/local multiarch folder", 'include/plugin-hostd-protocol/search_paths.h',
+     '    ":/usr/local/lib/aarch64-linux-gnu/lv2" \\\n', '',
      "conf_test", "conf"),
-    ("the default LV2 list loses the lib64 folders", 'include/plugin-hostd/search_paths.h',
-     '":/usr/lib64/lv2:/usr/local/lib64/lv2"', '""', "conf_test", "conf"),
+    ("the default LV2 list loses the lib64 folders", 'include/plugin-hostd-protocol/search_paths.h',
+     '    ":/usr/lib64/lv2" \\\n    ":/usr/local/lib64/lv2"\n', '    ""\n', "conf_test", "conf"),
     ("$CLAP_PATH stands in for the CLAP default", 'src/conf.c',
      'snprintf(conf->clap_path, sizeof(conf->clap_path), "%s:%s", env, PHD_DEFAULT_CLAP_PATH);',
      'snprintf(conf->clap_path, sizeof(conf->clap_path), "%s", env);', "conf_test", "conf"),
@@ -1413,8 +1436,8 @@ SABOTAGE = [
      "the LV2 list searched is lv2_path then lv2_extra", "searchpath"),
     ("the benchmark keeps a list of its own", 'bench/lib/bench.py', '    return _search_paths().search("lv2", env=True)',
      '    return ["/usr/lib/lv2", "/usr/lib64/lv2"]', "conf_test", "conf"),
-    ("protocol.h writes the LV2 list again", 'include/plugin-hostd/protocol.h', '#include <plugin-hostd/search_paths.h>',
-     '#include <plugin-hostd/search_paths.h>\n#undef PHD_DEFAULT_LV2_PATH\n#define PHD_DEFAULT_LV2_PATH "/usr/lib/lv2:/usr/lib64/lv2"', "conf_test", "conf"),
+    ("protocol.h writes the LV2 list again", 'include/plugin-hostd-protocol/surface.h', '#include <plugin-hostd-protocol/search_paths.h>',
+     '#include <plugin-hostd-protocol/search_paths.h>\n#undef PHD_DEFAULT_LV2_PATH\n#define PHD_DEFAULT_LV2_PATH "/usr/lib/lv2:/usr/lib64/lv2"', "conf_test", "conf"),
     ('a machine of 8 cores is in the band of 9 to 16', 'src/machine.c',
      'ncpu <= 8 ?',
      'ncpu < 8 ?',
@@ -1939,8 +1962,8 @@ SABOTAGE = [
      '        if (!w->inst[n]->unreplayed)\n        {',
      'auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling'),
     ("a rack's segments share a packed worker under one chain number", 'src/supervisor.c',
-     'if (w->fmt != fmt || !pack_place(w) || worker_runs_id(w, chain_id) ||',
-     'if (w->fmt != fmt || !pack_place(w) ||',
+     'if (!chain_rows_together(w->fmt, fmt) || !pack_place(w) || worker_runs_id(w, chain_id) ||',
+     'if (!chain_rows_together(w->fmt, fmt) || !pack_place(w) ||',
      'a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment'),
     ("a person's chain is packed", 'src/supervisor.c',
      'by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN), seg);',
@@ -2132,7 +2155,7 @@ def build(tree):
     """the tree's test build of the daemon (the Makefile's PROG_TEST: the packaged daemon reads the installed contract directory
     only, the test build the tree's copy of contract.d/machine, which the tree holds)"""
     reply_words_generator(tree)
-    os.makedirs(os.path.join(tree, "tests"), exist_ok=True)
+    pqdb_double(tree)
     if not os.path.isdir(os.path.join(tree, "contract.d")):
         shutil.copytree(os.path.join(ROOT, "contract.d"), os.path.join(tree, "contract.d"))
     subprocess.run(["make", "-s", "PROTOCOL_DIR=" + PROTOCOL_DIR, DAEMON_TEST], cwd=tree, check=True, stderr=subprocess.PIPE, text=True,
@@ -2277,6 +2300,7 @@ def run_test(tree, name, jack=False):
                            capture_output=True, text=True, timeout=60)
         return p.returncode, p.stdout + p.stderr
     if jack == "qualcost":
+        pqdb_double(tree)
         return run_unit_test(tree, "tests/qualcost-test", "qualcost_test.c", name)
     if jack == "pinfiles":
         p = subprocess.run(["sh", os.path.join(ROOT, "tests", "pin_files_test.sh"), os.path.join(tree, DAEMON_TEST)],
@@ -2328,10 +2352,6 @@ def run_test(tree, name, jack=False):
         p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "vocabulary_derived.py"), tree], capture_output=True,
                            text=True, timeout=60, env=dict(os.environ, OMX_VOCABULARY=os.path.join(tree, "omx-vocabulary.schema.json")))
         return p.returncode, p.stdout
-    if jack == "presetschema":
-        p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "preset_format.py"), tree], capture_output=True,
-                           text=True, timeout=60)
-        return p.returncode, p.stdout
     if jack == "pool":
         p = subprocess.run([sys.executable, os.path.join(tree, "tests", "sabotage_pool_test.py"), name], capture_output=True,
                            text=True, timeout=120)
@@ -2342,7 +2362,7 @@ def run_test(tree, name, jack=False):
         return p.returncode, p.stdout
     if jack in ("nopins", "ciguards", "fixtures"):
         script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py", "fixtures": "sabotage_fixtures.py"}[jack]
-        p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", script), tree], capture_output=True,
+        p = subprocess.run([sys.executable, os.path.join(tree if jack == "nopins" else ROOT, "tests", script), tree], capture_output=True,
                            text=True, timeout=60)
         return p.returncode, p.stdout
     # a sabotaged timing proof is judged as on a quiet node: on a loaded runner its miss would warn and pass, and the
@@ -2364,13 +2384,17 @@ def selected(entry, index):
     # SABOTAGE_ONLY=<words>: the arms whose test name holds them, for a change that touches a few guards
     if os.environ.get("SABOTAGE_ONLY") and os.environ["SABOTAGE_ONLY"] not in name:
         return ""
-    # SABOTAGE_FILE=<path>: the arms that break files whose path starts with it (protocol-data/, include/plugin-hostd/)
+    # SABOTAGE_FILE=<path>: the arms that break files whose path starts with it (protocol-data/, include/plugin-hostd-protocol/)
     if os.environ.get("SABOTAGE_FILE") and not path.startswith(os.environ["SABOTAGE_FILE"]):
         return ""
     jack = entry[5] if len(entry) > 5 else False
     # SABOTAGE_KIND=<kind>: only the arms of that kind ("history", "pin", ...)
     if os.environ.get("SABOTAGE_KIND") and os.environ["SABOTAGE_KIND"] != jack:
         return ""
+    if name == "a_nice_the_daemon_cannot_apply_is_logged":
+        import harness  # the test's own question: under CAP_SYS_NICE (a container given it) the test skips itself
+        if not harness.held_cannot_lower():
+            return "skip sabotage (this identity has CAP_SYS_NICE, so the test skips itself): %s" % what
     if os.geteuid() == 0 and name in ROOT_WRITES_READ_ONLY:
         return "skip sabotage (root writes a 0500 directory, so the test skips itself): %s" % what
     if jack == "meters" and not (os.environ.get("FAKE_COMPRESSOR_CLAP") and os.environ.get("JACK_METER_SOURCE")):
@@ -2402,6 +2426,23 @@ def run_arm(job):
         sabotage_pool.remove(tree)
 
 
+def pqdb_double(tree):
+    """the test builds (the test daemon, tests/qualcost-test) load the reader's test double, the Makefile's PQDB_DOUBLE,
+    built from its source in tests/: the arm's tree holds that source"""
+    os.makedirs(os.path.join(tree, "tests"), exist_ok=True)
+    if not os.path.exists(os.path.join(tree, "tests", "pqdb_double.c")):
+        shutil.copy(os.path.join(ROOT, "tests", "pqdb_double.c"), os.path.join(tree, "tests"))
+
+
+def makefile(tree):
+    """the Makefile into an arm's tree, with the spec it reads VERSION from: src/main.o and src/main-test.o depend on
+    packaging/plugin-hostd.spec (the daemon's --version is the spec's Version:), so a tree without it has no rule for them"""
+    shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+    os.makedirs(os.path.join(tree, "packaging"), exist_ok=True)
+    shutil.copy(os.path.join(ROOT, "packaging", "plugin-hostd.spec"), os.path.join(tree, "packaging"))
+
+
+
 def arm(entry, tree):
     what, path, text, repl, name = entry[:5]
     jack = entry[5] if len(entry) > 5 else False
@@ -2415,17 +2456,17 @@ def arm(entry, tree):
         # the daemon's sources and the readers of the lists, to the files the checks of tests/search_paths_once.py open
         for d in ("src", "include", "tools", "protocol", "bench"):
             shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d), ignore=shutil.ignore_patterns("*.o", "*.pyc", "__pycache__"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         os.makedirs(os.path.join(tree, "docs"))
         shutil.copy(os.path.join(ROOT, "docs", "guide.md"), os.path.join(tree, "docs"))
     elif jack in ("history", "proc"):
         for d in ("src", "include"):
             shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d), ignore=shutil.ignore_patterns("*.o"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
     elif jack == "alloc":
         shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tree, "src"))
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         os.makedirs(os.path.join(tree, "tests"))
         for f in ("gesture_alloc_test.c", "lv2_alloc_test.c", "verbs_alloc_test.c"):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
@@ -2434,11 +2475,8 @@ def arm(entry, tree):
         shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tree, "src"))
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
         shutil.copytree(os.path.join(ROOT, "packaging"), os.path.join(tree, "packaging"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         build_probe(tree)
-    elif jack == "presetschema":
-        os.makedirs(os.path.join(tree, "protocol"))
-        shutil.copy(os.path.join(ROOT, "protocol", "preset.schema.json"), os.path.join(tree, "protocol"))
     elif jack == "probeschema":
         os.makedirs(os.path.join(tree, "protocol"))
         shutil.copy(os.path.join(ROOT, "protocol", "probe-output.schema.json"), os.path.join(tree, "protocol"))
@@ -2449,10 +2487,9 @@ def arm(entry, tree):
         datadir = subprocess.run(["pkg-config", "--variable=datadir", "omx-contract"], capture_output=True, text=True,
                                  check=True).stdout.strip()
         shutil.copy(os.path.join(datadir, "omx-vocabulary.schema.json"), tree)
-        # the qualification domain, read first from this tree's contract.d (an arm breaks the copy, never the source)
+        # the qualification domain, plugin-qualification-contract's, copied into the tree (an arm breaks the copy, never the source)
         sys.path.insert(0, os.path.join(ROOT, "tests"))
         import qualification_source
-        # (this tree's contract.d, copied above, holds it already when it is the source: copied once)
         if not os.path.isdir(os.path.join(tree, "contract.d", qualification_source.DOMAIN)):
             shutil.copytree(os.path.join(qualification_source.source_dir(), qualification_source.DOMAIN),
                             os.path.join(tree, "contract.d", qualification_source.DOMAIN))
@@ -2462,14 +2499,11 @@ def arm(entry, tree):
         os.makedirs(os.path.join(tree, "tests"))
         for f in ("contract_derived.py", "declared.py", "qualification_source.py"):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
-        for f in ("Makefile",):
-            shutil.copy(os.path.join(ROOT, f), tree)
-        os.makedirs(os.path.join(tree, "packaging"))
-        shutil.copy(os.path.join(ROOT, "packaging", "plugin-hostd.spec"), os.path.join(tree, "packaging"))
+        makefile(tree)
     elif jack in ("planner", "qualcost", "placement", "seam"):
         shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tree, "src"))
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         if jack == "qualcost":
             # tests/qualcost-test's other prerequisites: the store fixtures' writer, and the machine domain its
             # contract tree is installed from (the Makefile's $(TEST_CONTRACT_TREE))
@@ -2479,7 +2513,8 @@ def arm(entry, tree):
     elif jack == "consumer":
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
     elif jack == "nopins":
-        for f in ("packaging/plugin-hostd.spec", "debian/control", ".github/workflows/ci.yml"):
+        # the scan itself too: an arm may break tests/no_pins.py, and the tree's copy is the one that runs
+        for f in ("packaging/plugin-hostd.spec", "debian/control", ".github/workflows/ci.yml", "tests/no_pins.py"):
             os.makedirs(os.path.dirname(os.path.join(tree, f)), exist_ok=True)
             shutil.copy(os.path.join(ROOT, f), os.path.join(tree, f))
     elif jack == "pool":
@@ -2495,19 +2530,19 @@ def arm(entry, tree):
     elif jack == "fixtures":
         # the Makefile make's database is read from, and the table whose scripts name the targets it holds to it
         os.makedirs(os.path.join(tree, "tests"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         shutil.copy(os.path.join(ROOT, "tests", "sabotage.py"), os.path.join(tree, "tests"))
     elif jack == "verbs":
         # the declaration, what renders and builds from it, and the tests that read it
         for d in ("contract.d", "src", "include", "tools", "protocol", "tests", "packaging", "fuzz"):
             shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d), ignore=shutil.ignore_patterns("*.o"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         build(tree)
         build_probe(tree)
     else:
         shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tree, "src"))
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
-        shutil.copy(os.path.join(ROOT, "Makefile"), tree)
+        makefile(tree)
         build(tree)
     # every tree with a daemon source builds src/reply_words.h from the protocol's JSON with the generator
     if os.path.isdir(os.path.join(tree, "src")) and os.path.exists(os.path.join(tree, "Makefile")):
@@ -2527,7 +2562,7 @@ def arm(entry, tree):
         declared.render_overlay(tree, os.path.join(tree, PROTOCOL_VERBS))
     if jack in ("probe", "qualdomain"):
         build_probe(tree)
-    elif jack not in ("readme", "nopins", "ciguards", "fixtures", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "presetschema", "vocabulary", "alloc",
+    elif jack not in ("readme", "nopins", "ciguards", "fixtures", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "vocabulary", "alloc",
                       "verbtable", "planner", "qualcost", "placement", "pool", "timing", "seam"):
         for f in os.listdir(os.path.join(tree, "src")):
             if f.endswith(".o"):

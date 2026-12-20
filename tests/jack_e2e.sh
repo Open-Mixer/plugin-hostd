@@ -13,6 +13,8 @@
 # JACK_LEVELS    tests/jack_levels
 # FAKE_COMPRESSOR_CLAP, JACK_METER_SOURCE  omx-clap-host's tests/fake_compressor.clap and tests/jack_meter_source: with
 #                both, the meters test runs, output_set through the daemon's feedback port
+# FAKE_CURVE_CLAP, CURVE_REPLY  omx-clap-host's tests/fake_curve.clap and the oracle tests/curve_reply.c: with both, the
+#                curve_bind / curve_points test runs on real instances, held bit for bit to omx_curve_points
 # JACK_SERVER    pipewire (default) or jackd: the jack server the private namespace runs, pipewire's own jack
 #                implementation or JACK2's jackd (dummy backend) -- the one Zynthian runs
 # JACK_E2E_PY    the test the namespace runs, a file of tests/ (default jack_e2e.py; lv2_adapter_e2e.py for the adapter)
@@ -35,21 +37,16 @@ if [ -z "${JACK_E2E_INSIDE:-}" ]; then
     for f in "${OMX_CLAP_HOST:-}" "$PLUGIN_HOSTD" "$STRESS_CLAP" "$JACK_LEVELS"; do
         [ -e "$f" ] || { echo "missing '$f'" >&2; exit 2; }
     done
-    # the fixtures belong to omx-clap-host-tests, declared in the spec with a floor: a fixture that is named and
-    # absent, or an installed package below the floor, stops the run and says which, never a test that is skipped
-    floor=$(sed -n 's/^BuildRequires:[[:space:]]*omx-clap-host-tests[[:space:]]*>=[[:space:]]*//p' "$root/packaging/plugin-hostd.spec")
+    # the fixtures belong to omx-clap-host-tests, named in the spec with no version (the build takes the published
+    # package, owner ruling 2026-11-24; tests/no_pins.py holds it): a fixture that is named and absent stops the run and
+    # says which and what is installed, never a test that is skipped
     have=$(rpm -q --qf '%{VERSION}' omx-clap-host-tests 2>/dev/null || dpkg-query -W -f='${Version}' omx-clap-host-tests 2>/dev/null || echo "not installed")
-    for f in "${FAKE_CLAP:-}" "${FAKE_COMPRESSOR_CLAP:-}" "${JACK_METER_SOURCE:-}"; do
+    for f in "${FAKE_CLAP:-}" "${FAKE_COMPRESSOR_CLAP:-}" "${JACK_METER_SOURCE:-}" "${FAKE_CURVE_CLAP:-}"; do
         [ -z "$f" ] || [ -e "$f" ] || {
-            echo "missing fixture '$f': omx-clap-host-tests >= ${floor:-?} is required, installed: $have" >&2
+            echo "missing fixture '$f': the published omx-clap-host-tests installs it, installed: $have" >&2
             exit 2
         }
     done
-    if [ -n "${FAKE_CLAP:-}${FAKE_COMPRESSOR_CLAP:-}${JACK_METER_SOURCE:-}" ] && [ -n "$floor" ] && [ "$have" != "not installed" ] &&
-       [ "$(printf '%s\n%s\n' "$floor" "$have" | sort -V | head -n 1)" != "$floor" ]; then
-        echo "omx-clap-host-tests >= $floor is required, installed: $have" >&2
-        exit 2
-    fi
     export OMX_CLAP_HOST=$(readlink -f "$OMX_CLAP_HOST")
     exec env JACK_E2E_INSIDE=1 unshare --user --map-root-user --net --pid --fork --mount-proc "$0" "$@"
 fi

@@ -12,7 +12,7 @@ import hashlib, json, os, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_format
-import format_tables  # the format tables: the domains plugin-hostd/clap and plugin-hostd/lv2
+import format_tables  # the format tables: omx-clap's domains omx-clap/clap and omx-clap/lv2
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe"))

@@ -18,7 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-/* Everything this tree generates from <plugin-hostd/protocol.h> (plugin-hostd-protocol's), compiled against it, so the
+/* Everything this tree generates from <plugin-hostd-protocol/surface.h> (plugin-hostd-protocol's), compiled against it, so the
  * values are the header's own; the protocol's JSON is plugin-hostd-protocol's, written by its own generator:
  *
  *   protocol-gen regions       the name of every region, one per line
@@ -35,9 +35,9 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include <omxcontract/omx_contract.h>
-#include <omxdsp/omxdsp_definitions.h>
-#include <plugin-hostd/protocol.h>
+#include <omx-contract/numbers.h>
+#include <omx-dsp/definitions.h>
+#include <plugin-hostd-protocol/surface.h>
 #include "domain_words.h"
 #include "machine.h"
 #include "probe_words.h"
