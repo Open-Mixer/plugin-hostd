@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # issue 238, the sabotage arm of tests/ready_connect_test.py: a daemon built from src/main.c with its ready line moved
-# ahead of socket_start() (which then takes 0.3 s to come, so the loss is every start's, not a race's) must fail that test. Without this arm a test that passes against any daemon proves nothing.
+# ahead of the listening of its ports (which then takes 0.3 s to come, so the loss is every start's, not a race's) must fail that test. Without this arm a test that passes against any daemon proves nothing.
 import os, re, subprocess, sys, tempfile, shlex
 
 exe, fake, cc, cflags, objs, libs = sys.argv[1:7]

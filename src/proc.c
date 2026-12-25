@@ -18,7 +18,6 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-#include <assert.h>
 #include <arpa/inet.h>
 #include <dirent.h>
 #include <errno.h>
@@ -44,6 +43,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <omx-contract/check.h>
 #include <plugin-db/vocabulary.h>
 
 #include "confine.h"
@@ -156,17 +156,16 @@ void proc_env_report(pid_t pid, const worker_env_t *env)
                 "a worker's nice below its own)\n", (int)pid, have, env->nice);
 }
 
-int proc_capability(const char *bin, const char *word, int timeout_ms, long *value)
+int proc_output(const char *const argv[], int timeout_ms, char *out, size_t size, int *ended)
 {
-    char out[4096], *line, *save = NULL;
-    size_t used = 0, wlen;
-
+    size_t used = 0;
     int64_t end = proc_now_ms() + timeout_ms;
-    int fds[2], null, found = 0, status, eof = 0;
+    int fds[2], null, status, eof = 0;
     pid_t pid;
 
-    assert(bin && word && value && !strpbrk(word, "=\n"));
-    wlen = strlen(word);
+    OMXC_PRE(argv != NULL && argv[0] != NULL && out != NULL && size > 1 && ended != NULL);
+    *ended = 0;
+    out[0] = '\0';
     if (pipe2(fds, O_CLOEXEC) != 0)
         return -1;
     null = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -179,7 +178,7 @@ int proc_capability(const char *bin, const char *word, int timeout_ms, long *val
         if (null >= 0)
             dup2(null, STDERR_FILENO);
         signal(SIGPIPE, SIG_DFL);
-        execlp(bin, bin, "--capabilities", (char *)NULL);
+        execvp(argv[0], (char *const *)argv);
         _exit(127);
     }
     close(fds[1]);
@@ -191,7 +190,7 @@ int proc_capability(const char *bin, const char *word, int timeout_ms, long *val
         return -1;
     }
     /* what it prints, until it closes its end, the buffer is full or the time is up */
-    while (used < sizeof(out) - 1)
+    while (used < size - 1)
     {
         struct pollfd p = { fds[0], POLLIN, 0 };
         int64_t left = end - proc_now_ms();
@@ -199,7 +198,7 @@ int proc_capability(const char *bin, const char *word, int timeout_ms, long *val
 
         if (left <= 0 || poll(&p, 1, (int)left) <= 0)
             break;
-        got = read(fds[0], out + used, sizeof(out) - 1 - used);
+        got = read(fds[0], out + used, size - 1 - used);
         if (got < 0 && errno == EINTR)
             continue;
         if (got <= 0)
@@ -219,6 +218,22 @@ int proc_capability(const char *bin, const char *word, int timeout_ms, long *val
         kill(pid, SIGKILL);
     while (waitpid(pid, &status, 0) < 0 && errno == EINTR)
         ;
+    *ended = eof;
+    OMXC_POST(used < size && out[used] == '\0');
+    return (int)used;
+}
+
+int proc_capability(const char *bin, const char *word, int timeout_ms, long *value)
+{
+    char out[4096], *line, *save = NULL;
+    const char *const argv[] = { bin, "--capabilities", NULL };
+    int ended, found = 0;
+    size_t wlen;
+
+    OMXC_PRE(bin != NULL && word != NULL && value != NULL && !strpbrk(word, "=\n"));
+    wlen = strlen(word);
+    if (proc_output(argv, timeout_ms, out, sizeof(out), &ended) < 0)
+        return -1;
     for (line = strtok_r(out, "\n", &save); line && !found; line = strtok_r(NULL, "\n", &save))
         if (!strncmp(line, word, wlen) && line[wlen] == '=')
         {
@@ -233,6 +248,7 @@ int proc_capability(const char *bin, const char *word, int timeout_ms, long *val
                 found = 1;
             }
         }
+    OMXC_POST(found == 0 || *value > 0);
     return found;
 }
 

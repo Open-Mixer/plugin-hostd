@@ -35,6 +35,9 @@ enum {
     REC_POOL_CONFIG, REC_LV2_WORKER_SET, REC_WORKER_ENV, REC_CHAIN, REC_CHAIN_CLEAR, REC_CHAIN_GET, REC_PLAN, REC_PLAN_GET, REC_PLAN_CLEAR, REC_AFTER_REPLY, REC_PINS_SET,
     REC_PINS_CLEAR, REC_DESCRIPTORS_ADD, REC_DESCRIPTORS_GET, REC_DESCRIPTORS_PANEL_GET,
     REC_HISTORY_GET, REC_HISTORY_CLEAR, REC_ESTIMATE, REC_DESCRIPTIONS_ADD, REC_DESCRIPTIONS_GET,
+    /* the placement verbs of the ruling of 2026-11-30 and the plan read of every chain (plugin-hostd 0.23): a call of
+     * src/verbs.c with no answer here was a fuzz_command that did not link (theorem-labs/oss-verify#183) */
+    REC_ADD_PLACED, REC_PLACE, REC_RACK_SET, REC_RACK_GET, REC_PLAN_GET_ALL, REC_PINS_APPLIED,
     REC_FN_COUNT
 };
 
@@ -73,7 +76,7 @@ extern struct recorder g_rec;
 
 /* the declared refusal codes: mod-host's (host-errors.h) and the daemon's own (PHD_ERRORS) */
 extern const int rec_codes[];
-extern const int rec_ncodes;
+extern const int REC_NCODES;
 int rec_code_declared(int code);
 
 /* mod-host answers a command it took "resp 0" */
@@ -92,7 +95,15 @@ int rec_calls_equal(const struct rec_call *a, int na, const struct rec_call *b, 
 int rec_calls_copy(struct rec_call *dst);
 void rec_calls_free(struct rec_call *calls, int n);
 
-/* the words of `text` up to `len` bytes, at spaces and tabs, joined by one space; malloc'd */
+/* the words of a line as the daemon reads them (src/words.c), cut in place: the list ends with NULL and is malloc'd, its words
+ * are in `text`; NULL when there is no word */
+char **rec_words(char *text);
+
+/* `n` words as one line that reads back as the same words, one space between two of them; malloc'd, its length in *len
+ * unless len is NULL */
+char *rec_line(char *const *words, int n, size_t *len);
+
+/* the line rec_line writes for the words of `text` up to `len` bytes; malloc'd */
 char *rec_canonical(const char *text, size_t len);
 
 #endif

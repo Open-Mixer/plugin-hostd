@@ -227,7 +227,7 @@ cost 169 MB and 2.32 M (the benchmark index of 2026-11-29, rows 1, 4 and 7). Wit
 and still uses the Pi's cores.
 
 **Instances of one binary share a worker (owner direction 2026-12-03, plugin-hostd#400).** omx-clap-host loads a plugin
-file once per worker and makes every instance from that one load (omx-clap-core's `struct omx_clap_binary`: one
+file once per worker and makes every instance from that one load (omx-clap's `struct omx_clap_binary`: one
 `dlopen`, one `entry.init`, one factory, the code and its relocations mapped once). Instances in separate workers share
 only the kernel's read-only pages; each worker pays its own load, globals and init. So `auto` places a plugin that would
 otherwise start a worker of its own, one added with no rack (Zynthian adds each engine `place=auto` with no rack, one

@@ -28,8 +28,7 @@ DOMAIN_CFLAGS = (os.environ["DOMAIN_CFLAGS"] if "DOMAIN_CFLAGS" in os.environ el
                  subprocess.run([PKG_CONFIG, "--cflags", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
 DOMAIN_LIBS = (os.environ["DOMAIN_LIBS"] if "DOMAIN_LIBS" in os.environ else
                subprocess.run([PKG_CONFIG, "--libs", "omx-contract-domain"], capture_output=True, text=True, check=True).stdout).split()
-# the CLIs read the machine domain from OMX_CONTRACT_PATH: this checkout's own document
-# (then the installed contract directory)
+# the CLIs read the contract's domains from OMX_CONTRACT_PATH: this checkout's own first, then the installed ones
 MACHINE_ENV = dict(os.environ, OMX_CONTRACT_PATH=":".join(
     [os.path.join(ROOT, "contract.d")] + [d for d in os.environ.get("OMX_CONTRACT_PATH", "").split(":") if d] +
     [subprocess.run([PKG_CONFIG, "--variable=contractdir", "omx-contract"], capture_output=True, text=True).stdout.strip()]))
@@ -218,10 +217,14 @@ def declared_list(path, name):
 
 def follows(inc, gen):
     """make perturb-contract: the probe and the generator built with inc before the installed headers carry inc's
-    ORACLE_FLOOR_RATES and STANDARD_QUANTA, the values of omx-dsp and omx-contract this tree reads, and nothing else"""
+    ORACLE_FLOOR_RATES and STANDARD_QUANTA, the two values of omx-dsp this tree reads, and nothing else.
+    PRE: inc holds omx-dsp/definitions.h; gen is an executable file.
+    POST: 0 when every check held, else 1."""
+    assert os.path.isfile(os.path.join(inc, "omx-dsp", "definitions.h")), "PRE: %s holds no omx-dsp/definitions.h" % inc
+    assert os.access(gen, os.X_OK), "PRE: %s is no executable" % gen
     floor = declared_list(os.path.join(inc, "omx-dsp", "definitions.h"), "OMX_ORACLE_FLOOR_RATES")
-    quanta = declared_list(os.path.join(inc, "omx-contract", "numbers.h"), "OMX_STANDARD_QUANTA")
-    moved = [n for n, h, v in (("ORACLE_FLOOR_RATES", dsp_header(), floor), ("STANDARD_QUANTA", header(), quanta))
+    quanta = declared_list(os.path.join(inc, "omx-dsp", "definitions.h"), "OMX_STANDARD_QUANTA")
+    moved = [n for n, h, v in (("ORACLE_FLOOR_RATES", dsp_header(), floor), ("STANDARD_QUANTA", dsp_header(), quanta))
              if declared_list(h, "OMX_" + n) != v]
     print("perturb-contract: %s moved: %s" % (inc, ", ".join(moved) if moved else
           "none of the values this tree reads (ORACLE_FLOOR_RATES, STANDARD_QUANTA): nothing here can go red"))
@@ -240,7 +243,9 @@ def follows(inc, gen):
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     print("perturb-contract: %s" % ("FAILED (%d)" % failures if failures else "ok"))
-    return 1 if failures else 0
+    code = 1 if failures else 0
+    assert (code == 0) == (failures == 0), "POST: exit %d with %d failures" % (code, failures)
+    return code
 
 
 def main():

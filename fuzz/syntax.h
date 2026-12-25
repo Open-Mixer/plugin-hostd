@@ -67,7 +67,21 @@ static inline int syntax_has(const char *item, size_t len, const char *what)
     return 0;
 }
 
-/* the fewest and the most words a declared argument syntax takes */
+/* the text inside a [...] group as its own syntax, into buf; 0 when it does not fit.
+ * PRE: item[0] is '[' and item[len - 1] is ']', buf holds SYNTAX_GROUP_MAX bytes. POST: buf is NUL-terminated on 1. */
+#define SYNTAX_GROUP_MAX 512
+static inline int syntax_group_inner(const char *item, size_t len, char *buf)
+{
+    if (len < 2 || len - 2 >= SYNTAX_GROUP_MAX)
+        return 0;
+    memcpy(buf, item + 1, len - 2);
+    buf[len - 2] = '\0';
+    return 1;
+}
+
+/* the fewest and the most words a declared argument syntax takes: a [...] group is left out whole or written whole,
+ * so "[to <rack>]" is two words or none ("add <uri> <instance> [to <rack>] [place=...]", the one add of the ruling of
+ * 2026-11-30); a group holding "..." has no most */
 static inline void syntax_arity(const char *syntax, int *min, int *max)
 {
     const char *s = syntax, *item;
@@ -84,10 +98,17 @@ static inline void syntax_arity(const char *syntax, int *min, int *max)
         }
         if (item[0] == '[' && item[len - 1] == ']')
         {
-            if (syntax_has(item, len, "..."))
+            char inner[SYNTAX_GROUP_MAX];
+            int gmin, gmax;
+
+            if (syntax_has(item, len, "...") || !syntax_group_inner(item, len, inner))
                 *max = SYNTAX_UNBOUNDED;
-            else if (*max != SYNTAX_UNBOUNDED)
-                (*max)++;
+            else
+            {
+                syntax_arity(inner, &gmin, &gmax);
+                if (*max != SYNTAX_UNBOUNDED)
+                    *max += gmax;
+            }
             continue;
         }
         (*min)++;
@@ -118,17 +139,29 @@ static inline void syntax_format_arity(const char *format, int *min, int *max)
     }
 }
 
-/* a reply of the declared shape: the template with every <...> written as 1, into buf; the length, or -1 when it does
- * not fit */
+/* a reply of the declared shape: the template with every <...> written as 1 and every [...] group left out, into buf
+ * (the shortest reply of the shape); the length, or -1 when it does not fit */
 static inline int syntax_instantiate(const char *shape, char *buf, size_t size)
 {
     size_t o = 0;
-    int depth = 0;
+    int depth = 0, group = 0;
 
     for (; *shape; shape++)
     {
         char c = *shape;
 
+        if (c == '[')
+        {
+            group++;
+            continue;
+        }
+        if (c == ']' && group > 0)
+        {
+            group--;
+            continue;
+        }
+        if (group > 0)
+            continue;
         if (c == '<')
         {
             if (depth++ == 0)
@@ -143,36 +176,68 @@ static inline int syntax_instantiate(const char *shape, char *buf, size_t size)
         }
         else if (depth > 0)
             continue;
+        /* the one space a left-out group leaves behind */
+        if (c == ' ' && (o == 0 || buf[o - 1] == ' '))
+            continue;
         if (o + 1 >= size)
             return -1;
         buf[o++] = c;
     }
+    while (o > 0 && buf[o - 1] == ' ')
+        o--;
     buf[o] = '\0';
     return (int)o;
 }
 
-/* whether a reply has the declared shape: as many words as the shape has items, each literal item spelled the same, an
- * item holding a <...> standing for any one word */
-static inline int syntax_reply_matches(const char *shape, const char *reply)
+/* the words of a reply from *reply on against the items of a shape: a literal item is spelled the same, an item holding
+ * a <...> is any one word, a [...] group is every one of its words or none ("resp <instance> [<placement> <reasons>]"
+ * is "resp 0" or "resp 0 own rack-default"), and a group holding "..." is any number of words. *reply moves past what
+ * matched; 0 when an item is not met.
+ * PRE: shape and *reply are NUL-terminated. POST: on 1, *reply points past the words the shape took. */
+static inline int syntax_match_items(const char *shape, const char **reply)
 {
     const char *s = shape, *item;
     size_t len;
 
     while ((item = syntax_item(&s, &len)))
     {
-        size_t w = strcspn(reply, " ");
+        size_t w = strcspn(*reply, " ");
 
+        if (item[0] == '[' && item[len - 1] == ']')
+        {
+            char inner[SYNTAX_GROUP_MAX];
+            const char *at = *reply;
+
+            if (syntax_has(item, len, "...") || !syntax_group_inner(item, len, inner))
+            {
+                /* any number of words, the rest of the reply among them */
+                *reply += strlen(*reply);
+                return 1;
+            }
+            if (w == 0)
+                continue;
+            if (!syntax_match_items(inner, &at))
+                return 0;
+            *reply = at;
+            continue;
+        }
         if (w == 0)
             return 0;
-        if (!syntax_has(item, len, "<") && (w != len || memcmp(item, reply, len)))
+        if (!syntax_has(item, len, "<") && (w != len || memcmp(item, *reply, len)))
             return 0;
-        reply += w;
-        if (*reply == ' ' && reply[1])
-            reply++;
-        else if (*reply)
+        *reply += w;
+        if (**reply == ' ' && (*reply)[1])
+            (*reply)++;
+        else if (**reply)
             return 0;
     }
-    return *reply == '\0';
+    return 1;
+}
+
+/* whether a reply has the declared shape: its words are the shape's items, by syntax_match_items, and nothing more */
+static inline int syntax_reply_matches(const char *shape, const char *reply)
+{
+    return syntax_match_items(shape, &reply) && *reply == '\0';
 }
 
 #endif

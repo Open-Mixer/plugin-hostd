@@ -95,7 +95,7 @@ typedef struct INSTANCE_T {
     char *sus_prev;             /**< the ledger line that verb replaced, put back when it is dropped */
     int64_t sus_ms;             /**< when sus_line was kept, on the clock of proc_now_ms */
     int64_t sus_seq;            /**< the order of the verbs across instances, which the millisecond clock cannot give */
-    int has_ckpt;               /**< 1 when a checkpoint of its state is on disk */
+    int64_t ckpt_ns;            /**< when the checkpoint of its state on disk was written, in ns by its file system's clock; 0 for none */
     int unreplayed;             /**< its pin refused the add of the last replay: the worker does not hold it */
     int pin_refused;            /**< the pins read again refuse its files; it keeps running, worker_list marks it */
     char *node_label;           /**< the latest node_label with a label it took, replayed after its add */
@@ -235,6 +235,13 @@ void sup_finish(void);
  * @return the text, malloc'd; NULL when memory ran out
  */
 char *sup_resp(int code);
+/**
+ * @brief The text "resp 0 \"\<text\>\"": a reply line whose value is one quoted word, as phd_word_quoted writes it.
+ *
+ * @param text the value, NUL-terminated
+ * @return the text, malloc'd; NULL when memory ran out
+ */
+char *sup_resp_word(const char *text);
 /**
  * @brief The code of a "resp \<code\> ..." reply.
  *
@@ -534,8 +541,9 @@ void sup_pins_applied(void);
  * @brief Makes the plugin's files as they are now its pin (pin_accept); only under pin_mode first-use.
  *
  * @param uri the plugin's uri
- * @return success, the refusal of the pin store, or invalid-operation when pins are not required or the mode is not
- *         first-use
+ * @return success, the refusal of the pin store, invalid-operation when pins are not required or the mode is not
+ *         first-use, or the code of the add of a bypassed instance of it that was refused after all: the pin is
+ *         accepted, the instance stays bypassed
  * @pre uri is not NULL.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */

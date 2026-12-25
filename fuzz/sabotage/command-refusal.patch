@@ -1,11 +1,11 @@
-Breaks the check of fuzz/fuzz_command.c:523 (a refused command leaves the daemon's state as it was).
+Breaks the check of fuzz/fuzz_command.c:809 (a refused command leaves the daemon's state as it was).
 Caught by the seed input "add-instance-past-the-table" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c
 --- a/src/verbs.c
 +++ b/src/verbs.c
-@@ -227,7 +227,7 @@ static char *handle(char *line, char **tok, int ntok)
-         reply_text = sup_add(uri, atoi(tok[at]), placement, client);
+@@ -278,7 +278,7 @@ static char *handle(char *line, char **tok, int ntok)
+         reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, mode, client) : sup_add(uri, atoi(tok[at]), placement, client);
          /* the plugin is running: its files are scanned after the reply, never before it; its store entry is read, and
           * a plugin no layer holds is asked for once the scan has ended */
 -        if (reply_text && sup_reply_code(reply_text) >= 0)

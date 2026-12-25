@@ -11,14 +11,14 @@ exe, fake, cc, cflags, objs, libs = sys.argv[1:7]
 ARMS = [
     ("the default is every address",
      [("include/plugin-hostd-protocol/surface.h", '#define PHD_DEFAULT_BIND_ADDRESS      "127.0.0.1"', '#define PHD_DEFAULT_BIND_ADDRESS      "0.0.0.0"')]),
-    ("the library is not told the address",
-     [("src/main.c", "socket_set_bind_address(g_conf.bind_address) != 0 ||", "")]),
+    ("the command port listens on every address",
+     [("src/main.c", "relay_listen(socket_port, g_conf.bind_address,", "relay_listen(socket_port, \"0.0.0.0\",")]),
     ("the feedback port listens on every address",
-     [("src/relay.c", "if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)", "if (inet_pton(AF_INET, \"0.0.0.0\", &addr.sin_addr) != 1)")]),
+     [("src/main.c", "relay_start(feedback_port, g_conf.bind_address) < 0", "relay_start(feedback_port, \"0.0.0.0\") < 0")]),
     ("the option is ignored",
      [("src/main.c", "bind_address = optarg;", "(void)optarg;")]),
     ("a command port that cannot listen does not stop the daemon",
-     [("src/main.c", "socket_start(socket_port, 0, SOCKET_MSG_BUFFER_SIZE) < 0", "(socket_start(socket_port, 0, SOCKET_MSG_BUFFER_SIZE), 0)")]),
+     [("src/main.c", "g_commands < 0 || socket_adopt(g_commands, -1, SOCKET_MSG_BUFFER_SIZE) != 0 ||", "")]),
     ("a feedback port that cannot listen does not stop the daemon",
      [("src/main.c", "relay_start(feedback_port, g_conf.bind_address) < 0", "(relay_start(feedback_port, g_conf.bind_address), 0)")]),
 ]

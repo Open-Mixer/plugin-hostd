@@ -91,6 +91,15 @@ before the daemon lets it run; in the default `first-use` mode the first `add` r
 file is refused with a `pin_changed` event. A host that pins by itself sets `pin_mode strict`.
 See Pins in the [guide](guide.md#pins).
 
+A daemon that ends at once with code 78 said why in its last line on standard error. When a package it runs against is
+older than it needs, that line names the package and both versions, and `apt-get install` of that package is the cure:
+
+```
+plugin-hostd: not started: omx-clap-contract 0.38.2 is installed, 0.42.0 or later is needed
+```
+
+A host that starts the daemon shows that line to its user.
+
 What to read next: `man plugin-hostd`; the verbs and error codes in the [guide](guide.md); `remote_pages` and `remote_page_get` for
 the plugin's own pages of controls; the machine-readable protocol at
 `/usr/share/plugin-hostd-protocol/plugin-hostd.json`; a C consumer can include `plugin-hostd-protocol/surface.h`

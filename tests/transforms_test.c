@@ -138,7 +138,7 @@ int main(void)
     char out[256], back[256];
 
     /* every transform of the list has vectors, and every vector names one of the list */
-    for (i = 0; i < transforms_count; i++)
+    for (i = 0; i < TRANSFORMS_COUNT; i++)
     {
         int n = 0;
 
@@ -203,7 +203,7 @@ int main(void)
         printf("transforms: %d failed\n", g_failed);
         return 1;
     }
-    printf("transforms: %zu transforms, %zu vectors and %zu edges pass\n", transforms_count,
+    printf("transforms: %zu transforms, %zu vectors and %zu edges pass\n", TRANSFORMS_COUNT,
            sizeof(VECTORS) / sizeof(VECTORS[0]), sizeof(EDGES) / sizeof(EDGES[0]));
     return 0;
 }

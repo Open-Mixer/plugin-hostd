@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# No pins: a dependency is declared in the packaging alone, the RPM spec and debian/control, by name and with no version
-# (no hand-kept floor, no ceiling, no exact pin: the build takes the lower level's published package), installed from the
+# No pins: a dependency is declared in the packaging alone, the RPM spec and debian/control, by name (no ceiling, no exact
+# pin: the build takes the lower level's published package; a floor is packaging/deps.txt's, held by deps-render), installed from the
 # OpenMixer channel by dnf builddep / apt-get build-dep. No pins file,
 # no submodule, no ref or sha a workflow checks a sibling out at, no sibling built from source.
 # omx-clap-core is a build dependency of the check stage only (%if %{with check} in the spec, <!nocheck> in

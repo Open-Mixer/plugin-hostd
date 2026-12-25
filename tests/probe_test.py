@@ -1195,15 +1195,21 @@ PROTOCOL_DOC = os.path.join(ROOT, "protocol", "probe-protocol.json")
 
 
 def standard_quanta():
-    """omx-contract's STANDARD_QUANTA, read from its package of the installed contract directory"""
+    """omx-dsp's STANDARD_QUANTA, read from its package of the installed contract directory.
+    PRE: omx-dsp's directory is in the installed contract directory.
+    POST: a list of positive integers that holds one at least."""
     base = subprocess.run(["pkg-config", "--variable=contractdir", "omx-contract"], capture_output=True, text=True, check=True).stdout.strip()
-    for top, _, files in os.walk(os.path.join(base, "omx-contract")):
+    home = os.path.join(base, "omx-dsp")
+    assert os.path.isdir(home), "PRE: %s is not installed (omx-dsp-contract)" % home
+    for top, _, files in os.walk(home):
         for f in files:
             if f.endswith(".json") and f != "MANIFEST.json":
                 data = json.load(open(os.path.join(top, f)))
                 if isinstance(data, dict) and "STANDARD_QUANTA" in data:
-                    return data["STANDARD_QUANTA"]["values"]
-    raise AssertionError("omx-contract declares no STANDARD_QUANTA")
+                    values = data["STANDARD_QUANTA"]["values"]
+                    assert values and all(isinstance(v, int) and v > 0 for v in values), "POST: STANDARD_QUANTA %s" % values
+                    return values
+    raise AssertionError("omx-dsp declares no STANDARD_QUANTA")
 
 
 @test

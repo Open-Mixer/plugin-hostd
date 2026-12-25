@@ -30,9 +30,11 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/errors.h>
 #include <plugin-hostd-protocol/surface.h>
 
+#include "added.h"
 #include "confine.h"
 #include "descriptions.h"
 #include "descriptions_open.h"
@@ -78,6 +80,7 @@ typedef struct ASK_T {
 static int (*g_opener)(omx_panel_store **out, omx_panel_store_error *err);
 static known_t *g_known;
 static int g_nknown;
+static added_list_t g_added;    /* the adds whose store entry is not read yet */
 static ask_t **g_asks;
 static int g_nasks;
 static int g_said_absent;
@@ -221,11 +224,22 @@ static void known_set(const char *add_uri, desc_groups_t *groups)
     g_known[g_nknown++].groups = groups;
 }
 
+static void settle_plugin(const char *uri);
+
+/** @brief the groups the store holds for a plugin; descriptions.h says which
+ *
+ * PRE: instance_uri is not NULL.
+ * POST: the entry of each of the plugin's adds is read.
+ */
 const desc_groups_t *descriptions_groups(const char *instance_uri)
 {
-    const char *uri = worker_form(instance_uri);
+    const char *uri;
     int n;
 
+    OMXC_PRE(instance_uri != NULL);
+    settle_plugin(instance_uri);
+    OMXC_POST(!added_waits(&g_added, instance_uri));
+    uri = worker_form(instance_uri);
     for (n = 0; n < g_nknown; n++)
         if (!strcmp(g_known[n].uri, uri))
             return g_known[n].groups;
@@ -358,7 +372,10 @@ static void ask_next(ask_t *a)
     ask_end(a, NULL);
 }
 
-void descriptions_add(const char *uri, int ask)
+/** reads the store entry of a plugin an add named, and asks for one no layer holds
+ * PRE: uri is not NULL; ask is an ask word.
+ * POST: none: a plugin whose files cannot be found has no entry and no ask. */
+static void entry_added(const char *uri, int ask)
 {
     descriptors_key_t k;
     desc_groups_t *groups = NULL;
@@ -366,6 +383,7 @@ void descriptions_add(const char *uri, int ask)
     char layer[16];
     int known;
 
+    OMXC_PRE(uri != NULL && ask >= DESC_ASK_DEFAULT && ask <= DESC_ASK_YES);
     if (descriptors_key(uri, &k) != 0)
         return;
     /* an add with no last word asks as ask_unknown says: 1 as the word ask, 0 as no-ask, auto as neither */
@@ -400,6 +418,51 @@ void descriptions_add(const char *uri, int ask)
     a->key = k;
     a->state = ASK_WAITING;
     g_asks[g_nasks++] = a;
+}
+
+/** @brief notes the add; with no memory to note it its entry is read at once
+ *
+ * PRE: uri is not NULL; ask is an ask word.
+ * POST: none: no file of the plugin and no store is read when the add is noted.
+ */
+void descriptions_add(const char *uri, int ask)
+{
+    OMXC_PRE(uri != NULL && ask >= DESC_ASK_DEFAULT && ask <= DESC_ASK_YES);
+    if (added_note(&g_added, uri, ask) != 0)
+        entry_added(uri, ask);
+}
+
+/** @brief reads the entry of the oldest add when it may; descriptions.h says when
+ *
+ * PRE: none.
+ * POST: one add at most has left the list.
+ */
+int descriptions_settle(int quiet)
+{
+    added_t *a = added_due(&g_added, quiet);
+    int left = a != NULL;
+
+    if (a)
+        entry_added(a->uri, a->ask);
+    added_free(a);
+    OMXC_POST(left || !quiet || !g_added.first);
+    return left;
+}
+
+/** reads the entries of the plugin's adds that wait, for whoever asks what they give
+ * PRE: uri is not NULL.
+ * POST: no add of the plugin waits. */
+static void settle_plugin(const char *uri)
+{
+    added_t *a;
+
+    OMXC_PRE(uri != NULL);
+    while ((a = added_take(&g_added, uri)) != NULL)
+    {
+        entry_added(a->uri, a->ask);
+        added_free(a);
+    }
+    OMXC_POST(!added_waits(&g_added, uri));
 }
 
 void descriptions_tick(void)
@@ -452,12 +515,20 @@ void descriptions_tick(void)
 
 /* ---------------------------------------------------------------- description_get */
 
+/** @brief the answer of description_get; descriptions.h says how
+ *
+ * PRE: uri is not NULL.
+ * POST: the entry of each of the plugin's adds is read.
+ */
 char *descriptions_get(const char *uri)
 {
     descriptors_key_t k;
     ask_t *a;
     char layer[16], *reply = NULL;
 
+    OMXC_PRE(uri != NULL);
+    settle_plugin(uri);
+    OMXC_POST(!added_waits(&g_added, uri));
     if (descriptors_key(uri, &k) != 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
     if (store_read(&k, layer, sizeof(layer), NULL) == 0)
@@ -470,11 +541,17 @@ char *descriptions_get(const char *uri)
     return sup_resp(a && a->state != ASK_ENDED ? OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_PENDING_RESP : OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
 }
 
+/** @brief stops the asks and drops the adds that wait
+ *
+ * PRE: none.
+ * POST: no ask and no groups are kept and no add waits.
+ */
 void descriptions_finish(void)
 {
     int n;
     size_t s, w;
 
+    added_clear(&g_added);
     for (n = 0; n < g_nasks; n++)
     {
         if (g_asks[n]->pid > 0)
@@ -499,4 +576,5 @@ void descriptions_finish(void)
     free(g_known);
     g_known = NULL;
     g_nknown = 0;
+    OMXC_POST(!g_added.first);
 }

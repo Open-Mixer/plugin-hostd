@@ -6,9 +6,9 @@
 # even when its words are right today: it is the second copy that drifts.
 # The probe words (the reasons, outcomes, steps and signals of a run) are the domain `probe` (contract.d/probe, plugin-hostd's own),
 # read the same way (@PROBE_<ITEM>@).
-# The machine band words are not omx-contract's: they are the domain `machine` (contract.d/machine/machine.json, plugin-hostd's
-# own), the template names them @MACHINE_<ITEM>@ and the generator reads them through the loader; the generated enum must be
-# the document's words in x-code order, which is the index.
+# The machine band words are not omx-contract's: they are the domain `machine` (plugin-qualification's, installed by
+# plugin-qualification-contract), the template names them @MACHINE_<ITEM>@ and the generator reads them through the loader;
+# the generated enum must be the document's words in x-code order, which is the index.
 #   vocabulary_derived.py [tree]   tree holds protocol/ and contract.d/ (default: this checkout); the contract's schema is
 #                                  $OMX_VOCABULARY, or omx-vocabulary.schema.json in pkg-config's datadir of omx-contract
 import copy, json, os, re, subprocess, sys
@@ -17,8 +17,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TREE = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else ROOT
 PKG_CONFIG = os.environ.get("PKG_CONFIG", "pkg-config")
 TOKEN = re.compile(r"@((?:OMX|PHD|PROBE|MACHINE|QUALIFICATION|PLUGIN_DB)_[A-Z0-9_]+)@")
-# the items the probe output must take from a domain: the machine domain's (this tree's), the qualification domain's
-# (plugin-qualify's) and the address formats of plugin-db's domain (plugin-db >= 0.4.7), their item names the tokens; any other @OMX_<ITEM>@ the template names is held to the contract all the same
+# the items the probe output must take from a domain: the machine domain's and the qualification domain's
+# (plugin-qualification's) and the address formats of plugin-db's domain (plugin-db >= 0.4.7), their item names the tokens; any other @OMX_<ITEM>@ the template names is held to the contract all the same
 REQUIRED = ("QUALIFICATION_MEASUREMENT_LATENCY_METHODS", "QUALIFICATION_MEASUREMENT_VOICE_BASES", "MACHINE_CORE_BANDS",
             "MACHINE_CLOCK_BANDS", "QUALIFICATION_RESOURCE_THREAD_SCHEDULING", "PROBE_REASONS", "PROBE_OUTCOMES",
             "PROBE_STEPS", "PROBE_SIGNALS", "PLUGIN_DB_ADDRESS_FORMATS")
@@ -97,8 +97,9 @@ def domains(tree):
     """{ITEM: {"enum": [...]}} of every words schema of the domain documents under contract.d/ (this package's own
     domains: the contract's json fragment carries only what omx-contract owns)"""
     out = {}
-    # beside this tree's own domains, plugin-qualify's (the measurement and resource words), installed in the contract
-    # directory: $OMX_CONTRACT_PATH (a ':' list of directories standing where contractdir stands), else pkg-config's
+    # beside this tree's own domains, plugin-qualification's (the machine, measurement and resource words), installed in
+    # the contract directory: $OMX_CONTRACT_PATH (a ':' list of directories standing where contractdir stands), else
+    # pkg-config's
     paths = os.environ.get("OMX_CONTRACT_PATH") or subprocess.run(
         [PKG_CONFIG, "--variable=contractdir", "omx-contract"], capture_output=True, text=True).stdout.strip()
     bases = [os.path.join(tree, "contract.d")] + [p for p in paths.split(":") if p]

@@ -34,6 +34,7 @@
 
 #include "history.h"
 #include "machine.h"
+#include "words.h"
 
 #define CLASS  "x86_64/5-8/2.5-3.5GHz"
 #define URI    "clap:/p/a.clap#org.test.a"
@@ -223,6 +224,63 @@ static void test_a_uri_with_a_space_is_written_quoted_and_read_back(void)
     group("a_uri_with_a_space_is_one_quoted_word_in_a_history_line");
 }
 
+/* a line written of one word and a word after it, read back: the word byte for byte, and the one after it on its own */
+static void check_word(const char *word)
+{
+    char line[64], *tok[4] = { NULL }, what[96];
+    size_t n = words_write(word, line, sizeof(line) - 3);
+    int ntok;
+
+    strcpy(line + n, "\tz");
+    ntok = words_read(line, tok, 4);
+    if (ntok == 2 && !strcmp(tok[0], word) && !strcmp(tok[1], "z"))
+        return;
+    snprintf(what, sizeof(what), "the word [%s] is written and read back: %d words, [%s]", word, ntok, ntok > 0 ? tok[0] : "");
+    check(0, what);
+}
+
+/* every word of up to five of a letter, a blank of each kind the reader takes, a quote and a backslash */
+static void test_every_short_word_is_written_and_read_back(void)
+{
+    static const char of[] = "a \t\"\\";
+    char word[6];
+    int len, n, k, rest, all;
+
+    for (len = 0, all = 1; len <= 5; len++, all *= 5)
+        for (n = 0; n < all; n++)
+        {
+            for (k = 0, rest = n; k < len; k++, rest /= 5)
+                word[k] = of[rest % 5];
+            word[len] = '\0';
+            if (group_failures < 5)
+                check_word(word);
+        }
+    group("every_short_word_with_a_blank_a_quote_or_a_backslash_is_written_and_read_back");
+}
+
+/* a uri with a space and a backslash, one of them before the closing quote; the history keeps none with a quote */
+static void test_a_uri_with_a_backslash_is_found_after_a_restart(void)
+{
+    static const char *const uris[] = {
+        "clap:/p/My \\ Plugins/x.clap#org.test", "clap:/p/My Plugins\\"
+    };
+    const history_rec_t *r;
+    size_t n;
+
+    for (n = 0; n < sizeof(uris) / sizeof(*uris); n++)
+    {
+        fresh();
+        start();
+        history_crash(uris[n], DIGEST, 0, 1180);
+        history_finish();
+        start();
+        r = history_find(uris[n], DIGEST);
+        check(r != NULL && r->crashes_solo == 1, uris[n]);
+        history_finish();
+    }
+    group("a_uri_with_a_backslash_is_found_in_the_history_after_a_restart");
+}
+
 static void test_windows(void)
 {
     const history_rec_t *r;
@@ -353,7 +411,7 @@ static void test_another_host_class_is_kept_and_not_mixed(void)
     char *text;
 
     fresh();
-    put(file, HEADER "history " URI " " DIGEST " aarch64/5-8/<1.5GHz first=5 last=6 windows_solo=7 windows_grouped=0 "
+    put(file, HEADER "history " URI " " DIGEST " aarch64/5-8/0-1.5GHz first=5 last=6 windows_solo=7 windows_grouped=0 "
               "cpu_p95_solo=1.00 cpu_max_solo=2.00 pss_mb_solo=3.0 xrun_windows_solo=0 xrun_windows_grouped=0 "
               "crashes_solo=9 crashes_grouped=0 restarts_grouped=0 quarantines=0 last_crash=6 last_crash_grouped=0\n");
     start();
@@ -361,7 +419,7 @@ static void test_another_host_class_is_kept_and_not_mixed(void)
     history_window(URI, DIGEST, 0, 4.0, 4.0, 0, 50);
     history_finish();
     text = file_text();
-    check(strstr(text, "aarch64/5-8/<1.5GHz first=5 last=6 windows_solo=7") != NULL, "the other class's line is kept as it was");
+    check(strstr(text, "aarch64/5-8/0-1.5GHz first=5 last=6 windows_solo=7") != NULL, "the other class's line is kept as it was");
     check(strstr(text, CLASS " first=50 last=50 windows_solo=1") != NULL, "this class has a line of its own");
     free(text);
     group("a_record_of_another_host_class_is_kept_and_never_read_as_this_ones");
@@ -620,7 +678,7 @@ static void test_clear(void)
     put(file, HEADER
         "history " URI " " DIGEST " " CLASS " windows_solo=1\n"
         "history " URI " " OTHER " " CLASS " windows_solo=2\n"
-        "history " URI " " DIGEST " aarch64/1-2/<1.5GHz windows_solo=3\n"
+        "history " URI " " DIGEST " aarch64/1-2/0-1.5GHz windows_solo=3\n"
         "history " URI " " DIGEST " " CLASS " windows_solo=4 future=1\n"
         "history clap:/p/b.clap#org.test.b " DIGEST " " CLASS " windows_solo=5\n");
     start();
@@ -679,7 +737,7 @@ static void test_host_class(void)
         { 17, "17-32" }, { 32, "17-32" }, { 33, "33+" }, { 256, "33+" },
     };
     static const struct { long khz; const char *want; } clocks[] = {
-        { 0, "<1.5GHz" }, { 1499999, "<1.5GHz" }, { 1500000, "1.5-2.5GHz" }, { 2499999, "1.5-2.5GHz" },
+        { 0, "0-1.5GHz" }, { 1499999, "0-1.5GHz" }, { 1500000, "1.5-2.5GHz" }, { 2499999, "1.5-2.5GHz" },
         { 2500000, "2.5-3.5GHz" }, { 3499999, "2.5-3.5GHz" }, { 3500000, "3.5-4.5GHz" }, { 4499999, "3.5-4.5GHz" },
         { 4500000, "4.5GHz+" }, { 5800000, "4.5GHz+" },
     };
@@ -689,9 +747,8 @@ static void test_host_class(void)
     machine_words words;
     unsigned n;
 
-    /* the words are the machine domain's: this checkout's document (run from the tree's root), or OMX_CONTRACT_PATH's */
-    check(machine_words_open(getenv("OMX_CONTRACT_PATH") ? getenv("OMX_CONTRACT_PATH") : "contract.d", &words, why, sizeof(why)) == 0,
-          "the machine domain opens");
+    /* the words are the machine domain's: OMX_CONTRACT_PATH's document, or the installed one (no list named) */
+    check(machine_words_open(getenv("OMX_CONTRACT_PATH"), &words, why, sizeof(why)) == 0, "the machine domain opens");
     if (words.domain == NULL)
         return;
 
@@ -732,6 +789,8 @@ int main(void)
     test_the_keys_are_the_contracts_words();
     test_round_trip();
     test_a_uri_with_a_space_is_written_quoted_and_read_back();
+    test_every_short_word_is_written_and_read_back();
+    test_a_uri_with_a_backslash_is_found_after_a_restart();
     test_windows();
     test_no_record_for_what_is_not_a_plugin();
     test_summary();

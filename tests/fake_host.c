@@ -41,6 +41,10 @@
  *                               plugin does in a callback
  *                               (once only when FAKE_CRASH_ONCE names a file: it is created by the crash)
  *   state_save <dir>            aborts before the reply while the file FAKE_SAVE_CRASH_FILE names exists (only in a worker that holds the instance the file names)
+ *   state_save (FAKE_REFUSE_SAVE=<file>) while the file exists, the instance it names (every one when it names none) is
+ *                               not saved, its earlier file left as it is, and the answer is
+ *                               OMX_REPLY_HOST_STATE_SAVE_FAILED_RESP, the others saved, as omx-clap-host answers for a
+ *                               plugin that would not give its state
  *   param_set <n> crashnow <v>  v other than 0 aborts before the reply, with the command on the wire
  *   param_set <n> hang <v>      v other than 0 never answers
  *   param_set <n> wedge <v>     v other than 0 never answers and ignores SIGTERM, as a worker stuck in a plugin does
@@ -76,6 +80,8 @@
  *   param_set <n> gesture <v>   v other than 0 writes what a CLAP worker relays when the user turns a knob of the plugin's
  *                               own: "param_gesture <n> 0 begin", "param_set <n> 0 <v>" (v as sent), "param_gesture <n> 0 end", then
  *                               "remote_page_suggest <n> 8", in that order
+ *   param_set <n> <any> <v>     sends each line of the file FAKE_SAY names on the feedback port, as written, and removes the
+ *                               file: what a plugin says of itself (param_set, patch_set), in the test's own words
  *   param_get <n> moved=<v>     the plugin moves its parameter "0" to v by itself: the fake holds it and writes "param_set <n> 0 <v>" on
  *                               the feedback port; "resp 0 0", and a read is no setting of the controller's
  *   param_set <n> hold <v>      v other than 0 writes "param_gesture <n> 0 begin" and never its end
@@ -90,6 +96,8 @@
  *                               as mod-host relays its plugin's answer, "patch_set <n> <uri> <p|s> <value>" on the feedback
  *                               port (p for a value starting with '/'), or nothing for a uri never set, as a plugin that
  *                               does not answer
+ *                               FAKE_PATCH_GET=<value> set, patch_get answers "resp 0 <value>", as omx-clap-host does for
+ *                               a plugin that says what it holds
  *   property_list <n>           "resp 1": one property, file, a path the controller may read and write
  *   property_info <n> <i>       "resp 0 file path rw "File"" for 0, OMX_REPLY_HOST_PROPERTY_SYMBOL_INVALID_RESP for any other index
  *   property_get <n> <s>        "resp 0 "/tmp/fake.wav"" for file, OMX_REPLY_HOST_PROPERTY_ACCESS_RESP for a symbol that starts
@@ -185,6 +193,7 @@ typedef struct INST_T {
     int full;   /* a synth whose note queue is always full */
     int nowindow;   /* a plugin with no window of its own */
     char client[64];
+    char uri[256];
     char name[MAX_PARAMS][64];
     char text[MAX_PARAMS][128];
     int count;
@@ -220,6 +229,24 @@ static void crash(void)
 {
     prctl(PR_SET_DUMPABLE, 0);
     abort();
+}
+
+/* FAKE_SAY: the lines of the file it names go out on the feedback port, once */
+static void say_file(void)
+{
+    const char *path = getenv("FAKE_SAY");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    char line[1024];
+
+    if (!f)
+        return;
+    while (fgets(line, sizeof(line), f))
+    {
+        line[strcspn(line, "\n")] = '\0';
+        socket_send_feedback(line);
+    }
+    fclose(f);
+    unlink(path);
 }
 
 static void crash_alarm(int sig)
@@ -283,6 +310,21 @@ static void log_command(const char *line)
         return;
     fprintf(f, "%d %s\n", (int)getpid(), line);
     fclose(f);
+}
+
+/* whether the file FAKE_REFUSE_SAVE names says that instance n is not saved now */
+static int save_refused(int n)
+{
+    const char *path = getenv("FAKE_REFUSE_SAVE");
+    FILE *f = path ? fopen(path, "r") : NULL;
+    int only = -1;
+
+    if (!f)
+        return 0;
+    if (fscanf(f, "%d", &only) != 1)
+        only = -1;
+    fclose(f);
+    return only < 0 || only == n;
 }
 
 static void state_path(char *out, size_t size, const char *dir, int n)
@@ -461,7 +503,12 @@ static void load_plugin(const char *uri)
                 c += 2;
             }
             else
+            {
+                /* the tokenizer above keeps a quoted word's escapes: the file is the one the word names */
+                if (uri[c] == '\\' && c + 1 < n && (uri[c + 1] == '"' || uri[c + 1] == '\\'))
+                    c++;
                 path[k++] = uri[c];
+            }
         }
         path[k] = '\0';
         map_file(path);
@@ -600,6 +647,7 @@ static void receive(msg_t *msg)
             g_inst[id].exists = 1;
             g_expect[id][0] = '\0';
             g_inst[id].nostate = strstr(tok[1], "nostate") != NULL;
+            snprintf(g_inst[id].uri, sizeof(g_inst[id].uri), "%s", tok[1]);
             g_inst[id].synth = strstr(tok[1], "synth") != NULL;
             g_inst[id].full = strstr(tok[1], "synth_full") != NULL;
             g_inst[id].nowindow = strstr(tok[1], "nowindow") != NULL;
@@ -740,6 +788,19 @@ static void receive(msg_t *msg)
                     tok[4]);
             fclose(f);
         }
+        /* the preset's own file, in the lines omx-clap-host writes it: plugin-hostd-jalv puts its label in */
+        snprintf(manifest, sizeof(manifest), "%s/%s.ttl", bundle, tok[3]);
+        if ((f = fopen(manifest, "w")))
+        {
+            fprintf(f,
+                    "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n"
+                    "@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n"
+                    "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n\n"
+                    "<>\n\ta pset:Preset ;\n\tlv2:appliesTo <%s> ;\n\trdfs:label \"%s\" ;\n"
+                    "\tlv2:port [ lv2:symbol \"gain\" ; pset:value 1.0 ] .\n",
+                    g_inst[n].uri, tok[4]);
+            fclose(f);
+        }
         answer(fd, "resp 0");
     }
     else if (presets_learn &&
@@ -765,6 +826,7 @@ static void receive(msg_t *msg)
         if (!strcmp(tok[2], "crashnow") && atof(tok[3]) != 0.0)
             crash();
         set_param(&g_inst[n], tok[2], tok[3]);
+        say_file();
         if (!strcmp(tok[2], "pages_changed") && atof(tok[3]) != 0.0)
         {
             char event[64];
@@ -1033,7 +1095,13 @@ static void receive(msg_t *msg)
 
         snprintf(key, sizeof(key), "patch:%s", tok[2]);
         value = get_param(&g_inst[n], key);
-        answer(fd, "resp 0");
+        if (getenv("FAKE_PATCH_GET") && asprintf(&typed, "resp 0 %s", getenv("FAKE_PATCH_GET")) > 0)
+        {
+            answer(fd, typed);
+            value = NULL;
+        }
+        else
+            answer(fd, "resp 0");
         /* mod-host's line on the feedback port: its patch_set, the atom type before the value */
         if (value && asprintf(&typed, "%c %s", value[0] == '/' ? 'p' : 's', value) > 0 &&
             asprintf(&event, EFFECT_PATCH_SET, n, tok[2], typed) > 0)
@@ -1043,6 +1111,8 @@ static void receive(msg_t *msg)
     }
     else if (verb_is(verb, STATE_SAVE) && ntok == 2)
     {
+        int refused = 0;
+
         /* FAKE_SAVE_CRASH_FILE names a file: while it exists, a state_save aborts before the reply, as a plugin that
          * dies in its state callback does; with an instance number in the file, only a worker that holds it */
         if (getenv("FAKE_SAVE_CRASH_FILE"))
@@ -1068,6 +1138,11 @@ static void receive(msg_t *msg)
 
             if (!g_inst[k].exists || g_inst[k].nostate)
                 continue;
+            if (save_refused(k))
+            {
+                refused = 1;
+                continue;
+            }
             state_path(path, sizeof(path), tok[1], k);
             f = fopen(path, "w");
             if (!f)
@@ -1077,7 +1152,7 @@ static void receive(msg_t *msg)
                     fprintf(f, "%s %s\n", g_inst[k].name[p], g_inst[k].text[p]);
             fclose(f);
         }
-        answer(fd, "resp 0");
+        answer(fd, "resp %d", refused ? OMX_REPLY_HOST_STATE_SAVE_FAILED_RESP : 0);
     }
     else if (verb_is(verb, STATE_LOAD) && ntok == 2)
     {

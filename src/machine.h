@@ -26,7 +26,7 @@
 #define MACHINE_H
 
 #include <omx-contract/domain.h>
-#include <plugin-hostd/machine_codes.h>
+#include <plugin-qualification/machine_codes.h>
 #include <stddef.h>
 
 /** the domain the band words are read from */
@@ -45,8 +45,9 @@ enum machine_family
     MACHINE_FAMILY_COUNT = OMX_MACHINE_FAMILIES_COUNT
 };
 
-/** The band and family words, read once at start-up from the machine domain (contract.d/machine/machine.json, shipped by
- * plugin-hostd-contract); they point into the open handle, which lives until machine_words_close(). */
+/** The band and family words, read once at start-up from the machine domain (machine/machine.json of the contract
+ * directory, shipped by plugin-qualification-contract); they point into the open handle, which lives until
+ * machine_words_close(). */
 typedef struct
 {
     omx_domain *domain;                          /**< the open machine domain, which owns the words */

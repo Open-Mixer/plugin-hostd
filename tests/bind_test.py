@@ -25,10 +25,12 @@ def off_loopback():
     return None if addr.startswith("127.") else addr
 
 
-def answers(address, port):
-    """whether a command sent to address:port is answered"""
+def answers(address, cmd, fb):
+    """whether a command sent to the command port at address is answered. The feedback port is held open meanwhile, as a
+    controller holds it: a command waits for its own controller's feedback connection"""
     try:
-        with socket.create_connection((address, port), timeout=2) as s:
+        with socket.create_connection((address, fb), timeout=2), \
+             socket.create_connection((address, cmd), timeout=2) as s:
             s.settimeout(5)
             s.sendall(b"worker_list\0")
             buf = b""
@@ -83,11 +85,10 @@ def arm(name, reached, refused, args=(), conf=()):
         if cmd is None:
             failed.append("%s: the daemon did not start (exit %s)" % (name, p.returncode))
             return
-        # the feedback connect comes after the commands: the first command waits for a controller on the feedback port
         for address in reached:
             if not connects(address, fb):
                 failed.append("%s: the feedback port does not answer at %s" % (name, address))
-            if not answers(address, cmd):
+            if not answers(address, cmd, fb):
                 failed.append("%s: the command port does not answer at %s" % (name, address))
         for address in refused:
             if connects(address, fb):

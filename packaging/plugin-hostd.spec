@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.26.1
+Version: 0.27.1
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -29,8 +29,8 @@ BuildRequires: plugin-hostd-protocol-devel
 # (<omx-contract/json_write.h>), and the format tables are items of its schema (the %%{omx_contract_dir} macro
 # this spec names its files by)
 BuildRequires: omx-contract-devel
-# the C loader of the contract's domains: the probe runner, the daemon and the schema generator read the machine domain
-# and this package's qualification domain through it
+# the C loader of the contract's domains: the probe runner, the daemon and the schema generator read the machine and the
+# qualification domain, plugin-qualification's, through it
 BuildRequires: libomx-contract-domain-devel
 # omx-dsp's rendered definitions: the probe runner's default rates are its ORACLE_FLOOR_RATES, and tests/curve_reply.c
 # draws with omx-dsp/curve.h the curve the real worker must answer with
@@ -46,9 +46,11 @@ Requires: sqlite-libs >= 3.37.0
 # key description_get answers (rules 4, the source a get takes). Its package also holds the command omx-panel-db,
 # which writes the stores of make test-description
 BuildRequires: omx-panel-db-devel
-# the shared libraries the daemon links (the protocol library, the qualification store's and the descriptions store's
-# readers, the domain loader, plugin-db's and cJSON) are required through rpm's automatic soname dependencies, never
-# typed here; sqlite's floor above is a third-party API fact and stays
+# the shared libraries the daemon links are required through rpm's automatic soname dependencies. The two below are
+# required at a version as well: a soname does not say how old the library is, and the daemon does not start beside one
+# older than it needs (src/floors.c, plugin-hostd#508). The floors are packaging/deps.txt's, rendered by deps-render
+Requires: plugin-hostd-protocol >= 0.25.0
+Requires: omx-panel-db >= 0.19.0
 # omx-clap-core is a build dependency of the check stage only: the CLAP worker and the fixtures the real-worker
 # tests drive. A build with `--without check` needs nothing of omx-clap-core, so plugin-hostd and omx-clap-core
 # do not build-depend on each other.
@@ -63,7 +65,8 @@ BuildRequires: omx-contract
 # the daemon's verbs (plugin-hostd-protocol's package of the contract directory) and the shared verbs and the
 # reply.host.* codes they refer to (make test-verbs-declared)
 BuildRequires: plugin-hostd-protocol-contract
-# the qualification domain, which %check's tests read installed (the test contract tree, the probe): this tree holds no copy
+# the machine and the qualification domain, which %check's tests read installed (the test contract tree, the probe): this
+# tree holds no copy of either
 BuildRequires: plugin-qualification-contract
 BuildRequires: omx-clap-contract
 # the LV2 terms the format table and the qualification domain name: plugin-db's domain lv2 (0.5.0 the release that ships it),
@@ -72,17 +75,20 @@ BuildRequires: plugin-db-contract
 # the one Python codec: the daemon test and the grouping domain read the daemon's replies with plugin-hostd-protocol's
 # package, and this tree keeps no codec (make test-daemon)
 BuildRequires: python3-plugin-hostd-protocol
+# lilv's own Python module, which plugin-hostd-jalv reads a plugin's description with (make test-jalv-front)
+BuildRequires: python3-lilv
+BuildRequires: lilv-devel
 %endif
-# the words of its contract directory (the machine, history and grouping domains), which it reads at run time
+# the words of its contract directory (the history and grouping domains), which it reads at run time
 Requires: %{name}-contract = %{version}-%{release}
 # the format tables describe maps a scan through: omx-clap's domains omx-clap/clap and omx-clap/lv2 (owner ruling
-# 2026-12-17), <contractdir>/omx-clap/<format>/<format>.json, read at run time
-Requires: omx-clap-contract
-# the domain qualification (what a qualification measures and records), which the daemon and the probe read from the
-# installed contract directory at start-up: plugin-qualification-contract ships it since the qualification recut's W2
-# (plugin-qualification#10; this package's contract package shipped it before). The floor is packaging/deps.txt's,
-# rendered by deps-render
-Requires: plugin-qualification-contract >= 0.26.0
+# 2026-12-17), <contractdir>/omx-clap/<format>/<format>.json, read at run time; the floor is packaging/deps.txt's
+Requires: omx-clap-contract >= 0.42.0
+# the domains qualification (what a qualification measures and records) and machine (the words of a machine: its core and
+# clock bands, its CPU families), which the daemon and the probe read from the installed contract directory at start-up:
+# plugin-qualification-contract ships both, and this package's contract package shipped them before. The floor is
+# packaging/deps.txt's, rendered by deps-render
+Requires: plugin-qualification-contract >= 0.27.0
 
 # the workers: a format whose worker is not installed refuses its adds (-502, no-backend), the other formats are
 # unaffected. omx-clap-host runs CLAP plugins and, through its LV2 adapter, LV2 plugins.
@@ -148,6 +154,26 @@ domains plugin-hostd/history and plugin-hostd/grouping), under
 time requires this package, never the development one.
 Its documentation is on openmixer.org.
 
+%package jalv
+Summary: Run one LV2 plugin with jalv's options and commands, behind plugin-hostd
+BuildArch: noarch
+# it starts the daemon of its own build, and that daemon starts the worker: with no omx-clap-host it runs no plugin
+Requires: %{name} = %{version}-%{release}
+Requires: omx-clap-host
+Requires: python3
+Requires: python3-lilv
+# Fedora's python3-lilv opens liblilv-0.so, the development link (lilv.py, CDLL("liblilv-0.so")), which lilv-devel owns:
+# without it the program stops at "import lilv" on a clean install (seen in a clean fedora:45 container, 2026-12-23)
+Requires: lilv-devel
+
+%description jalv
+plugin-hostd-jalv runs one LV2 plugin as a JACK client. It takes jalv's
+options, reads jalv's commands and prints jalv's lines, so a program that
+drives jalv can use it instead. The plugin runs in omx-clap-host, in a
+process of its own behind a plugin-hostd of its own. If the plugin crashes,
+the program ends by the same signal.
+Its documentation is on openmixer.org.
+
 %package tests
 Summary: A stand-in plugin worker, and plugin-hostd's store tests to run over a reader
 Requires: %{name}%{?_isa} = %{version}-%{release}
@@ -197,7 +223,7 @@ sed -i 's,LDFLAGS += -s,LDFLAGS +=,g' Makefile
 # the verb table is checked against mod-host's README, which a build does not have
 %check
 %if %{with check}
-make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
+make test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE=recorded
 %endif
 
 %files
@@ -216,6 +242,12 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 %{_mandir}/man1/plugin-hostd-probe.1*
 # the read-only pins of packages: a package that ships pins co-owns it with %dir
 %dir %{_datadir}/plugin-hostd/pins.d
+
+%files jalv
+%license COPYING
+%doc README.md
+%{_bindir}/plugin-hostd-jalv
+%{_mandir}/man1/plugin-hostd-jalv.1*
 
 %files tests
 %license COPYING
@@ -258,10 +290,37 @@ make test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
 # the format tables are omx-clap-contract's since 0.26.0): one directory, <contractdir>/plugin-hostd/, since a package and what shares its
 # name share it (omx-contract docs/contract-dir.md)
 %{omx_contract_dir}/plugin-hostd/
-# the domain machine (contract.d/machine), installed by omx-contract's installer in its domain mode: the loader reads
-# <contractdir>/machine/
-%{omx_contract_dir}/machine/
+
 %changelog
+* Thu Dec 24 2026 Pau Aliagas <linuxnow@gmail.com> - 0.27.1-1
+- A slow, gone or half connected controller no longer stops the daemon: it
+  never waits for the reader of its feedback port, and a crashed plugin comes
+  back while no controller is connected.
+- An add is answered before the files of its plugin are read.
+- plugin-hostd-jalv starts quicker, for it reads the bundles of its plugin
+  alone, and it goes on after it has saved a preset.
+
+* Wed Dec 23 2026 Pau Aliagas <linuxnow@gmail.com> - 0.27.0-1
+- plugin-qualification-contract ships the domain machine (the words of a
+  machine's cores, clock and CPU family): plugin-hostd-contract no longer
+  does, and the daemon asks for plugin-qualification-contract 0.27.0 or newer.
+- The lowest clock band is 0-1.5GHz (it was <1.5GHz, which is no word of a
+  contract); its number is the same.
+- The contracts of the settings, the LV2 table and the transforms are
+  checked.
+- make contract-ratchet is one run over the whole tree (omx-contract
+  0.32.0).
+
+* Tue Dec 22 2026 Pau Aliagas <linuxnow@gmail.com> - 0.26.3-1
+- pin_accept answers the code of the add it made when that add is refused, and
+  the log says it; it answered resp 0 while the insert stayed bypassed.
+- The bench table names the omx plugins by their package's names (omx-comp,
+  omx-delay, omx-drive, omx-strip).
+
+* Tue Dec 22 2026 Pau Aliagas <linuxnow@gmail.com> - 0.26.2-1
+- The tests read STANDARD_QUANTA from omx-dsp, its one home, and the texts
+  of the probe protocol name it there.
+
 * Sun Dec 20 2026 Pau Aliagas <linuxnow@gmail.com> - 0.26.1-1
 - The installed protocol headers are found under its includedir, the tests
   package installs after the variables its prerequisites name, and the

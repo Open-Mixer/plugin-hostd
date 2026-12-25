@@ -1,20 +1,22 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
-"""tests/machine_domain.py: plugin-hostd owns the domain `machine` (contract.d/machine/machine.json) ; consumer-move recipe,
-arms 1 to 8.
+"""tests/machine_domain.py: the domain `machine` as the probe, the daemon and the schema generator read it. Its owner is
+plugin-qualification (plugin-qualification-contract installs <contractdir>/machine/machine.json; this tree holds no copy);
+consumer-move recipe, arms 1 to 9.
 
-1. the document conforms: omx-contract validate and fmt --check, $schema, $id, info.x-owner/x-stability, every item MACHINE_-prefixed;
+1. the document is the owner's and valid: omx-contract validate, $schema, $id, info.x-owner/x-stability, every item
+   MACHINE_-prefixed (its golden words, its form and its catalogs are held by plugin-qualification's own tests);
 2. no machine_vocabulary.h exists or is included;
 3. the words the probe and the schema generator write are the domain's: a scratch copy with every band word renamed, read
    through OMX_CONTRACT_PATH, gives the renamed words in the probe's machine.class and in the generated schema;
-4. include/plugin-hostd/machine_codes.h holds exactly the items marked x-c-codes and is the render (--check), or there is none;
+4. include/plugin-qualification/machine_codes.h holds exactly the items marked x-c-codes and is the render of the document
+   (--check), or there is none;
 5. the CLIs (the probe, the generator) read OMX_CONTRACT_PATH, the library entry (machine_words_open with no directory,
    the daemon's) ignores it, and nothing of src/machine.c or src/domain_words.c reads the environment;
 6. a machine domain that is absent, invalid or without the items or bands the probe cuts is refused by name at
    start-up: the probe exits 78 with the loader's code and the domain's name, the generator exits 1 the same way;
-7. make install_machine_domain DESTDIR=<tmp> gives the tree the loader reads: omx_domain_open_at opens it and finds a
-   word and a catalog text;
+7. the installed tree is what the loader reads: omx_domain_open_at opens it and finds a word and a catalog text;
 8. MACHINE_FAMILIES holds exactly the families the probe writes as machine.class.family (intel, amd, arm, unknown), the
    probe writes the domain's word (a scratch copy with every family renamed gives the renamed word), and a domain short of
    a family is refused by item at start-up; the generated probe-output schema's machine.class.family is an enum of the
@@ -23,7 +25,7 @@ arms 1 to 8.
 
 9. the call-level read (machine_words_open, sorting pass V7): the family ids and the band counts of the call are the golden
    ones frozen from the hand copy (intel 0, amd 1, arm 2, unknown 3; counts 6, 5, 4), they are the codes of the domain's
-   own header (include/plugin-hostd/machine_codes.h, one source: no hand-written enum or count in src/machine.h), and a
+   own header (include/plugin-qualification/machine_codes.h, one source: no hand-written enum or count in src/machine.h), and a
    domain whose family codes are swapped is refused by item at the call.
 
 Environment: OMX_CONTRACT (the command, default omx-contract), INSTALL_CONTRACT_DIR (the installer, default found by
@@ -44,12 +46,15 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_views  # noqa: E402
+import domain_source  # noqa: E402
 import qualification_source  # noqa: E402
 from tree_files import tracked as tree_tracked  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-DOC = os.path.join(ROOT, "contract.d", "machine", "machine.json")
-HEADER = os.path.join(ROOT, "include", "plugin-hostd", "machine_codes.h")
+# the contract directory that holds the domain: OMX_CONTRACT_PATH's first, else the installed one, never this checkout's
+SOURCE = domain_source.source_dir("machine")
+DOC = os.path.join(SOURCE, "machine", "machine.json")
+HEADER = os.path.join(ROOT, "include", "plugin-qualification", "machine_codes.h")
 OMX = shlex.split(os.environ.get("OMX_CONTRACT", "omx-contract"))
 PROBE = os.path.abspath(os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe")))
 DAEMON = os.path.abspath(os.environ.get("DAEMON", os.path.join(ROOT, "plugin-hostd")))
@@ -86,7 +91,7 @@ def load():
         with open(DOC) as f:
             return json.load(f)
     except (OSError, ValueError) as e:
-        fail("arm 1: contract.d/machine/machine.json is not readable: %s" % e)
+        fail("arm 1: %s is not readable: %s" % (DOC, e))
         return None
 
 
@@ -94,11 +99,11 @@ _ALONE = []
 
 
 def machine_alone():
-    """a scratch contract directory holding this checkout's machine domain alone (removed at exit)"""
+    """a scratch contract directory holding the machine domain alone (removed at exit)"""
     if not _ALONE:
         tmp = tempfile.mkdtemp(prefix="machine-alone-")
         atexit.register(shutil.rmtree, tmp, True)
-        _ALONE.append(contract_views.domain_only(tmp, "machine"))
+        _ALONE.append(contract_views.domain_only(tmp, "machine", SOURCE))
     return _ALONE[0]
 
 
@@ -106,21 +111,17 @@ def arm1(doc):
     if doc is None:
         return
     before = len(failures)
-    # the machine domain staged alone: contract.d holds the vocabulary domains under plugin-hostd/ (read beside the package plugin-hostd), which a directory read alone refuses
-    alone = machine_alone()
-    r = run(OMX + ["validate", "--contract-dir", alone])
+    # the machine domain staged alone: the directory it comes from holds other packages' domains, which are not judged here
+    r = run(OMX + ["validate", "--contract-dir", machine_alone()])
     if r.returncode != 0:
-        fail("arm 1: omx-contract validate of contract.d/machine: %s" % (r.stderr.strip() or r.stdout.strip()))
-    r = run(OMX + ["fmt", "--check", "--contract-dir", alone])
-    if r.returncode != 0:
-        fail("arm 1: omx-contract fmt --check of contract.d/machine: %s" % (r.stderr.strip() or r.stdout.strip()))
+        fail("arm 1: omx-contract validate of %s: %s" % (DOC, r.stderr.strip() or r.stdout.strip()))
     if doc.get("$schema") != "https://json-schema.org/draft/2020-12/schema":
         fail("arm 1: $schema is %r, not the 2020-12 schema" % doc.get("$schema"))
     if doc.get("$id") != "https://openmixer.org/contract/machine":
         fail("arm 1: $id is %r, not https://openmixer.org/contract/machine" % doc.get("$id"))
     info = doc.get("info", {})
-    if info.get("x-owner") != "plugin-hostd":
-        fail("arm 1: info.x-owner is %r, not plugin-hostd" % info.get("x-owner"))
+    if info.get("x-owner") != "plugin-qualification":
+        fail("arm 1: info.x-owner is %r, not plugin-qualification" % info.get("x-owner"))
     if info.get("x-stability") != "experimental":
         fail("arm 1: info.x-stability is %r, not experimental" % info.get("x-stability"))
     for name in doc.get("components", {}).get("schemas", {}):
@@ -158,7 +159,7 @@ def arm4(doc):
     if os.path.isfile(HEADER):
         items = re.findall(r"#define OMX_(MACHINE_[A-Z0-9_]+?)_COUNT ", open(HEADER).read())
     elif marked:
-        fail("arm 4: %s are marked x-c-codes and include/plugin-hostd/machine_codes.h does not exist" % sorted(marked))
+        fail("arm 4: %s are marked x-c-codes and %s does not exist" % (sorted(marked), os.path.relpath(HEADER, ROOT)))
     if sorted(items) != sorted(marked):
         fail("arm 4: machine_codes.h holds %s, the x-c-codes items are %s" % (sorted(items), sorted(marked)))
     for name in marked:
@@ -173,19 +174,11 @@ def arm4(doc):
 
 def arm7():
     before = len(failures)
+    catalog = os.path.join(SOURCE, "machine", "catalogs", "ca.json")
+    if not os.path.isfile(catalog):
+        fail("arm 7: %s is not installed beside the document" % catalog)
+        return
     with tempfile.TemporaryDirectory() as tmp:
-        make = ["make", "--no-print-directory", "install_machine_domain", "DESTDIR=" + tmp]
-        if os.environ.get("INSTALL_CONTRACT_DIR"):
-            make.append("INSTALL_CONTRACT_DIR=" + os.environ["INSTALL_CONTRACT_DIR"])
-        r = run(make)
-        if r.returncode != 0:
-            fail("arm 7: make install_machine_domain: %s" % (r.stderr.strip() or r.stdout.strip()).splitlines()[-1:])
-            return
-        pc = run(["pkg-config", "--variable=contractdir", "omx-contract"]).stdout.strip() or "/usr/share/omx-contract/contract.d"
-        installed = tmp + pc
-        for rel in ("machine/machine.json", "machine/catalogs/ca.json"):
-            if not os.path.isfile(os.path.join(installed, rel)):
-                fail("arm 7: %s is not installed under %s" % (rel, pc))
         cflags = os.environ.get("DOMAIN_CFLAGS") or run(["pkg-config", "--cflags", "omx-contract-domain"]).stdout.strip()
         libs = os.environ.get("DOMAIN_LIBS") or run(["pkg-config", "--libs", "omx-contract-domain"]).stdout.strip()
         exe = os.path.join(tmp, "machine_domain_open")
@@ -194,13 +187,13 @@ def arm7():
         if b.returncode != 0:
             fail("arm 7: tests/machine_domain_open.c does not build (a loader is needed, libomx-contract-domain): %s" % b.stderr.strip()[-200:])
             return
-        o = run([exe, installed, "MACHINE_CORE_BANDS", "1-2", "MACHINE_CORE_BANDS.1-2", "ca"])
+        o = run([exe, SOURCE, "MACHINE_CORE_BANDS", "1-2", "MACHINE_CORE_BANDS.1-2", "ca"])
         if o.returncode != 0:
             fail("arm 7: the loader does not read the installed tree: %s" % o.stderr.strip())
         else:
             print("     " + o.stdout.strip())
             # the text is the installed catalog's, not the source sentence the loader falls back to without one
-            with open(os.path.join(ROOT, "contract.d/machine/catalogs/ca.json"), encoding="utf-8") as f:
+            with open(catalog, encoding="utf-8") as f:
                 want = json.load(f)["messages"]["MACHINE_CORE_BANDS.1-2"]["text"]
             if not o.stdout.strip().endswith(" text=" + want):
                 fail("arm 7: the ca text read is not the installed catalog's (%r): %s" % (want, o.stdout.strip()))
@@ -211,18 +204,7 @@ def arm7():
 def fixture(root, name, edit=None, text=None):
     """a scratch contract directory root/name holding the machine domain (with its catalogs), edit(document) applied, or
     text written in place of the document; its path"""
-    out = os.path.join(root, name)
-    shutil.copytree(os.path.join(ROOT, "contract.d", "machine"), os.path.join(out, "machine"))
-    with open(DOC) as f:
-        doc = json.load(f)
-    if edit:
-        edit(doc)
-    with open(os.path.join(out, "machine", "machine.json"), "w") as f:
-        if text is not None:
-            f.write(text)
-        else:
-            json.dump(doc, f, indent=2)
-    return out
+    return domain_source.fixture(root, "machine", edit, name, text)
 
 
 def words(doc, item):
@@ -236,11 +218,11 @@ def renamed(doc):
 
 
 def with_qualification(contract_dir):
-    """the test entry for the probe and the generator, which read the qualification domain and this checkout's
-    probe domain as well: the machine directory under test first, a directory that holds the probe domain alone, the
-    directory that holds the qualification domain"""
-    # this checkout's qualification domain alone (contract.d holds the machine domain too, which an absent or renamed one
-    # under test is not to find), then the installed domains the generator reads (plugin-db's, the pin domain)
+    """the test entry for the probe and the generator, which read the qualification domain and the probe domain as
+    well: the machine directory under test first, a directory that holds the probe domain alone, the directory that holds
+    the qualification domain"""
+    # the qualification domain alone (the directory it comes from holds the machine domain too, which an absent or renamed
+    # one under test is not to find), then the installed domains the generator reads (plugin-db's, the pin domain)
     tmp = os.path.dirname(PROBE_ONLY[0])
     return ":".join([contract_dir, PROBE_ONLY[0], contract_views.domain_only(tmp, "qualification", qualification_source.source_dir()),
                      contract_views.installed_without(tmp, ("machine", "probe", "qualification"))])
@@ -355,8 +337,8 @@ def arm6(doc, tmp):
     if not (p.returncode == 78 and out is None and "MACHINE_CORE_BANDS" in p.stderr and "machine" in p.stderr):
         fail("arm 6: a core band short of a word does not end the probe's start-up with 78 by item: rc %d %r" % (p.returncode, p.stderr[-200:]))
     # the daemon is a program too, and a production entry point: it reads no path and no variable for the contract. The test
-    # builds hold the seam (OMX_CONTRACTDIR, compiled in): DAEMON over this checkout's domain, DAEMON_EMPTY over a directory
-    # with none. OMX_CONTRACT_PATH is set in both to prove it is ignored.
+    # builds hold the seam (OMX_CONTRACTDIR, compiled in): DAEMON over a directory with the domain, DAEMON_EMPTY over one
+    # with none. OMX_CONTRACT_PATH is set to the other in both, to prove it is ignored.
     conf = os.path.join(tmp, "daemon.conf")
     with open(conf, "w") as f:
         f.write("pin_mode strict\nclap_path %s\nlv2_path %s\n" % (tmp, tmp))
@@ -369,10 +351,10 @@ def arm6(doc, tmp):
         except subprocess.TimeoutExpired as e:
             return None, (e.stderr or b"").decode(errors="replace")
 
-    rc, err = daemon(DAEMON_EMPTY, os.path.join(ROOT, "contract.d"))
+    rc, err = daemon(DAEMON_EMPTY, SOURCE)
     if not (rc == 78 and "machine" in err):
         fail("arm 6: the daemon over a directory with no domain does not end its start-up with 78 and the domain's name "
-             "(OMX_CONTRACT_PATH over the checkout's domain is not to be read): rc %s %r" % (rc, err[-200:]))
+             "(OMX_CONTRACT_PATH over a directory with the domain is not to be read): rc %s %r" % (rc, err[-200:]))
     rc, err = daemon(DAEMON, os.path.join(tmp, "nowhere"))
     if rc is not None:
         fail("arm 6: the daemon over the domain does not start (OMX_CONTRACT_PATH over a directory with none is not to be read): "
@@ -467,7 +449,7 @@ def arm9(doc, tmp):
         counts = {k: int(v) for k, v in re.findall(r"#define OMX_(MACHINE_[A-Z_]+)_COUNT (\d+)u?\b", text)}
         codes = {k: int(v) for k, v in re.findall(r"#define OMX_MACHINE_FAMILIES_([A-Z0-9_]+) (\d+)u?\b", text)}
     else:
-        fail("arm 9 (b): include/plugin-hostd/machine_codes.h does not exist")
+        fail("arm 9 (b): %s does not exist" % os.path.relpath(HEADER, ROOT))
     want = {w["title"].upper(): w["x-code"] for w in doc["components"]["schemas"]["MACHINE_FAMILIES"]["oneOf"]}
     codes.pop("COUNT", None)
     if codes != want:
@@ -477,7 +459,7 @@ def arm9(doc, tmp):
         fail("arm 9 (b): the header's counts %s are not the golden %s" % (got, GOLDEN_COUNTS))
     # no hand copy: the enum and the counts of src/machine.h are written from the header
     machine_h = open(os.path.join(ROOT, "src", "machine.h")).read()
-    if "machine_codes.h" not in machine_h:
+    if "#include <plugin-qualification/machine_codes.h>" not in machine_h:
         fail("arm 9 (b): src/machine.h does not include the domain's machine_codes.h")
     if re.search(r"#define MACHINE_(CORE|CLOCK)_BAND_COUNT\s+\d", machine_h) or re.search(r"MACHINE_FAMILY_INTEL\s*[,}]", machine_h):
         fail("arm 9 (b): src/machine.h still holds a hand-written count or family enum")

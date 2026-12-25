@@ -55,13 +55,13 @@ const int rec_codes[] = {
     PHD_ERRORS(X)
 #undef X
 };
-const int rec_ncodes = (int)(sizeof(rec_codes) / sizeof(rec_codes[0]));
+const int REC_NCODES = (int)(sizeof(rec_codes) / sizeof(rec_codes[0]));
 
 int rec_code_declared(int code)
 {
     int n;
 
-    for (n = 0; n < rec_ncodes; n++)
+    for (n = 0; n < REC_NCODES; n++)
         if (rec_codes[n] == code)
             return 1;
     return 0;
@@ -104,47 +104,72 @@ static char *xstrdup(const char *s)
     return memcpy(xmalloc(n), s, n);
 }
 
-char *rec_canonical(const char *text, size_t len)
+char **rec_words(char *text)
 {
-    /* the words as the protocol library reads them, after the daemon's own step (a tab, a carriage return or a line end
-     * outside quotes is a space), joined by one space; a word with a blank in it, or none at all, in quotes */
-    char *copy = xmalloc(len + 1), *p, **list, *out;
-    size_t o = 0, cap = 3 * len + 4;
-    int quote = 0, k;
+    char *p, **list;
+    int quote = 0;
 
-    memcpy(copy, text, len);
-    copy[len] = '\0';
-    for (p = copy; *p; p++)
+    /* the daemon's own step first: a tab, a carriage return or a line end outside quotes is a space; an escape is the
+     * library's, \" anywhere and \\ inside quotes, and the character after it opens and closes nothing */
+    for (p = text; *p; p++)
     {
-        if (*p == '\\' && p[1] == '"')
+        if (*p == '\\' && (p[1] == '"' || (quote && p[1] == '\\')))
             p++;
         else if (*p == '"')
             quote = !quote;
         else if (!quote && (*p == '\t' || *p == '\r' || *p == '\n'))
             *p = ' ';
     }
-    out = xmalloc(cap);
-    out[0] = '\0';
-    p = copy + strspn(copy, " ");
-    if (*p && (list = strarr_split(p)) != NULL)
-    {
-        for (k = 0; list[k]; k++)
-        {
-            size_t l = strlen(list[k]);
-            int quoted = !l || strpbrk(list[k], " \t\r\n") != NULL;
+    text += strspn(text, " ");
+    if (!*text)
+        return NULL;
+    list = strarr_split(text);
+    /* not a property: the harness got no memory for the words of a line */
+    if (!list)
+        abort();
+    return list;
+}
 
-            if (k)
-                out[o++] = ' ';
-            if (quoted)
-                out[o++] = '"';
-            memcpy(out + o, list[k], l);
-            o += l;
-            if (quoted)
-                out[o++] = '"';
+char *rec_line(char *const *words, int n, size_t *len)
+{
+    size_t cap = 1, o = 0;
+    char *out;
+    int k;
+
+    for (k = 0; k < n; k++)
+        cap += 2 * strlen(words[k]) + 3;
+    out = xmalloc(cap);
+    for (k = 0; k < n; k++)
+    {
+        if (k)
+            out[o++] = ' ';
+        /* a word with a blank or a quote in it, or none at all, is the protocol's quoted word */
+        if (!*words[k] || strpbrk(words[k], " \t\r\n\""))
+            o += phd_word_quoted(out + o, cap - o, words[k]);
+        else
+        {
+            memcpy(out + o, words[k], strlen(words[k]));
+            o += strlen(words[k]);
         }
-        out[o] = '\0';
-        free(list);
     }
+    out[o] = '\0';
+    if (len)
+        *len = o;
+    return out;
+}
+
+char *rec_canonical(const char *text, size_t len)
+{
+    char *copy = xmalloc(len + 1), **list, *out;
+    int n = 0;
+
+    memcpy(copy, text, len);
+    copy[len] = '\0';
+    list = rec_words(copy);
+    while (list && list[n])
+        n++;
+    out = rec_line(list, n, NULL);
+    free(list);
     free(copy);
     return out;
 }
@@ -289,7 +314,7 @@ static char *answer(struct rec_call *c, const char *shape, int changes)
     if (changes)
         g_rec.state = mix_call(g_rec.state, c);
     /* the reply a verb declares fits one line of the protocol
-     * mutant: fuzz/recorder.c:294 `sizeof(buf)` -> `4`
+     * mutant: fuzz/recorder.c:319 `sizeof(buf)` -> `4`
      * input: mod-host-bypass */
     if (syntax_instantiate(shape, buf, sizeof(buf)) < 0)
         abort();
@@ -425,9 +450,8 @@ char *sup_instance_verb(const char *line, int ledger)
 
     arg_line(c, line);
     arg_i(c, ledger);
-    /* the verb is the first word of the line, past any blank before it */
-    line += strspn(line, " \t\r\n");
-    return answer(c, rec_shape_of(line, strcspn(line, " \t\r\n")), 1);
+    /* the verb is the first word of the line as it was read (rec_words), without the quotes the line has */
+    return answer(c, rec_shape_of(c->args[0], strcspn(c->args[0], " ")), 1);
 }
 
 char *sup_worker_list(void)
@@ -619,6 +643,94 @@ void sup_after_reply(int id, const char *verb)
 
     arg_i(c, id);
     arg_s(c, verb);
+}
+
+/* whether a word is a placement mode, as the supervisor holds it: auto, own, chain, pool or pool:<name>.
+ * PRE: mode is not NULL. POST: 1 or 0, nothing changed. */
+static int place_mode_valid(const char *mode)
+{
+    static const char named[] = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR;
+
+    return !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN) ||
+           !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL) ||
+           (!strncmp(mode, named, sizeof(named) - 1) && phd_pool_name_valid(mode + sizeof(named) - 1));
+}
+
+/* the one add of the ruling of 2026-11-30, add <uri> <instance> [to <rack>] [place=<mode>] [<client>]: the rack is -1
+ * for none and the mode NULL for none, as src/verbs.c hands them; the reply is the add's with its placement and
+ * reasons (PHD_VERBS add, "resp <instance> [<placement> <reasons>]"), the mode asked for standing as the placement.
+ * PRE: uri is not NULL. POST: the call is recorded with five arguments; a malloc'd reply, a refusal for a mode that is
+ * none or an instance past the table, the state then unchanged. */
+char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
+{
+    struct rec_call *c = record(REC_ADD_PLACED);
+    char buf[64];
+
+    arg_s(c, uri);
+    arg_i(c, id);
+    arg_i(c, rack);
+    arg_s(c, mode ? mode : "-");
+    arg_s(c, client ? client : "-");
+    /* a mode the supervisor refuses is not answered as a placement: place= with nothing after it has none to show */
+    if (mode && !place_mode_valid(mode))
+    {
+        snprintf(buf, sizeof(buf), "resp %d", ERR_INVALID_OPERATION);
+        return hand_back(buf);
+    }
+    /* the supervisor takes an instance number of its table only, and answers it back (PHD_VERBS add) */
+    if (id < 0 || id >= MAX_INSTANCE)
+    {
+        snprintf(buf, sizeof(buf), "resp %d", ERR_INSTANCE_INVALID);
+        return hand_back(buf);
+    }
+    if (g_rec.refuse)
+        return answer(c, NULL, 0);
+    g_rec.state = mix_call(g_rec.state, c);
+    snprintf(buf, sizeof(buf), "resp %d %s -", id, mode ? mode : PHD_PLACE_DEFAULT);
+    return hand_back(buf);
+}
+
+/* place <instance> <mode>: a running plugin moved. PRE: mode is not NULL. POST: recorded; a malloc'd reply. */
+char *sup_place(int id, const char *mode)
+{
+    struct rec_call *c = record(REC_PLACE);
+
+    arg_i(c, id);
+    arg_s(c, mode);
+    return answer(c, daemon_shape(OMX_VERB_PLACE), 1);
+}
+
+/* rack_set <rack> placement=<mode>: the mode without its key, as src/verbs.c hands it.
+ * PRE: mode is not NULL. POST: recorded; a malloc'd reply. */
+char *sup_rack_set(int rack, const char *mode)
+{
+    struct rec_call *c = record(REC_RACK_SET);
+
+    arg_i(c, rack);
+    arg_s(c, mode);
+    return answer(c, daemon_shape(OMX_VERB_RACK_SET), 1);
+}
+
+/* rack_get <rack>. PRE: none. POST: recorded, the state unchanged; a malloc'd reply. */
+char *sup_rack_get(int rack)
+{
+    struct rec_call *c = record(REC_RACK_GET);
+
+    arg_i(c, rack);
+    return answer(c, daemon_shape(OMX_VERB_RACK_GET), 0);
+}
+
+/* plan_get with no chain: the plans of every chain, read and changed none. PRE: none. POST: recorded; a malloc'd reply. */
+char *sup_plan_get_all(void)
+{
+    return answer(record(REC_PLAN_GET_ALL), daemon_shape(OMX_VERB_PLAN_GET), 0);
+}
+
+/* a pin_set the pins took: the bypassed inserts are looked at again (R-112); it writes down state, it changes none.
+ * PRE: none. POST: one call recorded, no answer. */
+void sup_pins_applied(void)
+{
+    record(REC_PINS_APPLIED);
 }
 
 /* ---------------------------------------------------------------- the pins (src/pins.h) */

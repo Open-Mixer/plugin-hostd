@@ -8,14 +8,15 @@
 /** @file descriptions.h
  * @brief The descriptions store as plugin-hostd reads it, and the ask for a plugin it does not hold.
  *
- * omx-panel docs/descriptions-store.md, section 7. At an add the daemon reads the store entry of the plugin's key (its
- * binary's SHA-256, its format and uri, through libomx-panel-db) with the plugin's source as installed: a grouped
+ * omx-panel docs/descriptions-store.md, section 7. Once an add is answered and no command waits (added.h), or when the
+ * plugin's pages are asked for before that, the daemon reads the store entry of the plugin's key (its binary's SHA-256,
+ * its format and uri, through libomx-panel-db) with the plugin's source as installed: a grouped
  * verdict's groups replace the declared pg:group for the LV2 pages, and anything else keeps the declared ones. The
  * daemon infers no group. A plugin no layer holds is asked for, once per key while the daemon runs: after the add's
  * scan, plugin-qualify-sync --plugin, omx-panel describe --plugin ... --store and the LV2 generators with that plugin's
  * --only run one after the other as children of the daemon, at nice 19, SCHED_IDLE and the idle I/O class, confined.
  * When the ask ends the entry is read again and description_changed tells the clients. description_get answers the key.
- * Never in a real-time path: every call reads files and takes locks; the daemon reads at an add and copies what it keeps.
+ * Never in a real-time path: every call reads files and takes locks; the daemon reads after an add and copies what it keeps.
  * This header names no type of the store's library: src/verbs.c and the fuzz harness that builds it include it, and need
  * no omx-panel header (the store's opener is src/descriptions_open.h).
  */
@@ -55,16 +56,26 @@ enum {
 void descriptions_ask_unknown(const char *setting);
 
 /**
- * @brief The add of uri was answered: reads its store entry, and asks for a plugin no layer holds.
+ * @brief The add of uri was answered: its store entry is read, and a plugin no layer holds asked for, at a
+ *        descriptions_settle or when it is asked about.
  *
  * @param uri the plugin as the add named it
  * @param ask DESC_ASK_DEFAULT, DESC_ASK_NO or DESC_ASK_YES: the add's last word
- * @note Call after descriptors_add, so the ask waits for the scan it started.
+ * @note Call after descriptors_add, so the ask waits for the plugin's scan.
  */
 void descriptions_add(const char *uri, int ask);
 
 /**
- * @brief The groups the store holds for the plugin, read at its add or at the end of its ask.
+ * @brief Reads the store entry of the oldest add that waits.
+ *
+ * @param quiet 1 when no command waits; 0 reads only for one that waited ADDED_WAIT_MAX_MS (added.h)
+ * @return 1 when an add left the list, else 0
+ */
+int descriptions_settle(int quiet);
+
+/**
+ * @brief The groups the store holds for the plugin, read after its add (now, when it still waits) or at the end of its
+ *        ask.
  *
  * @param uri the plugin as the add named it, or as its instance keeps it (sup_instance_uri)
  * @return the groups, valid until the next add or tick; NULL when its entry has no grouped verdict, or no layer holds it
@@ -83,7 +94,7 @@ char *descriptions_get(const char *uri);
 /** @brief Reaps the ask's children that ended, starts its next program or ends it. */
 void descriptions_tick(void);
 
-/** @brief Stops the children of the asks still running. */
+/** @brief Stops the children of the asks still running; the adds that wait ask nothing. */
 void descriptions_finish(void);
 
 #endif

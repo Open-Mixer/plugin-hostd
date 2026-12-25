@@ -1,14 +1,15 @@
-Breaks the check of fuzz/fuzz_command.c:321 (a verb the daemon parses is acted on only with an argument count its syntax allows).
+Breaks the check of fuzz/fuzz_command.c:394 (a verb the daemon parses is acted on only with an argument count its syntax allows).
 Caught by the seed input "plugin-hostd-pool_config-extra" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c
-index 78daab7..e940605 100644
 --- a/src/verbs.c
 +++ b/src/verbs.c
-@@ -171,5 +171,5 @@ static char *handle(char *line, char **tok, int ntok)
-         return ntok == 3 ? sup_lv2_worker_set(tok[1], tok[2]) : sup_resp(ERR_INVALID_OPERATION);
-     if (!strcmp(verb, OMX_VERB_POOL_CONFIG))
--        return ntok == 3 ? sup_pool_config(tok[1], atoi(tok[2])) : sup_resp(ERR_INVALID_OPERATION);
-+        return ntok >= 3 ? sup_pool_config(tok[1], atoi(tok[2])) : sup_resp(ERR_INVALID_OPERATION);
+@@ -317,7 +317,7 @@ static char *handle(char *line, char **tok, int ntok)
+     {
+         int size;
+ 
+-        return ntok == 3 && number(tok[2], &size) ? sup_pool_config(tok[1], size) : sup_resp(ERR_INVALID_OPERATION);
++        return ntok >= 3 && number(tok[2], &size) ? sup_pool_config(tok[1], size) : sup_resp(ERR_INVALID_OPERATION);
+     }
      if (!strcmp(verb, OMX_VERB_WORKER_ENV))
          return ntok == 4 ? sup_worker_env(tok[1], tok[2], tok[3]) : sup_resp(ERR_INVALID_OPERATION);

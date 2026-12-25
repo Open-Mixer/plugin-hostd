@@ -36,6 +36,24 @@ pqdb *qualcost_open(void);
  */
 void qualcost_close(pqdb *db);
 
+/** The store of that scope, kept open from the first call to qualcost_finish: an open checks the schema and every word the
+ * store holds, 0.15 s on a Raspberry Pi 5 for a store of 30 MB, so the reads of an add, a plan and an estimate share one.
+ * A store whose file changed since it was opened (pqdb_changed: a new one renamed over it, a row written) is closed and
+ * opened again here, and one that could not be opened is tried again at every call.
+ *
+ * PRE: none; the main thread only, the handle has no lock.
+ * POST: the store as its file is now, or NULL when it cannot be opened (qualcost_open says why, once).
+ * @return the open store, never closed by the caller, or NULL
+ */
+pqdb *qualcost_store(void);
+
+/** Close the store qualcost_store keeps, at the daemon's end.
+ *
+ * PRE: none; no store kept is nothing to close.
+ * POST: no store is kept; the next qualcost_store opens one.
+ */
+void qualcost_finish(void);
+
 /** A refusal of pqdb_open as "<code>: <message>", the code by name (err->code, else pqdb_code(status)), the message naming
  * the file.
  * @param status the status pqdb_open answered

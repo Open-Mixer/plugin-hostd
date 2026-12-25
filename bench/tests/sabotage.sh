@@ -80,6 +80,10 @@ s = open(p).read()
 assert s.count(old) == 1, "the sabotage did not land: " + old
 open(p, "w").write(s.replace(old, new))
 PY
+    # a test that is gone ends in the loader's ERROR of that name, which is no guard
+    if ! grep -qF "def ${5##*.}(" "$copy/tests/${6:-test_bench.py}"; then
+        echo "FAIL unit: $1: no test ${5##*.} in ${6:-test_bench.py}"; fail=1; return
+    fi
     red "unit: $1" "(FAIL|ERROR): ${5##*.}" python3 -I "$copy/tests/${6:-test_bench.py}" "$5"
 }
 break_unit spread-median lib/validate.py 'elif isinstance(s[field], (int, float)) and not span[0] <= s[field] <= span[1]:' \
@@ -114,7 +118,7 @@ break_unit work-dir lib/bench.py '        shutil.rmtree(self.work, ignore_errors
         if os.path.exists' '        if self.args.logs is None: shutil.rmtree(self.work, ignore_errors=True)
         if os.path.exists' \
     TeardownWork.test_work_dir_removed_with_logs_elsewhere
-break_unit log-offset lib/bench.py 'f.seek(offset)' 'f.seek(0)' Xruns.test_the_servers_log_counts_new_xrun_lines_only
+break_unit log-offset lib/bench.py 'f.seek(offset)' 'f.seek(0)' Xruns.test_the_servers_log_counts_new_xrun_events_only
 break_unit stress-pin lib/bench.py 'os.sched_setaffinity(0, {int(sys.argv[1])})' 'pass' Stress.test_a_busy_loop_runs_on_its_core_only
 break_unit stress-mem lib/bench.py 'bytearray(int(sys.argv[1]) << 20)' 'bytearray(int(sys.argv[1]) << 10)' Stress.test_the_memory_touch_holds_its_size
 break_unit stress-cores lib/bench.py 'return "busy%d+mem%d" % (len(cores), STRESS_MEM_MB)' 'return "busy1+mem%d" % STRESS_MEM_MB' Stress.test_the_profile_names_the_cores_and_the_memory
@@ -139,15 +143,14 @@ break_unit probe-stray lib/bench.py '            jack.add(self.probe.proc.pid)' 
 break_unit probe-gone lib/bench.py '            raise Failed("the JACK server went away")' '            pass' ProbeHardTimeout.test_a_server_that_went_away_is_an_error_not_an_old_reading
 break_unit plan-one lib/bench.py 'if len(segments) < 2 and not one_segment:' 'if False:' Grouping.test_a_plan_of_one_segment_fails_the_row
 break_unit plan-reply lib/bench.py 'words[:2] != ["resp", "0"]' 'False' Grouping.test_a_refused_plan_is_failed_with_the_daemons_words
-break_unit pool-alone lib/bench.py 'and seg[0] not in alone]' 'and True]' Grouping.test_the_pool_takes_the_shareable_members_the_plan_left_alone
-break_unit pool-holder lib/bench.py 'if len(holder) != want_pool or sorted(i for w in holder for i in w[5]) != sorted(everyone):' 'if False:' Grouping.test_a_pool_under_another_name_is_failed
-break_unit pool-min lib/bench.py 'if len(pooled) < 2:' 'if False:' Grouping.test_a_pool_of_one_is_not_a_pool
+break_unit pool-alone lib/bench.py 'return "own" if grouping and isolated else "place=pool:" + self.pool_name(strip)' 'return "place=pool:" + self.pool_name(strip)' Grouping.test_the_grouping_pool_adds_the_isolated_own_and_the_rest_into_the_pool
+break_unit pool-holder lib/bench.py 'if shaped and len(ws) == len(holders) + others and all(w[3] == "up" for w in ws):' 'if True:' Grouping.test_a_grouping_pool_whose_isolated_member_joined_it_fails
 break_unit pins-replace lib/bench.py '[w for w in words if not w.startswith("verdict=")]' 'list(words)' Pins.test_each_uri_gets_its_verdict_and_the_rest_is_kept
 break_unit pins-missing lib/bench.py '    if missing:
         raise Failed("the daemon recorded no pin' '    if False:
         raise Failed("the daemon recorded no pin' Pins.test_a_uri_the_daemon_never_learned_is_failed
 break_unit conf-verdict lib/bench.py '"isolated" if u in alone else "in-process"' '"in-process" if u in alone else "isolated"' Pins.test_the_conf_of_a_plan_row_turns_pins_on_and_package_pins_off
-break_unit scenario-strip scenarios.json '"count": 8, "unshared": ["drive"]' '"count": 8, "unshared": ["comp", "delay", "drive"]' Scenarios.test_the_grouping_scenarios_have_all_four_modes_and_a_strip_the_pins_cut
+break_unit scenario-strip scenarios.json '"count": 8, "unshared": ["omx-drive"]' '"count": 8, "unshared": ["omx-comp", "omx-delay", "omx-drive"]' Scenarios.test_the_grouping_scenarios_have_all_five_modes_and_a_strip_the_pins_cut
 break_unit table-ratio lib/table.py '"%.2fx" % (a[key] / b[key])' '"%.2fx" % (b[key] / a[key])' Table.test_the_ratios_of_individual_over_chain
 break_unit table-stress lib/table.py 'key = (label(r), r.get("stress", "none") != "none")' 'key = (label(r), False)' Table.test_xruns_are_summed_per_mode_with_and_without_stress
 break_unit table-spread lib/table.py 'if lo != hi:' 'if False:' Table.test_a_spread_shows_beside_its_median
@@ -282,7 +285,7 @@ break_unit step-ids lib/bench.py 'dirs += [d for d in glob.glob(os.path.join(par
     Resume.test_the_steps_of_one_pass_never_share_an_id
 break_unit placed-reply lib/bench.py 'self.replies.append("%d %s" % (inst, " ".join(words[2:]) or "-"))' 'pass' \
     Placements.test_auto_sends_the_one_add_and_keeps_the_placed_reply
-break_unit pool-overflow lib/bench.py '        want = -(-len(insts) // pool_max)' '        want = 1' \
+break_unit pool-overflow lib/bench.py '-(-sum(len(w[5]) for w in hs) // pool_max) for hs' '1 for hs' \
     Placements.test_a_pool_past_its_max_opens_the_second_and_both_are_counted
 break_unit cell-variant lib/bench.py 'row.get("stress", "none")) + tuple(row.get(k) for k in VARIANT_KEYS)' 'row.get("stress", "none"))' \
     Variants.test_a_cell_key_holds_the_variant
@@ -318,7 +321,7 @@ old = "self.host_conf(wd, uris, {uris[i] for i in alone}, mode, var, grouping)"
 assert s.count(old) == 1, "the sabotage did not land: " + old
 open(p, "w").write(s.replace(old, "self.host_conf(wd, uris, alone, mode, var, grouping)"))
 EOF
-red "pins: the unshared plugin pinned in-process" "clap:/p.clap#drive.*in-process" \
+red "pins: the unshared plugin pinned in-process" "clap:/p.clap#omx-drive.*in-process" \
     python3 -I "$work/unshared/tests/test_bench.py" UnsharedPins
 
 # --- the teardown

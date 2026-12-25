@@ -41,6 +41,7 @@
 
 #include "formats.h"
 #include "fsutil.h"
+#include "home.h"
 #include "pins.h"
 #include "qualcost.h"
 #include "words.h"
@@ -334,28 +335,36 @@ static void pkg_put(pin_t *pin, const char *path, int lineno)
 
 /* ---------------------------------------------------------------- the store and the pin lines */
 
+/** the pin store: the configured one, else STORE_NAME in the caller's state folder (home_state_path).
+ * PRE: configured is not NULL.
+ * POST: g_store, NUL-terminated; empty when nothing is configured and the caller has no state folder. */
 static const char *store_path(const char *configured)
 {
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-
+    OMXC_PRE(configured != NULL);
     if (*configured)
         snprintf(g_store, sizeof(g_store), "%s", configured);
-    else if (state && *state)
-        snprintf(g_store, sizeof(g_store), "%s/" STORE_NAME, state);
-    else if (home && *home)
-        snprintf(g_store, sizeof(g_store), "%s/.local/state/" STORE_NAME, home);
     else
-        g_store[0] = '\0';
+        (void)home_state_path(g_store, sizeof(g_store), STORE_NAME);
+    OMXC_POST(memchr(g_store, '\0', sizeof(g_store)) != NULL);
     return g_store;
 }
 
+/** @brief writes the line of a pin
+ *
+ * PRE: p->uri is shorter than LINE_MAX_PIN, the longest line it is read from.
+ * POST: the uri is written whole.
+ * @param file the stream it is written to.
+ * @param[in] p the pin.
+ */
 static void line_write(FILE *file, const pin_t *p)
 {
-    char uri[LINE_MAX_PIN];
+    char uri[2 * LINE_MAX_PIN + 3];     /* each character escaped, the quotes and the NUL */
     int n;
 
+    OMXC_PRE(strlen(p->uri) < LINE_MAX_PIN);
     /* a uri with a blank in it is one word only in quotes */
     words_write(p->uri, uri, sizeof(uri));
+    OMXC_POST(*uri != '\0');
     fprintf(file, "%s %s ", OMX_VERB_PIN_SET, uri);
     for (n = 0; n < p->nfiles; n++)
         fprintf(file, "%s%s" PHD_PIN_DIGEST_SEPARATOR "%s", n ? PHD_PIN_FILE_SEPARATOR : "", p->path[n], p->digest[n]);
@@ -1335,38 +1344,37 @@ static int below(const char *under, const char *dir)
     return !strcmp(dir, "/") || (!strncmp(under, dir, len) && (under[len] == '/' || under[len] == '\0'));
 }
 
-/* whether `file`, as it is listed (its own links not followed, ".." taken by its text), is inside one directory of the
+/** whether `file`, as it is listed (its own links not followed, ".." taken by its text), is inside one directory of the
  * ':'-separated `declared`, each taken as written and as it resolves. A bundle in the search path whose binary is a link
  * out of it (Debian's calf.lv2/calf.so -> /usr/lib/calf/calf.so) is inside; a link put outside the path pointing in is
- * not. */
+ * not. A "~" folder is under $HOME (home_entry), and no folder at all with no $HOME.
+ * PRE: file is not NULL; declared is NULL or NUL-terminated.
+ * POST: 1 when it is inside, else 0. */
 static int inside_declared(const char *file, const char *declared)
 {
     char listed[PATH_MAX], dir[PATH_MAX], ldir[PATH_MAX], rdir[PATH_MAX];
-    const char *c = declared, *home = getenv("HOME");
+    const char *c = declared;
+    int inside = 0;
 
+    OMXC_PRE(file != NULL);
     if (lexical_path(file, listed, sizeof(listed)) != 0)
-        return 0;
-    while (c && *c)
+        c = NULL;
+    while (c && *c && !inside)
     {
         size_t n = strcspn(c, ":");
         int made;
 
-        if (c[0] == '~' && (n == 1 || c[1] == '/'))
-            made = home && *home ? snprintf(dir, sizeof(dir), "%s%.*s", home, (int)n - 1, c + 1) : -1;
-        else
-            made = snprintf(dir, sizeof(dir), "%.*s", (int)n, c);
-        if (n && made > 0 && made < (int)sizeof(dir) && dir[0] == '/')
-        {
-            if (lexical_path(dir, ldir, sizeof(ldir)) == 0 && below(listed, ldir) && strcmp(listed, ldir))
-                return 1;
-            if (realpath(dir, rdir) && below(listed, rdir) && strcmp(listed, rdir))
-                return 1;
-        }
+        /* a "~" folder with no $HOME is no folder: it is never inside */
+        made = home_is_tilde(c, n) && !home_dir() ? -1 : home_entry(dir, sizeof(dir), c, n);
+        if (n && made > 0 && dir[0] == '/')
+            inside = (lexical_path(dir, ldir, sizeof(ldir)) == 0 && below(listed, ldir) && strcmp(listed, ldir)) ||
+                     (realpath(dir, rdir) && below(listed, rdir) && strcmp(listed, rdir));
         c += n;
         if (*c == ':')
             c++;
     }
-    return 0;
+    OMXC_POST(inside == 0 || inside == 1);
+    return inside;
 }
 
 /* a learned file whose listed path is a link: both paths, so what was hashed (the file it resolves to) is on record */

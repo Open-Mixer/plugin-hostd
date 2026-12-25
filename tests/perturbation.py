@@ -15,7 +15,7 @@ import declared
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROTOCOL_DIR = os.path.abspath(os.environ.get("PROTOCOL_DIR", os.path.join(ROOT, "..", "plugin-hostd-protocol")))
-# the daemon the tests run: the Makefile's test build (PROG_TEST), which reads the machine domain of this tree's contract.d
+# the daemon the tests run: the Makefile's test build (PROG_TEST), which reads the domains of its TEST_CONTRACT_TREE
 DAEMON_TEST = os.path.join("tests", "plugin-hostd-test")
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "fake-host")))
 
@@ -98,8 +98,8 @@ def behave_modhost(exe, fake, include, gone):
 
 def grep(pattern, *paths):
     # src/reply_words.h is written at build time from plugin-hostd-protocol's JSON (the error words of the extension
-    # errors): the protocol's, not a copy this tree owns
-    p = subprocess.run(["grep", "-rnE", "--exclude=reply_words.h", pattern] + list(paths), capture_output=True, text=True)
+    # errors), and src/floor_rows.h from packaging/deps.txt: neither is a copy this tree owns
+    p = subprocess.run(["grep", "-rnE", "--exclude=reply_words.h", "--exclude=floor_rows.h", pattern] + list(paths), capture_output=True, text=True)
     return p.stdout.splitlines()
 
 
@@ -113,6 +113,8 @@ OLD_COPY_EXEMPT = {
     "the suspect window default": [
         ("#define QUIET_EXIT_MS 500",
          "how long a worker whose socket went quiet has to exit on its own before it is asked to leave; not the suspect window"),
+        ("#define FINISH_MS 500",
+         "how long the end of the daemon waits for the controller to take what is still queued (relay.c); not the suspect window"),
     ],
 }
 
@@ -163,7 +165,7 @@ def perturb_modhost():
         for name in ("contract.d", "include", "src", "tests", "tools", "packaging", "Makefile"):
             src = os.path.join(ROOT, name)
             if os.path.isdir(src):
-                shutil.copytree(src, os.path.join(tree, name), ignore=shutil.ignore_patterns("*.o", "fake-host", "reply_words.h"))
+                shutil.copytree(src, os.path.join(tree, name), ignore=shutil.ignore_patterns("*.o", "fake-host", "reply_words.h", "floor_rows.h"))
             else:
                 shutil.copy(src, os.path.join(tree, name))
         shutil.copytree(include, headers)
@@ -210,7 +212,7 @@ def main():
         for name in ("contract.d", "include", "src", "tools", "protocol", "doc", "packaging", "tests", "docs", "Makefile"):
             src = os.path.join(ROOT, name)
             (shutil.copytree if os.path.isdir(src) else shutil.copy)(src, os.path.join(tree, name),
-                                                                       **({"ignore": shutil.ignore_patterns("*.o", "reply_words.h")} if os.path.isdir(src) else {}))
+                                                                       **({"ignore": shutil.ignore_patterns("*.o", "reply_words.h", "floor_rows.h")} if os.path.isdir(src) else {}))
         # the declaration, plugin-hostd-protocol's: a copy of its headers and of its domain plugin-hostd-protocol in the scratch tree
         declared.overlay(tree)
         header = os.path.join(tree, "include", "plugin-hostd-protocol", "surface.h")

@@ -1,35 +1,44 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
-"""tests/qualification_domain_owned.py: the domain `qualification` is plugin-qualification's (the qualification recut's W2,
-plugin-qualification#10: plugin-qualification-contract ships <contractdir>/qualification/); plugin-hostd was its owner from
-the vocabulary sorting pass (row V5) until then, and now reads it from the installed contract directory like the probe domain.
+"""tests/qualification_domain_owned.py: the domains `qualification` and `machine` are plugin-qualification's
+(plugin-qualification-contract ships <contractdir>/qualification/ and <contractdir>/machine/). plugin-hostd was the owner
+of both, and reads them from the installed contract directory like the probe domain: a computer that reads qualification
+records needs their words without the daemon.
 
-a. no copy: this checkout holds no contract.d/qualification/, and the Makefile stages none (no install_qualification_domain,
-   no READ_DOMAINS): the test contract tree and the probe read the installed domain.
-d. packaging: the spec and debian/control name no plugin-qualify package ending -contract (the package is pruned from the channel; no Breaks,
-   Replaces, Conflicts or Provides stand in for it). plugin-hostd-contract no longer ships the domain (qualification recut
-   W2, plugin-qualification#10: plugin-qualification-contract ships <contractdir>/qualification/ and carries the moved:
-   relation, and two packages may never ship one path): neither the spec's %files -n plugin-hostd-contract nor
-   debian/plugin-hostd-contract.install names it. The daemon and the probe still read it from the installed contract
-   directory, so plugin-hostd requires plugin-qualification-contract, at the floor packaging/deps.txt declares (a
-   floor-only row, rendered by Open-Mixer/.github's deps-render, never typed): the spec's plugin-hostd package and the
-   control's plugin-hostd stanza each state it. The build reads it too (%check, the test contract tree): the spec
-   BuildRequires plugin-qualification-contract and debian/control Build-Depends on it <!nocheck>.
-e. installed files: `make install-contract DESTDIR=<tmp>` (the whole of plugin-hostd-contract) installs no
-   <contractdir>/qualification/, and the package's MANIFEST.json names no domain qualification.
-f. sabotage: arm d over a scratch copy of the packaging with the domain put back in %files, with the deps.txt row
-   removed, with the spec's requirement removed and with either build requirement removed, is refused each time.
+a. no copy: this checkout holds no contract.d/<domain>/, and the Makefile stages none (no install_<domain>_domain,
+   no READ_DOMAINS): the test contract tree and the probe read the installed domains.
+d. packaging: the spec and debian/control name no plugin-qualify package ending -contract (the package is pruned from the
+   channel; no Breaks, Replaces, Conflicts or Provides stand in for it). plugin-hostd-contract ships neither domain
+   (plugin-qualification-contract ships them and carries the moved: relation, and two packages may never ship one path):
+   neither the spec's %files -n plugin-hostd-contract nor debian/plugin-hostd-contract.install names one, and the version
+   is at least the one that relation lets stand beside plugin-qualification-contract. The daemon and the probe still read
+   both from the installed contract directory, so plugin-hostd requires plugin-qualification-contract, at the floor
+   packaging/deps.txt declares (a floor-only row, rendered by Open-Mixer/.github's deps-render, never typed), which is at
+   least the first version that ships both: the spec's plugin-hostd package and the control's plugin-hostd stanza each
+   state it. The build reads them too (%check, the test contract tree): the spec BuildRequires
+   plugin-qualification-contract and debian/control Build-Depends on it <!nocheck>.
+e. installed files: `make install-contract DESTDIR=<tmp>` (the whole of plugin-hostd-contract) installs neither
+   <contractdir>/<domain>/, and the package's MANIFEST.json names no domain: its own domains are nested under its name,
+   and a manifest lists the top-level ones.
+f. sabotage: arm d over a scratch copy of the packaging with a domain put back in either file list, with the version or
+   the floor set back, with the deps.txt row removed, with the spec's requirement removed and with either build
+   requirement removed, is refused each time.
+g. each domain is in the contract directory the tests read (OMX_CONTRACT_PATH, else the installed one), and its document
+   names plugin-qualification as its owner.
 
 Environment: PKG_ROOT (the tree whose packaging arm d reads, default this one), INSTALL_CONTRACT_DIR (the installer, as the Makefile finds it). Exit 0 all green,
 1 a FAIL line.
 """
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+
+import domain_source
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 failed = 0
@@ -46,8 +55,17 @@ def check(cond, what):
 OLD_PACKAGE = "plugin-qualify" + "-contract"
 
 
-# the package that ships the domain since the recut's W2 (plugin-qualification#10)
+# the package that ships the domains, the owner their documents name, and the first version that ships both: its moved:
+# relation refuses a plugin-hostd-contract below the same number, which installed the machine domain itself
 OWNER_PACKAGE = "plugin-qualification-contract"
+OWNER = "plugin-qualification"
+DOMAINS = ("qualification", "machine")
+MOVED_AT = "0.27.0"
+
+
+def at_least(version, floor):
+    """whether the dotted number version is floor or above it"""
+    return [int(x) for x in version.split(".")] >= [int(x) for x in floor.split(".")]
 
 
 def deps_floor(root, rpm_name):
@@ -84,14 +102,19 @@ def packaging(root, report=check):
                  if line.split(":")[0].strip() in ("Breaks", "Replaces", "Conflicts", "Provides", "Obsoletes") and "qualif" in line]
     rep(not relations, "d. no Breaks, Replaces, Conflicts, Provides or Obsoletes for the old package: %s" % relations)
     contract_files = spec.split("%files -n plugin-hostd-contract")[-1]
-    rep("/qualification" not in contract_files,
-        "d. the spec's %files -n plugin-hostd-contract no longer holds the qualification domain")
-    rep(not any("contract.d/qualification" in w for w in read("debian/plugin-hostd-contract.install").split()),
-        "d. debian/plugin-hostd-contract.install no longer holds the qualification domain")
+    installed = read("debian/plugin-hostd-contract.install").split()
+    for domain in DOMAINS:
+        rep("/" + domain not in contract_files,
+            "d. the spec's %%files -n plugin-hostd-contract holds no %s domain" % domain)
+        rep(not any("contract.d/" + domain in w for w in installed),
+            "d. debian/plugin-hostd-contract.install holds no %s domain" % domain)
+    version = re.search(r"^Version:\s*(\S+)$", spec, re.M).group(1)
+    rep(at_least(version, MOVED_AT), "d. the version %s is one %s stands beside: %s or above" % (version, OWNER_PACKAGE, MOVED_AT))
     row = deps_floor(root, OWNER_PACKAGE)
     rep(row is not None, "d. packaging/deps.txt declares %s (a floor-only row): %s" % (OWNER_PACKAGE, row))
     if row:
         deb, floor = row
+        rep(at_least(floor, MOVED_AT), "d. the floor %s ships both domains: %s or above" % (floor, MOVED_AT))
         main_pkg = spec.split("%package")[0]
         want = "%s >= %s" % (OWNER_PACKAGE, floor)
         rep(any(line.startswith("Requires:") and want in line for line in main_pkg.splitlines()),
@@ -111,12 +134,14 @@ def packaging(root, report=check):
 def sabotage_packaging():
     """f: each planted drift in a scratch copy of the packaging is refused by arm d."""
     quiet = lambda cond, what: None
-    plants = [
-        ("the domain back in %files -n plugin-hostd-contract", "packaging/plugin-hostd.spec",
-         "%{omx_contract_dir}/machine/\n", "%{omx_contract_dir}/machine/\n%{omx_contract_dir}/qualification/\n"),
-        ("the domain back in debian/plugin-hostd-contract.install", "debian/plugin-hostd-contract.install",
-         "usr/share/omx-contract/contract.d/machine\n",
-         "usr/share/omx-contract/contract.d/machine\nusr/share/omx-contract/contract.d/qualification\n"),
+    deb, floor = deps_floor(ROOT, OWNER_PACKAGE) or (OWNER_PACKAGE, MOVED_AT)
+    row = "\n%s  %s  " % (OWNER_PACKAGE, deb)
+    owned = {"packaging/plugin-hostd.spec": "%{omx_contract_dir}/plugin-hostd/\n",
+             "debian/plugin-hostd-contract.install": "usr/share/omx-contract/contract.d/plugin-hostd\n"}
+    plants = [("the %s domain back in %s" % (domain, rel), rel, line, line + line.replace("plugin-hostd", domain))
+              for domain in DOMAINS for rel, line in owned.items()] + [
+        ("the version set back below the move", "packaging/plugin-hostd.spec", "\nVersion: ", "\nVersion: 0.26.9\n#Version: "),
+        ("the floor set back below the move", "packaging/deps.txt", row + floor, row + "0.26.0"),
         ("the deps.txt row removed", "packaging/deps.txt", "\n" + OWNER_PACKAGE + " ", "\n# " + OWNER_PACKAGE + " "),
         ("the spec's requirement removed", "packaging/plugin-hostd.spec", "Requires: " + OWNER_PACKAGE, "#Requires: " + OWNER_PACKAGE),
         ("the control's requirement removed", "debian/control", OWNER_PACKAGE + " (>=", "x" + OWNER_PACKAGE + " (>="),
@@ -138,7 +163,7 @@ def sabotage_packaging():
 
 
 def contract_install():
-    """e: what install-contract (the whole of plugin-hostd-contract) installs holds no qualification domain."""
+    """e: what install-contract (the whole of plugin-hostd-contract) installs holds neither domain."""
     with tempfile.TemporaryDirectory(prefix="plugin-hostd-contract-install.") as tmp:
         cmd = ["make", "--no-print-directory", "-C", ROOT, "install-contract", "DESTDIR=" + tmp]
         if os.environ.get("INSTALL_CONTRACT_DIR"):
@@ -150,20 +175,30 @@ def contract_install():
         pc = subprocess.run(["pkg-config", "--variable=contractdir", "omx-contract"], capture_output=True, text=True).stdout.strip() \
             or "/usr/share/omx-contract/contract.d"
         tree = tmp + pc
-        check(os.path.isdir(os.path.join(tree, "machine")), "e. install-contract installs the machine domain (the positive control)")
-        check(not os.path.exists(os.path.join(tree, "qualification")), "e. install-contract installs no qualification domain")
+        check(os.path.isfile(os.path.join(tree, "plugin-hostd", "grouping", "grouping.json")),
+              "e. install-contract installs the domain plugin-hostd/grouping (the positive control)")
+        for domain in DOMAINS:
+            check(not os.path.exists(os.path.join(tree, domain)), "e. install-contract installs no %s domain" % domain)
         manifest = os.path.join(tree, "plugin-hostd", "MANIFEST.json")
-        text = open(manifest, encoding="utf-8").read() if os.path.isfile(manifest) else ""
-        check(bool(text) and '"qualification"' not in text, "e. plugin-hostd's MANIFEST.json names no domain qualification")
+        named = json.load(open(manifest, encoding="utf-8")).get("domains") if os.path.isfile(manifest) else "no manifest"
+        check(named == [], "e. plugin-hostd's MANIFEST.json lists no top-level domain: %s" % named)
 
 
 def no_copy():
-    """a: this checkout holds no copy of the domain, and the Makefile stages none"""
-    check(not os.path.exists(os.path.join(ROOT, "contract.d", "qualification")), "a. this checkout holds no contract.d/qualification/")
+    """a: this checkout holds no copy of a domain, and the Makefile stages none"""
     with open(os.path.join(ROOT, "Makefile"), encoding="utf-8") as f:
         mk = f.read()
-    staged = [w for w in ("contract.d/qualification", "install_qualification_domain", "READ_DOMAINS") if w in mk]
-    check(not staged, "a. the Makefile stages no copy of the domain: %s" % staged)
+    for domain in DOMAINS:
+        check(not os.path.exists(os.path.join(ROOT, "contract.d", domain)), "a. this checkout holds no contract.d/%s/" % domain)
+        staged = [w for w in ("contract.d/" + domain, "install_%s_domain" % domain, "READ_DOMAINS") if w in mk]
+        check(not staged, "a. the Makefile stages no copy of the %s domain: %s" % (domain, staged))
+
+
+def owner():
+    """g: the document the tests and the build read is plugin-qualification's"""
+    for domain in DOMAINS:
+        named = domain_source.document(domain)["info"].get("x-owner")
+        check(named == OWNER, "g. the %s domain's document names %s as its owner: %s" % (domain, OWNER, named))
 
 
 def main():
@@ -171,8 +206,10 @@ def main():
     sabotage_packaging()
     contract_install()
     no_copy()
+    owner()
     print("qualification domain owned: %s" % ("FAILED (%d)" % failed if failed else "ok"))
     return 1 if failed else 0
 
 
-sys.exit(main())
+if __name__ == "__main__":
+    sys.exit(main())

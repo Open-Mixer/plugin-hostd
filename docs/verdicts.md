@@ -23,8 +23,8 @@ A daemon run as root reads the system layer, otherwise the user's. On an `add` i
 looks for a record of exactly those files. A record of other bytes (an upgraded plugin, a rebuilt one) is not its
 record: the plugin is treated as never qualified until it is measured again.
 
-The store is read again while the daemon runs. When plugin-qualify puts a new record, the daemon sees it at its next
-idle tick and before the next `add`, with no restart and no command.
+The store is read again while the daemon runs, with no restart: before the next `add` or plan, or at once on the
+command `pin_reload`. The daemon does not watch the store between them.
 
 What each verdict does
 ----------------------
@@ -38,10 +38,11 @@ What each verdict does
 
 A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
 `qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
-on the cores the audio does not use, at idle priority, and writes the result into the store. The insert then goes live
-by itself, in the worker its verdict places it in, or stays bypassed if the check refused it. The packages do not run
-the runner for you yet (plugin-qualification#221): until they do, a plugin with no verdict waits for the next
-plugin-qualify-sync pass, or for your `pin_accept`.
+on the cores the audio does not use, at idle priority, and writes the result into the store. The package
+`plugin-qualification` starts the runner as a user service, `plugin-qualify-spool.service`. For a daemon that runs as
+root, enable `plugin-qualify-spool-system.service`. The insert goes live, in the worker its verdict places it in, when
+the daemon next reads the store (an `add`, a plan or `pin_reload`), or stays bypassed if the check refused it. Your
+`pin_accept` makes it live without a check.
 
 When the check crashed, ran out of memory or timed out
 -------------------------------------------------------
@@ -76,7 +77,7 @@ When the plugin crashed: the record that lets you verify it
 ----------------------------------------------------------
 
 A plugin that crashed its check is `refused` (unsuitable), never "unknown": a crash is a defect found, whatever step
-it happened in (owner ruling 2026-12-10; plugin-qualify's overview, "A crash is a verdict"). Its record says where and
+it happened in (plugin-qualify's overview, "A crash is a verdict"). Its record says where and
 how, so that you, or the plugin's authors, can see it happen again:
 
 | field | what it says |

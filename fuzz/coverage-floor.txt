@@ -1,4 +1,4 @@
 # Covered lines each harness's seed corpus reaches (make fuzz-coverage, fuzz/coverage.sh).
 # A harness below its floor turns fuzz-coverage red. harness covered-lines
 command 164
-reply 189
+reply 254

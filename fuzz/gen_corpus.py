@@ -23,6 +23,9 @@ SAMPLE = {
     "cpu-list": "0-1", "nice": "-", "path": "lib/fuzz.so", "sha256": "0" * 64, "scheme": "omx-layout/1",
     "verdict": "isolated", "worker": "w1", "page": "0", "symbol": "gain", "index": "0", "channel": "0", "key": "60",
     "velocity": "100", "#RRGGBB": "#336699", "client_name": "fuzz_client",
+    # the placement verbs: a rack that is a number and a mode, so that rack_set, rack_get, place and the placed add reach
+    # the supervisor instead of the number refusal
+    "rack": "1", "mode": "own",
 }
 MOD_HOST_SAMPLE = {"%i": "0", "%s": "x", "%f": "0.5"}
 
@@ -71,9 +74,9 @@ def sample(syntax, full):
             i += 1
             continue
         if it.startswith("[") and it.endswith("]"):
+            # the group whole, as its own syntax: "[to <rack>]" is two words, "[ask | no-ask]" its first alternative
             if full:
-                inner = items(it[1:-1])
-                words.append(word(inner[0], full))
+                words.extend(sample(it[1:-1], full))
             continue
         words.append(word(it, full))
     return words
@@ -107,6 +110,17 @@ def command_corpus(out):
     for p in ("own", "default", "pool:p", "pool:p fuzz_client", "fuzz_client", "own fuzz_client extra"):
         seeds["add-" + re.sub(r"[^a-z_]", "-", p)] = message("add urn:fuzz:plugin 0 " + p)
     seeds["add-instance-past-the-table"] = message("add urn:fuzz:plugin 10000")
+    # the one add of the ruling of 2026-11-30: to <rack>, place=<mode>, each optional, then the client and the ask word;
+    # a line that mixes them with an old placement word, or has one word more, is refused; a bare `to` is a client name
+    for name, p in (("add-to-rack", "to 1"), ("add-to-rack-place-client", "to 1 place=own fuzz_client"),
+                    ("add-to-rack-place-client-extra", "to 1 place=own fuzz_client extra"),
+                    ("add-to-rack-old-placement", "to 1 own"), ("add-place-ask", "place=chain ask"),
+                    ("add-place-empty", "place="), ("add-place-not-a-mode", "place=x"),
+                    ("add-to-not-a-number", "to x"), ("add-to-bare", "to"), ("add-to-rack-ask", "to 1 ask"),
+                    ("add-place-pool-client-no-ask", "place=pool:p fuzz_client no-ask")):
+        seeds[name] = message("add urn:fuzz:plugin 0 " + p)
+    # rack_set with a mode that has no placement= key is refused with no call
+    seeds["plugin-hostd-rack_set-bare-mode"] = message("rack_set 1 own")
     seeds["remove-all"] = message("remove -1")
     seeds["chain-of-many"] = message("chain 1 " + " ".join(str(i) for i in range(70)))
     seeds["chain-not-a-number"] = message("chain 1 0 x")
@@ -146,6 +160,13 @@ def command_corpus(out):
     seeds["quoted-unterminated"] = message('add "urn:fuzz:plugin 0')
     seeds["quoted-then-text"] = message('add "urn:fuzz:plugin"x 0')
     seeds["quoted-tab"] = message('add\t"urn:fuzz:a\tb"\t0')
+    # the escapes inside quotes: a backslash before the closing quote, then a tab inside the next word's quotes, which a reader
+    # that misses the escape takes for a blank between words (found by fuzz-run), and a quote and a backslash in one word,
+    # which the round trip writes again
+    seeds["quoted-backslash-last-then-a-quoted-tab"] = message('policy_set "a\\\\" "b\tc"')
+    seeds["quoted-quote-and-backslash"] = message('policy_set "a \\"b\\\\" "c\\\\d e"')
+    # a quote opened at the end of the verb: the verb is the word without it (found by fuzz-run)
+    seeds["quoted-nothing-after-the-verb"] = message('param_info"')
     # hello: the extensions asked for, none, a bad version, no version, and a session opened and then a tagged line
     seeds["hello-tags"] = message("hello 1 tags errors seq")
     seeds["hello-bare"] = message("hello 1")
@@ -210,6 +231,11 @@ def controller_gone(closes):
     return b"\x09" + bytes([1 if closes else 0])
 
 
+def controller_slow():
+    """The controller reads slowly from here on, or, when it did, as before."""
+    return b"\x09\x02"
+
+
 def reply_corpus(out):
     limit = line_limit()
     feedback = b"param_set 0 gain 0.5000\0output_set 0 out 0.2500\0data_finish\0"
@@ -244,9 +270,23 @@ def reply_corpus(out):
         "controller-closes": write_(0, begin) + drain(0) + controller_gone(True) + write_(0, feedback) + drain(0) +
         event(b"worker_died w1 1 exit:0 0") + remove(0),
         "controller-connection-reset": controller_gone(False) + write_(0, feedback + begin) + drain(0) + gone(1),
+        # its socket takes nothing for a while: the lines wait in the relay, the daemon's own and those of two workers
+        "controller-reads-slowly": controller_slow() + add() + event(b"worker_died w9 1234 signal:9 0") +
+        write_(0, feedback) + drain(0) + write_(1, begin) + drain(1) + gone(1) + controller_slow() + write_(0, feedback) +
+        drain(0),
+        # more than the relay's ring holds, so the lines that wait go round its end
+        "controller-reads-slowly-round-the-ring": controller_slow() +
+        b"".join(write_(0, b"%d " % i + bytes([97 + i]) * 5000 + b"\0" + feedback) + drain(0) for i in range(5)),
+        "controller-closes-with-lines-waiting": controller_slow() + write_(0, feedback + begin) + drain(0) +
+        controller_gone(True) + write_(0, feedback) + drain(0) + remove(0),
+        "controller-connection-reset-with-lines-waiting": controller_slow() + write_(0, feedback + begin) + drain(0) +
+        controller_gone(False) + write_(0, feedback) + drain(0) + remove(0),
         # a line written, then its source removed or an instance gone with no read between the two
         "written-then-removed": write_(0, b"line1\0") + remove(0),
         "written-then-instance-gone": write_(0, b"line1\0") + gone(0),
+        # the reports kept of an instance, a value its plugin moved and a register it changed, end with it
+        "reports-of-a-removed-instance": write_(0, b"param_set 1 gain 0.5000\0abi_clobber 1 rbx\0"
+                                                b"param_set 2 gain 0.5000\0abi_clobber 2 rbx\0") + drain(0) + gone(1),
     }
     write(out, seeds)
 

@@ -46,9 +46,18 @@ static void mark(const char *word)
 static void slow(void)
 {
     const char *ms = getenv("FSYNC_DELAY_MS");
+    const char *hold = getenv("FSYNC_HOLD");
     long n = ms ? atol(ms) : 0;
     struct timespec t;
 
+    /* FSYNC_HOLD: while the file exists every fsync waits, so a test holds the disk until a moment of its choosing instead
+     * of racing a delay against the host's load */
+    if (hold && *hold) {
+        t.tv_sec = 0;
+        t.tv_nsec = 10000000L;
+        while (access(hold, F_OK) == 0)
+            nanosleep(&t, NULL);
+    }
     if (n <= 0)
         return;
     t.tv_sec = n / 1000;

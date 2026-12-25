@@ -371,6 +371,7 @@ const char *lv2_route(const conf_t *conf, const char *uri);
  * @param worker the worker's word, or PHD_WORD_NONE
  * @return 0; -1 for a word that is no worker, or when there is no memory to record it
  * @pre Neither argument is NULL.
+ * @post On 0 the override of uri is worker, none for PHD_WORD_NONE; on -1 the table is as it was.
  * @note Not thread-safe: the table of overrides has no lock; call on the daemon's main thread only.
  */
 int lv2_worker_pick(const char *uri, const char *worker);

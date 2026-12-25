@@ -297,6 +297,23 @@ extern unsigned long proc_manifest_reads;
 int proc_have_binary(const char *bin);
 
 /**
+ * @brief What a program prints on its standard output.
+ *
+ * Runs argv (found on PATH when its name holds no '/'; stdin /dev/null, stderr dropped), reads what it prints until it
+ * ends its output, out is full or timeout_ms is over, and ends it if it has not ended by then.
+ *
+ * @param argv the program and its arguments, NULL last
+ * @param timeout_ms how long the program may take
+ * @param[out] out what it printed, a string
+ * @param size the size of out
+ * @param[out] ended 1 when out holds all it printed, 0 when it was cut by the time or by size
+ * @return the length of out (0 for a program that is not there: it prints nothing), -1 when none could be started
+ * PRE: argv, argv[0], out and ended are not NULL; size is over 1.
+ * POST: out is a string shorter than size; the child is reaped before the return, on every path.
+ */
+int proc_output(const char *const argv[], int timeout_ms, char *out, size_t size, int *ended);
+
+/**
  * @brief One number a worker program declares in its --capabilities, word=\<number\> on a line of its own.
  *
  * Runs `bin --capabilities` (stdin /dev/null, stderr dropped), reads at most 4 KB of what it prints for at most

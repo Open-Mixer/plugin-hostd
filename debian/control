@@ -2,14 +2,14 @@ Source: plugin-hostd
 Section: sound
 Priority: optional
 Maintainer: Pau Aliagas <linuxnow@gmail.com>
-Build-Depends: debhelper-compat (= 13), libplugin-hostd-protocol-dev, libomx-contract-dev, libomx-contract-domain-dev, libsqlite3-dev (>= 3.37.0~), libomx-panel-db-dev, omx-panel-db <!nocheck>, omx-clap-contract <!nocheck>, plugin-qualification-contract <!nocheck>, plugin-db-contract <!nocheck>, omx-clap-host-tests <!nocheck>, libomxdsp-dev, omx-contract <!nocheck>, plugin-hostd-protocol-contract <!nocheck>, plugin-db-dev, libcjson-dev, lv2-dev, libjack-jackd2-dev | libjack-dev, pkgconf, python3, python3-plugin-hostd-protocol <!nocheck>, python3-plugin-hostd-client <!nocheck>
+Build-Depends: debhelper-compat (= 13), libplugin-hostd-protocol-dev, libomx-contract-dev, libomx-contract-domain-dev, libsqlite3-dev (>= 3.37.0~), libomx-panel-db-dev, omx-panel-db <!nocheck>, omx-clap-contract <!nocheck>, plugin-qualification-contract <!nocheck>, plugin-db-contract <!nocheck>, omx-clap-host-tests <!nocheck>, libomxdsp-dev, omx-contract <!nocheck>, plugin-hostd-protocol-contract <!nocheck>, plugin-db-dev, libcjson-dev, lv2-dev, libjack-jackd2-dev | libjack-dev, pkgconf, python3, python3-plugin-hostd-protocol <!nocheck>, python3-plugin-hostd-client <!nocheck>, python3-lilv <!nocheck>, liblilv-dev <!nocheck>
 Standards-Version: 4.6.2
 Homepage: https://github.com/Open-Mixer/plugin-hostd
 Rules-Requires-Root: no
 
 Package: plugin-hostd
 Architecture: any
-Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), omx-clap-contract, plugin-qualification-contract (>= 0.26.0~), ${shlibs:Depends}, ${misc:Depends}
+Depends: libsqlite3-0 (>= 3.37.0~), plugin-hostd-contract (= ${source:Version}), omx-clap-contract (>= 0.42.0~), libplugin-hostd-protocol0 (>= 0.25.0~), libomx-panel-db0 (>= 0.19.0~), plugin-qualification-contract (>= 0.27.0~), ${shlibs:Depends}, ${misc:Depends}
 Recommends: omx-clap-host, libplugin-qualification-db0, plugin-qualification-db-base
 # mod-host runs an LV2 plugin only when lv2_worker or lv2_worker_set names it, and it is the reference host H3 of the
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
@@ -25,6 +25,19 @@ Description: run LV2 and CLAP plugins so that one crash cannot stop the show
  .
  A format whose worker is not installed refuses its adds; the other formats
  are unaffected. mod-host runs LV2 plugins only when you ask for it.
+ .
+ Its documentation is on openmixer.org.
+
+Package: plugin-hostd-jalv
+Architecture: all
+# python3-lilv opens liblilv-0.so, the development link, which only liblilv-dev has: without it the program stops at its start
+Depends: plugin-hostd (= ${source:Version}), omx-clap-host, python3, python3-lilv, liblilv-dev, ${misc:Depends}
+Description: run one LV2 plugin with jalv's options and commands
+ plugin-hostd-jalv runs one LV2 plugin as a JACK client. It takes jalv's
+ options, reads jalv's commands and prints jalv's lines, so a program that
+ drives jalv can use it instead. The plugin runs in omx-clap-host, in a
+ process of its own behind a plugin-hostd of its own. If the plugin crashes,
+ the program ends by the same signal.
  .
  Its documentation is on openmixer.org.
 

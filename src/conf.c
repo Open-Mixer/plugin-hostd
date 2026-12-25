@@ -28,11 +28,28 @@
 #include <omx-contract/check.h>
 
 #include "conf.h"
+#include "home.h"
+
+/** the invariant of conf_t, called at the end of every function here that writes the settings
+ * PRE: conf is not NULL.
+ * POST: every string setting holds its NUL within its size. */
+static void conf_invariant(const conf_t *conf)
+{
+    int terminated = 1;
+
+    OMXC_PRE(conf != NULL);
+#define X(key, size, def, env, meaning) terminated = terminated && memchr(conf->key, '\0', sizeof(conf->key)) != NULL;
+    PHD_CONF_STRINGS(X)
+#undef X
+    OMXC_INVARIANT(terminated);
+    OMXC_POST(terminated);
+}
 
 void conf_defaults(conf_t *conf)
 {
     const char *env;
 
+    OMXC_PRE(conf != NULL);
     memset(conf, 0, sizeof(*conf));
 #define X(key, size, def, envname, meaning) \
     env = *(envname) ? getenv(envname) : NULL; \
@@ -46,6 +63,8 @@ void conf_defaults(conf_t *conf)
     env = getenv("CLAP_PATH");
     if (env && *env)
         snprintf(conf->clap_path, sizeof(conf->clap_path), "%s:%s", env, PHD_DEFAULT_CLAP_PATH);
+    conf_invariant(conf);
+    OMXC_POST(memchr(conf->from_file, 1, sizeof(conf->from_file)) == NULL);
 }
 
 const char *conf_source(const conf_t *conf, enum conf_string_key key)
@@ -66,48 +85,58 @@ const char *conf_source(const conf_t *conf, enum conf_string_key key)
     return value && *value ? "env" : "default";
 }
 
-/* lv2_path with each "~" or "~/..." folder under $HOME, as the CLAP list's are on first use (pins.c): the declared default
- * names lilv's ~/.lv2, and the bundle search opens a folder as written. Without a $HOME the folder stays as written, which
- * no search finds. 0, or -1 when the expanded list does not fit */
+/** lv2_path with each "~" or "~/..." folder under $HOME (home_entry), as the CLAP list's are on first use (pins.c): the
+ * declared default names lilv's ~/.lv2, and the bundle search opens a folder as written. Without a $HOME the folder stays
+ * as written, which no search finds.
+ * PRE: list is a NUL-terminated string within its size bytes, size > 0.
+ * POST: 0 and list holds the expanded list (unchanged with no $HOME), or -1 when it does not fit and list is unchanged. */
 static int expand_home(char *list, size_t size)
 {
-    const char *home = getenv("HOME"), *c = list;
+    const char *c = list;
     char out[sizeof(((conf_t *)0)->lv2_path)];
     size_t used = 0;
+    int rc = 0;
 
-    if (!home || !*home)
-        return 0;
-    while (*c)
+    OMXC_PRE(list != NULL && size > 0);
+    if (!home_dir())
+        goto done;
+    while (*c && rc == 0)
     {
-        size_t n = strcspn(c, ":"), room = sizeof(out) - used;
-        int made;
+        size_t n = strcspn(c, ":");
+        int made = home_entry(out + used, sizeof(out) - used, c, n);
 
-        if (c[0] == '~' && (n == 1 || c[1] == '/'))
-            made = snprintf(out + used, room, "%s%.*s", home, (int)n - 1, c + 1);
-        else
-            made = snprintf(out + used, room, "%.*s", (int)n, c);
-        if (made < 0 || (size_t)made >= room)
-            return -1;
+        if (made < 0)
+        {
+            rc = -1;
+            break;
+        }
         used += (size_t)made;
         c += n;
         if (*c == ':')
         {
             if (used + 1 >= sizeof(out))
-                return -1;
-            out[used++] = ':';
+                rc = -1;
+            else
+                out[used++] = ':';
             c++;
         }
     }
-    out[used] = '\0';
-    if (used >= size)
-        return -1;
-    memcpy(list, out, used + 1);
-    return 0;
+    if (rc == 0 && used >= size)
+        rc = -1;
+    if (rc == 0)
+    {
+        out[used] = '\0';
+        memcpy(list, out, used + 1);
+    }
+done:
+    OMXC_POST((rc == 0 || rc == -1) && strlen(list) < size);
+    return rc;
 }
 
 int conf_merge_extra(conf_t *conf)
 {
     size_t have;
+    int rc = 0;
 
     OMXC_PRE(conf != NULL);
     have = strlen(conf->lv2_path);
@@ -117,16 +146,20 @@ int conf_merge_extra(conf_t *conf)
         if (have + 1 + strlen(conf->lv2_extra) >= sizeof(conf->lv2_path))
         {
             fprintf(stderr, "lv2_path and lv2_extra together are longer than %zu\n", sizeof(conf->lv2_path) - 1);
-            return -1;
+            rc = -1;
+            goto done;
         }
         snprintf(conf->lv2_path + have, sizeof(conf->lv2_path) - have, "%s%s", have ? ":" : "", conf->lv2_extra);
     }
     if (expand_home(conf->lv2_path, sizeof(conf->lv2_path)) != 0)
     {
         fprintf(stderr, "lv2_path with its ~ folders expanded is longer than %zu\n", sizeof(conf->lv2_path) - 1);
-        return -1;
+        rc = -1;
     }
-    return 0;
+done:
+    conf_invariant(conf);
+    OMXC_POST((rc == 0 || rc == -1) && strlen(conf->lv2_path) < sizeof(conf->lv2_path));
+    return rc;
 }
 
 static int set_string(char *dest, size_t size, const char *value)
@@ -151,22 +184,36 @@ static int whole_number(const char *value, int *out)
     return 0;
 }
 
+/** sets one setting of the file by its name
+ * PRE: conf, key and value are not NULL, key and value NUL-terminated.
+ * POST: 0 with the setting set, or -1 for a name no row declares, a string that does not fit or a word that is no whole
+ *       number, that setting then keeping its value; the invariant of conf_t holds. */
 static int set_key(conf_t *conf, const char *key, const char *value)
 {
+    int rc = -1;
+
+    OMXC_PRE(conf != NULL && key != NULL && value != NULL);
 #define X(name, size, def, env, meaning) \
     if (!strcmp(key, #name)) \
     { \
         conf->from_file[CONF_STRING_##name] = 1; \
-        return set_string(conf->name, sizeof(conf->name), value); \
+        rc = set_string(conf->name, sizeof(conf->name), value); \
+        goto done; \
     }
     PHD_CONF_STRINGS(X)
 #undef X
 #define X(name, def, unit, meaning) \
     if (!strcmp(key, #name)) \
-        return whole_number(value, &conf->name);
+    { \
+        rc = whole_number(value, &conf->name); \
+        goto done; \
+    }
     PHD_CONF_INTS(X)
 #undef X
-    return -1;
+done:
+    conf_invariant(conf);
+    OMXC_POST(rc == 0 || rc == -1);
+    return rc;
 }
 
 int conf_load(conf_t *conf, const char *path, int required)

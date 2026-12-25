@@ -16,7 +16,7 @@ that ships the domain pin. The scratch directories hold that package: one table 
 
 Environment: PIN_DOMAIN_DIR (a contract directory holding pin/pin.json: protocol's contract.d, or the installed contract
 directory, the default), OMX_CONTRACT (the command). Exit 0 all green, 1 a FAIL line."""
-import hashlib, json, os, shlex, shutil, subprocess, sys, tempfile
+import hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_format
@@ -88,6 +88,33 @@ def copy_package(installed, d, package):
             shutil.copytree(os.path.join(installed, domain), os.path.join(d, domain))
 
 
+def required_by(d, domain):
+    """what the domain staged in d requires (its info.x-requires); nothing for a directory that holds no domain"""
+    path = os.path.join(d, domain, domain + ".json")
+    if not os.path.isfile(path):
+        return []
+    with open(path, encoding="utf-8") as f:
+        return json.load(f).get("info", {}).get("x-requires", [])
+
+
+def stage_required(installed, d, names):
+    """Copy the domains in names from the installed directory into d, with every domain those require in turn.
+    PRE: d holds what the caller stages itself. POST: a domain of the closure that is installed is in d, staged once; one
+    that is not installed is left out, and validate names it. Never copied: pin (the caller's) and plugin-hostd-protocol
+    (the stand-in), whose absence is what an arm tests. INVARIANT: a name is visited once, so a cycle ends."""
+    todo = list(names) + [n for domain in sorted(os.listdir(d)) for n in required_by(d, domain)]
+    seen = {"pin", "plugin-hostd-protocol"}
+    while todo:
+        domain = todo.pop()
+        if domain in seen:
+            continue
+        seen.add(domain)
+        src = os.path.join(installed, domain)
+        if os.path.isdir(src) and not os.path.exists(os.path.join(d, domain)):
+            shutil.copytree(src, os.path.join(d, domain))
+        todo += required_by(d, domain)
+
+
 def stage(tmp, name, qualification, pin, protocol="0.8.0"):
     """a scratch contract directory: this document (a dict, or the text as it is), the domain pin when given, and the package
     plugin-hostd-protocol at the version under test; returns (directory, installed contract directory)"""
@@ -99,16 +126,15 @@ def stage(tmp, name, qualification, pin, protocol="0.8.0"):
         os.makedirs(os.path.join(d, "pin"))
         with open(os.path.join(d, "pin", "pin.json"), "w") as f:
             f.write(pin if isinstance(pin, str) else json.dumps(pin, indent=2))
-    # the package x-requires names (plugin-hostd-protocol), and the
-    # term domains the latency and voice words name (plugin-db's lv2, omx-clap's clap), copied from the installed directory
+    # what the document's own info.x-requires names, copied from the installed directory: the term domains' owners, then
+    # every other domain, and what those require in turn. The domain pin is the caller's, and its package
+    # plugin-hostd-protocol is the stand-in
     installed = subprocess.run(["pkg-config", "--variable=contractdir", "omx-contract"], capture_output=True, text=True).stdout.strip()
     stub(d, "plugin-hostd-protocol", protocol, "PLUGIN_HOSTD_PROTOCOL_STUB")
     for package in ("plugin-db", "omx-clap"):  # the term domains' owners, as installed
         copy_package(installed, d, package)
-    for domain in ("lv2", "clap"):  # already staged when its owner's manifest lists it
-        src = os.path.join(installed, domain)
-        if os.path.isdir(src) and not os.path.exists(os.path.join(d, domain)):
-            shutil.copytree(src, os.path.join(d, domain))
+    doc = json.loads(qualification) if isinstance(qualification, str) else qualification
+    stage_required(installed, d, doc["info"].get("x-requires", []))
     return d, installed
 
 
@@ -186,8 +212,13 @@ def main():
         rc, out = validate(tmp, "undeclared-pin", undeclared, pin)
         check(rc != 0 and "contract.ref.undeclared" in out and "info.x-requires does not declare" in out,
               "(c) an info.x-requires without pin, the domain the x-from names, is refused by contract.ref.undeclared: %s" % out[-160:])
-    check(qual["info"].get("x-requires") == ["clap", "lv2", "omx-clap", "pin", "plugin-db", "plugin-hostd-protocol"],
-          "(a) info.x-requires lists, sorted and with no version, the domain pin and plugin-hostd-protocol, and the term domains lv2 (plugin-db) and clap (omx-clap)")
+    # the whole list is plugin-qualification's to change: only the names this item and its terms need are held here
+    requires = qual["info"].get("x-requires", [])
+    needed = {"clap", "lv2", "omx-clap", "pin", "plugin-db", "plugin-hostd-protocol"}
+    check(requires == sorted(set(requires)) and all(re.fullmatch(r"[a-z][a-z0-9-]*", n) for n in requires),
+          "(a) info.x-requires is sorted names with no version: %s" % requires)
+    check(needed <= set(requires), "(a) info.x-requires names the domain pin and plugin-hostd-protocol, and the term domains lv2 (plugin-db) and clap (omx-clap): missing %s"
+          % sorted(needed - set(requires)))
     return 1 if failed else 0
 
 

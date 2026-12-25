@@ -245,13 +245,9 @@ def the_real_worker_answers_the_preset_list_as_declared():
         r.d.expect("add lv2:%s 0" % GAIN, "resp 0")
         pid = r.d.holder(0)[1]["pid"]
         answer = r.d.send("preset_list 0")
-        if code_of(answer) is not None and code_of(answer) >= 0:
-            for k in range(code_of(answer)):
-                check(r.d.send("preset_get 0 %d" % k).startswith("resp 0 "), "preset %d of %r" % (k, answer))
-        else:
-            # omx-clap-host lists no presets yet: its answer is passed through and the worker lives on
-            check(answer == "not found", "the worker's answer, passed through: %r" % answer)
-            print("PENDING Open-Mixer/omx-clap#95: omx-clap-host answers preset_list %r" % answer)
+        check(code_of(answer) is not None and code_of(answer) >= 0, "preset_list answers its count: %r" % answer)
+        for k in range(code_of(answer)):
+            check(r.d.send("preset_get 0 %d" % k).startswith("resp 0 "), "preset %d of %r" % (k, answer))
         check(r.d.holder(0)[1]["pid"] == pid and r.d.holder(0)[1]["state"] == "up", "the worker lives on: %s" % r.d.workers())
         # gestures, plugin-moved values and suggested pages are written by omx-clap-host from omx-clap#87 on; the
         # daemon relays them like any line, which the fake worker's cases prove

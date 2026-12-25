@@ -1,15 +1,15 @@
-Breaks the check of fuzz/fuzz_command.c:487 (the placement and the client, each where the message has it).
+Breaks the check of fuzz/fuzz_command.c:494 (the placement and the client, each where the message has it).
 Caught by the seed input "add-pool-p-fuzz_client" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c
 --- a/src/verbs.c
 +++ b/src/verbs.c
-@@ -224,7 +224,7 @@ static char *handle(char *line, char **tok, int ntok)
+@@ -275,7 +275,7 @@ static char *handle(char *line, char **tok, int ntok)
              client = tok[next++];
          if (ntok > next)
              return sup_resp(ERR_INVALID_OPERATION);
--        reply_text = sup_add(uri, atoi(tok[at]), placement, client);
-+        reply_text = sup_add(uri, atoi(tok[at]), client, placement);
+-        reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, mode, client) : sup_add(uri, atoi(tok[at]), placement, client);
++        reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, mode, client) : sup_add(uri, atoi(tok[at]), client, placement);
          /* the plugin is running: its files are scanned after the reply, never before it; its store entry is read, and
           * a plugin no layer holds is asked for once the scan has ended */
          if (reply_text && sup_reply_code(reply_text) >= 0)

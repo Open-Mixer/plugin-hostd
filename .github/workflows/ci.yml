@@ -126,7 +126,12 @@ jobs:
             nodejs26 nodejs26-bin nodejs26-npm
 
       - uses: actions/checkout@v4
-      # no version floor or ceiling is typed in the spec, debian/control or an install line (deps-render with no deps.txt)
+        with:
+          fetch-depth: 0  # make test-spike-engine reads a patch at the commit that last held it
+      # the workspace is the runner's, the job's container runs as root: without this git refuses to read the history
+      - name: git reads the workspace, which another user owns
+        run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      # every version in the spec and debian/control is packaging/deps.txt's, and none is a ceiling (deps-render)
       - uses: Open-Mixer/.github/.github/actions/deps-render@openmixer-v1
 
 
@@ -206,6 +211,18 @@ jobs:
           case " $OMX_TESTS " in *" all "*|*" check-contract-dir "*) ;; *) echo "NOT SELECTED: check-contract-dir"; exit 0 ;; esac
           make check-contract-dir
 
+      # no domain's word list is written again (omx-contract docs/restated-words.md): every
+      # words item of the house vocabulary, installed beside omx-contract (each *-contract package of the channel). The
+      # restatements this tree still holds are named on every run and only go down (--known); --sabotage
+      # plants a copy of an item in a scratch file, which must be seen
+      - name: restated-words over every words item, exactly --known
+        if: matrix.shard == 0
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD"
+          bounded-install dnf install -y --setopt=install_weak_deps=False omx-contract $(dnf repoquery -q --available --qf '%{name}\n' '*-contract' | sort -u)
+          omx-contract restated-words . --all --known 93 --sabotage --contract-dir /usr/share/omx-contract/contract.d
+
       # panel_get on the wire: the installed omx-clap-scan reads the panel and the parameter contract of
       # omx-clap-host-tests' curve plugin, which publishes both, and of its fake compressor, which publishes no panel. A
       # test lives in the repo of what it checks, on fixtures, never on omx-plugins (owner ruling 2026-12-17; the round
@@ -255,6 +272,12 @@ jobs:
             done
             grep -qx "ok   dynamics_and_eq_curves_are_omx_curve_points_over_their_values_and_survive_a_kill" test-jack.log \
               || { echo "the curve test did not run"; exit 1; }
+            # the presets of plugin-hostd-jalv with the same worker; jalv itself loads one of them
+            bounded-install dnf install -y --setopt=retries=10 jalv
+            make test-jalv-front-jack OMX_CLAP_HOST=/usr/bin/omx-clap-host 2>&1 | tee test-jalv-front-jack.log
+            for t in save_and_load load_a_file_written_after_the_start another_run_has_the_preset the_client_has_the_name lilv_reads_the_bundle jalv_loads_the_bundle; do
+              grep -qx "ok   $t" test-jalv-front-jack.log || { echo "the preset test $t did not run"; exit 1; }
+            done
           else
             echo "::error::test-jack did not run: this runner refuses a private user and pid namespace with its own /proc"
             exit 1
@@ -541,7 +564,10 @@ jobs:
             diff -u expected.txt files.txt
             rpm -qp --requires "$rpm" | tee requires.txt
             grep -q 'libplugin-hostd-protocol.so.0' requires.txt
-            # the protocol library is required through its soname (above), never by a typed name or floor
+            # the packages the daemon does not start beside an older one of (src/floors.c), at deps.txt's floors
+            for p in omx-clap-contract plugin-hostd-protocol omx-panel-db; do
+              grep -qx "$p >= $(awk -v p="$p" '$1 == p {print $3}' packaging/deps.txt)" requires.txt
+            done
             grep -qx "plugin-hostd-contract = $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" requires.txt
             # the qualification domain the daemon and the probe read: plugin-qualification-contract's, at deps.txt's floor
             grep -qx "plugin-qualification-contract >= $(awk '$1 == "plugin-qualification-contract" {print $3}' packaging/deps.txt)" requires.txt
@@ -552,14 +578,33 @@ jobs:
             rpm -qp --suggests "$rpm" | tee suggests.txt
             grep -qx mod-host suggests.txt
           done
+          # plugin-hostd-jalv: the program and its page. lilv's Python module is its own need, never the daemon's
+          for rpm in rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm; do
+            rpm -qlp "$rpm"
+            rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
+            printf '%s\n' /usr/bin/plugin-hostd-jalv /usr/share/man/man1/plugin-hostd-jalv.1.gz \
+              /usr/share/doc/plugin-hostd-jalv/README.md /usr/share/licenses/plugin-hostd-jalv/COPYING | sort > expected.txt
+            diff -u expected.txt files.txt
+            rpm -qp --requires "$rpm" | tee requires.txt
+            grep -qx "plugin-hostd = $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" requires.txt
+            for p in omx-clap-host python3 python3-lilv lilv-devel; do
+              grep -qE "^$p( >= [0-9][^ ]*)?\$" requires.txt
+            done
+          done
+          ls rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm
+          if rpm -qp --requires --recommends rpms/plugin-hostd-[0-9]*.${{ matrix.arch }}.rpm | grep lilv; then echo "plugin-hostd needs lilv"; exit 1; fi
           # the development package: the vocabulary of data/, its pkg-config file, the schema of the probe output
           # (a preset file's schema is omx-clap-contract's domain omx-clap/preset); the protocol's headers and JSON are
           # plugin-hostd-protocol's and never here
           for rpm in rpms/plugin-hostd-devel-[0-9]*.noarch.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
+            # pqdb.h: the store reader's interface, shipped here since 832bb1f6 (2026-12-17) and leaving for
+            # plugin-qualification-db's -devel with the pqdb move (owner 2026-12-18; lane/hostd-next 812a6c32 drops it
+            # from the spec, and tests/rpm_job_lists.py then names this line)
             printf '%s\n' /usr/share/pkgconfig/plugin-hostd.pc \
               /usr/include/plugin-hostd/vocabulary.h \
+              /usr/include/plugin-hostd/pqdb.h \
               /usr/share/plugin-hostd/probe-output.schema.json \
               /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
@@ -576,15 +621,8 @@ jobs:
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/share/omx-contract/contract.d/plugin-hostd/MANIFEST.json \
-              /usr/share/omx-contract/contract.d/machine/machine.json \
               /usr/share/omx-contract/contract.d/plugin-hostd/grouping/grouping.json \
               /usr/share/omx-contract/contract.d/plugin-hostd/history/history.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/ca.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/de.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/es.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/fr.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/it.json \
-              /usr/share/omx-contract/contract.d/machine/catalogs/pt.json \
               /usr/share/doc/plugin-hostd-contract/README.md /usr/share/licenses/plugin-hostd-contract/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
           done
@@ -593,7 +631,17 @@ jobs:
           for rpm in rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v -e '^d' -e '/\.build-id/' | cut -d' ' -f2 | sort > files.txt
+            # the spec's %files tests, held to it by tests/rpm_job_lists.py: the fake worker and its protocol, the store
+            # tests (d3510009) and the bench scenarios
             printf '%s\n' /usr/libexec/plugin-hostd/tests/fake-host /usr/libexec/plugin-hostd/tests/lib/protocol.sh \
+              /usr/libexec/plugin-hostd/tests/plugin-hostd-store-tests /usr/libexec/plugin-hostd/tests/qualcost-test \
+              /usr/libexec/plugin-hostd/tests/plugin-hostd-test /usr/libexec/plugin-hostd/tests/libpqdb-double.so \
+              /usr/libexec/plugin-hostd/tests/slow-fsync.so /usr/libexec/plugin-hostd/tests/waitid-count.so \
+              /usr/libexec/plugin-hostd/tests/open-count.so /usr/libexec/plugin-hostd/tests/daemon_test.py \
+              /usr/libexec/plugin-hostd/tests/harness.py /usr/libexec/plugin-hostd/tests/declared.py \
+              /usr/libexec/plugin-hostd/tests/qual_fixture.py /usr/libexec/plugin-hostd/tests/scan_fixture.py \
+              /usr/libexec/plugin-hostd/tests/format_tables.py /usr/libexec/plugin-hostd/tests/store_tests.py \
+              /usr/libexec/plugin-hostd/bench/scenarios.json \
               /usr/share/doc/plugin-hostd-tests/README.md /usr/share/licenses/plugin-hostd-tests/COPYING | sort > expected.txt
             diff -u expected.txt files.txt
             # tied to the same build: the requirement names the exact version-release and the isa of this very package
@@ -604,10 +652,12 @@ jobs:
           ls rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm
           ls rpms/plugin-hostd-*.src.rpm
 
-      # the worker the smoke test runs the installed daemon against
+      # the worker the smoke test runs the installed daemon against, and the plugin it gives plugin-hostd-jalv
       - name: Build the fake worker
-        run: make tests/fake-host tests/slow-fsync.so
+        run: make tests/fake-host tests/slow-fsync.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so
 
+      # every line of rpms is a glob (the action reads no comments): -devel is there because -tests Requires it of the
+      # same build (the store tests read <plugin-hostd/pqdb.h>'s schema version)
       - uses: Open-Mixer/.github/.github/actions/install-clean@openmixer-v1
         with:
           rpms: |
@@ -617,7 +667,9 @@ jobs:
             dep-rpms/mod-host-protocol-[0-9]*.rpm
             rpms/plugin-hostd-[0-9]*.${{ matrix.arch }}.rpm
             rpms/plugin-hostd-contract-[0-9]*.noarch.rpm
+            rpms/plugin-hostd-devel-[0-9]*.noarch.rpm
             rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm
+            rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm
           # the smoke test's protocol client is plugin-hostd-protocol's (issue 45), from the channel
           packages: python3 python3-plugin-hostd-client
 
@@ -647,6 +699,18 @@ jobs:
           for t in ready_line_and_empty_table an_add_that_kills_its_worker_answers_its_code_and_is_named_by_an_event own_crash_respawns_only_that_instance_and_replays_it an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts; do
             chroot /tmp/clean-root env ONLY=$t PLUGIN_HOSTD=/usr/bin/plugin-hostd PROBE=/usr/bin/plugin-hostd-probe FAKE_HOST=/smoke/tests/fake-host \
               PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 /smoke/tests/daemon_test.py | tee smoke.out
+            grep -q "^ok   $t\$" smoke.out
+          done
+
+      # tests/jalv_front_test.py runs whole in the test job; here the installed program starts the installed daemon, reads
+      # the plugin with the lilv its package brought, takes a value, loads a preset and ends as its plugin does
+      - name: The installed plugin-hostd-jalv against the fake worker
+        run: |
+          set -euo pipefail
+          for t in numbering set_by_index_and_symbol load_a_preset a_plugin_that_dies_by_sigsegv; do
+            chroot /tmp/clean-root env ONLY=$t JALV_FRONT=/usr/bin/plugin-hostd-jalv PLUGIN_HOSTD=/usr/bin/plugin-hostd \
+              FAKE_HOST=/smoke/tests/fake-host PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json \
+              python3 /smoke/tests/jalv_front_test.py | tee smoke.out
             grep -q "^ok   $t\$" smoke.out
           done
 
@@ -727,7 +791,7 @@ jobs:
       - name: Build the smoke test fixtures
         run: |
           set -euo pipefail
-          make tests/fake-host tests/slow-fsync.so
+          make tests/fake-host tests/slow-fsync.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so
           mkdir -p smoke
           cp -r tests smoke/tests
 
@@ -786,7 +850,7 @@ jobs:
         run: |
           set -euo pipefail
           bounded-install apt-get update -qq
-          bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb python3 \
+          bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb ./debs/plugin-hostd-jalv_*.deb python3 \
             python3-plugin-hostd-client
           dpkg -L plugin-hostd-dev | tee dev.txt
           grep -qx /usr/include/plugin-hostd/vocabulary.h dev.txt
@@ -801,6 +865,8 @@ jobs:
           grep -qx "/usr/share/omx-contract/contract.d/plugin-hostd/MANIFEST.json" contract.txt
           # the format tables are omx-clap's domains omx-clap/clap and omx-clap/lv2: none of them here any more
           ! grep -q "/contract.d/plugin-hostd/\(formats\|clap\|lv2\)" contract.txt
+          # all of it is under the package's own name: a domain beside it is another package's, and two would own its file
+          test -z "$(grep '/contract\.d/.' contract.txt | grep -v '/contract\.d/plugin-hostd\(/\|$\)')"
           for d in grouping history; do
             grep -qx "/usr/share/omx-contract/contract.d/plugin-hostd/$d/$d.json" contract.txt
           done
@@ -817,6 +883,14 @@ jobs:
           grep -qx /usr/libexec/plugin-hostd/tests/fake-host tests.txt
           grep -qx /usr/libexec/plugin-hostd/tests/lib/protocol.sh tests.txt
           ! grep -q plugin_hostd_client tests.txt
+          # plugin-hostd-jalv is a package of its own: what it needs of Python is not the daemon's
+          test "$(dpkg-deb -f debs/plugin-hostd-jalv_*.deb Architecture)" = all
+          dpkg -L plugin-hostd-jalv | tee jalv.txt
+          grep -qx /usr/bin/plugin-hostd-jalv jalv.txt
+          grep -qx /usr/share/man/man1/plugin-hostd-jalv.1.gz jalv.txt
+          ! dpkg -L plugin-hostd | grep plugin-hostd-jalv
+          dpkg-deb -f debs/plugin-hostd-jalv_*.deb Depends | grep 'plugin-hostd (= .*omx-clap-host.*python3-lilv.*liblilv-dev'
+          if dpkg-deb -f debs/plugin-hostd_*.deb Depends Recommends | grep -w python3-lilv; then echo "plugin-hostd needs lilv"; exit 1; fi
           dpkg -s libplugin-hostd-protocol0 | grep '^Status: install ok installed'
           dpkg-deb -f debs/plugin-hostd_*.deb Depends | tee depends.txt
           # the protocol library is a Depends dpkg-shlibdeps generates from the library the daemon links, never typed
@@ -852,6 +926,16 @@ jobs:
           for t in ready_line_and_empty_table an_add_that_kills_its_worker_answers_its_code_and_is_named_by_an_event own_crash_respawns_only_that_instance_and_replays_it an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts; do
             ONLY=$t PLUGIN_HOSTD=/usr/bin/plugin-hostd PROBE=/usr/bin/plugin-hostd-probe FAKE_HOST=$PWD/smoke/tests/fake-host \
               PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 smoke/tests/daemon_test.py | tee smoke.out
+            grep -q "^ok   $t\$" smoke.out
+          done
+
+      # the program again, on this distribution's lilv: the clean root's steps of the rpm job
+      - name: The installed plugin-hostd-jalv against the fake worker
+        run: |
+          set -euo pipefail
+          for t in numbering set_by_index_and_symbol load_a_preset a_plugin_that_dies_by_sigsegv; do
+            ONLY=$t JALV_FRONT=/usr/bin/plugin-hostd-jalv PLUGIN_HOSTD=/usr/bin/plugin-hostd FAKE_HOST=$PWD/smoke/tests/fake-host \
+              PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 smoke/tests/jalv_front_test.py | tee smoke.out
             grep -q "^ok   $t\$" smoke.out
           done
 
@@ -995,9 +1079,10 @@ jobs:
           git -C "$RUNNER_TEMP/zynthian-ui" fetch -q --depth 1 https://github.com/zynthian/zynthian-ui "$sha"
           git -C "$RUNNER_TEMP/zynthian-ui" checkout -q FETCH_HEAD
           git config --global --add safe.directory '*'
-          # the round trip runs in a namespace with no network: the spike's patch is read here, before it
+          # the round trip runs in a namespace with no network: the spike's patch is read here, before it, from this
+          # checkout's own history (fetch-depth 0 above holds SPIKE_REV), never from a forge URL
           . tools/zynthian/spike-engine.sh
-          curl -fsSL --retry 5 -o "$RUNNER_TEMP/zynthian_engine_plugind.patch" "$SPIKE_PATCH_URL"
+          spike_engine_fetch "$RUNNER_TEMP"
 
       # install this run's debs, run the round trip, restore the previous versions (always): one script, one trap
       - name: The chain round trip on the Zynthian with this run's debs, then break every guard on purpose

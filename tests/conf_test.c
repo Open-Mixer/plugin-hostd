@@ -2,12 +2,15 @@
 /* The search settings (#212): lv2_path defaults to Zynthian's own LV2_PATH and then the lib64 folders, $LV2_PATH stands
  * in for it, lv2_extra is searched after it, and $CLAP_PATH is searched before the CLAP default, not instead of it.
  * The descriptions store's ask (#246): ask_unknown is auto by default, 1 and 0 are its other words, and conf_check refuses
- * any other, as it refuses a placement it does not know. */
+ * any other, as it refuses a placement it does not know. A setting that does not fit is refused and keeps its value, and
+ * settings that hold a string without its NUL are a broken invariant: the process stops there. */
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <limits.h>
+#include <signal.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "conf.h"
@@ -42,6 +45,28 @@ static int starts_with_dirs(const char *list, const char *head)
     const size_t n = strlen(head);
 
     return !strncmp(list, head, n) && (list[n] == '\0' || list[n] == ':');
+}
+
+/* conf_merge_extra on settings whose pin_mode holds no NUL, in a child: the signal that ended it, 0 when none did */
+static int signal_of_unterminated(void)
+{
+    int status = 0;
+    pid_t child;
+
+    fflush(NULL);
+    child = fork();
+    if (child == 0)
+    {
+        conf_t conf;
+
+        conf_defaults(&conf);
+        memset(conf.pin_mode, 'x', sizeof(conf.pin_mode));
+        conf_merge_extra(&conf);
+        _exit(0);
+    }
+    if (child < 0 || waitpid(child, &status, 0) != child)
+        return -1;
+    return WIFSIGNALED(status) ? WTERMSIG(status) : 0;
 }
 
 int main(void)
@@ -87,7 +112,12 @@ int main(void)
     snprintf(conf.lv2_extra, sizeof(conf.lv2_extra), "/zynthian/plugins/lv2:/zynthian/presets/lv2");
     check(conf_merge_extra(&conf) == 0 && !strcmp(conf.lv2_path, "/site/lv2:/zynthian/plugins/lv2:/zynthian/presets/lv2"),
           "lv2_extra is searched after lv2_path");
+    conf_defaults(&conf);
+    memset(conf.lv2_extra, 'e', sizeof(conf.lv2_extra) - 1);
+    check(conf_merge_extra(&conf) == -1 && !strcmp(conf.lv2_path, "/site/lv2"),
+          "an lv2_extra that does not fit after lv2_path is refused, and lv2_path keeps its value");
     unsetenv("LV2_PATH");
+    check(signal_of_unterminated() == SIGABRT, "settings with a string that holds no NUL stop the process");
 
     setenv("CLAP_PATH", "/site/clap", 1);
     conf_defaults(&conf);
@@ -129,6 +159,23 @@ int main(void)
             fclose(f);
             conf_defaults(&conf);
             check(conf_load(&conf, path, 1) != 0, bad[k]);
+        }
+        /* a name no row declares, and a word longer than its setting: refused, the setting keeping its value */
+        {
+            static const char *const line[] = { "no_such_setting 1\n",
+                                                "pin_mode a-word-that-is-longer-than-the-size-of-a-word-setting\n" };
+
+            for (k = 0; fd >= 0 && k < 2; k++)
+            {
+                conf_t before;
+                FILE *f = fopen(path, "w");
+
+                fputs(line[k], f);
+                fclose(f);
+                conf_defaults(&before);
+                conf_defaults(&conf);
+                check(conf_load(&conf, path, 1) != 0 && !strcmp(conf.pin_mode, before.pin_mode), line[k]);
+            }
         }
         /* a line longer than the reader's buffer is refused whole: its tail is never read as a setting of its own */
         {

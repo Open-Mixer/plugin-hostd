@@ -8,6 +8,8 @@ its scheduling policy and its I/O priority class, and the stand-in omx-panel put
 
 - groups from the store, else declared: an LV2 plugin with no pg:group pages by the store's groups, and by its declared
   ones when no layer holds it or no store is installed; plugin-hostd infers none;
+- when: an add's reply, and the command sent after it, wait for no file of the plugin; its store entry is read and its
+  scan starts when no command waits, when the plugin is asked about, or after a second under a steady stream;
 - description_get <uri>: resp 0 <sha256> <format> <uri> <layer>, -529 when no layer holds the plugin, -530 while its
   ask runs;
 - the ask, for a plugin no layer holds: plugin-qualify-sync --plugin, then omx-panel describe --plugin ... --store, then
@@ -235,6 +237,61 @@ def a_changed_ttl_stales_the_entry_and_the_plugin_pages_by_its_declared_groups()
             d.expect("add %s 0" % w.lv2_uri, "resp 0")
             check(pages(d, 0) == DECLARED_PAGES, "a stale entry is absent: %s" % pages(d, 0))
             d.expect("description_get %s" % w.lv2_uri, resp("DESCRIPTOR_ABSENT"))
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+# ---------------------------------------------------------------- when an added plugin's files are read
+
+# a tick longer than the test: only a question about the plugin, or the bound of an add's wait (ADDED_WAIT_MAX_MS), has
+# its files read
+NO_QUIET_TICK = {"idle_ms": 60000}
+
+
+def scanned(w):
+    if not os.path.exists(w.scan_log):
+        return []
+    with open(w.scan_log) as f:
+        return f.read().split()
+
+
+@test
+def an_adds_reply_and_the_command_after_it_wait_for_no_file_of_the_plugin():
+    """an entry put in the store after the add's reply pages the plugin: the store was not read before the reply. Asked
+    about one plugin the daemon reads that one's files and leaves the other's for later"""
+    w = World()
+    try:
+        d = w.daemon(conf=NO_QUIET_TICK, env={"PATH": w.sysbin})
+        try:
+            d.expect("add %s 0 no-ask" % w.lv2_uri, "resp 0")
+            d.expect("add %s 1 no-ask" % w.clap_uri, "resp 1")
+            w.put_lv2()
+            time.sleep(0.3)
+            check(scanned(w) == [], "no scan starts while commands may follow: %s" % scanned(w))
+            check(pages(d, 0) == STORE_PAGES, "the pages are cut from the entry as it is when they are asked for: %s" % pages(d, 0))
+            d.expect("descriptor_get %s" % w.clap_uri, resp("DESCRIPTOR_PENDING"))
+            wait_for(lambda: d.send("descriptor_get %s" % w.clap_uri).startswith("resp 0 "), "the scan the question started")
+            check(scanned(w) == [w.clap_uri], "only the plugin asked about is scanned: %s" % scanned(w))
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def a_controller_that_never_pauses_holds_no_scan_back_and_the_ask_waits_for_it():
+    w = World()
+    try:
+        d = w.daemon(conf=NO_QUIET_TICK)
+        try:
+            d.expect("add %s 0" % w.lv2_uri, "resp 0")
+            # the entry is read for the pages, before the scan started: the ask it makes waits for that scan all the same
+            check(pages(d, 0) == DECLARED_PAGES and w.asked() == [], "no ask before the scan: %s" % w.asked())
+            wait_for(lambda: d.send("remote_pages 0") and runs(w, "omx-panel"), "a steady stream of commands, and the ask's programs run")
+            check(scanned(w) == [w.lv2_uri], "one scan: %s" % scanned(w))
+            check("--descriptor %s " % w.descriptor() in runs(w, "omx-panel")[0], "the ask has the scan's descriptor: %s" % w.asked())
         finally:
             d.close()
     finally:

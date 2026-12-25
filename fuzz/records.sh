@@ -16,7 +16,7 @@
 # this repository only, so a record that changes an installed header (plugin-hostd-protocol's
 # include/plugin-hostd-protocol/surface.h) cannot be applied there. Such a record is red here too.
 #
-# Usage: FUZZ_BUILD=build/fuzz FUZZ_CC=clang PROTOCOL_CFLAGS=... PIN_CFLAGS=... PROTOCOL_LIBS=... records.sh
+# Usage: FUZZ_BUILD=build/fuzz FUZZ_CC=clang FUZZ_SRC_command="..." PROTOCOL_CFLAGS=... PIN_CFLAGS=... PIN_LIBS=... PROTOCOL_LIBS=... records.sh
 set -u
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 cd "$ROOT"
@@ -49,14 +49,18 @@ static inline void records_abort_at(const char *file, int line)
 #define abort() records_abort_at(__FILE__, __LINE__)
 EOF
 
+# what the command harness is built from beside its own file: the Makefile's FUZZ_SRC_command, passed in, never a copy
+# kept here (a copy drifts: make fuzz-records would build a harness the Makefile does not)
+: "${FUZZ_SRC_command:?make fuzz-records passes FUZZ_SRC_command}"
+
 build() {   # build <harness> <output>
     case $1 in
-    command) extra="src/verbs.c src/session.c src/words.c src/pin_words.c src/writer.c src/fsutil.c fuzz/recorder.c" ;;
+    command) extra=$FUZZ_SRC_command ;;
     *) extra= ;;
     esac
     # shellcheck disable=SC2086
     "$CC" -O0 -g -std=c11 -D_GNU_SOURCE -fsanitize=fuzzer -include "$B/abort-at.h" -Iinclude -Isrc -Ifuzz \
-        ${PROTOCOL_CFLAGS:-} ${PIN_CFLAGS:-} "fuzz/fuzz_$1.c" $extra -pthread -o "$2" ${PROTOCOL_LIBS:-}
+        ${PROTOCOL_CFLAGS:-} ${PIN_CFLAGS:-} "fuzz/fuzz_$1.c" $extra -pthread -o "$2" ${PIN_LIBS:-} ${PROTOCOL_LIBS:-}
 }
 
 # runs <binary> <seed>: the exit status, and the abort() it reports in $B/last.log

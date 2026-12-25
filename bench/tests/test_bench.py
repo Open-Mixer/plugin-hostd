@@ -2777,8 +2777,8 @@ class UnsharedPins(unittest.TestCase):
             store = next(c for c in seen["conf"] if c.startswith("pin_store ")).split(" ", 1)[1]
             with open(store) as f:
                 verdicts = dict(re.match(r"pin_set (\S+) .* verdict=(\S+)$", ln).groups() for ln in f.read().splitlines())
-        self.assertEqual(verdicts["clap:/p.clap#drive"], "isolated", verdicts)
-        self.assertEqual({u for u, v in verdicts.items() if v != "in-process"}, {"clap:/p.clap#drive"}, verdicts)
+        self.assertEqual(verdicts["clap:/p.clap#omx-drive"], "isolated", verdicts)
+        self.assertEqual({u for u, v in verdicts.items() if v != "in-process"}, {"clap:/p.clap#omx-drive"}, verdicts)
 
 
 if __name__ == "__main__":

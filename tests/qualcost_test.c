@@ -283,6 +283,82 @@ static void an_absent_store_opens_empty_and_names_no_plugin(void)
     qualcost_close(db);
 }
 
+static int g_opens;
+
+static int open_kept(pqdb **db, pqdb_error *err)
+{
+    g_opens++;
+    return open_fixture("kept", db, err);
+}
+
+/* the fixture `from` renamed over the store "kept", as an update of the store's package puts its new file in place */
+static void put_kept(const char *from)
+{
+    char old[512], new[512];
+
+    snprintf(old, sizeof(old), "%s/%s.sqlite", g_dir, from);
+    snprintf(new, sizeof(new), "%s/kept.sqlite", g_dir);
+    if (rename(old, new) != 0)
+        exit(2);
+}
+
+/* an open checks every word the store holds, so the reads of the daemon share one handle: the store is opened again when
+ * its file is another one, and not before (#112) */
+static void the_store_kept_is_opened_again_only_when_its_file_changed(void)
+{
+    double first, again, after;
+    int read_twice, replaced, kept, finished;
+
+    fixture("kept-1", "a,org.example.a,48000,128,1000,5000,-,-,-,-");
+    fixture("kept-2", "a,org.example.a,48000,128,1000,10000,-,-,-,-");
+    put_kept("kept-1");
+    g_opens = 0;
+    qualcost_use_opener(open_kept);
+    first = qualcost_read(qualcost_store(), "org.example.a", 48000, 128);
+    again = qualcost_read(qualcost_store(), "org.example.a", 48000, 128);
+    read_twice = g_opens;
+    put_kept("kept-2");
+    after = qualcost_read(qualcost_store(), "org.example.a", 48000, 128);
+    replaced = g_opens;
+    qualcost_store();
+    kept = g_opens;
+    qualcost_finish();
+    qualcost_store();
+    finished = g_opens;
+    qualcost_finish();
+    qualcost_use_opener(NULL);
+    CHECK(fabs(first - 0.24) < 1e-9 && fabs(again - 0.24) < 1e-9, "the figure is %g, then %g", first, again);
+    CHECK(read_twice == 1, "two reads of one store opened it %d times", read_twice);
+    CHECK(fabs(after - 0.48) < 1e-9, "the replaced store's figure is %g", after);
+    CHECK(replaced == 2, "a replaced store is opened once more: %d opens", replaced);
+    CHECK(kept == 2, "and kept: %d opens", kept);
+    CHECK(finished == 3, "a finished store is opened by the next read: %d opens", finished);
+}
+
+static int open_refused_then_kept(pqdb **db, pqdb_error *err)
+{
+    g_opens++;
+    return open_fixture(g_opens == 1 ? "version0" : "kept", db, err);
+}
+
+/* a store that cannot be opened is no figure now, and is not given up: the next read tries it again */
+static void a_store_that_failed_to_open_is_tried_again_at_the_next_read(void)
+{
+    double after;
+    int none;
+
+    fixture("kept-1", "a,org.example.a,48000,128,1000,5000,-,-,-,-");
+    put_kept("kept-1");
+    g_opens = 0;
+    qualcost_use_opener(open_refused_then_kept);
+    none = qualcost_store() == NULL;
+    after = qualcost_read(qualcost_store(), "org.example.a", 48000, 128);
+    qualcost_finish();
+    qualcost_use_opener(NULL);
+    CHECK(none, "a file that is no store gives no store");
+    CHECK(fabs(after - 0.24) < 1e-9 && g_opens == 2, "the next read opens it: %g after %d opens", after, g_opens);
+}
+
 static void a_store_of_another_schema_version_is_refused_as_schema_other(void)
 {
     refused_as("version-other", "qualification-db.schema-other");
@@ -318,6 +394,8 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
 #endif
     T(the_scope_is_the_system_s_as_root_and_the_user_s_otherwise),
     T(an_absent_store_opens_empty_and_names_no_plugin),
+    T(the_store_kept_is_opened_again_only_when_its_file_changed),
+    T(a_store_that_failed_to_open_is_tried_again_at_the_next_read),
     T(a_store_of_another_schema_version_is_refused_as_schema_other),
     T(a_file_that_is_no_store_is_refused_as_not_a_store),
     T(a_word_no_domain_item_holds_is_refused_as_word_unknown),

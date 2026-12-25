@@ -18,7 +18,7 @@ override_dh_auto_install:
 # the verb table is checked against mod-host's README, which a build does not have
 override_dh_auto_test:
 ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
-	$(MAKE) test-daemon check-generated check-rendered RENDERED_COMPARE=recorded
+	$(MAKE) test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE=recorded
 endif
 
 # what is read, never run, has no execute bit under libexec, where dh_fixperms sets it on every file: the shell

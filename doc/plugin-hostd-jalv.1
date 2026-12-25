@@ -1,0 +1,145 @@
+.TH PLUGIN\-HOSTD\-JALV 1 "December 2026" "plugin-hostd @VERSION@" "User Commands"
+.SH NAME
+plugin\-hostd\-jalv \- run one LV2 plugin in plugin\-hostd, driven like jalv
+.SH SYNOPSIS
+.B plugin\-hostd\-jalv
+.RB [ \-n
+.IR name ]
+.RB [ \-p ]
+.RB [ \-s ]
+.RB [ \-D ]
+.RB [ \-c
+.IR symbol = value ]...
+.I uri
+.br
+.B plugin\-hostd\-jalv \-\-help
+.SH DESCRIPTION
+.B plugin\-hostd\-jalv
+takes the place of
+.BR jalv (1)
+in a program that starts one jalv per plugin, writes jalv's commands on its standard input and reads the lines jalv
+prints. The plugin runs in a
+.BR plugin\-hostd (1)
+of its own, in a worker process of
+.BR omx\-clap\-host (1),
+as the JACK client
+.IR name .
+The daemon listens on two free ports of 127.0.0.1, serves this program alone and ends with it, however this program
+ends.
+.PP
+The program runs until it gets SIGTERM or SIGINT. The end of the standard input does not end it. A command that cannot
+be done writes one line on the standard error and changes nothing.
+.SH OPTIONS
+.TP
+.BI \-n\  name \fR,\ \fB\-\-jack\-name\  name
+the name of the JACK client; the plugin's own name when it is not given.
+.TP
+.B \-p
+print the output values as they change, as
+.B #MON>
+lines.
+.TP
+.B \-s
+show the plugin's own window.
+.TP
+.B \-D
+a preset sets each control it does not name to its default.
+.TP
+.BI \-c\  symbol = value
+set a control at the start; it may be given more than once.
+.TP
+.BR \-h ,\  \-\-help
+print the options and end.
+.SH COMMANDS
+One on each line of the standard input. The controls are numbered as jalv numbers them: the control ports in their
+order, then the properties the plugin lets a host write, then the ones a host can only read.
+.TP
+.B help
+print the commands.
+.TP
+.B controls
+print the value of each control that can be set, and
+.BR bypass .
+.TP
+.B monitors
+print the value of each control that can be read.
+.TP
+.B presets
+print the presets of the plugin.
+.TP
+.BI preset\  uri
+load a preset. A preset file written after the start loads too.
+.TP
+.BI presetd\  uri
+load a preset and set each control it does not name to its default.
+.TP
+.BI presetn\  uri
+load a preset and leave each control it does not name as it is, also with
+.BR \-D .
+.TP
+.BI save\ preset\  \fR[\fPbank\-uri , \fR]\fP\ label
+save the plugin as it is as an LV2 preset, in a bundle in the working directory.
+.TP
+.BI set\  index\ value \fR,\ \fBset\  symbol\ value \fR,\ \fP symbol = value
+set a control. The value of a file property is the path of the file.
+.TP
+.BI bypass\  0 | 1
+let the sound through as it came in.
+.SH OUTPUT
+.TP
+.BI #CTR>\  index # symbol = value
+the value of a control: the answer to
+.BR controls ,
+a value a preset set, or one the plugin moved itself.
+.TP
+.BI #MON>\  index # symbol = value
+the value of an output.
+.TP
+.BI #PRS>\  uri\  ( label )
+a preset.
+.PP
+A number has six decimals. A control that holds a file prints the path of the file.
+.SH EXIT STATUS
+0 after SIGTERM or SIGINT, 1 when the plugin is not installed or does not load. When the plugin crashes, the program ends
+by the same signal, as jalv does.
+.SH DIFFERENCES FROM JALV
+These options of jalv are refused:
+.BR \-b ,
+.BR \-d ,
+.BR \-i ,
+.BR \-l ,
+.BR \-t ,
+.BR \-U ,
+.B \-V
+and
+.BR \-x .
+.PP
+The label of a saved preset may hold any character; jalv ends it at the first one that has no place in a URI.
+.SH ENVIRONMENT
+.TP
+.B PLUGIN_HOSTD
+the daemon to start,
+.B plugin\-hostd
+of the PATH when it is not set.
+.TP
+.BR LV2_PATH ,\  PATH ,\  JACK_DEFAULT_SERVER
+as for
+.BR plugin\-hostd (1)
+and
+.BR omx\-clap\-host (1).
+.SH FILES
+.I plugin.presets.lv2
+in the working directory: the presets that
+.B save preset
+wrote,
+.I plugin
+being the plugin's name. The files the plugin made for a preset are beside it, in
+.IR label.files .
+.SH EXAMPLE
+.EX
+printf 'presets\encontrols\en' | plugin\-hostd\-jalv \-n eq http://example.org/eq
+.EE
+.SH SEE ALSO
+.BR plugin\-hostd (1),
+.BR omx\-clap\-host (1),
+.BR jalv (1)

@@ -45,6 +45,9 @@ smallest install.
 
 omx-clap-host runs CLAP and LV2 plugins. mod-host, which Debian does not package, runs LV2 plugins only when you choose it.
 
+A program that starts `jalv` can start `plugin-hostd-jalv` instead: the same options and commands, the same lines, with the
+plugin in a worker process. It is a package of its own, `plugin-hostd-jalv`; `man plugin-hostd-jalv` has the details.
+
 Status
 ------
 
@@ -76,7 +79,7 @@ In another terminal, add an LV2 plugin, set its gain and ask where it runs
     send "add http://plugin.org.uk/swh-plugins/amp 0"      # resp 0
     send "param_set 0 gain 6"                              # resp 0
     send "param_get 0 gain"                                # resp 0 6.0000
-    send "worker_list"                                     # resp 1 w1:<pid>:lv2:up:1:qualified:own:0
+    send "worker_list"                                     # resp 1 w1:<pid>:lv2-clap:up:-:qualified:own:0
 
 The plugin now runs as JACK client `effect_0` in its own process. Link it in your graph as
 you would a mod-host plugin. `man plugin-hostd` has the options; the full protocol is below.
@@ -110,7 +113,7 @@ What it declares is installed with that library's development package (`plugin-h
 feedback events, the settings and the verbs (`pkg-config --cflags plugin-hostd-protocol`); the one verb table, its
 grammar, and the protocol and mod-host's as JSON (`pkg-config --variable=table`, `grammar`, `protocoljson` and
 `modhostjson` of `plugin-hostd-protocol`). The verbs the daemon adds are its package of omx-contract's contract
-directory (`plugin-hostd-protocol-contract`). A refusal number omx-clap-host answers too carries omx-clap-core's
+directory (`plugin-hostd-protocol-contract`). A refusal number omx-clap-host answers too carries omx-clap's
 `reply.host.*` code (package `omx-clap-contract`), the others plugin-hostd's `reply.plugin-hostd.*`: one name per
 number. The tables here and the man page's key list are generated from that header; this tree keeps no copy of it.
 
@@ -177,7 +180,7 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `state_root` | `$XDG_RUNTIME_DIR`, else `/tmp` | the daemon's checkpoints and worker logs |
 | `pin_mode` | `first-use` | strict or first-use, while require_pins is 1: first-use records the pin of a plugin on its first add, strict admits only a plugin the qualification store, a controller or pins_dir pinned |
 | `bind_address` | `127.0.0.1` | the IPv4 address the command and feedback ports listen on: this machine alone by default; 0.0.0.0 is every address of the machine, and a controller is not authenticated, so widen it only on a network whose hosts are trusted; --bind-address overrides it |
-| `placement` | `spread` | spread or none (docs/placement.md): spread pins each new worker to the audio core with the least load, the sum of the qualification costs of the workers already on it, or their number while one of them has a member of unknown cost, the lowest core of a tie, and keeps the daemon, its threads and the scans it forks on the reserved cores; a worker keeps its core across respawns, and one whose format worker_env gave a cpu list is not placed; none pins nothing; --placement overrides it |
+| `placement` | `spread` | spread or none (docs/placement.md): spread pins each new worker to all the audio cores, where the kernel places its threads, and keeps the daemon, its threads and the scans it forks on the reserved cores; a respawned worker gets the same cores, and one whose format worker_env gave a cpu list is not placed; none pins nothing; --placement overrides it |
 | `audio_cores` | `` | the cpus the placement spreads the workers over, a cpu list inside the daemon's own affinity ("1-3"); empty is that affinity less its lowest cpu; the reserved cores are the rest of it |
 | `pin_store` | `` | the file first-use pins are kept in; empty is $XDG_STATE_HOME/plugin-hostd/pins, else $HOME/.local/state/plugin-hostd/pins |
 | `pins_dir` | `/usr/share/plugin-hostd/pins.d` | the read-only pins of packages: every file in it whose name ends in .pins, read at start in name order, under the qualification store and pin_set, except that a pin of verdict=refused there holds over them until the user's pin_accept; empty is none |
@@ -321,7 +324,7 @@ Verbs the daemon adds
 | `worker_env` | `<format \| *> <cpu-list\|-> <nice\|->` | `resp 0` | the cpu list and the nice value of the workers of a format, at spawn and on the ones running |
 | `pin_set` | `<uri> <path>=<sha256>[,<path>=<sha256>...] <scheme>:<sha256> [verdict=<verdict>] [pool=<pool>]` | `resp 0` | the pin of one plugin: the SHA-256 of every file the host loads for it, a path relative to the bundle (the directory of a single-file format's file), its layout fingerprint and, when they are known, the verdict of its qualification and whether its worker gets the CLAP thread pool; it replaces an earlier pin of the uri; -516 for a plugin whose pins_dir pin carries verdict=refused, which only the user's pin_accept overrides. The pin store and a pins_dir file hold the same line, with or without the verb |
 | `pin_clear` | `<uri> \| all` | `resp 0` | forget the pin of one plugin, or of every one; a pins_dir pin is read-only and holds again |
-| `pin_reload` | none | `resp 0` | read the qualification store and the pins_dir files again and put the pins in at once, without a restart; the daemon also does this by itself when one of them changes. Running instances keep running: one the new pins refuse is logged and its id in worker_list is followed by !. The pin_set pins of the controller are kept. -902 under pin_mode off |
+| `pin_reload` | none | `resp 0` | read the qualification store and the pins_dir files again and put the pins in at once, without a restart; the daemon also does this by itself before an add or a plan when one of them changed. Running instances keep running: one the new pins refuse is logged and its id in worker_list is followed by !. The pin_set pins of the controller are kept. -902 under pin_mode off |
 | `pin_changed` | `[<uri>] [files \| layout]` | `resp 0` | a notice that the pins changed: the same as pin_reload, with or without the pin_changed event's words after it; more words than those are -902 |
 | `lv2_worker_set` | `<uri> <mod-host \| omx-clap-host \| ->` | `resp 0` | the worker of one LV2 plugin, for its adds from now on: it overrides the lv2_worker setting, - takes the override back; -902 for a word that is none of these. Like policy_set it is the controller's, not in the ledger, gone with the daemon |
 | `pin_accept` | `<uri>` | `resp 0` | pin_mode first-use only: take the plugin's files as they are now as its pin, after a pin_changed event; the layout is learned again by the next add and the verdict is dropped. Of a plugin whose pin carries verdict=refused (pins_dir or the qualification store) it is the user's choice to load it anyway: kept beside the pin store, it runs alone in a worker of its own, pin_clear takes the choice back; -508 when the plugin has no pin, -509 when its files cannot be collected, -902 under pin_mode strict |
@@ -387,9 +390,10 @@ The descriptions store
 
 The groups an LV2 plugin is paged by can also come from omx-panel's descriptions store (omx-panel
 `docs/descriptions-store.md`): `panel.sqlite`, a base shipped built, a system layer and a user layer, read through
-`libomx-panel-db`. At an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
+`libomx-panel-db`. After an add the daemon reads the entry of the plugin's key, the digest of its binary (the pin's, elf-load/1), its format and
 its uri (the LV2 URI, the CLAP id), with its source as installed: the bundle's Turtle, or a CLAP plugin's scanned
-descriptor. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
+descriptor. The add's reply does not wait for it: the entry is read when no command has come for `idle_ms`, when the
+plugin's pages are asked for, or a second after the add when the commands never pause. An entry whose verdict is `grouped` gives the pages its groups (the group's name the page's), in place of
 every `pg:group` the bundle declares; any other verdict, an entry made stale by a changed Turtle, no entry, or no store
 installed (no base), and the plugin pages by its declared groups as above. The daemon infers no group. A daemon run as
 root reads the system layer and the base, any other the user layer over them.
@@ -451,7 +455,7 @@ bridge. Each message plays at its frame of the JACK cycle, one period late so th
 it in the note dialect it asks for: per-note pitch, per-note controllers and per-note pressure as CLAP note expressions
 on the right note, 16-bit velocity and 32-bit controllers whole; MIDI 2.0 unchanged to a plugin that reads MIDI 2.0;
 the standard MIDI 1.0 downgrade to one that reads MIDI or MPE. Under PipeWire's JACK, `OMX_CLAP_UMP_INPUT=jack` makes
-`midi_in` a port of PipeWire's raw UMP type instead. omx-clap-core's doc/reference.md has the details;
+`midi_in` a port of PipeWire's raw UMP type instead. omx-clap's doc/reference.md has the details;
 BUILDING.md names the desk test that runs it through this daemon. In a chain every instrument after the head hears the
 head's packets, as with JACK MIDI it hears the head's `midi_in`. `tools/zynthian/ump-instrument-proof.sh` plays real
 instruments through the daemon, one scenario as UMP into the sequencer port and as its MIDI 1.0 bytes into `midi_in`,
@@ -691,9 +695,12 @@ nice <m> was not applied` on stderr.
 
 Like mod-host, the daemon serves one controller at a time, and `remove` of an instance it does not hold answers
 `resp 0`. With `-n` and no `-f` there is no feedback port (mod-host's own rule), and a controller need not open
-one; without `-n`, or with `-f`, the daemon waits for the controller to open both. A command that finds its
-worker gone answers `PHD_ERR_WORKER_SPAWN`: the worker is not up, ask again after `instance_restored`. A command that
-kills its worker answers `PHD_ERR_VERB_DROPPED`.
+one; without `-n`, or with `-f`, the daemon waits for the controller to open both before it runs its first command. The
+two connections come alone and nothing in them says whose they are: the oldest feedback connection that is still open is
+the controller's, so a controller that goes away closes both of its own. With no controller connected, and while one has
+not opened its feedback port yet, the daemon's own work goes on: a worker that died comes back and checkpoints are written
+as under a controller. A command that finds its worker gone answers `PHD_ERR_WORKER_SPAWN`: the worker is not up, ask
+again after `instance_restored`. A command that kills its worker answers `PHD_ERR_VERB_DROPPED`.
 
 Events on the feedback port, one NUL-terminated line each:
 
@@ -744,6 +751,11 @@ Every worker is started as `<program> -n -p <command port> -f <feedback port>`.
 - show_external_ui and hide_external_ui go to the worker that holds the instance and its resp comes back unchanged; the window is the worker's, on the display session of the daemon's environment (WAYLAND_DISPLAY, else DISPLAY), which every worker inherits; a daemon with neither refuses both with -902 hosting.window.no-display and sends the worker nothing; the ledger keeps the latest of the two per instance, so a respawn shows again a window that was shown.
 - with no feedback port, or no controller on it, a line is dropped, as mod-host drops it; the daemon reads every worker's feedback all the time, so no worker waits on it.
 <!-- END GENERATED protocol:relay -->
+
+A controller that reads its feedback port slowly, or not at all, holds up nobody: the daemon keeps two megabytes of lines
+for it and sends them, in order, as soon as it reads. When they are full, lines are dropped whole, the workers' first and
+the daemon's own events last, and stderr says how many. Under `seq` the numbers of the lost lines are missing, so a
+controller knows that it must ask again for what it shows.
 
 A synced delay or an arpeggiator comes back at the right tempo after a crash. What the daemon keeps of the commands
 every worker shares:
@@ -920,10 +932,11 @@ choice. A store that cannot be opened is said once on stderr by its `qualificati
 store that is not there pins nothing. There is no pin file: a settings line `pin_file` is refused by name
 (`bad setting 'pin_file'`) and the daemon does not start.
 
-The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255). The daemon asks the
-qualification store whether a layer is another file than the one it opened, and stats the `pins_dir` files, at every
-idle tick and before every `add`, and reads them again when one changed (a rewrite in place or a rename over it);
-`pin_reload` does the same at once. A `pin_set` of a controller is not in any file and is kept. Running instances keep running: one whose files
+The pins are read again while the daemon runs, so a plugin upgrade never needs a restart (#255). Before every `add` and
+every plan the daemon asks the qualification store whether a layer is another file than the one it opened, and stats the
+`pins_dir` files, and reads them again when one changed (a rewrite in place or a rename over it); `pin_reload` does the
+same at once. The idle tick reads neither. The costs are read the same way: the store stays open between two adds, plans
+or estimates, and is opened again when its file is another one. A `pin_set` of a controller is not in any file and is kept. Running instances keep running: one whose files
 the new pins refuse is logged on stderr, and its id in `worker_list` is followed by `!` until a pin holds it again. A plugin that changed since it was pinned is refused (-509, or -510 from the worker), the
 `pin_changed <uri> files|layout` event names what changed, and `pin_accept <uri>` takes the new pin.
 
@@ -1119,8 +1132,8 @@ and `lv2_worker_set` answers it `-902`. The two programs are two rows of the tab
 | `worker` | `mod_host` | `clap_host`, given the uri with its `lv2:` prefix |
 | `native_instance_verbs` | no: the daemon answers `track_info`, `remote_pages`, `remote_page_get` and `param_info` | yes: the worker answers them from the plugin, and `track_info` is replayed to it after a respawn |
 | `layout_check` | no | no: an LV2 pin holds the layout of the plugin's ports, not of the CLAP parameters the adapter presents, so `pin_expect` would refuse every pin `plugin-qualify` wrote |
-| `world_scope` | one bundle, narrowed: `LV2_PATH` holds a link to the plugin's bundle | the same: the adapter opens bundles through the LV2 world |
-| `pin_pool` | no: a pinned plugin is placed `own` | the same, for the same reason |
+| `narrow_world` | one bundle, narrowed: `LV2_PATH` holds a link to the plugin's bundle | the same: the adapter opens bundles through the LV2 world |
+| `pinned_own_only` | yes: a pinned plugin is placed `own` | the same, for the same reason |
 
 An adapter handles a subset of LV2. When it refuses a plugin, the worker answers the add `resp -102 <hosting code>`
 (for instance `hosting.features.midi-in-fed-empty`, `hosting.features.missing`, `hosting.topology.wider-than-strip` or

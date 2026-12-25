@@ -1,4 +1,4 @@
-Breaks the check of fuzz/fuzz_command.c:262 (the reply is a string that ends where the message the socket sends ends).
+Breaks the check of fuzz/fuzz_command.c:321 (the reply is a string that ends where the message the socket sends ends).
 Caught by the seed input "add-default" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c

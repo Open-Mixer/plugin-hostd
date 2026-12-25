@@ -209,7 +209,7 @@ Under H1, H3 and H4 the killed process is the host itself, so `kill1` ends `fail
 
 The document carries `harness` (the commit of the bench, or `OMX_BENCH_HARNESS_COMMIT` for an archive), `channel`,
 `software_channel` (the apt origin or dnf repository of each package), `window_s`, `warmup_s` and `matrix_step`;
-`software` names omx-clap-core, omx-dsp, plugin-qualify, the qualification store and the kernel beside the hosts.
+`software` names omx-clap, omx-dsp, plugin-qualify, the qualification store and the kernel beside the hosts.
 `machine.model` never holds a DMI placeholder ("Default string", "To be filled by O.E.M."): the board's name, else the
 hostname, and `machine.hostname` always.
 
@@ -225,7 +225,7 @@ show the format. Compare rows of one document, or of documents of one class.
 The thread pool of a chain
 --------------------------
 
-`bench/chain-thread-pool.sh` is a measurement of its own, outside the matrix: one chain of omx-clap-core's pool fixture
+`bench/chain-thread-pool.sh` is a measurement of its own, outside the matrix: one chain of omx-clap's pool fixture
 (`fake_pool`, made an effect by `fake_pool_effect.patch`) and a passthrough under one daemon, its worker started with
 the CLAP thread pool or without it, the chain node's duration per block from `pw-profiler` in a private PipeWire
 (plugin-hostd#355). Its header says how to build the fixture; `MODE`, `POOL_WORD` (`cores` or `none`) and

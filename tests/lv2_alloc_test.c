@@ -160,6 +160,13 @@ int sup_reply_code(const char *reply)
     return 0;
 }
 
+char *sup_resp_word(const char *text)
+{
+    char *reply = NULL;
+
+    return asprintf(&reply, "resp 0 \"%s\"", text) < 0 ? NULL : reply;
+}
+
 char *sup_resp(int code)
 {
     char *reply = NULL;

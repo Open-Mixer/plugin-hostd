@@ -26,7 +26,7 @@
  *                              and each @PROBE_<ITEM>@ / @MACHINE_<ITEM>@ / @QUALIFICATION_<ITEM>@ token by the words of that item of the domain
  *   protocol-gen probe-protocol TEMPLATE   the protocol document (probe-protocol.json): TEMPLATE on stdout with its name
  *                              and version from the header, and the grid's rates and quanta from omx-dsp's
- *                              ORACLE_FLOOR_RATES and omx-contract's STANDARD_QUANTA, so no figure of it is typed by hand
+ *                              ORACLE_FLOOR_RATES and STANDARD_QUANTA, so no figure of it is typed by hand
  *   protocol-gen splice FILE   FILE on stdout with every generated region replaced; a region is the lines between
  *                              "BEGIN GENERATED protocol:<name>" and "END GENERATED protocol:<name>" */
 
@@ -528,7 +528,7 @@ typedef struct
     size_t count;
 } probe_list_t;
 
-/* the items of the machine domain (plugin-hostd's own) the probe output shares: the token is the item's own name */
+/* the items of the machine domain (plugin-qualification's) the probe output shares: the token is the item's own name */
 static const char *const MACHINE_ITEMS[] = {
     "MACHINE_FAMILIES",
     "MACHINE_CORE_BANDS",

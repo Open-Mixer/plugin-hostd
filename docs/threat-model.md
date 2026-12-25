@@ -78,6 +78,9 @@ What the code assumes and enforces
 - Sessions: extensions granted by `hello` and monitors are reset when a controller disconnects (`session_reset` in
   `src/session.c`, `src/main.c`).
 - Worker feedback: a line longer than 1 MiB (`LINE_LIMIT`, `src/relay.c`) is dropped and its buffer stays bounded.
+- A controller that does not read: what its feedback socket does not take is kept up to a bound (`QUEUE_ROOM`,
+  `src/relay.c`), then lines are dropped whole; no send to the feedback port waits, so such a client stops no worker and no
+  respawn. A feedback connection closed before its turn is dropped, and while a client has none the daemon's own work goes on.
 - Pins (`src/pins.c`): `pins_check` runs before any worker sees an `add`. Every file the format names must be held by
   the pin, and each pinned file is opened once, checked to be a regular file, and hashed on that descriptor
   (`hash_file`; plugin-db's digest: elf-load/1, the loaded segments, of an ELF file, file/1 of every other). What the
@@ -115,6 +118,9 @@ Not enforced:
   (`proc_spawn` in `src/proc.c`, `src/supervisor.c`, `src/descriptors.c`).
 - The probe's stdout is read into memory without a size cap before parsing (`src/descriptors.c`).
 - Worker ports on `127.0.0.1` accept any local process; only the daemon is meant to connect.
+- One controller is served at a time and none is timed out: a client that stays connected, silent or without its feedback
+  connection, keeps every other one waiting. The answers on the command port are sent whole before the next command is read,
+  so a client that sends commands and reads no answer stops the daemon's own work too until it reads or closes.
 - A worker still sees the daemon user's whole file system and network, and the filter is a denylist. Next steps that
   would need a measurement on each machine class before they ship: a mount namespace with the plugin paths and the
   JACK socket only, an allowlist filter, and an rlimit or cgroup on memory.

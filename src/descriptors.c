@@ -35,10 +35,12 @@
 #include <plugin-db/pin.h>
 #include <plugin-hostd-protocol/surface.h>
 
+#include "added.h"
 #include "describe.h"
 #include "confine.h"
 #include "descriptors.h"
 #include "formats.h"
+#include "home.h"
 #include "json.h"
 #include "pins.h"
 #include "proc.h"
@@ -67,19 +69,21 @@ static conf_t *g_conf;
 static scan_t *g_scans;
 static int g_nscans;
 static unsigned g_seq;
+static added_list_t g_added;    /* the adds whose scan is not started yet */
 
 /* ---------------------------------------------------------------- the directories */
 
+/** the default folder of subdir: the caller's state folder (home_state_path), the system one run as root with no
+ * XDG_STATE_HOME or for a caller with no state folder of its own (PHD_DIR_DEFAULT_TEXT).
+ * PRE: dir holds size bytes, size > 0; subdir is not NULL.
+ * POST: dir holds a non-empty path, cut at size. */
 static void state_default(char *dir, size_t size, const char *subdir)
 {
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-
-    if (state && *state)
-        snprintf(dir, size, "%s/%s", state, subdir);
-    else if (geteuid() == 0 || !home || !*home)
+    OMXC_PRE(dir != NULL && size > 0 && subdir != NULL);
+    /* root (a system service) and a caller with no state directory of its own take the system one */
+    if ((!home_state_dir() && geteuid() == 0) || home_state_path(dir, size, subdir) != 0)
         snprintf(dir, size, PHD_DIR_SYSTEM_STATE_HOME "/%s", subdir);
-    else
-        snprintf(dir, size, "%s/" PHD_DIR_USER_STATE_HOME "/%s", home, subdir);
+    OMXC_POST(dir[0] != '\0');
 }
 
 /* the directory and its parents, each made PHD_DIR_MODE when missing; 0, or -1 with errno */
@@ -337,7 +341,10 @@ static char *probe_target(const char *target)
     return strdup(target);
 }
 
-void descriptors_add(const char *uri)
+/** starts the scan of the plugin, unless its files have a descriptor with its panel or a scan of them runs
+ * PRE: uri is not NULL.
+ * POST: none: a plugin whose files cannot be read, or no memory for the scan, starts none. */
+static void scan_added(const char *uri)
 {
     char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX];
     const char *format, *id;
@@ -346,6 +353,7 @@ void descriptors_add(const char *uri)
     char panel[PATH_MAX], *new_uri, *new_target, *new_id;
     int described;
 
+    OMXC_PRE(uri != NULL);
     if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)
         return;
     /* a descriptor in place with its panel is done; one without (written before the panel stage, or its panel stage
@@ -398,6 +406,51 @@ void descriptors_add(const char *uri)
         s->code = SUCCESS;
     }
     scan_start(s, described);
+}
+
+/** @brief notes the add; with no memory to note it its scan starts at once
+ *
+ * PRE: uri is not NULL.
+ * POST: none: no file of the plugin is read when the add is noted.
+ */
+void descriptors_add(const char *uri)
+{
+    OMXC_PRE(uri != NULL);
+    if (added_note(&g_added, uri, 0) != 0)
+        scan_added(uri);
+}
+
+/** @brief starts the scan of the oldest add when it may; descriptors.h says when
+ *
+ * PRE: none.
+ * POST: one add at most has left the list.
+ */
+int descriptors_settle(int quiet)
+{
+    added_t *a = added_due(&g_added, quiet);
+    int left = a != NULL;
+
+    if (a)
+        scan_added(a->uri);
+    added_free(a);
+    OMXC_POST(left || !quiet || !g_added.first);
+    return left;
+}
+
+/** starts the scans of the plugin's adds that wait, for whoever asks what they give
+ * PRE: uri is not NULL.
+ * POST: no add of the plugin waits. */
+static void settle_plugin(const char *uri)
+{
+    added_t *a;
+
+    OMXC_PRE(uri != NULL);
+    while ((a = added_take(&g_added, uri)) != NULL)
+    {
+        scan_added(a->uri);
+        added_free(a);
+    }
+    OMXC_POST(!added_waits(&g_added, uri));
 }
 
 /* the scan's stdout as a document of its stage, or NULL: read back; the writer fsyncs it as it puts it in place */
@@ -518,38 +571,25 @@ void descriptors_tick(void)
 
 /* ---------------------------------------------------------------- descriptor_get and panel_get */
 
-/* resp 0 "<path>": the path is one quoted word, as mod-host's tokenizer reads it */
-static char *resp_path(const char *path)
-{
-    char *r, *o;
-    const char *p;
-
-    r = malloc(strlen(path) * 2 + 16);
-    if (!r)
-        return NULL;
-    o = r + sprintf(r, "resp 0 \"");
-    for (p = path; *p; p++)
-    {
-        if (*p == '"' || *p == '\\')
-            *o++ = '\\';
-        *o++ = *p;
-    }
-    strcpy(o, "\"");
-    return r;
-}
-
 /* what a scan ended with, for a file that is not there: a scan that wrote one that is gone since wrote none */
 static char *resp_missing(const scan_t *s, int code)
 {
     return sup_resp(s && code != SUCCESS ? code : OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
 }
 
+/** @brief the descriptor of a plugin, or why there is none; descriptors.h says how
+ *
+ * PRE: uri is not NULL.
+ * POST: a path answered is not empty.
+ */
 char *descriptors_get(const char *uri)
 {
     char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX];
     const char *format, *id;
     scan_t *s;
 
+    OMXC_PRE(uri != NULL);
+    settle_plugin(uri);
     if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
     if (lookup(id, hash, path, sizeof(path)) != 0)
@@ -557,16 +597,23 @@ char *descriptors_get(const char *uri)
         s = scan_of(format, id, hash);
         return resp_missing(s, s ? s->code : SUCCESS);
     }
-    return resp_path(path);
+    OMXC_POST(*path);
+    return sup_resp_word(path);
 }
 
-/* the panel of a descriptor in place, else what its descriptor answers: no panel without a descriptor */
+/** @brief the panel of a descriptor in place, else what its descriptor answers: no panel without a descriptor
+ *
+ * PRE: uri is not NULL.
+ * POST: a path answered is not empty.
+ */
 char *descriptors_panel_get(const char *uri)
 {
     char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX], panel[PATH_MAX];
     const char *format, *id;
     scan_t *s;
 
+    OMXC_PRE(uri != NULL);
+    settle_plugin(uri);
     if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
     s = scan_of(format, id, hash);
@@ -575,7 +622,8 @@ char *descriptors_panel_get(const char *uri)
     panel_path(strrchr(path, '/') + 1, panel, sizeof(panel));
     if (access(panel, F_OK) != 0)
         return resp_missing(s, s ? s->panel_code : SUCCESS);
-    return resp_path(panel);
+    OMXC_POST(*panel);
+    return sup_resp_word(panel);
 }
 
 /* ---------------------------------------------------------------- the key of the descriptions store */
@@ -630,22 +678,37 @@ int descriptors_source(const char *uri)
     return source;
 }
 
+/** @brief whether a scan of the plugin runs or is to start; descriptors.h says more
+ *
+ * PRE: uri is not NULL.
+ * POST: 1 while an add of the plugin waits.
+ */
 int descriptors_busy(const char *uri)
 {
     char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1];
     const char *format, *id;
-    scan_t *s;
+    scan_t *s = NULL;
+    int waits, busy;
 
-    if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)
-        return 0;
-    s = scan_of(format, id, hash);
-    return s && (s->pid > 0 || s->placing);
+    OMXC_PRE(uri != NULL);
+    waits = added_waits(&g_added, uri);
+    if (!waits && g_conf && identify(uri, target, sizeof(target), &format, &id, hash) == 0)
+        s = scan_of(format, id, hash);
+    busy = waits || (s && (s->pid > 0 || s->placing));
+    OMXC_POST(busy || !waits);
+    return busy;
 }
 
+/** @brief stops the scans and drops the adds that wait
+ *
+ * PRE: none.
+ * POST: no scan is kept and no add waits.
+ */
 void descriptors_finish(void)
 {
     int n;
 
+    added_clear(&g_added);
     for (n = 0; n < g_nscans; n++)
     {
         if (g_scans[n].pid > 0)
@@ -662,4 +725,5 @@ void descriptors_finish(void)
     free(g_scans);
     g_scans = NULL;
     g_nscans = 0;
+    OMXC_POST(!g_added.first);
 }

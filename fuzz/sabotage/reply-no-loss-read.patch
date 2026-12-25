@@ -1,16 +1,15 @@
-Breaks the check of fuzz/fuzz_reply.c:444 (recv handed over every byte the worker wrote to it before the relay went on).
+Breaks the check of fuzz/fuzz_reply.c:503 (recv handed over every byte the worker wrote to it before the relay went on).
 Caught by the seed input "written-then-removed" of fuzz_reply.
 
 diff --git a/src/relay.c b/src/relay.c
-index 2a9a342..a52ebf5 100644
 --- a/src/relay.c
 +++ b/src/relay.c
-@@ -573,7 +573,7 @@ void relay_remove(int fd)
+@@ -775,7 +775,7 @@ void relay_remove(int fd)
          if (g_src[i].fd == fd)
          {
              if (!g_src[i].eof)
 -                drain(&g_src[i]);
 +                ;
              gestures_end(&g_src[i]);
+             reports_add(-(g_src[i].nabi + g_src[i].nmoved));
              free(g_src[i].buf);
-             free(g_src[i].abi);

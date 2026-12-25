@@ -26,7 +26,8 @@
  * relay_event() where the relay's thread and the supervisor would.
  *
  * The relay is built with LINE_LIMIT at 6000 bytes, so an input of a few kilobytes reaches the drop of a long line,
- * and the buffer's growth past its first 8192 bytes.
+ * and the buffer's growth past its first 8192 bytes; and with KEPT_ROOM at 4096, so the ring that holds the lines a slow
+ * controller has not taken goes round within a few kilobytes more.
  *
  * Input: a source (worker feedback socket) is open from the start; then up to OPS_MAX operations, each [op] and its
  *        arguments, op % 10:
@@ -38,18 +39,23 @@
  *          4 s        the supervisor removes source s (relay_remove): the worker died or was stopped
  *          5 id       instance id is removed (relay_instance_gone)
  *          6 s        the next recv of source s is interrupted (EINTR)
- *          7 n ...    [u16 LE n] n bytes: one event of the daemon's own (relay_event), up to its first NUL
+ *          7 n ...    [u16 LE n] n bytes: one event of the daemon's own (relay_event), up to its first NUL and to
+ *                     LINE_LIMIT bytes
  *          8 k        the controller's socket takes at most k bytes a send from now on (0: all of them), and its next
  *                     send is interrupted (EINTR)
- *          9 m        the controller goes away for the rest of the input: m & 1, it closes its connection
- *                     (relay_controller_gone); else its next send fails, as on a connection it reset
+ *          9 m        m & 1: the controller closes its connection (relay_controller_gone) and is gone for the rest of
+ *                     the input; else m & 2: it reads slowly from now on, or, when it did, as before (its socket takes
+ *                     nothing until LINE_LIMIT bytes wait for it, and then leaves half of that waiting); else its next
+ *                     send fails, as on a connection it reset, and it is gone for the rest of the input
  *        s is taken modulo the open sources.
  *
  * The reference: the controller should read, for each source, every complete line (its bytes up to a NUL) the worker
  * wrote that is LINE_LIMIT bytes or shorter, once each, in order (PHD_RELAY VERBATIM and ORDER); for each gesture a
  * relayed "param_gesture <instance> <symbol> begin" opened and no relayed end closed, one
  * "param_gesture <instance> <symbol> end" when its source is removed or its instance is (PHD_EVENTS param_gesture).
- * Once the controller is gone it reads nothing more, and the relay still reads every worker (PHD_RELAY NO_CONTROLLER).
+ * A controller that reads slowly gets the same lines later; one that lets the relay's room for it run full loses lines, and
+ * tests/relay_seq_test.c holds which: no input here goes that far. Once the controller is gone it reads nothing more, and the
+ * relay still reads every worker (PHD_RELAY NO_CONTROLLER).
  *
  * Properties, each an abort():
  *   - bounded: after every operation each source's buffer holds at most LINE_LIMIT bytes of an unfinished line, and
@@ -59,9 +65,11 @@
  *     none twice, none out of order, however the stream was cut and wherever the NULs fell; and after each drain(),
  *     relay_remove() and relay_instance_gone(), recv has handed over all the worker wrote to each source the relay
  *     read, so the reference, which takes what recv hands over, is every line the worker wrote (PHD_RELAY ORDER: what
- *     a worker wrote before it died goes out before its worker_died event).
+ *     a worker wrote before it died goes out before its worker_died event). What the relay keeps for a slow controller
+ *     counts as relayed, and it goes out as it was kept, before anything newer.
  *     Mutant: fuzz/sabotage/reply-no-loss.patch, a line of exactly LINE_LIMIT bytes dropped.
  *     Mutant: fuzz/sabotage/reply-no-loss-read.patch, a removed source not read to its end.
+ *     Mutant: fuzz/sabotage/reply-no-loss-kept.patch, a kept line written over the ones that wait before it.
  *   - shape: every line the relay writes of its own is a declared feedback line: an event as the daemon wrote it, or
  *     the end of a gesture still held, once for each such gesture and for no other; and the controller's stream
  *     always ends on a whole line.
@@ -104,6 +112,7 @@ static int fuzz_fcntl(int fd, int cmd, ...);
 #define close fuzz_close
 #define fcntl fuzz_fcntl
 #define LINE_LIMIT 6000
+#define KEPT_ROOM ((size_t)4096)
 #include "../src/relay.c"
 #undef recv
 #undef send
@@ -199,10 +208,13 @@ static int g_nfd;
 /* what the controller read during one operation */
 static char *g_out;
 static size_t g_nout, g_capout;
+/* what the relay kept for a slow controller when the operation started */
+static char g_kept[QUEUE_ROOM];
+static size_t g_nkept;
 /* how the controller's socket takes a send: at most g_send_max bytes (0: all), the next one interrupted, the next one
- * failed; and whether the controller is gone */
+ * failed, slowly; and whether the controller is gone */
 static size_t g_send_max;
-static int g_send_eintr, g_send_dead, g_gone;
+static int g_send_eintr, g_send_dead, g_send_slow, g_gone;
 
 static struct source *source_of(int fd)
 {
@@ -279,11 +291,30 @@ static ssize_t fuzz_recv(int fd, void *buf, size_t len, int flags)
     return (ssize_t)n;
 }
 
+/* bytes behind what the controller read during the operation */
+static void out_add(const char *buf, size_t len)
+{
+    if (g_nout + len > g_capout)
+    {
+        size_t cap = (g_nout + len) * 2;
+        char *out = realloc(g_out, cap);
+
+        /* not a property: the harness got no memory to keep what the controller reads */
+        if (!out)
+            abort();
+        g_out = out;
+        g_capout = cap;
+    }
+    if (len)
+        memcpy(g_out + g_nout, buf, len);
+    g_nout += len;
+}
+
 static ssize_t fuzz_send(int fd, const void *buf, size_t len, int flags)
 {
     (void)flags;
     /* the controller's socket property: the relay writes to the controller and to no other socket
-     * mutant: src/relay.c:114 `send(g_client, line + sent` -> `send(g_client + 1, line + sent`
+     * mutant: src/relay.c:213 `send(g_client, g_queue + g_queue_at` -> `send(g_client + 1, g_queue + g_queue_at`
      * input: lines */
     if (fd != CLIENT_FD)
         abort();
@@ -298,21 +329,19 @@ static ssize_t fuzz_send(int fd, const void *buf, size_t len, int flags)
         errno = EPIPE;
         return -1;
     }
+    if (g_send_slow)
+    {
+        if (g_queue_used < LINE_LIMIT)
+        {
+            errno = EAGAIN;
+            return -1;
+        }
+        if (len > g_queue_used - LINE_LIMIT / 2)
+            len = g_queue_used - LINE_LIMIT / 2;
+    }
     if (g_send_max && len > g_send_max)
         len = g_send_max;
-    if (g_nout + len > g_capout)
-    {
-        size_t cap = (g_nout + len) * 2;
-        char *out = realloc(g_out, cap);
-
-        /* not a property: the harness got no memory to keep what the controller reads */
-        if (!out)
-            abort();
-        g_out = out;
-        g_capout = cap;
-    }
-    memcpy(g_out + g_nout, buf, len);
-    g_nout += len;
+    out_add(buf, len);
     return (ssize_t)len;
 }
 
@@ -346,12 +375,12 @@ __attribute__((noinline)) static void check_bounded(void)
     for (i = 0; i < g_nsrc; i++)
     {
         /* an unfinished line the relay keeps is never past LINE_LIMIT, nor past what holds it
-         * mutant: src/relay.c:341 `s->used > LINE_LIMIT` -> `s->used > s->cap`
+         * mutant: src/relay.c:507 `s->used > LINE_LIMIT` -> `s->used > s->cap`
          * input: line-past-the-limit-in-parts */
         if (g_src[i].used > LINE_LIMIT || g_src[i].used > g_src[i].cap)
             abort();
         /* and what holds it does not grow without end
-         * mutant: src/relay.c:300 `s->cap * 2` -> `s->cap * 3`
+         * mutant: src/relay.c:465 `s->cap * 2` -> `s->cap * 3`
          * input: buffer-grows */
         if (g_src[i].cap >= 2 * ((size_t)LINE_LIMIT + 4096))
             abort();
@@ -367,7 +396,7 @@ static int next_line(size_t *at, const char **line, size_t *len)
         return 0;
     nul = memchr(g_out + *at, '\0', g_nout - *at);
     /* the shape property: the stream ends on a whole line
-     * mutant: src/relay.c:535 `strlen(line) + 1` -> `strlen(line)`
+     * mutant: src/relay.c:815 `strlen(line) + 1` -> `strlen(line)`
      * input: event */
     if (nul == NULL)
         abort();
@@ -375,6 +404,33 @@ static int next_line(size_t *at, const char **line, size_t *len)
     *len = (size_t)(nul - *line);
     *at += *len + 1;
     return 1;
+}
+
+/* what the relay keeps now for a controller that reads slowly, in the order it would go out */
+static size_t kept_copy(char *to)
+{
+    size_t i;
+
+    for (i = 0; i < g_queue_used; i++)
+        to[i] = g_queue[(g_queue_at + i) % QUEUE_ROOM];
+    return g_queue_used;
+}
+
+/* the no-loss property for what the relay keeps: the stream of an operation is what the controller read in it and what
+ * the relay keeps behind that, and it starts with what the relay kept before. Returns where the operation's own lines start */
+__attribute__((noinline)) static size_t check_no_loss_kept(void)
+{
+    char now[QUEUE_ROOM];
+
+    if (g_gone)
+        return 0;
+    out_add(now, kept_copy(now));
+    /* what waited goes out as it was kept, before anything newer
+     * mutant: src/relay.c:193 ` + g_queue_used` -> ``
+     * input: controller-reads-slowly */
+    if (g_nout < g_nkept || (g_nkept && memcmp(g_out, g_kept, g_nkept)))
+        abort();
+    return g_nkept;
 }
 
 /* a relayed line that opens or ends a gesture, read as PHD_EVENTS declares param_gesture */
@@ -421,12 +477,12 @@ __attribute__((noinline)) static void check_no_loss(struct source *s, size_t *at
             continue;
         }
         /* every complete line it wrote is read by the controller
-         * mutant: src/relay.c:327 `> LINE_LIMIT` -> `>= LINE_LIMIT`
+         * mutant: src/relay.c:492 `> LINE_LIMIT` -> `>= LINE_LIMIT`
          * input: line-at-the-limit */
         if (!next_line(at, &line, &len))
             abort();
         /* as it wrote it
-         * mutant: src/relay.c:331 `start, nul - start + 1` -> `start + 1, nul - start`
+         * mutant: src/relay.c:496 `start, nul - start + 1` -> `start + 1, nul - start`
          * input: lines */
         if (len != s->expected.v[0].n || memcmp(line, s->expected.v[0].s, len))
             abort();
@@ -440,9 +496,9 @@ __attribute__((noinline)) static void check_no_loss(struct source *s, size_t *at
 __attribute__((noinline)) static void check_no_loss_read(const struct source *s)
 {
     /* recv handed over every byte the worker wrote to it before the relay went on
-     * mutant: src/relay.c:659 `drain(&g_src[i]);` -> `;`
+     * mutant: src/relay.c:1007 `drain(&g_src[i]);` -> `;`
      * input: written-then-removed
-     * mutant: src/relay.c:633 `drain(&g_src[i]);` -> `;`
+     * mutant: src/relay.c:976 `drain(&g_src[i]);` -> `;`
      * input: written-then-instance-gone */
     if (s->pending.n > 0)
         abort();
@@ -477,18 +533,18 @@ __attribute__((noinline)) static void check_shape_ends(struct source *s, const c
     while (want-- > 0)
     {
         /* a gesture still held is ended
-         * mutant: src/relay.c:258 `gesture_end(s->held[n]);` -> ``
+         * mutant: src/relay.c:423 `gesture_end(s->held[n]);` -> ``
          * input: gesture-held-then-removed */
         if (!next_line(at, &line, &len))
             abort();
         /* with a line that ends it
-         * mutant: src/relay.c:248 `" " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END)` -> `" " PHD_GESTURE_BEGIN, sizeof(" " PHD_GESTURE_BEGIN)`
+         * mutant: src/relay.c:413 `" " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END)` -> `" " PHD_GESTURE_BEGIN, sizeof(" " PHD_GESTURE_BEGIN)`
          * input: gesture-held-then-removed */
         if (len < end || memcmp(line + len - end, " " PHD_GESTURE_END, end))
             abort();
         i = list_find(&s->held, line, len - end);
         /* of a gesture still held, of the instance or the worker that went, and of each one only once
-         * mutant: src/relay.c:247 `strlen(held)` -> `strlen(held) - 1`
+         * mutant: src/relay.c:413 `strlen(held)` -> `strlen(held) - 1`
          * input: gesture-held-then-removed */
         if (i < 0 || !has_prefix(line, len, prefix))
             abort();
@@ -500,7 +556,7 @@ __attribute__((noinline)) static void check_shape_ends(struct source *s, const c
 __attribute__((noinline)) static void check_shape_done(size_t at)
 {
     /* no line the reference does not account for
-     * mutant: src/relay.c:535 `send_line(line, strlen(line) + 1);` -> `send_line(line, strlen(line) + 1); send_line(line, strlen(line) + 1);`
+     * mutant: src/relay.c:815 `send_parts(line, strlen(line) + 1, "", 0, 0);` -> `send_parts(line, strlen(line) + 1, "", 0, 0); send_parts(line, strlen(line) + 1, "", 0, 0);`
      * input: event */
     if (at != g_nout)
         abort();
@@ -509,7 +565,7 @@ __attribute__((noinline)) static void check_shape_done(size_t at)
 /* the shape property for an event of the daemon's own: the controller reads it as it was written */
 __attribute__((noinline)) static void check_shape_event(const char *event)
 {
-    size_t at = 0, len;
+    size_t at = check_no_loss_kept(), len;
     const char *line;
 
     if (g_gone)
@@ -518,12 +574,12 @@ __attribute__((noinline)) static void check_shape_event(const char *event)
         return;
     }
     /* an event of the daemon's own is relayed
-     * mutant: src/relay.c:535 `send_line(line, strlen(line) + 1);` -> ``
+     * mutant: src/relay.c:815 `send_parts(line, strlen(line) + 1, "", 0, 0);` -> ``
      * input: event */
     if (!next_line(&at, &line, &len))
         abort();
     /* as the daemon wrote it
-     * mutant: src/relay.c:535 `line, strlen(line) + 1` -> `line + 1, strlen(line)`
+     * mutant: src/relay.c:815 `line, strlen(line) + 1` -> `line + 1, strlen(line)`
      * input: event */
     if (len != strlen(event) || memcmp(line, event, len))
         abort();
@@ -581,7 +637,7 @@ __attribute__((noinline)) static void check_followed(void)
 
     for (k = 0; k < SOURCES_MAX; k++)
         /* a worker handed to the relay and not removed is in its table
-         * mutant: src/relay.c:562 `g_src[g_nsrc++].fd = fd;` -> `g_src[g_nsrc].fd = fd;`
+         * mutant: src/relay.c:842 `g_src[g_nsrc++].fd = fd;` -> `g_src[g_nsrc].fd = fd;`
          * input: lines */
         if (g_s[k].open && relay_source(g_s[k].fd) == NULL)
             abort();
@@ -597,7 +653,7 @@ __attribute__((noinline)) static void check_eof(void)
         source_t *r = g_s[k].open ? relay_source(g_s[k].fd) : NULL;
 
         /* the relay stops reading a worker at its end, and only there
-         * mutant: src/relay.c:318 `if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))` -> `if (n <= 0)`
+         * mutant: src/relay.c:483 `if (n == 0 || (n < 0 && errno != EAGAIN && errno != EWOULDBLOCK))` -> `if (n <= 0)`
          * input: lines */
         if (r != NULL && !r->eof != !g_s[k].eof_seen)
             abort();
@@ -619,7 +675,7 @@ static void op_add(void)
                 abort();
             g_s[i].open = 1;
             /* the relay follows a worker it is handed
-             * mutant: src/relay.c:541 `fd < 0` -> `fd >= 0`
+             * mutant: src/relay.c:821 `fd < 0` -> `fd >= 0`
              * input: lines */
             if (relay_add(g_s[i].fd) != 0)
                 abort();
@@ -631,7 +687,7 @@ static void op_add(void)
 static void op_drain(struct source *s)
 {
     source_t *r;
-    size_t at = 0;
+    size_t at;
 
     check_followed();
     r = relay_source(s->fd);
@@ -641,6 +697,7 @@ static void op_drain(struct source *s)
     drain(r);
     pthread_mutex_unlock(&g_lock);
     check_no_loss_read(s);
+    at = check_no_loss_kept();
     check_no_loss(s, &at);
     check_shape_done(at);
 }
@@ -655,7 +712,7 @@ static int relay_reads(const struct source *s)
 
 static void op_remove(struct source *s)
 {
-    size_t at = 0;
+    size_t at;
     int reads;
 
     check_followed();
@@ -663,6 +720,7 @@ static void op_remove(struct source *s)
     relay_remove(s->fd);
     if (reads)
         check_no_loss_read(s);
+    at = check_no_loss_kept();
     check_no_loss(s, &at);
     check_shape_ends(s, "", &at);
     check_shape_done(at);
@@ -672,7 +730,7 @@ static void op_remove(struct source *s)
 static void op_gone(int id)
 {
     char prefix[48];
-    size_t at = 0;
+    size_t at;
     int i, k, reads[SOURCES_MAX];
 
     snprintf(prefix, sizeof(prefix), "%s %d ", PHD_EVENT_PARAM_GESTURE, id);
@@ -683,6 +741,7 @@ static void op_gone(int id)
     for (k = 0; k < SOURCES_MAX; k++)
         if (reads[k])
             check_no_loss_read(&g_s[k]);
+    at = check_no_loss_kept();
     /* the relay walks its table in order: each source's lines, then the ends of its gestures of that instance */
     for (i = 0; i < g_nsrc; i++)
         for (k = 0; k < SOURCES_MAX; k++)
@@ -692,6 +751,21 @@ static void op_gone(int id)
                 check_shape_ends(&g_s[k], prefix, &at);
             }
     check_shape_done(at);
+}
+
+/* the controller goes away, or changes how it reads (operation 9) */
+static void op_controller(uint8_t m)
+{
+    if (!(m & 1) && (m & 2))
+    {
+        g_send_slow = !g_send_slow;
+        return;
+    }
+    if (m & 1)
+        relay_controller_gone();
+    else
+        g_send_dead = 1;
+    g_gone = 1;
 }
 
 static void op_event(const uint8_t *p, size_t n)
@@ -720,7 +794,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     g_client_broken = 0;
     g_nfd = 0;
     g_send_max = 0;
-    g_send_eintr = g_send_dead = g_gone = 0;
+    g_send_eintr = g_send_dead = g_send_slow = g_gone = 0;
     op_add();
     for (ops = 0; ops < OPS_MAX && in.n; ops++)
     {
@@ -730,6 +804,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         size_t n;
 
         g_nout = 0;
+        g_nkept = kept_copy(g_kept);
         if (op == 1 || op == 2 || op == 3 || op == 4 || op == 6)
         {
             s = pick(fuzz_u8(&in));
@@ -763,32 +838,36 @@ int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
             break;
         case 7:
             n = fuzz_take(&in, fuzz_u16(&in), &p);
-            op_event(p, strnlen((const char *)p, n));
+            op_event(p, strnlen((const char *)p, n < LINE_LIMIT ? n : LINE_LIMIT));
             break;
         case 8:
             g_send_max = fuzz_u8(&in);
             g_send_eintr = 1;
             break;
         default:
-            if (fuzz_u8(&in) & 1)
-                relay_controller_gone();
-            else
-                g_send_dead = 1;
-            g_gone = 1;
+            op_controller(fuzz_u8(&in));
             break;
         }
         check_eof();
         check_bounded();
     }
-    /* the daemon stops: every source left is closed and every gesture still held is ended, in the relay's table order */
+    /* the daemon stops: every source left is closed and every gesture still held is ended, in the relay's table order. A slow
+     * controller takes what waits before that: relay_finish reads the clock only while it waits for one that does not */
     {
         int order[SOURCES_MAX], norder = 0, k;
-        size_t at = 0;
+        size_t at;
 
         for (i = 0; i < g_nsrc && norder < SOURCES_MAX; i++)
             order[norder++] = g_src[i].fd;
         g_nout = 0;
+        g_nkept = kept_copy(g_kept);
+        g_send_slow = 0;
+        pthread_mutex_lock(&g_lock);
+        if (g_client >= 0 && !g_client_broken)
+            queue_flush();
+        pthread_mutex_unlock(&g_lock);
         relay_finish();
+        at = check_no_loss_kept();
         for (i = 0; i < norder; i++)
             for (k = 0; k < SOURCES_MAX; k++)
                 if (g_s[k].open && g_s[k].fd == order[i])

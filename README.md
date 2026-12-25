@@ -35,6 +35,9 @@ smallest install.
 omx-clap-host runs both CLAP and LV2 plugins. A plugin it cannot run is refused with a code that says why, and is
 never handed to another host. mod-host runs LV2 plugins only when you choose it (`lv2_worker mod-host`).
 
+A program that starts `jalv` can start `plugin-hostd-jalv` instead: the same options and commands, the same lines, with the
+plugin in a worker process. It is a package of its own, `plugin-hostd-jalv`; `man plugin-hostd-jalv` has the details.
+
 Start
 -----
 

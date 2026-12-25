@@ -28,8 +28,9 @@
 #include <stddef.h>
 
 /* The words of a line, as the protocol reads them (plugin-hostd-protocol, grammar: word = quoted / bare-word): split at
- * spaces and tabs, a word in double quotes may hold spaces and has \" for a quote, and the quotes are not part of the
- * value. The reading is the protocol library's (strarr_split); this only makes tabs and line ends spaces first. */
+ * spaces and tabs, a word in double quotes may hold spaces and has \" for a quote and \\ for a backslash, and the quotes
+ * are not part of the value. The reading is the protocol library's (strarr_split) and the quoted word is its header's
+ * (phd_word_quoted); this only makes tabs and line ends spaces first, and leaves a word that needs no quotes bare. */
 
 /** @brief cuts a line into its words, in place
  *
@@ -49,10 +50,10 @@ int words_read(char *line, char **tok, int max);
  */
 int words_need_quotes(const char *word);
 
-/** @brief a word as it is written in a line: itself, or in quotes with \\" for a quote when it needs them
+/** @brief a word as it is written in a line: itself, or in quotes when it needs them, read back by words_read byte for byte
  *
  * @param word the word, NUL-terminated.
- * @param[out] buf where it is written, NUL-terminated, cut when buf is too small.
+ * @param[out] buf where it is written, NUL-terminated: whole, or the empty string when buf is too small.
  * @param size the size of buf, in bytes.
  * @return the length it needs, in bytes, its NUL excluded.
  */

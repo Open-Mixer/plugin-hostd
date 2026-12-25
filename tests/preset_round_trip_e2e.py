@@ -17,6 +17,9 @@ SURGE_ID = "org.surge-synth-team.surge-xt"
 PIANO = os.environ["MDA_PIANO_URI"]          # http://drobilla.net/plugins/mda/Piano (mda-lv2)
 # mda Piano's control ports, every one 0..1
 PIANO_PORTS = ("env_decay", "env_release", "hardness_offset", "muffling_filter", "stereo_width")
+LABEL = "plugin-hostd 446"
+PREFIXES = ("@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix pset: <http://lv2plug.in/ns/ext/presets#> .\n"
+            "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n")
 PROBE = os.environ.get("PLUGIN_HOSTD_PROBE") or os.path.join(os.path.dirname(EXE), "plugin-hostd-probe")
 TESTS = []
 
@@ -39,9 +42,33 @@ def value(d, inst, pid):
     return float(d.ok("param_get %d %s" % (inst, pid)).split()[2])
 
 
-def round_trip(d, inst, params, saved_as):
-    """set each of `params` to its own value, save, move every one, load the saved file: the values come back.
-    saved_as(dir, name) is the path the worker's save wrote, which preset_load takes back"""
+def offered(d, inst):
+    """the presets the worker offers for an instance: {name: key}"""
+    rows = [d.ok("preset_get %d %d" % (inst, i)) for i in range(int(d.ok("preset_list %d" % inst).split()[1]))]
+    return {row.split(" ", 3)[3]: row.split(" ", 3)[2] for row in rows}
+
+
+def file_saved(d, inst, where, name):
+    """what a CLAP worker's save leaves, an org.openmixer.preset at <dir>/<file name>, and the word that loads it"""
+    path = os.path.join(where, name)
+    check(os.path.isfile(path), "preset_save wrote %s (the directory holds %r)" % (path, os.listdir(where)))
+    return path
+
+
+def bundle_saved(d, inst, where, name):
+    """what an LV2 worker's save leaves, a standard preset bundle <dir>/<file name>.lv2 and nothing else, and the URI
+    the worker offers its preset by"""
+    check(os.listdir(where) == [name + ".lv2"], "preset_save wrote the bundle alone: %r" % os.listdir(where))
+    bundle = os.path.join(where, name + ".lv2")
+    check(os.path.isfile(os.path.join(bundle, "manifest.ttl")), "with its manifest: %r" % os.listdir(bundle))
+    key = offered(d, inst).get(LABEL)
+    check(key and key.startswith("file://%s/" % os.path.realpath(bundle)), "the saved preset is offered at once: %r" % key)
+    return key
+
+
+def round_trip(d, inst, params, saved):
+    """set each of `params` to its own value, save, move every one, load what was saved: the values come back.
+    saved(d, inst, dir, name) checks what the worker's save wrote and gives the word preset_load takes it back by"""
     # no value is 0.5, so 1 - v moves every one of them
     wanted = {p: 0.1 + 0.15 * n for n, p in enumerate(params)}
     for p, v in wanted.items():
@@ -49,13 +76,12 @@ def round_trip(d, inst, params, saved_as):
     wait_for(lambda: all(abs(value(d, inst, p) - v) < 1e-4 for p, v in wanted.items()), "the values set", 10)
     where = tempfile.mkdtemp(prefix="plugin-hostd-446.")
     name = "round-trip-%d" % inst
-    d.expect('preset_save %d %s %s "plugin-hostd 446"' % (inst, where, name), "resp 0")
-    path = saved_as(where, name)
-    check(os.path.exists(path), "preset_save wrote %s (the directory holds %r)" % (path, os.listdir(where)))
+    d.expect('preset_save %d %s %s "%s"' % (inst, where, name, LABEL), "resp 0")
+    key = saved(d, inst, where, name)
     for p, v in wanted.items():
         d.expect("param_set %d %s %.6f" % (inst, p, 1.0 - v), "resp 0")
     wait_for(lambda: all(abs(value(d, inst, p) - (1.0 - v)) < 1e-4 for p, v in wanted.items()), "every value moved", 10)
-    d.expect("preset_load %d %s" % (inst, path), "resp 0")
+    d.expect("preset_load %d %s" % (inst, key), "resp 0")
     restored = lambda: all(abs(value(d, inst, p) - v) < 1e-4 for p, v in wanted.items())
     wait_for(restored, "the saved values back: %r, reading %r" % (wanted, {p: value(d, inst, p) for p in params}), 10)
 
@@ -77,9 +103,33 @@ def an_lv2_instrument_saves_and_loads_back_its_values():
         neighbour(d, 3)
         d.expect("add lv2:%s 2" % PIANO, "resp 2")
         d.wait_up(2)
-        # docs/presets.md says an LV2 worker writes a pset bundle, <dir>/<file name>.lv2; omx-clap-host's LV2 adapter
-        # (0.38.2) writes an org.openmixer.preset /2 file at <dir>/<file name> instead, and loads that file back
-        round_trip(d, 2, PIANO_PORTS, lambda where, name: os.path.join(where, name))
+        round_trip(d, 2, PIANO_PORTS, bundle_saved)
+    finally:
+        d.close()
+
+
+@test
+def a_preset_bundle_written_after_the_start_loads_once_added():
+    """a bundle another LV2 host writes while the worker runs: bundle_add makes its preset known, to a worker of each
+    format (the daemon sends the line to all of them)"""
+    d = Daemon(EXE, CLAP_HOST, clap_worker=CLAP_HOST, conf={"lv2_worker": "omx-clap-host"})
+    try:
+        neighbour(d, 3)
+        d.expect("add lv2:%s 2" % PIANO, "resp 2")
+        d.wait_up(2)
+        before = offered(d, 2)
+        bundle = os.path.join(tempfile.mkdtemp(prefix="plugin-hostd-446."), "late.lv2")
+        os.mkdir(bundle)
+        with open(os.path.join(bundle, "manifest.ttl"), "w") as f:
+            f.write(PREFIXES + "<late.ttl> a pset:Preset ; lv2:appliesTo <%s> ; rdfs:seeAlso <late.ttl> .\n" % PIANO)
+        with open(os.path.join(bundle, "late.ttl"), "w") as f:
+            f.write(PREFIXES + '<> a pset:Preset ; lv2:appliesTo <%s> ; rdfs:label "written late" ;\n'
+                               '   lv2:port [ lv2:symbol "env_decay" ; pset:value 0.25 ] .\n' % PIANO)
+        d.expect("bundle_add %s" % bundle, "resp 0")
+        after = offered(d, 2)
+        check(set(after) - set(before) == {"written late"}, "one more preset is offered: %r" % after)
+        d.expect("preset_load 2 %s" % after["written late"], "resp 0")
+        wait_for(lambda: abs(value(d, 2, "env_decay") - 0.25) < 1e-4, "the bundle's value", 10)
     finally:
         d.close()
 
@@ -93,8 +143,7 @@ def a_clap_instrument_saves_and_loads_back_its_values():
         d.wait_up(3)
         ids = surge_params(4)
         check(len(ids) == 4, "four parameters to set (the scan gave %r)" % ids)
-        # a CLAP worker writes org.openmixer.preset at <dir>/<file name>
-        round_trip(d, 3, ids, lambda where, name: os.path.join(where, name))
+        round_trip(d, 3, ids, file_saved)
     finally:
         d.close()
 

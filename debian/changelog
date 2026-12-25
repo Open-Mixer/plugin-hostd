@@ -1,3 +1,45 @@
+plugin-hostd (0.27.1) unstable; urgency=medium
+
+  * A slow, gone or half connected controller no longer stops the daemon: it
+    never waits for the reader of its feedback port, and a crashed plugin
+    comes back while no controller is connected.
+  * An add is answered before the files of its plugin are read.
+  * plugin-hostd-jalv starts quicker, for it reads the bundles of its plugin
+    alone, and it goes on after it has saved a preset.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Thu, 24 Dec 2026 03:19:00 +0100
+
+plugin-hostd (0.27.0) unstable; urgency=medium
+
+  * plugin-qualification-contract ships the domain machine (the words of a
+    machine's cores, clock and CPU family): plugin-hostd-contract no longer
+    does, and the daemon asks for plugin-qualification-contract 0.27.0 or
+    newer.
+  * The lowest clock band is 0-1.5GHz (it was <1.5GHz, which is no word of a
+    contract); its number is the same.
+  * The contracts of the settings, the LV2 table and the transforms are
+    checked.
+  * make contract-ratchet is one run over the whole tree (omx-contract
+    0.32.0).
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Wed, 23 Dec 2026 11:14:03 +0100
+
+plugin-hostd (0.26.3) unstable; urgency=medium
+
+  * pin_accept answers the code of the add it made when that add is refused,
+    and the log says it; it answered resp 0 while the insert stayed bypassed.
+  * The bench table names the omx plugins by their package's names (omx-comp,
+    omx-delay, omx-drive, omx-strip).
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Tue, 22 Dec 2026 21:30:00 +0100
+
+plugin-hostd (0.26.2) unstable; urgency=medium
+
+  * The tests read STANDARD_QUANTA from omx-dsp, its one home, and the texts
+    of the probe protocol name it there.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Tue, 22 Dec 2026 17:57:09 +0100
+
 plugin-hostd (0.26.1) unstable; urgency=medium
 
   * The installed protocol headers are found under its includedir, the tests

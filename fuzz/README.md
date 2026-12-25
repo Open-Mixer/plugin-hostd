@@ -19,7 +19,10 @@ The harnesses
 | `fuzz_command` | `verbs_receive` and the dispatcher of `src/verbs.c` with the pin line grammar of `src/pin_words.c`, with everything below it replaced by the recorder of `fuzz/recorder.c` | up to 32 messages, each a flags byte (accept, or refuse with a declared code) and the message's bytes |
 | `fuzz_reply` | the feedback reader of `src/relay.c`: `drain`, the gesture table, `relay_remove`, `relay_instance_gone`, `relay_event` | up to 512 operations: a worker writes, is read, closes, is removed; an instance goes; the controller takes short sends or goes away |
 
-The recorder stands in for the supervisor, the pins, the descriptors and the socket's send. It answers every call with
+The recorder stands in for the supervisor, the pins, the descriptors and the socket's send: every function `src/verbs.c`
+calls below it is defined there, and a new call with no answer is a link error that `make test-fuzz-seeds` (part of
+`make test`, so of every pull request) turns red; the tag-only fuzz workflow and OSS Verify's build found the placement
+verbs of 0.23 that way after five releases (theorem-labs/oss-verify#183). It answers every call with
 the reply its verb declares in `include/plugin-hostd-protocol/surface.h`, or with the refusal the input chose, and folds what an
 accepted call changes into a digest of the daemon's state. `fuzz_reply` includes `src/relay.c` and answers its `recv`
 and `send` itself, and builds it with a line limit of 6000 bytes so that small inputs reach the drop of a long line.
@@ -138,6 +141,8 @@ make fuzz                    # build both harnesses into build/fuzz/
 make fuzz-run FUZZ_TIME=60   # fuzz each for 60 s; red on any crash
 make fuzz-sabotage           # every mutant found by its own property
 make fuzz-records            # every check's record makes that check abort on its seed
+make test-fuzz-seeds         # gcc, no libFuzzer: every harness links and exits 0 on every seed (part of make test)
+make test-fuzz-record-lines  # no compiler: every record's text is once on the line it names (part of make test)
 make fuzz-coverage           # the coverage witness
 make fuzz-corpus             # write fuzz/corpus/ again
 ```

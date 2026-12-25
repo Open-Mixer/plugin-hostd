@@ -20,7 +20,10 @@
 #include <sys/resource.h>
 #include <sys/syscall.h>
 
+#include <omx-contract/check.h>
+
 #include "confine.h"
+#include "home.h"
 
 /* ---------------------------------------------------------------- least privilege of a plugin process */
 
@@ -161,40 +164,51 @@ static void close_inherited(const int *keep, int n)
 /* "HOME=<dir>", ready before any fork so a child sets it with putenv and no lookup of its own; empty: none kept */
 static char g_child_home[PATH_MAX + 8];
 
+/** Readies the HOME every child is given when this process has none; called once at start-up, before the first fork
+ * of a child that calls proc_confine, from the one thread that starts (confine.h).
+ * PRE: none.
+ * POST: 1 and g_child_home holds HOME=<the user's passwd home> when this process has no home_dir(); else 0 and it is
+ * empty; this process's own HOME is not changed. */
 int proc_child_home_prepare(void)
 {
-    const char *home = getenv("HOME");
     const struct passwd *pw;
+    int kept = 0;
 
     g_child_home[0] = '\0';
-    if (home && *home)
-        return 0;
-    pw = getpwuid(getuid());
-    if (!pw || !pw->pw_dir || !*pw->pw_dir ||
-        snprintf(g_child_home, sizeof(g_child_home), "HOME=%s", pw->pw_dir) >= (int)sizeof(g_child_home))
+    if (!home_dir())
     {
-        g_child_home[0] = '\0';
-        return 0;
+        pw = getpwuid(getuid());
+        if (!pw || !pw->pw_dir || !*pw->pw_dir ||
+            snprintf(g_child_home, sizeof(g_child_home), "HOME=%s", pw->pw_dir) >= (int)sizeof(g_child_home))
+            g_child_home[0] = '\0';
+        else
+            kept = 1;
     }
-    return 1;
+    OMXC_POST(kept == (g_child_home[0] != '\0'));
+    return kept;
 }
 
+/** Confines the calling process, a child after fork, before its exec (confine.h).
+ * PRE: keep holds nkeep descriptors, nkeep >= 0 (keep may be NULL when nkeep is 0).
+ * POST: 0 with no new privileges, every descriptor past 2 but keep's closed, the seccomp filter on and the kept HOME set
+ * when the child has no home_dir(); -1 when no new privileges cannot be set, and nothing else done. */
 int proc_confine(const int *keep, int nkeep)
 {
+    int nnp;
+
+    OMXC_PRE(nkeep >= 0 && (keep != NULL || nkeep == 0));
     /* nothing the process execs can gain a privilege (setuid, file capabilities); real-time scheduling comes from
      * RLIMIT_RTPRIO or rtkit and is not one of them. The one place a worker or a probe child is given it (#68): a
      * process that cannot have it is not run */
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0)
         return -1;
+    /* read back before the filter, which a later prctl need not pass */
+    nnp = prctl(PR_GET_NO_NEW_PRIVS, 0, 0, 0, 0);
     /* a plugin may need a HOME (Surge XT dies without one, #414): the one proc_child_home_prepare kept, if any */
-    if (g_child_home[0])
-    {
-        const char *home = getenv("HOME");
-
-        if (!home || !*home)
-            (void)putenv(g_child_home);
-    }
+    if (g_child_home[0] && !home_dir())
+        (void)putenv(g_child_home);
     close_inherited(keep, nkeep);
     confine_syscalls();
+    OMXC_POST(nnp == 1 && (!g_child_home[0] || home_dir() != NULL));
     return 0;
 }

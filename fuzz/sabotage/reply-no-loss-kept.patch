@@ -1,0 +1,15 @@
+Breaks the check of fuzz/fuzz_reply.c:431 (what waited for a slow controller goes out as it was kept, before anything newer).
+Caught by the seed input "controller-reads-slowly" of fuzz_reply.
+
+diff --git a/src/relay.c b/src/relay.c
+--- a/src/relay.c
++++ b/src/relay.c
+@@ -241,7 +241,7 @@ static void send_parts(const char *first, size_t first_len, const char *second,
+     char head[32];
+     const size_t head_len = g_prefix ? g_prefix(head, sizeof(head)) : 0;
+     const size_t need = head_len + first_len + second_len + kept;
+-    const int waited = g_queue_used > 0;
++    const int waited = g_queue_used > 0 ? (queue_empty(), 1) : 0;
+ 
+     OMXC_PRE(first != NULL && second != NULL);
+     if (g_client < 0 || g_client_broken)

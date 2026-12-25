@@ -9,14 +9,15 @@
 #   (b) the domain holds exactly those fourteen words;
 #   (c) sabotage: a temporary contract directory whose domain has `param` renamed makes the renamed word the scope and
 #       `param` none; one short of a word, or with none, refuses the start-up by name (exit 78).
-#   (d) packaging: the scopes are omx-clap-core's, so the spec and debian/control name omx-clap-contract, by name and
-#       with no typed floor (no Breaks, Replaces, Conflicts or Provides either);
+#   (d) packaging: the scopes are omx-clap-core's, so the spec and debian/control name omx-clap-contract: the
+#       daemon's package at packaging/deps.txt's floor, the build by name (no Breaks, Replaces, Conflicts or Provides either);
 #   (e) no floor: a scan domain opens whatever its info.version (0.35.0, 0.33.0, 0.32.5, or 1.0.0 of the old numbering).
 #   describe_scopes_test.py   PROBE is the runner (default ./plugin-hostd-probe); OMX_CONTRACT_PATH is the test entry the
 #                             domain is read from: a ':' list, the first directory holding scan/ wins
 import json, os, shutil, subprocess, sys, tempfile
 
 import format_tables
+import qualification_domain_owned
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROBE = os.environ.get("PROBE", os.path.join(ROOT, "plugin-hostd-probe"))
@@ -113,10 +114,11 @@ def main():
         # (d) packaging
         spec = open(os.path.join(ROOT, "packaging", "plugin-hostd.spec")).read()
         control = open(os.path.join(ROOT, "debian", "control")).read()
-        check("\nRequires: omx-clap-contract\n" in spec and "\nBuildRequires: omx-clap-contract\n" in spec,
-              "(d) the spec requires and builds against omx-clap-contract, by name")
-        check(control.count("omx-clap-contract") >= 2 and "omx-clap-contract (" not in control,
-              "(d) debian/control depends on and builds against omx-clap-contract, by name")
+        deb, floor = qualification_domain_owned.deps_floor(ROOT, "omx-clap-contract")
+        check("\nRequires: omx-clap-contract >= %s\n" % floor in spec and "\nBuildRequires: omx-clap-contract\n" in spec,
+              "(d) the spec requires omx-clap-contract at deps.txt's floor and builds against it by name")
+        check(" %s (>= %s~)," % (deb, floor) in control and " %s <!nocheck>," % deb in control,
+              "(d) debian/control depends on omx-clap-contract at deps.txt's floor and builds against it by name")
         check(not any(k + ":" in line and "omx-clap-contract" in line for line in (spec + control).splitlines()
                       for k in ("Breaks", "Replaces", "Conflicts", "Provides")), "(d) the relation is the name only")
 

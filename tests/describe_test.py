@@ -164,6 +164,23 @@ def main():
               "a plugin's own lv2:symbol is carried as its extension and is no control (%d: %s, %s)"
               % (r.returncode, carried, r.stderr.strip()))
 
+        # a parameter's rdfs:range (omx-clap-scan's `plugin rdfs:range <param> <range>`, what tells a content parameter, a
+        # patch:writable whose range is atom:Path, from the rest) is carried as the plugin's extension, never refused
+        rng = "urn:example:eq#sample atom:Path"
+        # the table is the installed one with the row (omx-clap-contract gained it after 0.42.0; added here where it is not yet)
+        table = json.load(open(format_tables.path("lv2")))
+        rows = next(i for i in table["components"]["schemas"].values() if i.get("x-kind") == "map")["oneOf"]
+        if not any(m["const"] == "rdfs:range" for m in rows):
+            rows.append({"const": "rdfs:range", "title": "rdfs:range", "x-code": len(rows),
+                         "x-from": "https://www.w3.org/TR/rdf-schema/#ch_range", "x-extension": True})
+        r = describe(CASES["lv2-eq"], scratch(tmp, "plugin-range.tsv", eq + "plugin\trdfs:range\t" + rng + "\n"),
+                     table=scratch(tmp, "lv2-range.json", json.dumps(table)))
+        doc = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
+        carried = doc.get("extensions", {}).get("lv2", {}).pop("rdfs:range", None)
+        check(r.returncode == 0 and carried in (rng, [rng]) and doc == json.load(open(os.path.join(FIELDS, "lv2-eq.json"))),
+              "a parameter's rdfs:range is carried as the plugin's extension (%d: %s, %s)"
+              % (r.returncode, carried, r.stderr.strip()))
+
         # one control the descriptor cannot hold does not cost the plugin its descriptor: an LV2 control port that states no
         # lv2:minimum or no lv2:maximum (both optional in LV2; eq10q's gate states neither on its out_vu_ctl meter) is left
         # out of the controls, said on stderr, and the rest is written as it would be

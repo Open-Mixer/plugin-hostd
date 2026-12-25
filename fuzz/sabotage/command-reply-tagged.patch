@@ -1,4 +1,4 @@
-Breaks the check of fuzz/fuzz_command.c:265 (a line that starts with "@" reaches no worker).
+Breaks the check of fuzz/fuzz_command.c:295 (a line that starts with "@" reaches no worker).
 Caught by the seed input "tagged-command" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c

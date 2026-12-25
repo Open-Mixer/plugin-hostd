@@ -190,7 +190,7 @@ omx-clap-host's `on` serves every instance of the worker that asks for `clap.thr
 yet. So a chain's worker gets the option when a member's pin grants it and no member's pin says `pool=off`: a member
 its qualification measured not faster or not safe with the pool keeps the option away from the whole chain. A member
 that asks for the pool with no word in its pin runs its tasks on the helpers as the extension lets any host run them, in
-parallel and at the audio thread's priority (omx-clap-core docs/thread-pool.md). A granting member that joins a running
+parallel and at the audio thread's priority (omx-clap docs/thread-pool.md). A granting member that joins a running
 chain whose worker was started without the option, or a `pool=off` member that joins one started with it, forms the
 chain again in a worker started as its members now say, a restart of the chain; a respawn starts it with the option
 again. Every other worker is started with no option, the host's `qualified`, which grants the pool to no plugin. The
@@ -201,7 +201,7 @@ Measured
 --------
 
 **The thread pool of a chain (plugin-hostd#355), a build host, 2026-11-30.** `bench/chain-thread-pool.sh`: a chain of two
-members, omx-clap-core's pool fixture (`fake_pool`, 16 tasks a block of 48 sine voices each, made an effect by
+members, omx-clap's pool fixture (`fake_pool`, 16 tasks a block of 48 sine voices each, made an effect by
 `bench/fake_pool_effect.patch`) then a passthrough, added `chain:1` under `require_pins 1`, the workers on cpus 4-7
 (`worker_env`), a private PipeWire at 48000 Hz and 256 frames (budget 5333.3 µs), 60 s each (11 249 blocks), the chain
 node's duration per block from `pw-profiler`. The host (Intel Core Ultra 9 285K) was shared with other jobs, load 16 to 27 on
@@ -216,11 +216,11 @@ chain (`resp -501`), and the chain ran with it pinned without the word, serial:
 
 The chain's block takes 2.7 times less at the median with the pool, 1.5 times less at p99, on four cores (three
 helpers); the control shows the difference is the pool and not the daemon. The Pi 5 figure the ruling cites (48 voices,
-256 frames, the fixture alone in omx-clap-core's bench: 2086 µs serial, 537 µs pooled) is the same fixture on slower
+256 frames, the fixture alone in omx-clap's bench: 2086 µs serial, 537 µs pooled) is the same fixture on slower
 cores; a chain under plugin-hostd on the Pi is not measured here.
 
 
-On a Pi 5 (docs/evidence/placement-pi5-2026-10-29/): two and three LV2 instruments (Obxd, Monique) in
+On a Pi 5: two and three LV2 instruments (Obxd, Monique) in
 workers of their own, 60 s each, under the first `spread` (one core each). The workers sat on cores 1-3 and the daemon
 on 0, and core 0 fell from 7-9 % busy to under 2 %; the sum over the cores was 2-3 points lower. Neither mode had an
 xrun at that load: the instruments use a fraction of one core. Core 0 is the reserved core there still, since the Pi's

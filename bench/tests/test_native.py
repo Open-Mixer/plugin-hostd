@@ -240,7 +240,7 @@ class StripNative(unittest.TestCase):
                                      blank_row=lambda *a: bench.Runner.blank_row(None, *a))
 
     def scenario(self):
-        return {"id": "strip16", "title": "16 omx-strip instances", "plugins": ["strip"], "repeat": 16}
+        return {"id": "strip16", "title": "16 omx-strip instances", "plugins": ["omx-strip"], "repeat": 16}
 
     def test_no_path_is_unsupported_and_says_so(self):
         r = native.strip_row(self.runner(None), bench, self.scenario(), None, 48000, 128)

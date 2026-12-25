@@ -2,11 +2,23 @@
 # packaging/plugin-hostd.spec and debian/control (render.sh --write; CI runs --check). Format: render.sh's header.
 # <rpm name>  <deb name>  <floor>  [<ceiling> | -]
 #
-# the domain qualification, read by the daemon and the probe from the installed contract directory: shipped by
-# plugin-qualification-contract since the qualification recut's W2 (plugin-qualification#10), whose package took the
-# files with a moved: relation; floor-only, as every one of our packages
-plugin-qualification-contract  plugin-qualification-contract  0.26.0
+# the domains qualification and machine, read by the daemon and the probe from the installed contract directory: shipped
+# by plugin-qualification-contract, whose package took the files of both from plugin-hostd-contract with a moved:
+# relation; 0.27.0 is the first with machine. Floor-only, as every one of our packages
+plugin-qualification-contract  plugin-qualification-contract  0.27.0
 # the SQLite the qualification store's reader asks for (its pkg-config file), at the floor the spec and the control stated
 # before this file
 sqlite-devel                   libsqlite3-dev                 3.37.0
 sqlite-libs                    libsqlite3-0                   3.37.0
+#
+# The packages the daemon does not start beside an older one of (src/floors.c, plugin-hostd#508): every row the spec's
+# plugin-hostd package requires, compared with the installed versions at start-up. Raise a floor here with the change
+# that needs it, and nowhere else.
+#
+# omx-clap's contract, the domains omx-clap/clap and omx-clap/lv2 the format tables are read from: 0.42.0 is the first with
+# them there. It stands for the worker too: omx-clap-host requires the contract at its own version
+omx-clap-contract              omx-clap-contract              0.42.0
+# the protocol library: 0.25.0 is the first with phd_utf8_valid and phd_word_quoted, which the daemon checks and writes its words with
+plugin-hostd-protocol          libplugin-hostd-protocol0      0.25.0
+# omx-panel's store library, <omx-panel/db.h>: 0.19.0 is the first release of the package
+omx-panel-db                   libomx-panel-db0               0.19.0

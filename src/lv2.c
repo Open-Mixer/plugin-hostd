@@ -40,6 +40,7 @@
 #include <lv2/patch/patch.h>
 #include <plugin-hostd-protocol/mod_host.h>
 #include <plugin-hostd-protocol/surface.h>
+#include <plugin-hostd-protocol/utils.h>
 #include <omx-contract/check.h>
 
 #include "descriptions.h"
@@ -757,6 +758,7 @@ char *lv2_narrow_world(const conf_t *conf, const char *dir, const char *const *u
 #define TRIPLES_MAX   200000
 #define PARSE_DEPTH   16
 #define WORD_MAX      255
+#define WORD_QUOTED_SIZE (2 * WORD_MAX + 3)     /* every character escaped, the quotes and the NUL */
 
 typedef struct TRIPLE_T {
     char *s, *p, *o;
@@ -1278,41 +1280,55 @@ static const port_t *port_named(const ports_t *ports, const char *symbol)
     return NULL;
 }
 
-/* a word of the reply: quoted, in the daemon's limit, with no control character */
-static void quoted(char *out, size_t size, const char *text)
+/** @brief whether a text can be answered: a reply line, or the NULL of one there was no memory for
+ * PRE: none.
+ * POST: none.
+ */
+static int reply_or_null(const char *reply)
 {
-    size_t used = 0;
-
-    if (size < 3)
-        return;
-    out[used++] = '"';
-    for (; *text && used < size - 2 && used < WORD_MAX; text++)
-    {
-        unsigned char c = *text;
-
-        if (c < 0x20 || c == 0x7f)
-            c = ' ';
-        if ((c == '"' || c == '\\') && used + 2 < size - 1)
-            out[used++] = '\\';
-        out[used++] = c;
-    }
-    out[used++] = '"';
-    out[used] = '\0';
+    return reply == NULL || !strncmp(reply, "resp ", 5);
 }
 
-/* param_info of an LV2 instance, from the control ports of its bundle: the unit and scale its port states, the range and
+/** @brief a word of the reply: quoted, in the daemon's limit, with no control character
+ *
+ * PRE: out has WORD_QUOTED_SIZE bytes, room for WORD_MAX characters that are all escaped.
+ * POST: out holds the whole word.
+ * @param[out] out where the word is written.
+ * @param size the bytes out has.
+ * @param[in] text the word's text; past WORD_MAX bytes it is cut, and a control character becomes a space.
+ */
+static void quoted(char *out, size_t size, const char *text)
+{
+    char clean[WORD_MAX + 1];
+    size_t n, need;
+
+    OMXC_PRE(size >= WORD_QUOTED_SIZE);
+    for (n = 0; text[n] && n < WORD_MAX; n++)
+        clean[n] = (unsigned char)text[n] < 0x20 || text[n] == 0x7f ? ' ' : text[n];
+    clean[n] = '\0';
+    need = phd_word_quoted(out, size, clean);
+    OMXC_POST(need < size);
+    (void)need;
+}
+
+/** param_info of an LV2 instance, from the control ports of its bundle: the unit and scale its port states, the range and
  * default, and the port's symbol, which is stable across hosts. -103 for what is no control port, and for the host's
  * bypass; -511 for a port whose unit the daemon has no word for or whose range it does not state; ERR_MEMORY_ALLOCATION
  * when there is no memory for the answer. A bundle that cannot be read leaves the answer to mod-host's param_get: -103 for
- * what is no parameter, -511 for a parameter. */
+ * what is no parameter, -511 for a parameter.
+ *
+ * PRE: symbol is not NULL.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_param_info(int id, const char *symbol)
 {
     ports_t *ports;
     const port_t *p;
-    char line[PATH_MAX], *reply, unit[WORD_MAX + 8];
+    char line[PATH_MAX], *reply, unit[WORD_QUOTED_SIZE];
     const char *scale;
     int code, short_of_memory;
 
+    OMXC_PRE(symbol != NULL);
     if (!strcmp(symbol, LV2_BYPASS_SYMBOL))
         return sup_resp(ERR_HOST_INVALID_PARAM_SYMBOL);
     ports = ports_of_instance(id, &short_of_memory);
@@ -1337,6 +1353,7 @@ char *lv2_param_info(int id, const char *symbol)
                 reply = sup_resp(ERR_MEMORY_ALLOCATION);
         }
         ports_free(ports);
+        OMXC_POST(reply_or_null(reply));
         return reply;
     }
     snprintf(line, sizeof(line), EFFECT_PARAM_GET, id, symbol);
@@ -1428,14 +1445,18 @@ char *lv2_remote_pages(int id)
     return reply;
 }
 
-/* remote_page_get of an LV2 instance: -902 for a page that is not one; ERR_MEMORY_ALLOCATION when memory ran out while
- * the bundle was read */
+/** remote_page_get of an LV2 instance: -902 for a page that is not one; ERR_MEMORY_ALLOCATION when memory ran out while
+ * the bundle was read
+ *
+ * PRE: none.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_remote_page_get(int id, int index)
 {
     int short_of_memory, count = 0, k;
     ports_t *ports = ports_of_instance(id, &short_of_memory);
     page_t *page;
-    char name[WORD_MAX + 8], label[WORD_MAX + 16], slots[PAGE_SLOTS * (WORD_MAX + 1) + 1] = "", *reply = NULL;
+    char name[WORD_QUOTED_SIZE], label[WORD_MAX + 16], slots[PAGE_SLOTS * (WORD_MAX + 1) + 1] = "", *reply = NULL;
     const char *title;
 
     if (ports == NULL)
@@ -1470,6 +1491,7 @@ char *lv2_remote_page_get(int id, int index)
         reply = sup_resp(ERR_MEMORY_ALLOCATION);
     free(page);
     ports_free(ports);
+    OMXC_POST(reply_or_null(reply));
     return reply;
 }
 
@@ -1603,42 +1625,6 @@ static const property_t *property_named(const properties_t *props, const char *s
     return NULL;
 }
 
-/* RFC 3629 UTF-8 */
-static int utf8_valid(const char *text)
-{
-    const unsigned char *p = (const unsigned char *)text;
-
-    while (*p)
-    {
-        unsigned cp;
-        int more;
-
-        if (*p < 0x80)
-        {
-            p++;
-            continue;
-        }
-        if (*p >= 0xc2 && *p <= 0xdf)
-            more = 1, cp = *p & 0x1f;
-        else if (*p >= 0xe0 && *p <= 0xef)
-            more = 2, cp = *p & 0x0f;
-        else if (*p >= 0xf0 && *p <= 0xf4)
-            more = 3, cp = *p & 0x07;
-        else
-            return 0;
-        for (int k = 1; k <= more; k++)
-        {
-            if ((p[k] & 0xc0) != 0x80)
-                return 0;
-            cp = (cp << 6) | (p[k] & 0x3f);
-        }
-        if ((more == 2 && (cp < 0x800 || (cp >= 0xd800 && cp <= 0xdfff))) || (more == 3 && (cp < 0x10000 || cp > 0x10ffff)))
-            return 0;
-        p += more + 1;
-    }
-    return 1;
-}
-
 /* mod-host's answer to a patch verb as the property verb's: its refusal of the URI is the symbol's, a ring with no room
  * for the set is the queue's; a reply that is the daemon's own (the worker was not up, or died on it) as it is */
 static char *property_reply(char *reply, int answered, int full)
@@ -1673,10 +1659,15 @@ char *lv2_property_list(int id)
     return reply;
 }
 
+/** @brief property_info of an LV2 instance: -106 for an index that is no property's
+ *
+ * PRE: none.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_property_info(int id, int index)
 {
     properties_t *props = properties_of_instance(id);
-    char name[WORD_MAX + 8], *reply = NULL;
+    char name[WORD_QUOTED_SIZE], *reply = NULL;
     const property_t *p;
 
     if (props == NULL || index < 0 || index >= props->n)
@@ -1690,22 +1681,30 @@ char *lv2_property_info(int id, int index)
     if (asprintf(&reply, "resp 0 %s %s %s %s", p->symbol, p->path ? "path" : "string", p->readable ? "rw" : "w", name) < 0)
         reply = sup_resp(ERR_MEMORY_ALLOCATION);
     properties_free(props);
+    OMXC_POST(reply_or_null(reply));
     return reply;
 }
 
-/* property_set of an LV2 instance: mod-host's patch_set of the property's URI, the value one quoted word. mod-host's
+/** property_set of an LV2 instance: mod-host's patch_set of the property's URI, the value one quoted word. mod-host's
  * reader has no escape for a backslash and none it undoes reliably for a quote, so a value holding either is one its line
- * cannot carry: -108, and mod-host hears nothing. The set mod-host took is the replace-keyed ledger's, by the URI */
+ * cannot carry: -108, and mod-host hears nothing. The set mod-host took is the replace-keyed ledger's, by the URI
+ *
+ * PRE: symbol and value are not NULL.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_property_set(int id, const char *symbol, const char *value)
 {
-    properties_t *props = properties_of_instance(id);
-    const property_t *p = props ? property_named(props, symbol) : NULL;
+    properties_t *props;
+    const property_t *p;
     char *word = NULL, *line = NULL, *reply;
     int answered;
 
+    OMXC_PRE(symbol != NULL && value != NULL);
+    props = properties_of_instance(id);
+    p = props ? property_named(props, symbol) : NULL;
     if (p == NULL)
         reply = sup_resp(OMX_REPLY_HOST_PROPERTY_SYMBOL_INVALID_RESP);
-    else if (!utf8_valid(value) || (p->path && value[0] != '/') || strpbrk(value, "\"\\"))
+    else if (!phd_utf8_valid(value) || (p->path && value[0] != '/') || strpbrk(value, "\"\\"))
         reply = sup_resp(OMX_REPLY_HOST_PROPERTY_VALUE_INVALID_RESP);
     else if (asprintf(&word, "\"%s\"", value) < 0 || asprintf(&line, EFFECT_PATCH_SET, id, p->uri, word) < 0)
     {
@@ -1718,19 +1717,27 @@ char *lv2_property_set(int id, const char *symbol, const char *value)
     free(line);
     if (props)
         properties_free(props);
+    OMXC_POST(reply_or_null(reply));
     return reply;
 }
 
-/* property_get of an LV2 instance: mod-host's patch_get of the property's URI; the plugin answers with a patch:Set, which
+/** property_get of an LV2 instance: mod-host's patch_get of the property's URI; the plugin answers with a patch:Set, which
  * mod-host writes on its feedback port as "patch_set <instance> <uri> <atom type> <value>", the value to the line's end.
- * A plugin that does not answer within PROPERTY_GET_MS is -902: the value it holds cannot be told */
+ * A plugin that does not answer within PROPERTY_GET_MS is -902: the value it holds cannot be told
+ *
+ * PRE: symbol is not NULL.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_property_get(int id, const char *symbol)
 {
-    properties_t *props = properties_of_instance(id);
-    const property_t *p = props ? property_named(props, symbol) : NULL;
+    properties_t *props;
+    const property_t *p;
     char *line = NULL, *prefix = NULL, *seen = NULL, *reply;
     int answered;
 
+    OMXC_PRE(symbol != NULL);
+    props = properties_of_instance(id);
+    p = props ? property_named(props, symbol) : NULL;
     if (p == NULL)
         reply = sup_resp(OMX_REPLY_HOST_PROPERTY_SYMBOL_INVALID_RESP);
     else if (!p->readable)
@@ -1756,25 +1763,10 @@ char *lv2_property_get(int id, const char *symbol)
         else
         {
             const char *type = seen + strlen(prefix), *value = strchr(type, ' ');
-            size_t size = 16, used;
 
-            value = value ? value + 1 : type + strlen(type);
-            size += 2 * strlen(value);
             free(reply);
-            reply = malloc(size);
-            if (reply)
-            {
-                used = (size_t)snprintf(reply, size, "resp 0 \"");
-                for (; *value; value++)
-                {
-                    if (*value == '"' || *value == '\\')
-                        reply[used++] = '\\';
-                    reply[used++] = *value;
-                }
-                reply[used++] = '"';
-                reply[used] = '\0';
-            }
-            else
+            reply = sup_resp_word(value ? value + 1 : type + strlen(type));
+            if (!reply)
                 reply = sup_resp(ERR_MEMORY_ALLOCATION);
         }
     }
@@ -1783,6 +1775,7 @@ char *lv2_property_get(int id, const char *symbol)
     free(seen);
     if (props)
         properties_free(props);
+    OMXC_POST(reply_or_null(reply));
     return reply;
 }
 
@@ -1790,7 +1783,7 @@ char *lv2_property_get(int id, const char *symbol)
 
 typedef struct PICK_T {
     char *uri;
-    char worker[CONF_SIZE_word];
+    conf_word_t worker;
 } pick_t;
 
 static pick_t *g_pick;
@@ -1823,10 +1816,12 @@ const char *lv2_route(const conf_t *conf, const char *uri)
 
 int lv2_worker_pick(const char *uri, const char *worker)
 {
-    int n;
+    const char *kept;
+    int n, rc = -1;
 
-    if (strcmp(worker, PHD_WORD_NONE) && (!conf_lv2_worker_valid(worker) || strlen(worker) >= CONF_SIZE_word))
-        return -1;
+    OMXC_PRE(uri != NULL && worker != NULL);
+    if (strcmp(worker, PHD_WORD_NONE) && (!conf_lv2_worker_valid(worker) || strlen(worker) >= CONF_SIZE_WORD))
+        goto done;
     for (n = 0; n < g_npick; n++)
         if (!strcmp(g_pick[n].uri, uri))
             break;
@@ -1837,7 +1832,8 @@ int lv2_worker_pick(const char *uri, const char *worker)
             free(g_pick[n].uri);
             g_pick[n] = g_pick[--g_npick];
         }
-        return 0;
+        rc = 0;
+        goto done;
     }
     if (n == g_npick)
     {
@@ -1846,16 +1842,20 @@ int lv2_worker_pick(const char *uri, const char *worker)
 
         /* no memory for one more: the table keeps what it holds and this override is refused */
         if (grown == NULL)
-            return -1;
+            goto done;
         g_pick = grown;
         copy = strdup(uri);
         if (copy == NULL)
-            return -1;
+            goto done;
         g_pick[n].uri = copy;
         g_npick++;
     }
     snprintf(g_pick[n].worker, sizeof(g_pick[n].worker), "%s", worker);
-    return 0;
+    rc = 0;
+done:
+    kept = picked(uri);
+    OMXC_POST(rc != 0 || (strcmp(worker, PHD_WORD_NONE) ? kept != NULL && !strcmp(kept, worker) : kept == NULL));
+    return rc;
 }
 
 /* the adapter answers its refusal "resp <code> <hosting code> [<what it names> ...]": the rest of the line after the

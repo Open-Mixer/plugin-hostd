@@ -36,45 +36,46 @@ test-probe-domain`, `make test-probe-owner`). The protocol header's lists give t
 the words are the domain's, which the test holds to the header's, word for word. `PROBE_SIGNALS` is marked `x-c-codes`: the
 signal codes of `src/probe_words.h` come from `<plugin-hostd-protocol/probe_codes.h>`, the render protocol installs with its headers.
 
-The scopes of a field dump that `describe` reads (`SCAN_FIELD_SCOPES`) are omx-clap-core's scan domain
+The scopes of a field dump that `describe` reads (`SCAN_FIELD_SCOPES`) are omx-clap's scan domain
 (`contract.d/scan/scan.json` there, shipped by `omx-clap-contract`; no version is asked of it), read once at the start
 of `describe` through
 `scan_words_open` (`src/scan_words.c`); the parser keeps what each scope is, never its name, and a domain that is
 absent or short of a scope ends the start with 78.
 
-The machine words (`MACHINE_CORE_BANDS`, `MACHINE_CLOCK_BANDS`, `MACHINE_FAMILIES`) are this tree's own domain,
-`contract.d/machine/machine.json`; the three items are marked `x-c-codes`, so the band counts and the family ids of
-`src/machine.h` come from the committed render `include/plugin-hostd/machine_codes.h` (`make check-machine-codes`
-fails when it is not the render), and the qualification words (`QUALIFICATION_MEASUREMENT_LATENCY_METHODS`,
-`QUALIFICATION_MEASUREMENT_VOICE_BASES`, `QUALIFICATION_RESOURCE_THREAD_SCHEDULING`, and the rest of the `QUALIFICATION_*`
-items) are plugin-qualification's domain, `<contractdir>/qualification/qualification.json`, shipped by
-`plugin-qualification-contract` and read installed (`make test-qualification-domain-owned`); this tree holds no copy and
-renders nothing of it. Both are read
+The machine words (`MACHINE_CORE_BANDS`, `MACHINE_CLOCK_BANDS`, `MACHINE_FAMILIES`) and the qualification words
+(`QUALIFICATION_MEASUREMENT_LATENCY_METHODS`, `QUALIFICATION_MEASUREMENT_VOICE_BASES`,
+`QUALIFICATION_RESOURCE_THREAD_SCHEDULING`, and the rest of the `QUALIFICATION_*` items) are plugin-qualification's
+domains, `<contractdir>/machine/machine.json` and `<contractdir>/qualification/qualification.json`, shipped by
+`plugin-qualification-contract` and read installed; this tree holds no copy of either
+(`make test-qualification-domain-owned`). The three machine items are marked `x-c-codes`, so the band counts and the
+family ids of `src/machine.h` come from the committed render `include/plugin-qualification/machine_codes.h`
+(`make check-machine-codes` fails when it is not the installed domain's render); nothing of the qualification domain is
+rendered. Both are read
 through one function, `domain_words_open` (`src/domain_words.c`), over omx-contract's C loader (`libomx-contract-domain`,
 `pkg-config omx-contract-domain`, `omx-contract-devel` / `libomx-contract-domain-devel`; no version is asked of either domain).
 The probe runner opens both once at start-up and ends it with status 78 and the loader's code, naming the domain, when
 one is absent or invalid. The probe and the schema generator read `OMX_CONTRACT_PATH` (a ':' list, the first
 directory holding the domain wins: their test entry, which the Makefile points at this checkout's `contract.d`
 followed by the installed contract directory); the daemon reads the installed contract directory only, where
-`plugin-hostd-contract` installs the machine, probe and qualification domains. The tests of this tree read the checkout's own
-`contract.d` through `OMX_CONTRACT_PATH`. `protocol/probe-output.schema.in` names each shared
+`plugin-qualification-contract` installs both. The tests of this tree read the checkout's own `contract.d`, then the
+installed contract directory, through `OMX_CONTRACT_PATH`. `protocol/probe-output.schema.in` names each shared
 word list as a `@PROBE_<ITEM>@`, `@MACHINE_<ITEM>@` or `@QUALIFICATION_<ITEM>@` token and holds no list of its own. `make test-vocabulary`
 holds every enum of the generated schema to its source, word for word and in order; `make test-machine-domain` and
 `make test-qualification-domain` hold the probe's and the generator's words to a changed copy of each domain and its
 refusals by name; `make test-contract` checks the contract's own items, against the installed contract and against a
 copy of its header with the values changed.
 
-Building without omx-clap-core
+Building without omx-clap
 ------------------------------
 
-Nothing of omx-clap-core is needed to build the packages, only to run their checks: `omx-clap-host-tests` is a
+Nothing of omx-clap is needed to build the packages, only to run their checks: `omx-clap-host-tests` is a
 `BuildRequires` inside `%if %{with check}` in the spec and a `Build-Depends` marked `<!nocheck>` in `debian/control`.
 
     rpmbuild -ba --without check packaging/plugin-hostd.spec
     dpkg-buildpackage -us -uc -b -Pnocheck
 
 (`dnf builddep --without check` and `apt-get build-dep --build-profiles=nocheck` install the matching set.) `make
-check-no-pins` fails if a build dependency on omx-clap-core appears outside the check stage.
+check-no-pins` fails if a build dependency on omx-clap appears outside the check stage.
 
 Regenerating the protocol tables
 --------------------------------
@@ -92,7 +93,7 @@ The verbs the daemon adds to mod-host's protocol, and the codes they answer, are
 domain `plugin-hostd-protocol` of omx-contract's contract directory
 (`contract.d/plugin-hostd-protocol/plugin-hostd-protocol.json`, shipped by `plugin-hostd-protocol-contract`), and rendered there into the headers `protocol.h` includes.
 A refusal number omx-clap-host answers too (mod-host's `-3` and `-902`, and the pin, parameter and note numbers) is
-named once, by omx-clap-core's `reply.host.*` codes: `make test-verbs-declared` reads the daemon's verbs from that
+named once, by omx-clap's `reply.host.*` codes: `make test-verbs-declared` reads the daemon's verbs from that
 domain and omx-clap's from its domains `omx-clap` and `host` of the contract directory (`omx-clap-contract`), or the
 first directory of `OMX_CONTRACT_PATH` that holds each; its verbs, HOST_REPLY_CODES, HOST_TRACK_KINDS and HOST_EVENTS are read from those domains only (one in the package is refused, one missing from the domains fails).
 
@@ -122,9 +123,8 @@ that starts with one, and `tests/perturbation.py` renames a verb in a scratch
 copy of that domain's document and of `mod-host.h` and requires the rebuilt daemon to answer the new name and
 not the old.
 
-The values plugin-hostd reads from omx-dsp and omx-contract (the probe's default rates, omx-dsp's
-`ORACLE_FLOOR_RATES`, and the probe protocol's grid, those rates with omx-contract's `STANDARD_QUANTA`) follow a
-moved declaration:
+The values plugin-hostd reads from omx-dsp (the probe's default rates, its `ORACLE_FLOOR_RATES`, and the probe
+protocol's grid, those rates with its `STANDARD_QUANTA`) follow a moved declaration:
 
     make perturb-contract OMX_CONTRACT_INC=<dir>
 
@@ -162,7 +162,7 @@ wait for it with `jack_lsp`, and export `JACK_DEFAULT_SERVER` to it, before runn
 
     make test-clap-host [OMX_CLAP_HOST=<omx-clap-host>] [OMX_CLAP_HOST_TESTS=<its fixtures>]
 
-runs the tests of omx-clap-host behind this daemon that came from omx-clap-core, which tests against nothing above
+runs the tests of omx-clap-host behind this daemon that came from omx-clap, which tests against nothing above
 it (omx-clap#277): `tests/clap-host/hostd_pin_e2e.sh` (`test-clap-host-pin`: `require_pins 1`, `pin_set` with
 the true layout `clap_layout_pin` computes and with another, an unpinned plugin and a wrong binary digest) and
 `tests/clap-host/hostd_chain_e2e.sh` (`test-clap-host-chain`: a chain of three is one node, its middle member aborts,
@@ -170,7 +170,7 @@ is quarantined into a worker of its own and the other two rejoin in order, bit f
 `tests/clap-host/` MPE test (`make test-clap-host-mpe`: per-note expressions through the daemon's worker under a private JACK2
 at 48, 96 and 192 kHz). Each runs over jack in a
 PipeWire of its own against the installed omx-clap-host (default the one on `PATH`) and the fixtures
-omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap-core checkout. A fixture
+omx-clap-host-tests installs (default `/usr/libexec/omx-clap-host/tests`): never an omx-clap checkout. A fixture
 that is not there stops the run by name (exit 2).
 
     make test-clap-host-ump [JACK2_LIBDIR=<libjack of JACK2>]
@@ -180,7 +180,7 @@ dummy driver, the daemon with `OMX_CLAP_UMP_INPUT=alsa`, which its omx-clap-host
 device on the machine's ALSA sequencer. It needs `/dev/snd/seq` on a kernel that takes UMP clients, jackd, and an
 omx-clap-host and omx-clap-host-tests with the MIDI 2.0 input.
 
-    make test-lv2-adapter OMX_CLAP_HOST_SRC=<omx-clap-core checkout> [MOD_HOST=<mod-host>]
+    make test-lv2-adapter OMX_CLAP_HOST_SRC=<omx-clap checkout> [MOD_HOST=<mod-host>]
 
 runs `tests/lv2_adapter_e2e.py` in the same private namespace: the daemon in front of a real omx-clap-host and a real
 mod-host (the one on `PATH` unless `MOD_HOST` names another). It builds `omx-clap-host` and its LV2 fixture bundle in
@@ -204,9 +204,11 @@ beside its clean twin. Without it those tests print `skip`.
 requires the named test to go red. The arms run side by side, `SABOTAGE_JOBS` at a time (default: the cores
 the process may use, at most 8), each in a directory of its own with its own range of test ports, and print in the
 order of the table; `SABOTAGE_JOBS=1` runs them one after the other. `SABOTAGE_KIND=<kind>` and `SABOTAGE_ONLY=<words>`
-run some of them. `SABOTAGE_SHARD=<k>/<n>` runs shard k of n: the table is cut by its arms' kinds alone, each kind
-dealt round the shards, so the n shards together are every arm once; CI runs the four shards as four cells of its test
-job, and `SABOTAGE_LIST=1` prints the table's size and a shard's places without running anything.
+run some of them; filters that select no arm are red. `SABOTAGE_SHARD=<k>/<n>` runs shard k of n: the table is cut by its
+arms' kinds alone, each kind dealt round the shards, so the n shards together are every arm once; CI runs the four shards
+as four cells of its test job, and `SABOTAGE_LIST=1` prints the table's size and a shard's places without running anything.
+`make check-sabotage-texts`, one of `make test`'s, builds nothing: it holds the text every arm breaks to its file, so a
+change that moves such a text is red at once and not when the arms next run.
 
 The last verb is a suspect
 --------------------------

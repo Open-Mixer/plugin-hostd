@@ -129,10 +129,11 @@ PIN_CFLAGS := $(shell $(PKG_CONFIG) --cflags plugin-db)
 PIN_LIBS := $(shell $(PKG_CONFIG) --libs plugin-db)
 INCS = -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(DOMAIN_CFLAGS) $(PANEL_STORE_CFLAGS)
 
-# the machine domain (contract.d/machine/) and the qualification domain (plugin-qualification-contract's, installed) are
-# read at start-up through omx-contract's C loader (libomx-contract-domain) (src/domain_words.c, src/machine.c,
+# the machine domain and the qualification domain (plugin-qualification-contract's, installed) are read at start-up
+# through omx-contract's C loader (libomx-contract-domain) (src/domain_words.c, src/machine.c,
 # src/qualification_words.c); of the machine domain only the codes of the items marked x-c-codes (the band counts and the
-# family ids of src/machine.h) are rendered, include/plugin-hostd/machine_codes.h. The probe and the generator read OMX_CONTRACT_PATH (their test entry: a ':' list, the first
+# family ids of src/machine.h) are rendered, include/plugin-qualification/machine_codes.h (the domain's owner names the
+# directory). The probe and the generator read OMX_CONTRACT_PATH (their test entry: a ':' list, the first
 # directory holding the domain wins) and the daemon the installed contract directory only; the tests of this tree run the
 # CLIs over this checkout's own documents, the installed contract directory after it
 DOMAIN_CFLAGS ?= $(shell $(PKG_CONFIG) --cflags omx-contract-domain 2>/dev/null)
@@ -142,16 +143,20 @@ INSTALLED_CONTRACT_DIR := $(shell $(PKG_CONFIG) --variable=contractdir omx-contr
 # plugin-hostd itself reads beside its staging (the checkout's contract.d/plugin-hostd/ holds the nested domains and no
 # MANIFEST.json, so as a contract directory it is a package with no manifest)
 CALLER_CONTRACT_PATH := $(strip $(OMX_CONTRACT_PATH))
-# the qualification domain is plugin-qualification-contract's: its document as the loader finds it, in the caller's
-# OMX_CONTRACT_PATH first, else the installed contract directory; this checkout holds no copy
-QUALIFICATION_DOC := $(firstword $(foreach d,$(subst :, ,$(CALLER_CONTRACT_PATH)) $(INSTALLED_CONTRACT_DIR),$(wildcard $(d)/qualification/qualification.json)))
+# the machine and qualification domains are plugin-qualification-contract's: each document as the loader finds it, in the
+# caller's OMX_CONTRACT_PATH first, else the installed contract directory; this checkout holds no copy. need_doc is the
+# recipe line that refuses by name when one is found in neither
+domain_doc = $(firstword $(foreach d,$(subst :, ,$(CALLER_CONTRACT_PATH)) $(INSTALLED_CONTRACT_DIR),$(wildcard $(d)/$(1)/$(1).json)))
+need_doc = @test -n "$(2)" || { echo "$@: no $(1)/$(1).json in OMX_CONTRACT_PATH or $(INSTALLED_CONTRACT_DIR): install plugin-qualification-contract" >&2; exit 1; }
+MACHINE_DOC := $(call domain_doc,machine)
+QUALIFICATION_DOC := $(call domain_doc,qualification)
 export OMX_CONTRACT_PATH := $(strip $(OMX_CONTRACT_PATH)$(if $(strip $(OMX_CONTRACT_PATH)),:)$(CURDIR)/contract.d$(if $(INSTALLED_CONTRACT_DIR),:$(INSTALLED_CONTRACT_DIR)))
 
 LDFLAGS += -Wl,--no-undefined
 
 # source and object files
 SRC = src/main.c src/conf.c src/proc.c src/confine.c src/supervisor.c src/verbs.c src/pins.c src/pin_words.c src/relay.c src/formats.c src/lv2.c \
-      src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c
+      src/added.c src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c src/floors.c
 OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
@@ -164,6 +169,12 @@ REPLY_WORDS = src/reply_words.h
 $(REPLY_WORDS): $(dir $(PROTOCOL_JSON))plugin-hostd-protocol.json tools/reply-words.py
 	python3 tools/reply-words.py $< > $@.tmp && mv $@.tmp $@
 
+# the packages the daemon runs against and the version it needs of each (src/floors.c): packaging/deps.txt's rows the
+# spec's plugin-hostd package requires, written at build time and never committed
+FLOOR_ROWS = src/floor_rows.h
+$(FLOOR_ROWS): packaging/deps.txt packaging/plugin-hostd.spec tools/floor-rows.py
+	python3 tools/floor-rows.py packaging/deps.txt packaging/plugin-hostd.spec > $@.tmp && mv $@.tmp $@
+
 # default build
 all: $(PROG) $(PROBE) $(PROBE_LOCK)
 
@@ -172,8 +183,8 @@ $(PROG): $(OBJ) $(PROTOCOL_LIB)
 
 # the test build of the daemon, never installed or packaged: src/main.c compiled with OMX_CONTRACTDIR, the one directory it
 # reads the machine domain from (the packaged daemon reads the installed contract directory only, no path and no
-# environment variable). TEST_CONTRACT_TREE is the checkout's contract.d/machine installed as the loader reads it, and
-# the installed qualification domain (QUALIFICATION_DOC, whose groupable codes the store's reader reads at open) beside it;
+# environment variable). TEST_CONTRACT_TREE holds the installed machine domain (MACHINE_DOC) and the installed
+# qualification domain (QUALIFICATION_DOC, whose groupable codes the store's reader reads at open) beside it;
 # tests/contract-empty holds no domain, for the refusal arm of tests/machine_domain.py
 TEST_CONTRACT_TREE = $(CURDIR)/tests/contract-tree
 TEST_CONTRACT_EMPTY = $(CURDIR)/tests/contract-empty
@@ -182,13 +193,13 @@ TEST_OBJ_EMPTY = $(filter-out src/main.o src/pqdb_load.o,$(OBJ)) src/main-test-e
 PROG_TEST = tests/plugin-hostd-test
 PROG_TEST_EMPTY = tests/plugin-hostd-test-empty
 
-$(TEST_CONTRACT_TREE): $(wildcard contract.d/machine/*) $(QUALIFICATION_DOC)
-	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "$@: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
-	@test -n "$(QUALIFICATION_DOC)" || { echo "$@: no qualification/qualification.json in OMX_CONTRACT_PATH or $(INSTALLED_CONTRACT_DIR): install plugin-qualification-contract" >&2; exit 1; }
+$(TEST_CONTRACT_TREE): $(MACHINE_DOC) $(QUALIFICATION_DOC)
+	$(call need_doc,machine,$(MACHINE_DOC))
+	$(call need_doc,qualification,$(QUALIFICATION_DOC))
 	@test -f "$(CONTRACTDIR)/lv2/lv2.json" || { echo "$@: no $(CONTRACTDIR)/lv2/lv2.json: install plugin-db-contract (the LV2 unit ids a port's unit reads)" >&2; exit 1; }
 	rm -rf $@
-	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(TEST_CONTRACT_TREE) $(PROG)
-	cp -r $(patsubst %/,%,$(dir $(QUALIFICATION_DOC))) $(TEST_CONTRACT_TREE)/
+	mkdir -p $(TEST_CONTRACT_TREE)
+	cp -r $(patsubst %/,%,$(dir $(MACHINE_DOC) $(QUALIFICATION_DOC))) $(TEST_CONTRACT_TREE)/
 	# plugin-db's domain lv2 as installed, whose LV2_UNIT_IDS give a port's unit its standard id (src/lv2.c, #215 M5)
 	mkdir -p $(TEST_CONTRACT_TREE)/lv2 && cp $(CONTRACTDIR)/lv2/lv2.json $(TEST_CONTRACT_TREE)/lv2/
 	# plugin-db's domain plugin-db as installed: a records base older than the store's reader is migrated on open, and
@@ -237,7 +248,7 @@ $(PROTOCOL_LIB):
 endif
 
 # the declared protocol is compiled into every object
-$(OBJ) src/main-test.o src/main-test-empty.o: $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS)
+$(OBJ) src/main-test.o src/main-test-empty.o: $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(FLOOR_ROWS)
 
 # the daemon's --version is the spec's Version: (VERSION above), passed in, never written in src/main.c; a raise
 # rebuilds it. VERSION_DEF is the flag where a recipe runs it, VERSION_DEF_Q inside a double-quoted flag list a test script
@@ -252,7 +263,8 @@ src/main.o src/main-test.o src/main-test-empty.o: packaging/plugin-hostd.spec
 # daemon and the probe are spelled by omx-contract's one writer, <omx-contract/json_write.h> (check-no-json-escape-loop)
 src/machine.o src/json.o src/transforms.o: INCS += $(CONTRACT_CFLAGS)
 
-src/descriptors.o: src/descriptors.h src/describe.h src/json.h src/formats.h src/supervisor.h
+src/descriptors.o: src/added.h src/descriptors.h src/describe.h src/json.h src/formats.h src/supervisor.h
+src/added.o src/descriptions.o: src/added.h
 src/describe.o src/lv2.o: src/pages.h
 
 # meta-rule to generate the object files
@@ -269,10 +281,11 @@ DATADIR = $(PREFIX)/share
 INCLUDEDIR = $(PREFIX)/include
 LIBEXECDIR = $(PREFIX)/libexec
 
-install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_machine_domain install_vocabulary_domains install_tests
+install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_vocabulary_domains install_tests
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROG) $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROBE) $(DESTDIR)$(BINDIR)
+	install -m 755 src/plugin-hostd-jalv $(DESTDIR)$(BINDIR)
 	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd
 	install -m 644 $(PROBE_LOCK) $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/probe-lock.so
 
@@ -291,20 +304,13 @@ install_protocol:
 	sed -e 's,@PREFIX@,$(PREFIX),g' -e 's,@VERSION@,$(VERSION),g' protocol/plugin-hostd.pc.in > $(DESTDIR)$(DATADIR)/pkgconfig/plugin-hostd.pc
 	chmod 644 $(DESTDIR)$(DATADIR)/pkgconfig/plugin-hostd.pc
 
-# the domain machine (contract.d/machine: its document and its catalogs), installed to <contractdir>/machine/ by the
-# domain mode of omx-contract's installer and by nothing else, no copy of ours: plugin-hostd-contract ships it.
-# INSTALL_CONTRACT_DIR (below) names the installer: omx-contract's own when installed, a checkout's otherwise
-.PHONY: install_machine_domain
-install_machine_domain:
-	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_machine_domain: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
-	sh $(INSTALL_CONTRACT_DIR) --domain contract.d/machine $(DESTDIR)$(CONTRACTDIR) $(PROG)
-
-# the domains the vocabulary renders (VOCABULARY_DOMAINS: plugin-hostd/grouping, plugin-hostd/history), installed to
-# <contractdir>/<domain>/ the same way: plugin-hostd-contract ships them, and a reader of the words (plugin-hostd-protocol's
-# clients) reads them there. The format tables of docs/formats.md are omx-clap's domains omx-clap/clap and omx-clap/lv2
-# (owner ruling 2026-12-17), installed by omx-clap-contract: describe reads them there, never from this tree
-# the top-level domains of this tree (installed by install_machine_domain), the ones its MANIFEST.json names
-OWNER_DOMAINS = machine
+# the domains the vocabulary renders (VOCABULARY_DOMAINS: plugin-hostd/grouping, plugin-hostd/history), the only ones this
+# tree declares, installed to <contractdir>/<domain>/ by the domain mode of omx-contract's installer and by nothing else,
+# no copy of ours: plugin-hostd-contract ships them, and a reader of the words (plugin-hostd-protocol's clients) reads
+# them there. INSTALL_CONTRACT_DIR (below) names the installer: omx-contract's own when installed, a checkout's otherwise.
+# The machine and qualification domains are plugin-qualification-contract's; the format tables of docs/formats.md are
+# omx-clap's domains omx-clap/clap and omx-clap/lv2 (owner ruling 2026-12-17), installed by omx-clap-contract: describe
+# reads them there, never from this tree
 .PHONY: install_vocabulary_domains
 install_vocabulary_domains:
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install_vocabulary_domains: no install-contract-dir.sh: install omx-contract-devel 3.22.0 or later, or set INSTALL_CONTRACT_DIR or OMX_CONTRACT_DIR" >&2; exit 1; }
@@ -313,9 +319,10 @@ install_vocabulary_domains:
 # the package plugin-hostd of omx-contract's contract directory, <contractdir>/plugin-hostd/: a MANIFEST.json
 # naming this version and no file (this tree's contract is domains alone: the install script's --owner form), which is
 # also what tells omx-contract's reader that the directory <contractdir>/plugin-hostd/ holds the domains
-# plugin-hostd/<name> and is no domain of its own. The manifest lists the owner's top-level domains (OWNER_DOMAINS): the
-# reader takes a domain name of one segment there, so plugin-hostd/grouping and the other nested domains are not listed.
-# plugin-hostd-contract ships it with the domains, and install-contract installs them too (the machine and vocabulary
+# plugin-hostd/<name> and is no domain of its own. A manifest lists the owner's top-level domains and this tree has none
+# (the reader takes a domain name of one segment there), so --owner is given no domain and its list is empty: the
+# installer writes that only beside the nested domains, which install_vocabulary_domains puts there first.
+# plugin-hostd-contract ships it with the domains, and install-contract installs them too (the vocabulary
 # domains): it is the whole of plugin-hostd-contract, which is what the contract-bootstrap action
 # (Open-Mixer/.github#230) builds alone from it for a sibling's build. contractdir and the
 # install script are omx-contract-devel's; a checkout of omx-contract (OMX_CONTRACT_DIR) stands in for the script when
@@ -325,11 +332,11 @@ CONTRACTDIR = $(or $(shell $(PKG_CONFIG) --variable=contractdir omx-contract 2>/
 INSTALL_CONTRACT_DIR = $(firstword $(wildcard $(shell $(PKG_CONFIG) --variable=datadir omx-contract 2>/dev/null)/install-contract-dir.sh) $(wildcard $(OMX_CONTRACT_DIR)/tools/install-contract-dir.sh))
 
 .PHONY: install-contract
-install-contract: install_machine_domain install_vocabulary_domains
+install-contract: install_vocabulary_domains
 	@test -n "$(INSTALL_CONTRACT_DIR)" || { echo "install-contract: no install-contract-dir.sh: install omx-contract-devel, or set OMX_CONTRACT_DIR to a checkout" >&2; exit 1; }
-	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $(DESTDIR)$(CONTRACTDIR) $(OWNER_DOMAINS)
+	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $(DESTDIR)$(CONTRACTDIR)
 
-# the contract directory as a reader of it sees it: the domains and install-contract into a staging directory, then omx-contract validate
+# the contract directory as a reader of it sees it: install-contract (the domains and the manifest) into a staging directory, then omx-contract validate
 # of the staged package and domains together with the installed contract directory (omx-contract's own tables, omx-clap-core's)
 # and the caller's OMX_CONTRACT_PATH, never this checkout's contract.d (its plugin-hostd/ is a package with no manifest),
 # red on any table the installed schema refuses (#165; tests/format_coverage.py walks the schema for the words, never
@@ -338,7 +345,7 @@ install-contract: install_machine_domain install_vocabulary_domains
 check-contract-dir:
 	@command -v $(OMX_CONTRACT) >/dev/null || { echo "$@: no $(OMX_CONTRACT) command: install omx-contract 3.2.0 or later" >&2; exit 1; }
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
-	$(MAKE) --no-print-directory install_machine_domain install_vocabulary_domains install-contract DESTDIR=$$tmp >/dev/null; \
+	$(MAKE) --no-print-directory install-contract DESTDIR=$$tmp >/dev/null; \
 	OMX_CONTRACT_PATH=$$tmp$(CONTRACTDIR)$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) $(OMX_CONTRACT) validate --installed
 
 # the words of this tree's domains (VOCABULARY_DOMAINS), rendered by omx-contract as the package installs them, beside the packages of
@@ -380,24 +387,23 @@ render-verbs check-rendered:
 	if [ $@ = check-rendered ] && [ "$(RENDERED_COMPARE)" = recorded ] && [ -n "$$recorded" ] && [ "$$renderer" != "$$recorded" ]; then \
 	  echo "$(RENDERED) is rendered with omx-contract $$recorded; $$renderer is installed: not compared"; exit 0; fi; \
 	set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
-	for d in $(OWNER_DOMAINS); do sh $(INSTALL_CONTRACT_DIR) --domain contract.d/$$d $$tmp $(PROG) >/dev/null; done; \
-	sh $(INSTALL_CONTRACT_DIR) --owner $(PROG) $(VERSION) $$tmp $(OWNER_DOMAINS) >/dev/null; \
-	OMX_CONTRACT_PATH=$$tmp$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) \
+	$(MAKE) --no-print-directory install-contract DESTDIR=$$tmp >/dev/null; \
+	OMX_CONTRACT_PATH=$$tmp$(CONTRACTDIR)$(if $(CALLER_CONTRACT_PATH),:$(CALLER_CONTRACT_PATH)):$(CONTRACTDIR) \
 	  $(OMX_CONTRACT) render --target c --package $(PROG) --installed $(foreach d,$(VOCABULARY_DOMAINS),--with-domain contract.d/$(d)) --out include $(if $(filter check-rendered,$@),--check); \
 	if [ $@ = render-verbs ]; then test -n "$$renderer" || { echo "$@: pkg-config names no omx-contract version" >&2; exit 1; }; \
 	  echo "$$renderer" > $(RENDERED_WITH); fi
 
-# the machine domain's codes header (include/plugin-hostd/machine_codes.h) is the render of the items marked x-c-codes
-# (MACHINE_CORE_BANDS, MACHINE_CLOCK_BANDS, MACHINE_FAMILIES; src/machine.h takes its counts and ids from it): validate,
-# fmt --check and render --check
+# the machine domain's codes header (include/plugin-qualification/machine_codes.h) is the render of the items marked
+# x-c-codes (MACHINE_CORE_BANDS, MACHINE_CLOCK_BANDS, MACHINE_FAMILIES; src/machine.h takes its counts and ids from it) of
+# the installed document: validate and render --check
 .PHONY: check-machine-codes
 # (the machine domain, staged alone (the probe domain is plugin-hostd-protocol's): the qualification domain names plugin-hostd-protocol's domain pin, which a
 # directory read alone cannot see; it is validated with the installed contract directory by check-contract-dir and
 # tests/qualification_pin_from.py)
 check-machine-codes:
-	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; cp -r contract.d/machine $$tmp/; \
+	$(call need_doc,machine,$(MACHINE_DOC))
+	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; cp -r $(patsubst %/,%,$(dir $(MACHINE_DOC))) $$tmp/; \
 	$(OMX_CONTRACT) validate --contract-dir $$tmp; \
-	$(OMX_CONTRACT) fmt --check --contract-dir $$tmp; \
 	$(OMX_CONTRACT) render --target c --package machine --contract-dir $$tmp --out include --check
 
 # the machine domain is a valid document, the codes header is its render, and the installed tree opens through the
@@ -530,6 +536,13 @@ check-no-json-escape-loop:
 	python3 tests/no_json_escape_loop.py
 	python3 tests/no_json_escape_loop.py --self-test
 
+# $HOME and $XDG_STATE_HOME are read in src/home.h alone: no other C file of the daemon or its tools reads either, tests a
+# "~" folder by hand or spells the per-user state folder (tests/no_home_read.py, with its --self-test, which plants each
+# shape of copy in a scratch tree and must see it red)
+check-no-home-read:
+	python3 tests/no_home_read.py
+	python3 tests/no_home_read.py --self-test
+
 # An item's x-since is the version of its domain document that added it, never a release of a package or of omx-contract
 # (tests/domain_x_since.py, with its --self-test, which plants each wrong x-since in a scratch copy and must see it red)
 check-domain-x-since:
@@ -539,7 +552,7 @@ check-domain-x-since:
 # No tracked file points into a private repository, issue, branch or path: Open-Mixer/.github's private-refs check, from a
 # checkout of it (OPENMIXER_DOTGITHUB, else the cache clone, $(HOME)/.cache/omx/openmixer-dotgithub); CI runs it through the public-sources-check workflow.
 OPENMIXER_DOTGITHUB ?= $(HOME)/.cache/omx/openmixer-dotgithub
-.PHONY: private-refs check-no-protocol-copy check-no-json-escape-loop check-domain-x-since
+.PHONY: private-refs check-no-protocol-copy check-no-json-escape-loop check-no-home-read check-domain-x-since
 private-refs:
 	$(OPENMIXER_DOTGITHUB)/.github/actions/private-refs-check/check.sh .
 
@@ -558,7 +571,7 @@ FUZZ_BUILD     := build/fuzz
 FUZZ_HARNESSES := command reply
 FUZZ_SAN       := -fsanitize=address,undefined -fno-sanitize-recover=all
 FUZZ_CFLAGS    := -O1 -g -std=c11 -D_GNU_SOURCE -Wall -Wextra -Werror -fno-omit-frame-pointer
-FUZZ_INCS      := -Iinclude -Isrc -Ifuzz $(PROTOCOL_CFLAGS) $(PIN_CFLAGS)
+FUZZ_INCS      := -Iinclude -Isrc -Ifuzz $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(CONTRACT_CFLAGS)
 # what each harness is built from beside its own file: the command harness links the parser and the recorder, the
 # reply harness includes src/relay.c itself
 FUZZ_SRC_command := src/verbs.c src/session.c src/words.c src/pin_words.c src/writer.c src/fsutil.c fuzz/recorder.c
@@ -588,8 +601,36 @@ fuzz-sabotage:
 
 # every check's comment names a one-line change and the seed on which that check aborts, or why it is not a property;
 # each change is applied alone to the plain harness (fuzz/records.sh)
-fuzz-records:
-	FUZZ_BUILD=$(FUZZ_BUILD) FUZZ_CC=$(FUZZ_CC) PROTOCOL_CFLAGS="$(PROTOCOL_CFLAGS)" PROTOCOL_LIBS="$(PROTOCOL_LIBS)" PIN_CFLAGS="$(PIN_CFLAGS)" fuzz/records.sh
+fuzz-records: $(REPLY_WORDS) $(RENDERED)
+	FUZZ_BUILD=$(FUZZ_BUILD) FUZZ_CC=$(FUZZ_CC) FUZZ_SRC_command="$(FUZZ_SRC_command)" PROTOCOL_CFLAGS="$(PROTOCOL_CFLAGS)" PROTOCOL_LIBS="$(PROTOCOL_LIBS)" PIN_CFLAGS="$(PIN_CFLAGS) $(CONTRACT_CFLAGS)" PIN_LIBS="$(PIN_LIBS)" fuzz/records.sh
+
+# every record's text is once on the line it names (fuzz/record-lines.sh): no compiler, so make test holds it, and a
+# change to src/ that moves a recorded line is red in its own pull request, not first at the tag's make fuzz-records
+# (46 of 49 records had gone stale by v0.26.1, fuzz-records red on five tags with nobody reading it)
+test-fuzz-record-lines:
+	sh fuzz/record-lines.sh
+
+# the one list of what the command harness is built from, for a build outside this Makefile (OSS Verify's build.sh)
+print-fuzz-src-command:
+	@echo $(FUZZ_SRC_command)
+
+# every harness links and exits 0 on every seed of its corpus in the ordinary build: $(CC), no libFuzzer, no sanitizer,
+# fuzz/seed-driver.c as its main(). This is what a pull request's make test runs. A call of src/verbs.c the recorder
+# does not answer is a link error here, not first at the tag's fuzz workflow and at OSS Verify's build
+# (theorem-labs/oss-verify#183: sup_add_placed, sup_place, sup_rack_set, sup_rack_get, sup_pins_applied, every tag from
+# v0.22.1 to v0.26.1 red in fuzz.yml with nobody reading it); a seed on which a check fires is red here too. The
+# sanitizers and the mutants stay with make fuzz-run, fuzz-records and fuzz-sabotage.
+FUZZ_SEED_BUILD := build/fuzz-seeds
+test-fuzz-seeds: $(REPLY_WORDS) $(RENDERED)
+	@set -e; mkdir -p $(FUZZ_SEED_BUILD); $(foreach h,$(FUZZ_HARNESSES), \
+	  $(CC) -O1 -g -std=c11 -D_GNU_SOURCE -Werror=implicit-function-declaration $(FUZZ_INCS) -o $(FUZZ_SEED_BUILD)/fuzz_$(h) \
+	      fuzz/fuzz_$(h).c fuzz/seed-driver.c $(FUZZ_SRC_$(h)) -pthread $(PIN_LIBS) $(PROTOCOL_LIBS); \
+	  seeds=$$(find $(CURDIR)/fuzz/corpus/$(h) -type f | sort); \
+	  [ -n "$$seeds" ] || { echo "test-fuzz-seeds: RED -- fuzz_$(h) has no seed"; exit 1; }; \
+	  (cd $(FUZZ_SEED_BUILD) && ./fuzz_$(h) $$seeds) >$(FUZZ_SEED_BUILD)/$(h).log 2>&1 || \
+	      { cat $(FUZZ_SEED_BUILD)/$(h).log; echo "test-fuzz-seeds: RED -- fuzz_$(h) did not exit 0 on every seed"; exit 1; }; \
+	  echo "fuzz_$(h): $$(tail -1 $(FUZZ_SEED_BUILD)/$(h).log)";)
+	@echo "ok   every fuzz harness links and exits 0 on every seed of its corpus"
 
 # the coverage witness: the same harnesses without sanitizers, instrumented for llvm-cov, each run once over its seed
 # corpus (-runs=0 executes the corpus and nothing else); the llvm-cov and llvm-profdata of FUZZ_CC's own LLVM
@@ -622,11 +663,11 @@ fuzz-corpus-check:
 	@set -e; tmp=$$(mktemp -d); trap 'rm -rf $$tmp' EXIT; \
 	PROTOCOL_JSON=$(PROTOCOL_JSON) MODHOST_JSON=$(MODHOST_JSON) python3 fuzz/gen_corpus.py $$tmp; diff -r $$tmp fuzz/corpus; echo "the seed corpus is current"
 
-.PHONY: fuzz fuzz-run fuzz-sabotage fuzz-records fuzz-coverage fuzz-corpus fuzz-corpus-check
+.PHONY: fuzz fuzz-run fuzz-sabotage fuzz-records fuzz-coverage fuzz-corpus fuzz-corpus-check print-fuzz-src-command test-fuzz-seeds test-fuzz-record-lines
 
 # clean rule
 clean:
-	@rm -f src/*.o $(REPLY_WORDS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
+	@rm -f src/*.o $(REPLY_WORDS) $(FLOOR_ROWS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
 	@rm -rf build $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs $(STORE_TESTS_BUILD)
 
 # the daemon against workers that are not plugin hosts at all (tests/fake-host speaks the same protocol and can be
@@ -650,7 +691,7 @@ test-no-sha256-copy:
 TEST_WORDS = test-plugin-db-words-home test-format-coverage test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-schema-ids test-install-schemas
 # TEST_SOAK: the socket soak, the allocation sweeps and the timing under load
 TEST_SOAK = test-socket test-alloc test-alloc-sweep test-timing-load
-TEST_ALL = test-plugin-db-words-home test-bounded-install test-pi-chain-on-debs test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-no-reader-build-dep check-tests-package check-ci-guards check-sabotage-fixtures test-socket check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat check-identity test-verbs-contract
+TEST_ALL = test-plugin-db-words-home test-bounded-install test-pi-chain-on-debs test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-fuzz-seeds test-fuzz-record-lines test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-jalv-front test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-no-home-read check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-no-reader-build-dep check-tests-package check-ci-guards check-sabotage-fixtures check-sabotage-texts test-socket check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat check-identity test-verbs-contract
 test: $(TEST_ALL)
 .PHONY: test-verbs-contract print-test-words print-test-soak print-test-rest
 test-verbs-contract:
@@ -671,6 +712,20 @@ test-bounded-install:
 .PHONY: test-pi-chain-on-debs
 test-pi-chain-on-debs:
 	python3 tests/pi_chain_on_debs_test.py
+
+# the spike engine's patch comes from this repository's history, never a forge URL (the zynthian-chain job's fetch step)
+.PHONY: test-spike-engine
+test-spike-engine:
+	python3 tests/spike_engine_test.py
+TEST_ALL += test-spike-engine
+
+# ci.yml's rpm job reads what the spec declares: the devel file list is %files devel, the clean root's rpms hold every
+# same-build sibling a subpackage Requires (twice on 2026-12-17 the spec moved and the job's lists did not)
+.PHONY: test-rpm-job-lists
+test-rpm-job-lists:
+	python3 tests/rpm_job_lists.py --self-test
+	python3 tests/rpm_job_lists.py
+TEST_ALL += test-rpm-job-lists
 
 .PHONY: test-protocol-lib
 test-protocol-lib:
@@ -832,7 +887,7 @@ test-planner: $(PLANNER_TEST) $(QUALCOST_TEST)
 
 # the fixtures are tests/qual_fixture.py's, read by the reader of the test builds (PQDB_TEST_SONAME: the double, or the
 # real reader in plugin-qualification-db's CI) through src/pqdb_load.c, as the daemon reads the store; the word check of
-# the unknown-word arm reads this checkout's machine domain, installed as the loader reads it
+# the unknown-word arm reads the installed domains, as the test contract tree holds them
 $(QUALCOST_TEST): tests/qualcost_test.c tests/qual_fixture.py src/qualcost.c src/qualcost.h src/pqdb_load.c src/json.c src/json.h include/plugin-hostd/pqdb.h $(PQDB_DOUBLE) $(PROTOCOL_HEADERS) $(RENDERED) $(TEST_CONTRACT_TREE)
 	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror $(PQDB_TEST_DEF) \
 	    -DQUAL_FIXTURE='"$(abspath tests/qual_fixture.py)"' \
@@ -863,17 +918,17 @@ test-relay: $(RELAY_TEST) $(RELAY_SEQ_TEST)
 	./$(RELAY_TEST)
 	./$(RELAY_SEQ_TEST)
 
-# the relay under the seq extension: built into the test itself, which reads one ended gesture as one numbered line
+# the relay under the seq extension, and with a controller that reads nothing, is gone or is late: built into the test itself
 $(RELAY_SEQ_TEST): tests/relay_seq_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_seq_test.c -pthread $(PIN_LIBS)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_seq_test.c -pthread $(PIN_LIBS)
 
 $(RELAY_TEST): tests/relay_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -Drealloc=relay_test_realloc -c -o tests/relay-test-relay.o src/relay.c
+	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -Drealloc=relay_test_realloc -c -o tests/relay-test-relay.o src/relay.c
 	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_test.c tests/relay-test-relay.o -pthread $(PIN_LIBS)
 # the whole daemon when memory runs out: built with every allocation of its own sources going through tests/alloc_fail.c,
 # and the scenario of tests/alloc_sweep.py run with each allocation refused in turn
 ALLOC_SWEEP_DAEMON = tests/plugin-hostd-alloc-fail
-$(ALLOC_SWEEP_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/alloc_fail.c tests/alloc_fail.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(PROTOCOL_LIB)
+$(ALLOC_SWEEP_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/alloc_fail.c tests/alloc_fail.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(FLOOR_ROWS) $(PROTOCOL_LIB)
 	mkdir -p tests/alloc-fail-objs
 	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(VERSION_DEF) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE $(PQDB_TEST_DEF) -include tests/alloc_fail.h -c -o tests/alloc-fail-objs/$$(basename $$f .c).o $$f || exit 1; done
 	$(CC) $(CFLAGS) -c -o tests/alloc-fail-objs/alloc_fail.o tests/alloc_fail.c
@@ -881,7 +936,7 @@ $(ALLOC_SWEEP_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/alloc_fail.c tests/all
 
 # a refused plan over a longer one: the daemon's joint world cannot be built, and a pointer array ends against a guard page
 PLAN_REFUSED_DAEMON = tests/plugin-hostd-plan-refused
-$(PLAN_REFUSED_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/world_refuse.c tests/guard_calloc.c tests/guard_calloc.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(PROTOCOL_LIB)
+$(PLAN_REFUSED_DAEMON): $(TEST_CONTRACT_TREE) $(SRC) tests/world_refuse.c tests/guard_calloc.c tests/guard_calloc.h $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED) $(REPLY_WORDS) $(FLOOR_ROWS) $(PROTOCOL_LIB)
 	mkdir -p tests/plan-refused-objs
 	for f in $(SRC); do $(CC) $(CFLAGS) $(INCS) $(VERSION_DEF) $(CONTRACT_CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE $(PQDB_TEST_DEF) -include tests/guard_calloc.h -c -o tests/plan-refused-objs/$$(basename $$f .c).o $$f || exit 1; done
 	$(CC) $(CFLAGS) -c -o tests/plan-refused-objs/guard_calloc.o tests/guard_calloc.c
@@ -907,7 +962,7 @@ test-alloc: $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) $(VERBS_ALLOC_TEST)
 	./$(VERBS_ALLOC_TEST)
 
 $(GESTURE_ALLOC_TEST): tests/gesture_alloc_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -o $@ tests/gesture_alloc_test.c -pthread $(PIN_LIBS)
+	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(CONTRACT_CFLAGS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -o $@ tests/gesture_alloc_test.c -pthread $(PIN_LIBS)
 
 $(LV2_ALLOC_TEST): tests/lv2_alloc_test.c src/lv2.c src/formats.h src/domain_words.c src/domain_words.h
 	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -Dasprintf=alloc_test_asprintf -c -o tests/lv2-alloc-lv2.o src/lv2.c
@@ -1082,6 +1137,18 @@ lv2-adapter-e2e: $(PROG_TEST) tests/stress.clap tests/jack_levels $(LV2_FIXTURE)
 $(LV2_FIXTURE): tests/lv2_fixture.c
 	$(CC) $(shell $(PKG_CONFIG) --cflags lv2) $(CFLAGS) -Werror -shared -o $@ $<
 
+# plugin-hostd-jalv against jalv's options, commands and lines, over the test daemon and the stand-in worker: no JACK
+# server. It needs python3-lilv, as the program does
+.PHONY: test-jalv-front test-jalv-front-jack
+test-jalv-front: $(PROG_TEST) $(FAKE) $(LV2_FIXTURE)
+	PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/jalv_front_test.py
+
+# the presets plugin-hostd-jalv saves and loads, with a real omx-clap-host (OMX_CLAP_HOST) over jack in a PipeWire of its
+# own: read back by itself, by another run of it, by lilv and, where it is installed, by jalv
+test-jalv-front-jack: $(PROG_TEST) tests/stress.clap tests/jack_levels $(LV2_FIXTURE)
+	JACK_E2E_PY=jalv_front_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
+
 # the protocol's scenario corpus, the runner every host is tested with
 tests/host_scenarios: $(PROTOCOL_RUNNER) $(PROTOCOL_LIB)
 	$(CC) $(INCS) $(CFLAGS) -Werror -o $@ $< $(PROTOCOL_LIBS) -lpthread $(PIN_LIBS)
@@ -1145,9 +1212,10 @@ check-no-test-seam: $(BIN)
 check-no-reader-build-dep:
 	python3 tests/no_reader_build_dep.py
 
-# no dependency carries a typed version: the spec and debian/control name packages only, and a relation that must exist
-# is generated (soname dependencies, ${shlibs:Depends}, = %{version}-%{release} between this spec's own packages).
-# Open-Mixer/.github's deps-render refuses any ceiling (CI runs it as that action): locally name a checkout of it,
+# a dependency's version is declared once, in packaging/deps.txt: a package the daemon must not run beside an older one of
+# (src/floors.c refuses to start) or a third party's API fact. Every other relation names the package only, or is
+# generated (soname dependencies, ${shlibs:Depends}, = %{version}-%{release} between this spec's own packages).
+# Open-Mixer/.github's deps-render holds the spec and debian/control to that file and refuses any ceiling (CI runs it as that action): locally name a checkout of it,
 # make deps-check DOTGITHUB=<dir>
 DOTGITHUB ?=
 .PHONY: deps-check
@@ -1191,16 +1259,15 @@ test-install-schemas: all
 	echo "install carries the probe's schema and no preset schema"
 
 # The contract ratchet (omx-contract's omx-contract-ratchet, docs/contract-ratchet.md there; never a copy here): every
-# exported C function a change touches carries a doc comment with PRE: and POST: lines and checks its PRE (assert, or
-# <omx-contract/check.h>'s OMXC_PRE; OMXC_RT_PRE on the audio thread, compiled out under NDEBUG), and every public
-# Python function its docstring with both lines. Judged against the merge base with origin/devel (CONTRACT_BASE names
-# another); only touched functions, never old code.
+# function of the tree a change touches, in C and Python, internal ones too, carries a doc comment or docstring with PRE: and
+# POST: lines and checks both (<omx-contract/check.h>'s OMXC_PRE and OMXC_POST; the OMXC_RT_ forms on the audio thread,
+# compiled out under NDEBUG), and a struct that keeps state its @invariant. Judged against the merge base with origin/devel
+# (CONTRACT_BASE names another); only what a change touches, never old code.
 OMX_CONTRACT_RATCHET ?= omx-contract-ratchet
 .PHONY: contract-ratchet
 contract-ratchet:
-	$(OMX_CONTRACT_RATCHET) --self-test c py
-	$(OMX_CONTRACT_RATCHET) c . --src src --src include
-	$(OMX_CONTRACT_RATCHET) py . --src tools
+	$(OMX_CONTRACT_RATCHET) --self-test
+	$(OMX_CONTRACT_RATCHET) .
 
 # the C documentation gate is doxygen (tools/Doxyfile over the headers): a warning that tools/doxygen.baseline does not
 # list fails, and so does a listed one that is gone; the baseline only shrinks. Needs doxygen.
@@ -1248,6 +1315,12 @@ check-ci-guards:
 .PHONY: check-sabotage-fixtures
 check-sabotage-fixtures:
 	python3 tests/sabotage_fixtures.py
+
+# every arm of make sabotage still finds the text it breaks, without a build (tests/sabotage_texts.py): the arms themselves
+# run in the release CI only
+.PHONY: check-sabotage-texts
+check-sabotage-texts:
+	python3 tests/sabotage_texts.py
 
 # the probe output's words shared with omx-contract are the contract's: each enum the template takes from it matches the
 # installed omx-vocabulary.schema.json, and the template types none of the contract's lists by hand

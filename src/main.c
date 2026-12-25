@@ -20,12 +20,14 @@
 
 #include <getopt.h>
 #include <limits.h>
+#include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/errors.h>
 #include <plugin-hostd-protocol/socket.h>
 #include <plugin-hostd-protocol/utils.h>
@@ -35,10 +37,13 @@
 #include "descriptions.h"
 #include "descriptions_open.h"
 #include "descriptors.h"
+#include "floors.h"
 #include "formats.h"
 #include "history.h"
+#include "home.h"
 #include "machine.h"
 #include "pins.h"
+#include "proc.h"
 #include "qualcost.h"
 #include "relay.h"
 #include "session.h"
@@ -61,6 +66,10 @@
 
 static volatile int running;
 static conf_t g_conf;
+/* the command port, which the protocol's serving loop accepts from (socket_adopt); the daemon waits on it itself, so its own
+ * work goes on while no controller is connected */
+static int g_commands = -1;
+static int64_t g_command_at;    /* when the last command ended (proc_now_ms) */
 
 #ifdef OMX_QUALIFICATION_TEST_STORE
 /* The test build's seam for the qualification store (the Makefile's PROG_TEST and the other test builds of the daemon, never
@@ -166,12 +175,32 @@ static int history_start(const conf_t *conf)
     return 0;
 }
 
+/** reads the files of one plugin whose add was answered, when no command came for a tick or it has waited long enough: a tick
+ * reads for one add, so a command that comes meanwhile waits for one at most.
+ * PRE: none.
+ * POST: none: what is left waits for the next tick. */
+static void added_tick(void)
+{
+    int quiet = proc_now_ms() - g_command_at >= g_conf.idle_ms;
+
+    OMXC_PRE(g_conf.idle_ms >= 0);
+    /* the scan first: the ask of an add waits for it */
+    if (!descriptors_settle(quiet))
+        descriptions_settle(quiet);
+    OMXC_POST(g_command_at <= proc_now_ms());
+}
+
+/** One tick of the daemon's own work: it runs while no command is being answered.
+ * PRE: the daemon is initialised.
+ * POST: none: on quit `running` is 0 and every write that was handed over has landed. */
 static void idle_cb(void)
 {
+    OMXC_PRE(g_conf.idle_ms >= 0);
     /* the writes that ended since the last tick, then the answers that waited for them */
     writer_poll();
     verbs_flush();
     sup_tick();
+    added_tick();
     descriptors_tick();
     descriptions_tick();
     if (g_quitting)
@@ -182,13 +211,37 @@ static void idle_cb(void)
         running = 0;
         socket_finish();
     }
+    OMXC_POST(!g_quitting || !running);
 }
 
-/* the first command of a controller waits for it to open the feedback port too, as mod-host's does */
+/** The first command of a controller waits for it to open the feedback port too, as mod-host's does; every other goes on at
+ * once.
+ * PRE: msg is not NULL.
+ * POST: none: the command is answered by verbs.h's rules, and the time it ended is kept for added_tick. */
 static void receive(msg_t *msg)
 {
-    relay_await_controller(&running);
+    OMXC_PRE(msg != NULL);
+    relay_await_controller(msg->sender_id, g_conf.idle_ms, &running, idle_cb);
     verbs_receive(msg);
+    g_command_at = proc_now_ms();
+}
+
+/** Waits until a controller has connected to the command port; meanwhile the daemon reaps, respawns and checkpoints as it does
+ * under a controller: the sound goes on without one.
+ * PRE: the command port is open.
+ * POST: 1 with a connection to accept, 0 when the daemon ends. */
+static int wait_for_controller(void)
+{
+    struct pollfd port = { g_commands, POLLIN, 0 };
+
+    OMXC_PRE(g_commands >= 0);
+    while (running && port.revents == 0)
+    {
+        idle_cb();
+        poll(&port, 1, g_conf.idle_ms);
+    }
+    OMXC_POST(!running || port.revents != 0);
+    return running;
 }
 
 static void term_signal(int sig)
@@ -227,11 +280,15 @@ static int print_pin_files(const char *uri)
     return rc == SUCCESS ? EXIT_SUCCESS : EXIT_FAILURE;
 }
 
-/* a ':'-separated list as the daemon reads it, each "~" or "~/..." entry under $HOME as first use expands it */
+/** a ':'-separated list as the daemon reads it, each "~" or "~/..." entry under $HOME as first use expands it
+ * (home_entry), on one line of stdout; empty entries dropped.
+ * PRE: none (a NULL list prints an empty line).
+ * POST: one line written, its entries in the list's order. */
 static void print_list(const char *list)
 {
-    const char *c = list, *home = getenv("HOME");
-    int first = 1;
+    const char *c = list;
+    char dir[PATH_MAX];
+    int first = 1, entries = 0;
 
     while (c && *c)
     {
@@ -241,17 +298,19 @@ static void print_list(const char *list)
         {
             if (!first)
                 putchar(':');
-            if (c[0] == '~' && (n == 1 || c[1] == '/') && home && *home)
-                printf("%s%.*s", home, (int)n - 1, c + 1);
+            if (home_entry(dir, sizeof(dir), c, n) >= 0)
+                fputs(dir, stdout);
             else
                 printf("%.*s", (int)n, c);
             first = 0;
+            entries++;
         }
         c += n;
         if (*c == ':')
             c++;
     }
     putchar('\n');
+    OMXC_POST(entries == 0 || !first);
 }
 
 /* --search-path (plugin-qualification#9): the directories the daemon searches with these settings, from the code it searches
@@ -280,6 +339,10 @@ static int print_search_path(const conf_t *conf, const char *lv2_path)
     return EXIT_SUCCESS;
 }
 
+/** The daemon: its options, the checks that may refuse the start, then the controller's connections until a signal ends it.
+ * PRE: argv holds argc arguments and a NULL after them, the program's name first.
+ * POST: 0 after a run a signal ended or an option that only prints; else the refusal is on stderr and the status is not
+ * 0. */
 int main(int argc, char **argv)
 {
     static const struct option long_options[] = {
@@ -304,6 +367,7 @@ int main(int argc, char **argv)
     char default_config[4096];
     struct sigaction sig;
 
+    OMXC_PRE(argc > 0 && argv != NULL && argv[argc] == NULL);
     conf_defaults(&g_conf);
     /* plugin-db's domain lv2 gives an LV2 port's unit its standard id: the installed contract directory, or the test
      * build's (OMX_CONTRACTDIR, as for the machine domain) */
@@ -429,6 +493,9 @@ int main(int argc, char **argv)
         return print_search_path(&g_conf, lv2_path);
     if (pin_files)
         return print_pin_files(pin_files);
+    /* beside a package older than this daemon needs it does not start: no store, no port, no worker (floors.h) */
+    if ((opt = floors_check()) != 0)
+        return opt;
     /* the directories of what an add gathers are made, or the daemon does not start: never a silent fallback */
 #ifdef OMX_QUALIFICATION_TEST_STORE
     qualcost_use_opener(open_test_store);
@@ -454,8 +521,9 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     /* the feedback port is the relay's: the daemon's events and the workers' lines go out on it through one writer.
      * Both return once the port listens, and a port that cannot is a daemon that does not start. */
-    if (socket_set_bind_address(g_conf.bind_address) != 0 ||
-        socket_start(socket_port, 0, SOCKET_MSG_BUFFER_SIZE) < 0 || relay_start(feedback_port, g_conf.bind_address) < 0)
+    g_commands = relay_listen(socket_port, g_conf.bind_address, "command port");
+    if (g_commands < 0 || socket_adopt(g_commands, -1, SOCKET_MSG_BUFFER_SIZE) != 0 ||
+        relay_start(feedback_port, g_conf.bind_address) < 0)
         return EXIT_FAILURE;
     relay_set_prefix(session_feedback_prefix);
     socket_set_receive_cb(receive);
@@ -474,7 +542,7 @@ int main(int argc, char **argv)
     printf("%s\n", PHD_READY_LINE);
     fflush(stdout);
 
-    while (running)
+    while (wait_for_controller())
     {
         socket_run(0);
         /* the answers of a controller that is gone go to nobody; its writes still land */
@@ -492,8 +560,10 @@ int main(int argc, char **argv)
     descriptions_finish();
     descriptors_finish();
     sup_finish();
+    qualcost_finish();
     history_finish();
     writer_finish();
     relay_finish();
+    OMXC_POST(!running);
     return 0;
 }

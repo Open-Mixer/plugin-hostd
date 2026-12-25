@@ -11,11 +11,15 @@
 #include <string.h>
 #include <unistd.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/surface.h>
 
 #include "qualcost.h"
 
 static int (*g_opener)(pqdb **db, pqdb_error *err);
+
+/* the store qualcost_store keeps open, NULL for none */
+static pqdb *g_store;
 
 pqdb_scope qualcost_scope(void)
 {
@@ -62,6 +66,29 @@ void qualcost_close(pqdb *db)
 {
     if (db)
         pqdb_close(db);
+}
+
+/* PRE: none. POST: the store as its file is now, NULL when that cannot be opened; one whose file did not change is not
+ * opened again. */
+pqdb *qualcost_store(void)
+{
+    pqdb *kept = pqdb_changed(g_store) ? NULL : g_store;
+
+    if (!kept)
+    {
+        qualcost_finish();
+        g_store = qualcost_open();
+    }
+    OMXC_POST(!kept || g_store == kept);
+    return g_store;
+}
+
+/* PRE: none. POST: no store is kept. */
+void qualcost_finish(void)
+{
+    qualcost_close(g_store);
+    g_store = NULL;
+    OMXC_POST(g_store == NULL);
 }
 
 /* the id with each %XX escape of an IRI replaced by its byte, by the protocol's phd_pin_path_decode: LV2 URIs reach the

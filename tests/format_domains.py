@@ -8,7 +8,8 @@
 #   a. each domain is a header ($id, info.x-owner omx-clap) over its one item OMX_CLAP_<F>_MAP, x-kind map,
 #      x-format the format, a oneOf of one row per source field, const = title = the field, x-code its place; its rows, in
 #      the data form, are those of ca2bd900's sheet as 63fe294b's naming standard renamed them, byte for byte (their
-#      sha256, canonical), but the M5 rows
+#      sha256, canonical), but the M5 rows and the rows added since (ADDED), each of which, where the installed table
+#      has it, is exactly the row ADDED states
 #   b. the M5 rows (a unit lookup; an LV2 designation lookup, param:* and lv2:enabled) write the same word through
 #      unit-id or designation-meaning and carry no values: the pair is the owner's published mapping
 #   c. one owner per file: data/formats and contract.d/plugin-hostd/<f> are gone, and `make install-contract` into a
@@ -44,6 +45,9 @@ M5 = {"clap": {"omx_clap_param_contract_entry.unit": "unit-id"},
                    "param:resonance", "param:threshold", "param:wetDryRatio")]
                   + [("units:" + u, "unit-id") for u in ("bpm", "cent", "coef", "db", "degree", "frame", "hz", "midiNote", "min",
                                                          "ms", "oct", "pc", "s", "semitone12TET", "unit")])}
+# rows a table gained after ca2bd900, each as its data form must read: kept out of the digest, held to this form instead
+ADDED = {"clap": {},
+         "lv2": {"rdfs:range": {"from": "https://www.w3.org/TR/rdf-schema/#ch_range", "extension": True}}}
 fails = 0
 
 
@@ -78,9 +82,13 @@ for fmt, (count, nm5, want) in GOLDEN.items():
     check(all(m.get("const") == m.get("title") and m.get("x-code") == i for i, m in enumerate(ones)),
           "%s: each row's const and title its field, x-code its place" % fmt)
     rows = {k: dict(r) for k, r in format_tables.rows(doc, fmt).items()}
-    rest = {k: r for k, r in rows.items() if k not in M5[fmt]}
-    check(len(rows) == count and len(rows) - len(rest) == nm5 and digest(rest) == want,
-          "%s: its %d rows less the %d M5 rows are those of ca2bd900 as 63fe294b named them (%d, %s)" % (fmt, count, nm5, len(rows), digest(rest)[:12]))
+    added = {k: r for k, r in ADDED[fmt].items() if k in rows}
+    rest = {k: r for k, r in rows.items() if k not in M5[fmt] and k not in added}
+    check(len(rows) == count + len(added) and len(rows) - len(added) - len(rest) == nm5 and digest(rest) == want,
+          "%s: its %d rows less the %d M5 rows and the %d added are those of ca2bd900 as 63fe294b named them (%d, %s)"
+          % (fmt, count, nm5, len(added), len(rows), digest(rest)[:12]))
+    wrong = sorted(k for k, r in added.items() if rows[k] != r)
+    check(not wrong, "%s: each row added since ca2bd900 is the row ADDED states (%s)" % (fmt, ", ".join(wrong) or "all"))
     bad = [k for k, tr in M5[fmt].items()
            if (rows.get(k, {}).get("word") or {}).get("transform") != tr or "values" in (rows.get(k, {}).get("word") or {})]
     check(not bad, "%s: the M5 rows read the owner's mapping (unit-id, designation-meaning) and carry no values (%s)"

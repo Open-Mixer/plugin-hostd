@@ -21,21 +21,28 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/utils.h>
 
 #include "words.h"
 
+/** @brief cuts a line into its words, in place; words.h says how
+ * PRE: line and tok are not NULL.
+ * POST: at most max words, or -1.
+ */
 int words_read(char *line, char **tok, int max)
 {
     char *p, **list;
     int n = 0, quote = 0;
 
+    OMXC_PRE(line != NULL && tok != NULL);
     while (*line == ' ' || *line == '\t' || *line == '\r' || *line == '\n')
         line++;
-    /* blanks outside quotes are spaces, which the protocol's reader splits at; inside quotes they are the word's own */
+    /* blanks outside quotes are spaces, which the protocol's reader splits at; inside quotes they are the word's own. An
+     * escape is the reader's: \" anywhere, and \\ inside quotes, whose second backslash escapes nothing */
     for (p = line; *p; p++)
     {
-        if (*p == '\\' && p[1] == '"')
+        if (*p == '\\' && (p[1] == '"' || (quote && p[1] == '\\')))
             p++;
         else if (*p == '"')
             quote = !quote;
@@ -50,38 +57,40 @@ int words_read(char *line, char **tok, int max)
     for (n = 0; list[n] && n < max; n++)
         tok[n] = list[n];
     free(list);
+    OMXC_POST(n <= max || n == 0);
     return n;
 }
 
+/** @brief whether a word has to be quoted to be read back as one; words.h says when
+ * PRE: word is not NULL.
+ * POST: 1 for the empty word.
+ */
 int words_need_quotes(const char *word)
 {
-    return !*word || strpbrk(word, " \t\r\n\"") != NULL;
+    int need;
+
+    OMXC_PRE(word != NULL);
+    need = !*word || strpbrk(word, " \t\r\n\"") != NULL;
+    OMXC_POST(*word || need);
+    return need;
 }
 
+/** @brief a word as it is written in a line: itself, or the protocol's quoted word (phd_word_quoted) when it needs quotes
+ * PRE: word is not NULL; buf is not NULL unless size is 0.
+ * POST: a return below size is the length of the word in buf; else buf holds the empty string.
+ */
 size_t words_write(const char *word, char *buf, size_t size)
 {
-    size_t need = 0, used = 0;
-    const char *p;
-    int quoted = words_need_quotes(word);
+    size_t need;
 
-    if (quoted)
-        need++;
-    for (p = word; *p; p++)
-        need += (quoted && *p == '"') ? 2 : 1;
-    if (quoted)
-        need++;
-    if (!size)
-        return need;
-    if (quoted && used + 1 < size)
-        buf[used++] = '"';
-    for (p = word; *p && used + 1 < size; p++)
-    {
-        if (quoted && *p == '"' && used + 2 < size)
-            buf[used++] = '\\';
-        buf[used++] = *p;
-    }
-    if (quoted && used + 1 < size)
-        buf[used++] = '"';
-    buf[used] = '\0';
+    OMXC_PRE(word != NULL && (buf != NULL || size == 0));
+    if (words_need_quotes(word))
+        return phd_word_quoted(buf, size, word);
+    need = strlen(word);
+    if (need < size)
+        memcpy(buf, word, need + 1);
+    else if (size)
+        buf[0] = '\0';
+    OMXC_POST(!size || strlen(buf) == (need < size ? need : 0));
     return need;
 }

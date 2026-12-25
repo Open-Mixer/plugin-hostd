@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # plugin-hostd against workers that are not plugin hosts (tests/fake-host). No jack, no plugin: the daemon's own
 # behaviour, over the wire, the way a controller sees it. tests/jack_e2e.sh runs the real workers.
-import errno, json, os, re, resource, shutil, signal, struct, subprocess, sys, tempfile, time
+import errno, json, os, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -266,7 +266,7 @@ def a_curve_binding_reaches_only_its_worker_and_is_replayed_into_a_respawn_as_th
         # a 32-band binding in three lines, as a controller sends one that does not fit a line
         thirds = []
         for k in range(3):
-            terms = " ".join("band_freq.%d=f%d:Hz band_gain.%d=g%d:dB band_q.%d=q%d band_type.%d=t%d@bell|lowshelf" % ((b,) * 8)
+            terms = " ".join("band_freq.%d=f%d:Hz band_gain.%d=g%d:dB band_q.%d=q%d band_type.%d=t%d@peaking|lowShelf" % ((b,) * 8)
                              for b in range(k * 11, min(32, (k + 1) * 11)))
             thirds.append("curve_bind 1 0 eq_response eq " + terms)
             d.expect(thirds[-1], "resp 0")
@@ -585,6 +585,26 @@ def preset_show_counts_a_quoted_uri_as_one_word_and_answers_it_as_mod_host():
 
 
 @test
+def a_client_name_with_a_space_reaches_the_worker_as_one_word():
+    """the JACK client a worker makes has the whole name, at the add and at the add after a crash (#102); a name that
+    needs no quotes goes as it came"""
+    log = harness.scratch_path("plugin-hostd-log.")
+    d = daemon(env={"FAKE_LOG": log})
+    try:
+        d.expect('add clap:fake#a 0 own "a client \\"x\\""', "resp 0")
+        d.expect("add clap:fake#b 1 own plain", "resp 1")
+        os.kill(d.holder(0)[1]["pid"], signal.SIGKILL)
+        want = 'add clap:fake#a 0 "a client \\"x\\""'
+        wait_for(lambda: sent_to(log).count(want) == 2, "the add of a restarted worker: %s" % sent_to(log), timeout=20)
+        adds = [line for line in sent_to(log) if line.startswith("add ")]
+        check(sorted(set(adds)) == [want, "add clap:fake#b 1 plain"], "each name is one word: %s" % adds)
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
 def remove_all_and_quit():
     d = daemon()
     try:
@@ -631,9 +651,14 @@ def an_idle_tick_asks_no_worker_whether_it_died_while_no_child_has_exited():
         f.write(b"\0" * 24)
     d = daemon(env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
     try:
+        mark0 = d.mark()
         for i in range(1, 25):
             d.expect("add clap:fake#idle%d %d" % (i, i), "resp %d" % i)
-        time.sleep(0.5)
+        # the count starts once every worker is up and the start-up's own feedback has gone quiet: a worker still starting
+        # is one the tick rightly asks about (#130: red on a loaded host, green on a rerun, with a half-second pause here)
+        for i in range(1, 25):
+            d.wait_up(i)
+        d.settle(mark0)
 
         def read():
             with open(counter, "rb") as f:
@@ -863,6 +888,67 @@ def instance_without_state_replays_from_verbs_alone():
         d.expect("param_get 0 gain", "resp 0 0.6000")
     finally:
         d.close()
+
+
+def refused_save_daemon(log, flag):
+    """instances 0 and 1 in one worker with a checkpoint of each, then a setting of each after it while the worker
+    refuses to save instance 0 (the file flag): returned once the worker answered that save"""
+    d = daemon(conf={"checkpoint_ms": 300}, env={"FAKE_LOG": log, "FAKE_REFUSE_SAVE": flag})
+    ckpt = os.path.join(d.tmp, "plugin-hostd", str(d.proc.pid), "ckpt")
+    make_pool(d, (0, 1))
+    for i in (0, 1):
+        d.expect("param_set %d gain 0.1000" % i, "resp 0")
+    wait_for(lambda: all(os.path.exists(os.path.join(ckpt, "effect_%d.fakestate" % i)) for i in (0, 1)), "a checkpoint of each")
+    pid = d.holder(0)[1]["pid"]
+    time.sleep(0.8)   # nothing is dirty now
+    with open(flag, "w") as f:
+        f.write("0")
+    seen = sent_to(log, pid).count("state_save " + ckpt)
+    for i in (0, 1):
+        d.expect("param_set %d gain 0.7000" % i, "resp 0")
+    wait_for(lambda: sent_to(log, pid).count("state_save " + ckpt) > seen or None, "a checkpoint after the settings")
+    d.expect("param_get 0 gain", "resp 0 0.7000")   # and it was answered
+    return d
+
+
+@test
+def a_checkpoint_the_worker_refused_loses_no_setting_of_a_respawned_instance():
+    """the worker's answer to the checkpoint's state_save counts: a refused one leaves the file of the checkpoint before,
+    and the settings made since are replayed over it; those of an instance it did save are in its file"""
+    log, flag = harness.scratch_path("plugin-hostd-fake-log."), harness.scratch_path("plugin-hostd-refuse-save.")
+    d = refused_save_daemon(log, flag)
+    try:
+        mark = d.mark()
+        os.kill(d.holder(0)[1]["pid"], signal.SIGKILL)
+        for i in (0, 1):
+            d.wait_event("instance_restored %d " % i, since=mark)
+        for i in (0, 1):
+            d.expect("param_get %d gain" % i, "resp 0 0.7000")
+        sent = [c for i in (0, 1) for c in sent_to(log, d.holder(i)[1]["pid"]) if c.startswith("param_set ")]
+        check(set(sent) == {"param_set 0 gain 0.7000"}, "the instance that was saved needs no replay of its settings: %s" % sent)
+    finally:
+        d.close()
+        for f in (log, flag):
+            if os.path.exists(f):
+                os.unlink(f)
+
+
+@test
+def a_checkpoint_the_worker_refused_loses_no_setting_of_an_instance_that_moves():
+    """the same for a move, which saves the instance in the worker it leaves and loads it in the one it joins"""
+    log, flag = harness.scratch_path("plugin-hostd-fake-log."), harness.scratch_path("plugin-hostd-refuse-save.")
+    d = refused_save_daemon(log, flag)
+    try:
+        was = d.holder(0)[1]["pid"]
+        d.ok("place 0 own")
+        wait_for(lambda: d.holder(0)[1]["pid"] not in (was, 0) and d.holder(0)[1]["state"] == "up" or None, "the instance in its own worker")
+        for i in (0, 1):
+            d.expect("param_get %d gain" % i, "resp 0 0.7000")
+    finally:
+        d.close()
+        for f in (log, flag):
+            if os.path.exists(f):
+                os.unlink(f)
 
 
 def make_pool(d, ids, name="p"):
@@ -1637,9 +1723,7 @@ def worker_env_reaches_new_and_running_workers():
     if own + 2 > 19:
         # the running worker is raised 2 above the nice it has, at least the test's own: a run already at nice 18 or 19
         # (a box under a suite lock) has no room for it; named, never a red that is the runner's and not the daemon's
-        print("skip worker_env_reaches_new_and_running_workers: the test runs at nice %d, which leaves no room above it "
-              "(19 the highest)" % own)
-        return
+        raise harness.Skip("the test runs at nice %d, which leaves no room above it (19 the highest)" % own)
 
     def applied(nice, current=own):
         """a daemon that cannot lower a nice cannot give a worker one below the one the worker has: its own, for a new worker"""
@@ -1691,13 +1775,10 @@ def a_nice_the_daemon_cannot_apply_is_logged():
     test's identity cannot lower a nice (a container's root); a desk whose audio group may lower one (RLIMIT_NICE 39
     from limits.d) applies every nice there, and a removed log line went unseen (#68)"""
     if not harness.held_cannot_lower():
-        print("skip a_nice_the_daemon_cannot_apply_is_logged: this identity has CAP_SYS_NICE, which RLIMIT_NICE does not bind")
-        return
+        raise harness.Skip("this identity has CAP_SYS_NICE, which RLIMIT_NICE does not bind")
     own = os.getpriority(os.PRIO_PROCESS, 0)
     if own + 3 > 19:
-        print("skip a_nice_the_daemon_cannot_apply_is_logged: the test runs at nice %d, which leaves no room for nice %d "
-              "(19 the highest)" % (own, own + 3))
-        return
+        raise harness.Skip("the test runs at nice %d, which leaves no room for nice %d (19 the highest)" % (own, own + 3))
     d = daemon(rlimits={resource.RLIMIT_NICE: (0, 0)})
     try:
         d.expect("worker_env lv2 - %d" % (own + 3), "resp 0")
@@ -1887,6 +1968,163 @@ def a_worker_is_read_when_no_controller_reads_the_feedback():
             d.expect("param_set 0 gain 0.%d" % n, "resp 0")
         _, w = d.holder(0)
         check(alive(w["pid"]) and w["state"] == "up", "the worker is up: %s" % w)
+    finally:
+        d.close()
+
+
+# ---------------------------------------------------------------- a controller's two connections, and none
+
+def hang_up(d):
+    """the controller goes: both its connections closed"""
+    d.sock.close()
+    d.fb.close()
+
+
+def dial(d, port):
+    """a connection to one of the daemon's ports, for a client the harness does not hold"""
+    return socket.create_connection(("127.0.0.1", port), timeout=10)
+
+
+def killed_and_told(d, inst):
+    """the worker of `inst` is killed; the controller reads on its feedback port that the instance is back"""
+    mark = d.mark()
+    os.kill(d.holder(inst)[1]["pid"], signal.SIGKILL)
+    d.wait_event("instance_restored %d " % inst, since=mark)
+
+
+@test
+def a_worker_that_dies_with_no_controller_connected_comes_back():
+    """the controller is away when a plugin takes its worker down: the plugin comes back with its value at once, not when
+    a controller connects again"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        d.expect("param_set 0 gain 0.7000", "resp 0")
+        pid = d.holder(0)[1]["pid"]
+        hang_up(d)
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: [l for l in open(log) if l.endswith(" param_set 0 gain 0.7000\n") and not l.startswith("%d " % pid)],
+                 "another worker holding the plugin and its value, with no controller connected")
+        d.reconnect()
+        d.expect("param_get 0 gain", "resp 0 0.7000")
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def a_connection_opened_and_closed_on_the_feedback_port_is_not_the_next_controllers():
+    """something looks whether the feedback port is open and goes, with a controller connected and with none: the next
+    controller still gets its events"""
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        killed_and_told(d, 0)
+        dial(d, d.fb_port).close()
+        d.reconnect()
+        d.expect("param_set 0 gain 0.2000", "resp 0")
+        killed_and_told(d, 0)
+        hang_up(d)
+        dial(d, d.fb_port).close()
+        d.reconnect()
+        d.expect("param_set 0 gain 0.3000", "resp 0")
+        killed_and_told(d, 0)
+    finally:
+        d.close()
+
+
+@test
+def a_client_that_leaves_without_a_feedback_connection_keeps_no_later_controller_waiting():
+    """a client sends a command, never opens the feedback port and goes: the next controller is answered and gets its
+    events"""
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        hang_up(d)
+        s = dial(d, d.cmd_port)
+        s.sendall(b"worker_list\0")
+        s.close()
+        d.reconnect()
+        d.expect("param_set 0 gain 0.2000", "resp 0")
+        killed_and_told(d, 0)
+    finally:
+        d.close()
+
+
+@test
+def a_worker_that_dies_while_a_client_has_no_feedback_connection_comes_back():
+    """a client sends a command and has not opened the feedback port: the daemon waits for it, and a worker that dies
+    meanwhile comes back all the same"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        d.expect("param_set 0 gain 0.7000", "resp 0")
+        pid = d.holder(0)[1]["pid"]
+        hang_up(d)
+        s = dial(d, d.cmd_port)
+        s.sendall(b"param_get 0 gain\0")
+        time.sleep(0.2)
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: [l for l in open(log) if l.endswith(" param_set 0 gain 0.7000\n") and not l.startswith("%d " % pid)],
+                 "another worker holding the plugin and its value, while the daemon waits for the feedback connection")
+        fb = dial(d, d.fb_port)
+        check(s.recv(64) == b"resp 0 0.7000\0", "the command is answered once the feedback port is open")
+        s.close()
+        fb.close()
+        d.reconnect()
+        d.expect("param_get 0 gain", "resp 0 0.7000")
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def a_controller_that_does_not_read_its_feedback_is_answered_and_every_worker_is_still_read():
+    """a controller stops reading its feedback port, as one that is stopped or stuck does: its commands are answered, the
+    workers go on, one that dies comes back; when it reads again it gets whole lines, numbered, with a gap for those
+    that were dropped, and the lines after them"""
+    d = daemon(env={"FAKE_FEEDBACK_BURST": "2000"})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        d.expect("add fake:b 1", "resp 1")
+        hang_up(d)
+        d.sock = dial(d, d.cmd_port)
+        d.client = harness.plugin_hostd_client.Client(d.sock, REPLY_TIMEOUT)
+        mute = dial(d, d.fb_port)
+        d.expect("hello 1 seq", "resp 0 1 seq")
+        d.expect("monitor_output 0 gain_reduction", "resp 1")
+        time.sleep(2)
+        for n in range(20):
+            d.expect("param_set 0 gain 0.%02d" % n, "resp 0")
+        pid = d.holder(1)[1]["pid"]
+        os.kill(pid, signal.SIGKILL)
+        wait_for(lambda: d.holder(1)[1]["pid"] not in (0, pid) and d.holder(1)[1]["state"] == "up", "the respawn")
+        d.expect("monitor_output_off 0 gain_reduction", "resp 0")
+        # it reads again: everything that waited, then the lines of what happens next
+        mute.settimeout(0.5)
+        buf = b""
+        try:
+            while True:
+                buf += mute.recv(1 << 20)
+        except socket.timeout:
+            pass
+        pid = d.holder(1)[1]["pid"]
+        os.kill(pid, signal.SIGKILL)
+        mute.settimeout(10)
+        while b"instance_restored 1 " not in buf[-4096:] or not buf.endswith(b"\0"):
+            got = mute.recv(1 << 20)
+            check(got, "the feedback connection stays open")
+            buf += got
+        lines = buf[:-1].decode().split("\0")
+        bad = [l for l in lines if not re.fullmatch(r"#[1-9][0-9]* [a-z_]+( [^ ]+)+", l)]
+        check(not bad, "every line is whole: %s of %d" % (bad[:3], len(lines)))
+        nums = [int(l.split(" ", 1)[0][1:]) for l in lines]
+        check(all(b > a for a, b in zip(nums, nums[1:])), "the numbers go up")
+        check(nums[-1] > len(nums), "the lines dropped are a gap in the numbers: %d lines, the last number %d" % (len(nums), nums[-1]))
     finally:
         d.close()
 
@@ -3179,9 +3417,10 @@ def a_changed_layout_is_refused_by_the_worker_and_reaches_the_client():
         mark = d.mark()
         d.expect("add %s 0" % p.clap_uri, resp("VERB_DROPPED"))
         d.wait_event("instance_verb_dropped 0 pin_expect 0 %s" % fake_layout(), since=mark)
-        check(p.verbs("pin_expect") and not p.verbs("add"), "a worker that does not answer the layout pin gets no add: %s"
-              % p.received())
-        check(d.workers() == {}, "the worker that did not answer is gone: %s" % d.workers())
+        # a busy machine may give the worker no processor in those 400 ms: it is then stopped before it has read pin_expect,
+        # and the daemon collects it a little later. Neither is the daemon's answer, which is the same in every case.
+        check(not p.verbs("add"), "a worker that does not answer the layout pin gets no add: %s" % p.received())
+        wait_for(lambda: d.workers() == {}, "the worker that did not answer is gone")
         d.expect("instance_info 0", "resp -3")
     finally:
         d.close()
@@ -4011,6 +4250,50 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
 
 
 @test
+def the_store_is_opened_once_for_every_read_and_again_only_when_its_file_changed():
+    """#112: an open of the store checks its schema and every word it holds, 0.15 s on a Raspberry Pi 5 for the 30 MB one,
+    and each add, plan and estimate paid for one. One handle now serves every read of a cost: an estimate, an add, a plan
+    and a remove of a store that did not change open nothing. A store replaced while the daemon runs (a new file renamed
+    over it, as an update of its package does) still counts at once: the next estimate opens it, once, and answers with
+    the new figure. The pins hold a handle of their own (src/pins.c), which the next add opens again, once"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the count shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    p = Plugins()
+    counter = harness.scratch_path("plugin-hostd-opens.")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 24)
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"LD_PRELOAD": WAITID_COUNT, "WAITID_COUNT": counter})
+    one, two = clap_n(p, 1), clap_n(p, 2)
+    estimate = "estimate 48000 128 %s" % one
+
+    def opens(verb, answer, expected, why):
+        """the daemon answers the verb, with these words first (the memory in use follows a figure), and opens the store so
+        many times"""
+        before = store_opens(counter)
+        got = d.send(verb)
+        check((got + " ").startswith(answer + " "), "%s answered %s" % (verb, got))
+        n = store_opens(counter) - before
+        check(n == expected, "%s: %s opened the store %d times" % (why, verb.split()[0], n))
+    try:
+        for n in (1, 2):
+            d.expect(pin_n(p, n, "in-process"), "resp 0")
+        for ns, percent in ((2000, "9.60"), (3000, "14.40")):
+            answer = "resp 0 64 %s" % percent
+            cell_for(d, "org.openmixer.fault.1", ns, measured=64)
+            opens(estimate, answer, 1, "a replaced store")
+            opens("add %s 1" % one, "resp 1", 1, "the pins' own handle on a replaced store")
+            for verb, reply in ((estimate, answer), ("add %s 2" % two, "resp 2"), ("plan 1 1 2", "resp 0"), ("remove 2", "resp 0"),
+                                ("add %s 2" % two, "resp 2"), ("remove 2", "resp 0"), ("remove 1", "resp 0"),
+                                (estimate, answer)):
+                opens(verb, reply, 0, "a store that did not change")
+    finally:
+        d.close()
+        p.close()
+        if os.path.exists(counter):
+            os.unlink(counter)
+
+
+@test
 def a_first_add_of_code_no_store_record_holds_is_held_and_asks_for_its_check_R_112():
     """plugin-hostd#424, the Zynthian Pi's first-use proof: a CLAP whose code no record of the qualification store holds
     is held at its first add under first-use (no worker, one spool request, qualify_requested once, instance_info
@@ -4508,6 +4791,35 @@ def a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112():
         d.expect("add %s 1" % p.clap_uri, "resp 1")
         d.expect("pin_clear %s" % p.clap_uri, "resp 0")
         d.expect("add %s 2" % p.clap_uri, refused)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def pin_accept_answers_the_code_of_the_add_it_made_that_the_worker_refused():
+    """the accepted plugin's bypassed insert is added at once: when its worker refuses that add, pin_accept answers the
+    add's code, not resp 0, the log says it, and the insert stays bypassed. A refused insert of another plugin is not the
+    answer; once the worker takes the plugin, pin_accept answers resp 0 and the insert is live"""
+    p = Plugins()
+    refuse = os.path.join(p.dir, "refuse")
+    open(refuse, "w").close()
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"FAKE_REFUSE_ADD": refuse})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        d.expect("add %s 1" % LV2_URI, "resp 1")
+        check(d.workers() == {}, "bypassed first")
+        d.expect("pin_accept %s" % p.clap_uri, "resp -101")
+        check(d.workers() == {}, "the refused insert is in no worker: %s" % d.workers())
+        check("instance 0 (%s): its add was refused (resp -101); it stays bypassed" % p.clap_uri in d.log(),
+              "the log says it: %s" % d.log()[-600:])
+        os.unlink(refuse)
+        d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+        check(own_worker_of(d, 0), "it is live once the worker takes it: %s" % d.workers())
+        # the fake refuses again: instance 2 is held no longer than its add, and the LV2 insert's refusal is its own
+        open(refuse, "w").close()
+        d.expect("pin_accept %s" % LV2_URI, "resp -101")
+        d.expect("pin_accept %s" % p.clap_uri, "resp 0")
     finally:
         d.close()
         p.close()
@@ -5611,8 +5923,7 @@ def a_formed_chain_costs_the_idle_tick_next_to_nothing():
     main thread about what it spends holding the same members unchained (#367). The tick walked the 10 000 slots of the
     chain table three times, about 300 000 instructions a tick and four times the time of a tick with no chain"""
     if not os.path.exists("/proc/self/task/%d/schedstat" % os.getpid()):
-        print("skipping a_formed_chain_costs_the_idle_tick_next_to_nothing: no schedstat", file=sys.stderr)
-        return
+        raise harness.Skip("no schedstat on this kernel")
     d = daemon()
     try:
         for i in (1, 2):
@@ -6574,6 +6885,73 @@ def plan_get_lists_the_racks_auto_placed_and_answers_the_plan_of_one():
         p.close()
 
 
+def pack_of_two_racks(p, d):
+    """racks 1 (instances 1 and 2) and 2 (instances 3 and 4) auto placed in one packed worker: (its key, its record)"""
+    for rack, inst, n in ((1, 1, 1), (1, 2, 4), (2, 3, 1), (2, 4, 4)):
+        placed(d.send("add %s %d to %d" % (clap_n(p, n), inst, rack)))
+        d.wait_up(inst)
+    k, w = d.holder(1)
+    check(w["place"].startswith("pack:") and w["inst"] == [1, 2, 3, 4], "two racks, one pack: %s" % d.workers())
+    return k, w
+
+
+@test
+def an_order_for_one_chain_of_a_packed_worker_leaves_its_other_chains_as_they_are():
+    """chain <rack> again, for a rack whose chain runs in a packed worker: the worker runs that chain in the new order,
+    and goes on holding every member of its other chains, each once; a worker that dies after it brings all of them
+    back, each chain in its order"""
+    p, d = place_daemon()
+    try:
+        k, w = pack_of_two_racks(p, d)
+        told = len(p.received())
+        d.expect("chain 2 4 3", "resp 0")
+        now = d.workers()
+        check(k in now and now[k]["pid"] == w["pid"] and sorted(now[k]["inst"]) == [1, 2, 3, 4],
+              "the packed worker holds the four, each once: %s" % now)
+        chain_lines = [c for pid, c in p.received()[told:] if pid == str(w["pid"]) and c.startswith("chain ")]
+        check("chain 2 4 3" in chain_lines and not any(c.startswith("chain 1 ") and c != "chain 1 1 2" for c in chain_lines),
+              "the new order of chain 2, chain 1 in its own: %s" % chain_lines)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(sorted(died.rsplit(" ", 1)[1].split(",")) == ["1", "2", "3", "4"], "the four died with it: " + died)
+        for i in (1, 2, 3, 4):
+            d.wait_up(i)
+        again = d.holder(1)[1]
+        check(sorted(again["inst"]) == [1, 2, 3, 4], "the four are back in one worker: %s" % d.workers())
+        chain_lines = sorted(c for pid, c in p.received() if pid == str(again["pid"]) and c.startswith("chain "))
+        check(chain_lines == ["chain 1 1 2", "chain 2 4 3"], "each chain in its order: %s" % chain_lines)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_member_taken_out_of_a_packed_chain_leaves_every_other_member_in_the_worker_once():
+    """place <instance> own, for a member of the second rack of a packed worker: it goes to a worker of its own and the
+    worker goes on holding the three others, each once. One held twice is still in the worker's list after its remove,
+    and one held no more is lost with the next death of the worker"""
+    p, d = place_daemon()
+    try:
+        k, w = pack_of_two_racks(p, d)
+        d.ok("place 4 own")
+        d.wait_up(4)
+        now = d.workers()
+        check(place_of(d, 4) == "own" and now[k]["inst"] == [1, 2, 3] and now[k]["pid"] == w["pid"],
+              "4 runs alone, the packed worker holds 1, 2 and 3, each once: %s" % now)
+        d.expect("remove 3", "resp 0")
+        check(d.workers()[k]["inst"] == [1, 2], "3 is gone, 1 and 2 stay: %s" % d.workers())
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("worker_died %s " % k, since=mark)
+        for i in (1, 2):
+            d.wait_up(i)
+        check(d.holder(1)[1]["inst"] == [1, 2], "1 and 2 are back together: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
 @test
 def a_person_chain_runs_in_a_worker_of_its_own_never_packed():
     """a placement a person named is pinned (the planner design v2.1 section 1): place=chain keeps the rack's chain in
@@ -7232,7 +7610,9 @@ def a_member_that_is_removed_leaves_its_segment_and_the_worker_is_told_the_order
 
 
 @test
-def a_segment_whose_worker_dies_is_respawned_with_its_members_in_order_and_its_plan_is_still_read_back():
+def a_segment_whose_worker_is_killed_from_outside_is_split_into_own_workers_and_its_plan_is_still_read_back():
+    """a kill from outside names no culprit: each member starts again in a worker of its own (docs/guide.md, plan). The
+    workers are read after the death was seen: before it, worker_list still answers the segment that is dying"""
     d = daemon(conf=DOWN_CONF)
     try:
         for i in (10, 11, 12):
@@ -7242,8 +7622,10 @@ def a_segment_whose_worker_dies_is_respawned_with_its_members_in_order_and_its_p
         expect_plan(d, "plan 7 10 11 12", "resp 0 10,11,12")
         d.wait_event("chain_formed 7.0 ")
         os.kill(plan_of(d, 7)[0]["pid"], signal.SIGKILL)
-        _, w = d.wait_up(10)
-        check(w["place"] == "chain:7.0" and w["inst"] == [10, 11, 12], "the same place, the same order: %s" % d.workers())
+        wait_for(lambda: plan_of(d, 7) == {}, "the segment is split: %s" % d.workers())
+        for i in (10, 11, 12):
+            _, w = d.wait_up(i)
+            check(w["place"] == "own" and w["inst"] == [i], "%d in a worker of its own: %s" % (i, d.workers()))
         expect_plan(d, "plan_get 7", "resp 0 10,11,12 10:cost-assumed,11:cost-assumed,12:cost-assumed")
     finally:
         d.close()
@@ -7538,7 +7920,7 @@ def the_insert_verdict_warns_with_the_code_of_another_member_that_has_no_figure(
 
 # ---------------------------------------------------------------- the planner reads the history, and plans again
 
-HISTORY_CLASS = "testarch/1-2/<1.5GHz"
+HISTORY_CLASS = "testarch/1-2/0-1.5GHz"
 DAY = 86400
 
 
@@ -7771,11 +8153,21 @@ def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s(
         t0 = time.monotonic()
         wait_for(lambda: not plan_of(d, 1), "the group split")
         time.sleep(1.8)
+        # the window this proof needs: the second death comes BEFORE the replan the first one scheduled (3 s after it), and
+        # the check for "no replan yet" comes before the second death's own 3 s are up. A host too slow to give that window
+        # cannot judge it: a TimingMiss (a warning on a loaded node, a failure on a quiet one), never a red that reads as the
+        # daemon's (plugin-hostd#90: 1 of 4 red at load 22, 0 of 32 quiet)
+        split = time.monotonic() - t0
+        if split > 2.6:
+            raise harness.TimingMiss("the split and the pause took %.1f s: the second death would come after the first replan" % split)
         # member 3 is alone and not of the split group: its death is steady running broken
         _, w3 = d.holder(3)
         os.kill(w3["pid"], signal.SIGKILL)
         t1 = time.monotonic()
         d.wait_up(3)
+        back = time.monotonic() - t1
+        if back > 2.4:
+            raise harness.TimingMiss("3 came back %.1f s after its death: the window to see the replan put off (3 s) is gone" % back)
         time.sleep(max(0, 3.6 - (time.monotonic() - t0)))
         check(not plan_lines(d, 1, "again"), "3 s after the first death, 1.8 s after the second: no replan yet: %s" % d.log()[-600:])
         wait_for(lambda: plan_lines(d, 1, "again"), "the replan is logged: %s" % d.log()[-600:])
@@ -8614,7 +9006,7 @@ def a_missing_key_falls_to_the_documented_default_and_the_key_holds_over_the_var
 
 # ---------------------------------------------------------------- the running history (src/history.c)
 
-HISTORY_CLASS = "testarch/1-2/<1.5GHz"
+HISTORY_CLASS = "testarch/1-2/0-1.5GHz"
 
 
 def history_conf(p, **kw):
@@ -9127,6 +9519,31 @@ def a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pi
 
 
 @test
+def a_plugin_in_a_folder_with_a_backslash_and_a_quote_is_the_same_plugin_after_the_store_is_read_back():
+    """a path may hold a space, a backslash and a quote at once; each is one character of the word the controller writes
+    (\\\\ and \\"), and the store's line, written and read back by the daemon, names the same plugin"""
+    p = Plugins(folder='My \\ "Plugins\\"')
+    quoted = '"%s"' % pin_key(p.clap_uri).replace("\\", "\\\\").replace('"', '\\"')
+    try:
+        d = p.daemon(conf={"pin_mode": "first-use"})
+        try:
+            d.expect("add %s 2" % quoted, "resp 2")
+        finally:
+            d.close()
+        with open(p.store) as f:
+            lines = [l for l in f.read().splitlines() if l.strip()]
+        check(len(lines) == 1 and lines[0].startswith("pin_set %s " % quoted),
+              "the store holds the uri as the controller writes it: %s" % lines)
+        d = p.daemon(conf={"pin_mode": "strict"})
+        try:
+            d.expect("add %s 3" % quoted, "resp 3")
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
 def a_quoted_uri_without_a_space_is_the_uri_and_not_a_name_with_quotes():
     p = Plugins()
     try:
@@ -9147,13 +9564,23 @@ def a_quoted_uri_without_a_space_is_the_uri_and_not_a_name_with_quotes():
 SLOW_FSYNC = os.path.abspath(os.environ.get("SLOW_FSYNC", os.path.join(os.path.dirname(FAKE), "slow-fsync.so")))
 
 
-def slow_disk(p, ms):
+def slow_disk(p, ms, hold=False):
     """the env of a daemon whose every fsync takes ms milliseconds (tests/slow_fsync.c), and the file that says when one
-    is in flight. A shim that is not built is a failure, never a skip"""
+    is in flight. With hold, every fsync also waits while the file FSYNC_HOLD (returned third) exists: a test that needs a
+    write to be in flight at a moment of its choosing holds the disk, does its thing and removes the file, instead of racing
+    a delay against a loaded host (#130: the positive control "writes wait" lost that race). A shim that is not built is a
+    failure, never a skip"""
     if not os.path.exists(SLOW_FSYNC):
         raise Fail("the slow-fsync shim %s is not built: make tests/slow-fsync.so" % SLOW_FSYNC)
     mark = os.path.join(p.dir, "fsync.mark")
-    return mark, {"LD_PRELOAD": SLOW_FSYNC, "FSYNC_DELAY_MS": str(ms), "FSYNC_MARK": mark}
+    env = {"LD_PRELOAD": SLOW_FSYNC, "FSYNC_DELAY_MS": str(ms), "FSYNC_MARK": mark}
+    if not hold:
+        return mark, env
+    held = os.path.join(p.dir, "fsync.hold")
+    with open(held, "w"):
+        pass
+    env["FSYNC_HOLD"] = held
+    return mark, env, held
 
 
 def in_flight(mark):
@@ -9248,15 +9675,19 @@ def quit_with_three_writes_waiting_leaves_all_three_on_disk():
     p = Plugins()
     other, other_uri = other_clap(p)
     third, third_uri = third_clap(p)
-    mark, env = slow_disk(p, 1000)
+    mark, env, held = slow_disk(p, 200, hold=True)   # the disk is HELD, not merely slow: the first write waits until the test lets go
     d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
     try:
         for n, uri in enumerate((p.clap_uri, other_uri, third_uri)):
             d.expect("add %s %d" % (uri, n), "resp %d" % n)
+        wait_for(lambda: in_flight(mark), "the first write to reach the held disk")
         check(in_flight(mark), "positive control: writes wait when the quit comes")
         d.expect("quit", "resp 0")
+        os.unlink(held)
         wait_for(lambda: d.proc.poll() is not None, "the daemon to exit", timeout=30.0, timing=True)
     finally:
+        if os.path.exists(held):
+            os.unlink(held)
         d.close()
     uris = [l[1] for l in store_lines(p) if len(l) > 1]
     check(all(u in uris for u in (p.clap_uri, other_uri, third_uri)), "all three learned pins: %s" % store_lines(p))
@@ -9300,6 +9731,141 @@ def while_a_promised_write_waits_the_daemon_still_supervises_and_reports_at_once
     finally:
         d.close()
         p.close()
+
+
+# the packages the daemon does not start beside an older one of (src/floors.c, plugin-hostd#508): by rpm and by deb name
+FLOORED = {"rpm": ("omx-clap-contract", "plugin-hostd-protocol", "omx-panel-db"),
+           "deb": ("omx-clap-contract", "libplugin-hostd-protocol0", "libomx-panel-db0")}
+
+
+class Packages:
+    """a machine's package managers, faked: the directory alone on PATH holds an rpm, a dpkg-query, both or neither, which
+    answer for every package of packaging/deps.txt. A package is installed at its floor unless `versions` names another
+    version for it, None for one that is not installed. A deb's version carries an epoch and a revision, as one does"""
+
+    def __init__(self, family, versions=None, status="installed"):
+        self.dir = tempfile.mkdtemp(prefix="plugin-hostd-packages.")
+        self.floor = {}
+        column = {"rpm": 0, "deb": 1}
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "packaging", "deps.txt")) as f:
+            for row in (line.split() for line in f if line.strip() and not line.startswith("#")):
+                self.floor[row[column.get(family, 0)]] = row[2]
+        if family == "rpm":
+            self._write("rpm", "%s installed %s", versions, "", "")
+        elif family == "deb":
+            self._write("dpkg-query", "%s " + status + " %s", versions, "1:", "-1+deb13u0omx1")
+        elif family == "fails":
+            write(os.path.join(self.dir, "rpm"), b"#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(self.dir, "rpm"), 0o755)
+
+    def _write(self, program, line, versions, before, after):
+        """a script of the shell's own words: PATH holds nothing else"""
+        installed = dict(self.floor, **(versions or {}))
+        cases = "".join("%s) echo '%s' ;;\n" % (n, line % (n, before + v + after)) for n, v in installed.items() if v is not None)
+        text = "#!/bin/sh\nshift 3\nfor p; do case $p in\n%s*) echo \"package $p is not installed\" ;;\nesac; done\n" % cases
+        write(os.path.join(self.dir, program), text.encode())
+        os.chmod(os.path.join(self.dir, program), 0o755)
+
+    def refused(self):
+        """(exit status, what the daemon says of it) of a daemon started on this machine"""
+        rc, out = start_refused({}, env={"PATH": self.dir})
+        return rc, [line for line in out.splitlines() if "not started" in line], out
+
+    def starts(self):
+        """the log of a daemon that got ready on this machine"""
+        d = daemon(env={"PATH": self.dir})
+        try:
+            return d.log()
+        finally:
+            d.close()
+
+    def close(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
+def older_than(floor):
+    """the version just before a floor, 0.41.99 for 0.42.0"""
+    n = [int(x) for x in floor.split(".")]
+    last = max(i for i, x in enumerate(n) if x)
+    return ".".join(str(x) for x in n[:last] + [n[last] - 1] + [99] * (len(n) - last - 1))
+
+
+@test
+def a_package_older_than_the_daemon_needs_refuses_the_start_and_is_named():
+    for family, names in FLOORED.items():
+        for name in names:
+            p = Packages(family)
+            floor, old = p.floor[name], older_than(p.floor[name])
+            p.close()
+            p = Packages(family, {name: old})
+            try:
+                rc, said, out = p.refused()
+                check(rc == 78 and len(said) == 1, "%s %s: exit 78 and one line: %s %s" % (name, old, rc, out))
+                check("%s %s" % (name, old if family == "rpm" else "1:" + old) in said[0] and
+                      "%s or later is needed" % floor in said[0], "it names %s, %s and %s: %s" % (name, old, floor, said))
+                check(said[0].count("is needed") == 1, "and no package that is new enough: %s" % said)
+            finally:
+                p.close()
+
+
+@test
+def the_exact_floor_of_every_package_starts_the_daemon_and_a_later_version_too():
+    for family, names in FLOORED.items():
+        # 0.100.0 is later than any 0.x floor here, and before it as text
+        for versions in ({}, dict.fromkeys(names, "0.100.0")):
+            p = Packages(family, versions)
+            try:
+                log = p.starts()
+                check("not started" not in log and "not compared" not in log, "%s %s: %s" % (family, versions, log))
+            finally:
+                p.close()
+
+
+@test
+def a_package_that_is_not_installed_refuses_the_start_with_its_own_words():
+    for family, names in FLOORED.items():
+        for name in names:
+            p = Packages(family, {name: None})
+            try:
+                rc, said, out = p.refused()
+                check(rc == 78 and len(said) == 1 and "%s is not installed, %s or later is needed" % (name, p.floor[name]) in said[0],
+                      "%s: exit 78 and the package named as not installed: %s %s" % (name, rc, out))
+            finally:
+                p.close()
+
+
+@test
+def one_line_names_every_package_that_refuses_the_start():
+    old, gone = FLOORED["rpm"][0], FLOORED["rpm"][2]
+    p = Packages("rpm", {old: "0.38.2", gone: None})
+    try:
+        rc, said, out = p.refused()
+        check(rc == 78 and len(said) == 1 and old + " 0.38.2 is installed" in said[0] and gone + " is not installed" in said[0],
+              "both in one line: %s %s" % (rc, out))
+    finally:
+        p.close()
+
+
+@test
+def a_removed_deb_whose_settings_remain_is_not_installed():
+    # dpkg lists it with its last version; every package is in that state here, so none is known and none is compared
+    p = Packages("deb", status="config-files")
+    try:
+        check("were not compared" in p.starts(), "a package that is only its settings files is not taken for installed")
+    finally:
+        p.close()
+
+
+@test
+def versions_no_package_manager_knows_are_said_not_to_be_compared():
+    for family in ("none", "fails"):
+        p = Packages(family)
+        try:
+            log = p.starts()
+            check(len([l for l in log.splitlines() if "were not compared" in l]) == 1 and
+                  all(n + " " + p.floor[n] in log for n in FLOORED["rpm"]), "%s: one line says so, with what is needed: %s" % (family, log))
+        finally:
+            p.close()
 
 
 # PLUGIN_HOSTD_TESTS=store runs the store tests alone (tests/store_tests.py derives them from this file): what

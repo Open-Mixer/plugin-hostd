@@ -1,4 +1,4 @@
-Breaks the check of fuzz/fuzz_command.c:245 (a hello reaches no worker).
+Breaks the check of fuzz/fuzz_command.c:275 (a hello reaches no worker).
 Caught by the seed input "hello-tags" of fuzz_command.
 
 diff --git a/src/verbs.c b/src/verbs.c

@@ -52,8 +52,8 @@ jobs:
           DOC_GATE_BASE: origin/${{ github.base_ref || github.event.repository.default_branch }}
 
   # the contract ratchet: omx-contract's installed omx-contract-ratchet (from the OpenMixer channel, never a copy here)
-  # holds every exported C function and public Python function this change touches to its doc comment with PRE and
-  # POST, its PRE checked; judged against the merge base with the pull request's base branch
+  # holds every C and Python function this change touches to its doc comment with PRE and POST, both checked; judged
+  # against the merge base with the pull request's base branch
   contract-ratchet:
     name: every touched function carries its contract
     runs-on: ubuntu-latest

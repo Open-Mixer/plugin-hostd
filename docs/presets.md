@@ -47,7 +47,8 @@ that holds the instance alone, and `preset_show <uri>`, mod-host's form, goes to
 the LV2 world answers it (mod-host, or omx-clap-host's LV2 adapter, whichever holds the uri): the preset's state,
 with no `resp` before it (the first answer of the LV2 world's workers that holds the uri, when one does, else the
 first answer of any worker).
-`bundle_add` and `bundle_remove` stay as declared.
+`bundle_add` and `bundle_remove` stay as declared. A preset bundle written after a worker's start (by another LV2 host,
+say) is known after `bundle_add <bundle>`; one its own `preset_save` wrote is offered at once.
 
 ### Refusals
 
@@ -78,7 +79,7 @@ and is params-only: our own plugins and their factory presets never change. A fi
 | `createdAt`, `modifiedAt` | optional | ISO 8601 UTC, `YYYY-MM-DDTHH:MM:SSZ` |
 | `carries` | required in /2 | `params`, `params+state` or `state` |
 | `params` | | `[{symbol, unit, value}]`: plain values, written as the plugin gave them, never a float widened |
-| `state` | | `{encoding: "base64", context, bytes, files?}`; `context` is `preset` or `project` for CLAP (the clap.state context), `lv2` for LV2; `files` `[{name, encoding, bytes}]` are LV2 state paths, a file name each |
+| `state` | | `{encoding: "base64", context, bytes, files?}`; `context` is `preset` or `project` (the clap.state context); a file an earlier omx-clap-host saved for an LV2 plugin has `lv2`, and still loads; `files` `[{name, encoding, bytes}]`, a file name each, goes with that form |
 
 The writer picks `carries`: `params` when the plugin has only declared parameters, otherwise `state` (`params+state`
 when both are read). `carries` and the body agree: `params` has `params` and no `state`, `params+state` both, `state`

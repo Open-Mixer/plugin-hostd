@@ -32,11 +32,18 @@
 #include <plugin-hostd-protocol/surface.h>
 
 /** @brief the size, in bytes with its NUL, of a string setting of size word */
-#define CONF_SIZE_word 32
+#define CONF_SIZE_WORD 32
 /** @brief the size, in bytes with its NUL, of a string setting of size path */
-#define CONF_SIZE_path PATH_MAX
+#define CONF_SIZE_PATH PATH_MAX
 /** @brief the size, in bytes with its NUL, of a string setting of size pathlist, a list of paths */
-#define CONF_SIZE_pathlist (PATH_MAX * 2)
+#define CONF_SIZE_PATHLIST (PATH_MAX * 2)
+
+/** @brief the type of a string setting of size word: PHD_CONF_STRINGS names a size, conf_<size>_t is its type */
+typedef char conf_word_t[CONF_SIZE_WORD];
+/** @brief the type of a string setting of size path */
+typedef char conf_path_t[CONF_SIZE_PATH];
+/** @brief the type of a string setting of size pathlist */
+typedef char conf_pathlist_t[CONF_SIZE_PATHLIST];
 
 /** @brief the string settings by their place in PHD_CONF_STRINGS; CONF_STRINGS_N counts them */
 enum conf_string_key {
@@ -47,10 +54,13 @@ enum conf_string_key {
     CONF_STRINGS_N
 };
 
-/** @brief the settings: each of PHD_CONF_STRINGS as a string of its size, each of PHD_CONF_INTS as an int */
+/** @brief the settings: each of PHD_CONF_STRINGS as a string of its size, each of PHD_CONF_INTS as an int
+ *
+ * @invariant `strings-terminated`: every string setting holds its NUL within its size.
+ */
 typedef struct CONF_T {
-/** @brief one PHD_CONF_STRINGS row as its member, a string of CONF_SIZE_<size> bytes */
-#define X(key, size, def, env, meaning) char key[CONF_SIZE_##size];
+/** @brief one PHD_CONF_STRINGS row as its member, a string of its size (conf_<size>_t) */
+#define X(key, size, def, env, meaning) conf_##size##_t key;
     PHD_CONF_STRINGS(X)
 #undef X
 /** @brief one PHD_CONF_INTS row as its member, an int in its unit */
@@ -72,6 +82,9 @@ const char *conf_source(const conf_t *conf, enum conf_string_key key);
 /** @brief sets every setting to its default, or to its variable's value when that is set and not empty
  *
  * clap_path is CLAP_PATH followed by the default when CLAP_PATH is set and not empty.
+ *
+ * PRE: conf is not NULL.
+ * POST: the invariant of conf_t holds, and no setting counts as set by the file.
  *
  * @param[out] conf the settings.
  */

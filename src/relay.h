@@ -43,6 +43,19 @@
 void relay_set_prefix(size_t (*prefix)(char *buf, size_t size));
 
 /**
+ * @brief A TCP socket that listens on `port` of `address`: the command port's and the feedback port's.
+ *
+ * It never blocks in accept (the callers wait in poll, beside their own work) and is closed on exec.
+ *
+ * @param port the port
+ * @param address the IPv4 address to listen on
+ * @param what what the port is called in a message on stderr
+ * @return the socket, or -1 when there is none or the address or the port cannot be taken: the reason is on stderr
+ * @pre address and what are not NULL.
+ */
+int relay_listen(int port, const char *address, const char *what);
+
+/**
  * @brief Listens on `port`, 0 for none, and starts the thread that reads the workers.
  *
  * @param port the feedback port, or 0 for none
@@ -53,34 +66,52 @@ void relay_set_prefix(size_t (*prefix)(char *buf, size_t size));
  */
 int relay_start(int port, const char *address);
 /**
- * @brief Stops the thread and closes every worker's feedback socket, the controller's and the listening socket.
+ * @brief Stops the thread and closes every worker's feedback socket, the controllers' and the listening socket.
  *
- * Every gesture a worker held is ended at the controller before its connection is closed.
+ * Every gesture a worker held is ended at the controller before its connection is closed. A controller that has not read
+ * everything yet gets half a second for the rest, not more.
  *
  * @note Not thread-safe: call on the daemon's main thread, once no other thread calls the relay.
  */
 void relay_finish(void);
 
 /**
- * @brief Waits for a controller to open the feedback port, as mod-host does before its first command.
+ * @brief Waits for the controller served now to open the feedback port, as mod-host does before its first command.
  *
- * Returns at once when there is no feedback port or a controller is on it already; else it waits until one connects
- * or *running goes to 0.
+ * The two connections of a controller come alone and nothing in them says whose they are, so the oldest feedback connection
+ * that is still open is the controller's. One that was closed before its turn is nobody's: it is dropped, and never given to
+ * a controller that would then wait for lines that go nowhere.
  *
+ * It returns at once when there is no feedback port or the controller's connection is held already. Else it waits until one
+ * is there, until the controller has closed its command connection or its sending side (its commands then run, and no line goes
+ * out until it is gone), or until *running goes to 0. The daemon's own work goes on meanwhile: tick is called every tick_ms.
+ *
+ * @param command_fd the controller's command connection
+ * @param tick_ms how long to wait between two calls of tick
  * @param running the daemon's running flag
- * @pre running is not NULL.
- * @note Call on the daemon's main thread: the listening socket is read without the lock.
+ * @param tick the daemon's idle tick; it does not call this function
+ * @pre running and tick are not NULL.
+ * @note Call on the daemon's main thread: the listening socket and the connections that wait are read without the lock.
  */
-void relay_await_controller(volatile int *running);
+void relay_await_controller(int command_fd, int tick_ms, volatile int *running, void (*tick)(void));
 
-/** @brief Closes the feedback connection of a controller that went away; the next controller opens its own. */
+/**
+ * @brief Closes the feedback connection of a controller that went away; the next controller opens its own.
+ *
+ * What it had not read yet is dropped with it.
+ *
+ * @note Call on the daemon's main thread, once the controller's command connection is over.
+ */
 void relay_controller_gone(void);
 
 /**
  * @brief Sends one line of the daemon's own, an event, to the controller.
  *
  * The line goes whole, with its NUL, or not at all: nothing is sent when no controller holds the feedback port or a
- * send to it has failed.
+ * send to it has failed. The call never waits for the controller: what its socket does not take at once is kept, in order,
+ * and goes out as soon as the controller reads. One that does not read loses the lines there is no more room for: the
+ * workers' first, the daemon's own events only when they too have filled what is kept for them. Under seq the numbers of the
+ * lost lines are missing.
  *
  * @param line the line
  * @pre line is not NULL.

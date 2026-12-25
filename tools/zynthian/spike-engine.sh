@@ -7,6 +7,11 @@
 # fork does not carry. The spike's patch is read from the commit of this repository it was last changed at, never
 # kept beside the tools: SPIKE_ENGINE_PATCH names a local copy instead.
 #
+# The commit is read from this repository's own history (`git show SPIKE_REV:SPIKE_PATCH_PATH` in the checkout these
+# tools live in), never from a forge's raw URL: that URL carried the runner's organisation, and on a forge whose
+# organisation GitHub does not serve (Open-Mixer-dev, the preflight hosts) it answered 404 for a file every clone
+# holds. A clone without the commit (a shallow one) is refused by name, exit 2.
+#
 #   spike_engine_fetch <dir>                                   read the patch into <dir>, export SPIKE_ENGINE_PATCH
 #   spike_engine_apply <zynthian-ui worktree at ZUI_SHA> <out-dir>
 #
@@ -14,14 +19,16 @@
 # Exit 2 with the reason named when the patch cannot be read or does not apply.
 ZUI_SHA=f46b0189b6163472db39aa607369f397ed23b65a
 SPIKE_REV=b0190da1278f00253964b038ae3624762805472c
-# the organisation is the runner's (Open-Mixer while OpenMixer is restricted), never a default
-SPIKE_PATCH_URL=https://raw.githubusercontent.com/${GITHUB_REPOSITORY_OWNER:?GITHUB_REPOSITORY_OWNER is unset; it names the organisation the spike patch is read from}/plugin-hostd/$SPIKE_REV/docs/zynthian/zynthian_engine_plugind.patch
+SPIKE_PATCH_PATH=docs/zynthian/zynthian_engine_plugind.patch
+# the repository these tools live in: the patch is read from its history
+SPIKE_REPO=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 
 spike_engine_fetch() {
     [ -n "${SPIKE_ENGINE_PATCH:-}" ] && return 0
     SPIKE_ENGINE_PATCH=$1/zynthian_engine_plugind.patch
-    curl -fsSL --retry 5 -o "$SPIKE_ENGINE_PATCH" "$SPIKE_PATCH_URL" || {
-        echo "the spike engine's patch could not be read from $SPIKE_PATCH_URL" >&2; return 2; }
+    git -C "$SPIKE_REPO" show "$SPIKE_REV:$SPIKE_PATCH_PATH" > "$SPIKE_ENGINE_PATCH" 2>/dev/null || {
+        rm -f "$SPIKE_ENGINE_PATCH"
+        echo "the spike engine's patch could not be read: $SPIKE_REPO holds no $SPIKE_PATCH_PATH at $SPIKE_REV (a clone with that commit is needed)" >&2; return 2; }
     export SPIKE_ENGINE_PATCH
 }
 

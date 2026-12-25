@@ -1,55 +1,24 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Where the tests find the qualification domain, plugin-qualification-contract's document
-# (<contractdir>/qualification/qualification.json; this checkout holds no copy): the first directory of $OMX_CONTRACT_PATH
-# (a ':' list) that holds it, else the installed contract directory (pkg-config omx-contract). A test that changes a word writes a
-# scratch copy with fixture() and points the loader at it; the source is never edited.
-import json, os, shutil, subprocess
+# The qualification domain as domain_source.py finds it: its document, its words, and a scratch copy with one change.
+import domain_source
+from domain_source import rename_word, search_path  # noqa: F401 (the names this module's readers use)
 
-PKG_CONFIG = os.environ.get("PKG_CONFIG", "pkg-config")
 DOMAIN = "qualification"
-
-
-def search_path():
-    listed = [d for d in os.environ.get("OMX_CONTRACT_PATH", "").split(":") if d]
-    installed = subprocess.run([PKG_CONFIG, "--variable=contractdir", "omx-contract"], capture_output=True, text=True).stdout.strip()
-    return listed + ([installed] if installed else [])
 
 
 def source_dir():
     """the contract directory that holds the qualification domain"""
-    for d in search_path():
-        if os.path.exists(os.path.join(d, DOMAIN, DOMAIN + ".json")):
-            return d
-    raise SystemExit("the qualification domain is in none of %s: install plugin-qualification-contract, or put a "
-                     "contract directory holding it in OMX_CONTRACT_PATH" % (search_path(),))
+    return domain_source.source_dir(DOMAIN)
 
 
 def document():
-    with open(os.path.join(source_dir(), DOMAIN, DOMAIN + ".json")) as f:
-        return json.load(f)
+    return domain_source.document(DOMAIN)
 
 
 def fixture(root, edit=None, name="fixture"):
     """a scratch contract directory root/<name> holding the domain, its catalogs, and edit(document) applied; its path"""
-    out = os.path.join(root, name)
-    shutil.copytree(os.path.join(source_dir(), DOMAIN), os.path.join(out, DOMAIN))
-    doc = document()
-    if edit:
-        edit(doc)
-    with open(os.path.join(out, DOMAIN, DOMAIN + ".json"), "w") as f:
-        json.dump(doc, f, indent=2)
-    return out
+    return domain_source.fixture(root, DOMAIN, edit, name)
 
 
 def words(item):
-    return [e["const"] for e in document()["components"]["schemas"][item]["oneOf"]]
-
-
-def rename_word(item, old, new):
-    def edit(doc):
-        for e in doc["components"]["schemas"][item]["oneOf"]:
-            if e["const"] == old:
-                e["const"] = new
-                return
-        raise SystemExit("%s has no word %s" % (item, old))
-    return edit
+    return domain_source.words(DOMAIN, item)

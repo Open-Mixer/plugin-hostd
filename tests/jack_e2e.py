@@ -334,7 +334,7 @@ def clap_file_whose_name_holds_a_space_is_opened_by_the_real_worker_from_its_enc
 # of the fixture plugin it uses; Open-Mixer/plugin-hostd#28). Its parameter ids: 0 threshold, 1 ratio, 2 knee,
 # 3 makeup, then band b (from 1) at 4 + 5 (b - 1): type, freq, gain, q, on.
 CURVE_RATE = os.environ.get("CURVE_RATE", "48000")
-EQ_SHAPES = "bell|lowshelf|highshelf|notch|allpass1|allpass2"
+EQ_SHAPES = "peaking|lowShelf|highShelf|notch|allpass1|allpass2"
 COMP_IDS = {"threshold": "0", "ratio": "1", "knee": "2", "makeup": "3"}
 
 

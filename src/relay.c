@@ -33,6 +33,7 @@
 #include <time.h>
 #include <unistd.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/surface.h>
 
 #include "relay.h"
@@ -42,6 +43,18 @@
 #ifndef LINE_LIMIT
 #define LINE_LIMIT (1024 * 1024)
 #endif
+
+/* the room for the lines the controller's socket does not take at once: two of the longest a worker may write, and KEPT_ROOM
+ * bytes no worker's line takes, so an event of the daemon's own still finds its place when meters have filled the rest; the
+ * fuzz harness builds the relay with less, so its inputs go round the ring */
+#ifndef KEPT_ROOM
+#define KEPT_ROOM ((size_t)64 * 1024)
+#endif
+#define QUEUE_ROOM (2 * (size_t)LINE_LIMIT + KEPT_ROOM)
+/* how long the end of the daemon waits for the controller to take what is still queued */
+#define FINISH_MS 500
+/* the feedback connections taken before their controller's turn: any more wait in the kernel's backlog */
+#define WAITING_MAX 8
 
 typedef struct SOURCE_T {
     int fd;
@@ -81,6 +94,17 @@ static volatile int g_stop;
 static int g_listen = -1;
 static int g_client = -1;
 static int g_client_broken;
+/* the lines that wait for the controller's socket, a ring: where its oldest byte is and how many it holds. A line goes in
+ * whole or not at all, so nothing here ever waits for a controller that reads slowly or not at all */
+static char g_queue[QUEUE_ROOM];
+static size_t g_queue_at, g_queue_used;
+/* the lines that found no room since the queue was last empty */
+static unsigned long g_queue_dropped;
+/* the feedback connections that wait for their controller's turn, the oldest first, and whether the controller served now
+ * left, or ended its commands, before it opened its own. Only the daemon's main thread reads and writes them */
+static int g_waiting[WAITING_MAX];
+static int g_nwaiting;
+static int g_without;
 static int g_wake[2] = { -1, -1 };
 static source_t *g_src;
 static int g_nsrc, g_capsrc;
@@ -112,6 +136,23 @@ static void reports_check(void)
     }
 }
 
+/** The moment `ms` from now on CLOCK_MONOTONIC.
+ * PRE: until is not NULL and ms is not negative.
+ * POST: until is a time of day's form: less than a second in tv_nsec. */
+static void in_ms(struct timespec *until, int ms)
+{
+    OMXC_PRE(until != NULL && ms >= 0);
+    clock_gettime(CLOCK_MONOTONIC, until);
+    until->tv_sec += ms / 1000;
+    until->tv_nsec += (long)(ms % 1000) * 1000000L;
+    if (until->tv_nsec >= 1000000000L)
+    {
+        until->tv_sec++;
+        until->tv_nsec -= 1000000000L;
+    }
+    OMXC_POST(until->tv_nsec < 1000000000L);
+}
+
 static size_t (*g_prefix)(char *buf, size_t size);
 
 void relay_set_prefix(size_t (*prefix)(char *buf, size_t size))
@@ -119,47 +160,120 @@ void relay_set_prefix(size_t (*prefix)(char *buf, size_t size))
     g_prefix = prefix;
 }
 
-/* `len` bytes to the controller, all of them; 0 once they are sent, -1 when the controller is gone: its feedback port is
- * closed, and nothing more goes to it until the next one opens its own */
-static int send_all(const char *bytes, size_t len)
+/** Ends the wait of the relay's thread, which looks at its sources and the queue again.
+ * PRE: none (with no thread there is nobody to wake).
+ * POST: none. */
+static void wake(void)
 {
-    size_t sent = 0;
+    char c = 0;
 
-    while (sent < len)
+    /* a full pipe means the thread is awake already */
+    if (g_wake[1] >= 0 && write(g_wake[1], &c, 1) < 0)
+        return;
+}
+
+/** The queue holds nothing any more, sent or not; the lines it had no room for are said once. g_lock is held.
+ * PRE: none.
+ * POST: the queue is empty and counts no dropped line. */
+static void queue_empty(void)
+{
+    if (g_queue_dropped)
+        fprintf(stderr, "plugin-hostd: relay: %lu feedback lines were dropped, the controller did not read them in time\n",
+                g_queue_dropped);
+    g_queue_at = g_queue_used = 0;
+    g_queue_dropped = 0;
+    OMXC_POST(g_queue_used == 0 && g_queue_dropped == 0);
+}
+
+/** `len` bytes behind the others in the queue. g_lock is held.
+ * PRE: there is room for them.
+ * POST: the queue holds them. */
+static void queue_add(const char *bytes, size_t len)
+{
+    const size_t end = (g_queue_at + g_queue_used) % QUEUE_ROOM;
+    const size_t first = QUEUE_ROOM - end < len ? QUEUE_ROOM - end : len;
+
+    OMXC_PRE(len <= QUEUE_ROOM - g_queue_used);
+    memcpy(g_queue + end, bytes, first);
+    memcpy(g_queue, bytes + first, len - first);
+    g_queue_used += len;
+    OMXC_POST(g_queue_used <= QUEUE_ROOM);
+}
+
+/** What waits for the controller goes to it, as much as its socket takes now and no more: this never waits. g_lock is held.
+ * PRE: a controller is connected and no send to it has failed.
+ * POST: the queue is empty, or the socket takes nothing more now. A controller that is gone is marked broken: nothing more
+ * goes to it until the next one opens its own connection. */
+static void queue_flush(void)
+{
+    OMXC_PRE(g_client >= 0 && !g_client_broken);
+    while (g_queue_used > 0)
     {
-        ssize_t n = send(g_client, bytes + sent, len - sent, MSG_NOSIGNAL);
+        const size_t part = QUEUE_ROOM - g_queue_at < g_queue_used ? QUEUE_ROOM - g_queue_at : g_queue_used;
+        const ssize_t n = send(g_client, g_queue + g_queue_at, part, MSG_DONTWAIT | MSG_NOSIGNAL);
 
         if (n < 0 && errno == EINTR)
             continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;
         if (n <= 0)
         {
             g_client_broken = 1;
-            return -1;
+            queue_empty();
+            break;
         }
-        sent += n;
+        g_queue_at = (g_queue_at + (size_t)n) % QUEUE_ROOM;
+        g_queue_used -= (size_t)n;
+        if (g_queue_used == 0)
+            queue_empty();
     }
-    return 0;
+    OMXC_POST(!g_client_broken || g_queue_used == 0);
 }
 
-/* one NUL-terminated line to the controller, whole or not at all, given in two parts (the second may be empty) so a line
- * the relay puts together is still one line; g_lock is held. Under the session's seq every line is numbered once, also
- * one that could not be sent: the gap is how the controller knows */
-static void send_parts(const char *first, size_t first_len, const char *second, size_t second_len)
+/** One NUL-terminated line to the controller, whole or not at all, given in two parts (the second may be empty) so a line
+ * the relay puts together is still one line. Under the session's seq every line is numbered once, also one that is not
+ * sent: the gap is how the controller knows. g_lock is held.
+ * PRE: both parts are given, an empty one as "".
+ * POST: the line is sent or queued whole behind the others when a controller is connected and `kept` bytes of the queue stay
+ * free, else it is dropped; the call never waited for the controller. */
+static void send_parts(const char *first, size_t first_len, const char *second, size_t second_len, size_t kept)
 {
     char head[32];
-    size_t head_len = 0;
+    const size_t head_len = g_prefix ? g_prefix(head, sizeof(head)) : 0;
+    const size_t need = head_len + first_len + second_len + kept;
+    const int waited = g_queue_used > 0;
 
-    if (g_prefix)
-        head_len = g_prefix(head, sizeof(head));
+    OMXC_PRE(first != NULL && second != NULL);
     if (g_client < 0 || g_client_broken)
         return;
-    if (send_all(head, head_len) == 0 && send_all(first, first_len) == 0)
-        send_all(second, second_len);
+    if (need > QUEUE_ROOM - g_queue_used)
+        queue_flush();
+    if (g_client_broken)
+        return;
+    if (need > QUEUE_ROOM - g_queue_used)
+    {
+        if (g_queue_dropped++ == 0)
+            fprintf(stderr, "plugin-hostd: relay: the controller does not read its feedback port: lines are dropped\n");
+        return;
+    }
+    queue_add(head, head_len);
+    queue_add(first, first_len);
+    queue_add(second, second_len);
+    queue_flush();
+    /* the thread waits for the socket to take the rest */
+    if (!waited && g_queue_used > 0)
+        wake();
+    OMXC_POST(g_queue_used <= QUEUE_ROOM);
 }
 
+/** A line a worker wrote, to the controller as it is. g_lock is held.
+ * PRE: line holds len bytes, its NUL among them.
+ * POST: as send_parts, with the room of the daemon's own lines kept free. */
 static void send_line(const char *line, size_t len)
 {
-    send_parts(line, len, NULL, 0);
+    OMXC_PRE(len > 0 && line[len - 1] == '\0');
+    send_parts(line, len, "", 0, KEPT_ROOM);
+    OMXC_POST(g_queue_used <= QUEUE_ROOM);
 }
 
 /* a param_gesture line the worker wrote: a begin is held until its end; any other line is none of this */
@@ -289,11 +403,14 @@ static void watch_seen(source_t *s, const char *line)
         pthread_cond_broadcast(&g_watch_seen);
 }
 
-/* the end of a held gesture, its line up to the last word and the word end, as one line of whatever length and one
- * sequence number; g_lock is held, so nothing is written between the two parts */
+/** The end of a held gesture, its line up to the last word and the word end, as one line of whatever length and one
+ * sequence number; g_lock is held, so nothing is written between the two parts.
+ * PRE: held is not NULL.
+ * POST: none (as send_parts). */
 static void gesture_end(const char *held)
 {
-    send_parts(held, strlen(held), " " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END));
+    OMXC_PRE(held != NULL);
+    send_parts(held, strlen(held), " " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END), 0);
 }
 
 /* a worker that is gone ends every gesture it held, so no control stays held at the controller; g_lock is held */
@@ -395,27 +512,22 @@ static void drain(source_t *s)
     }
 }
 
-static void wake(void)
-{
-    char c = 0;
-
-    /* a full pipe means the thread is awake already */
-    if (g_wake[1] >= 0 && write(g_wake[1], &c, 1) < 0)
-        return;
-}
-
+/** The relay's thread: it reads every worker's feedback socket as soon as it holds something, and gives the controller what
+ * its socket did not take at once.
+ * PRE: arg is NULL: the thread takes nothing.
+ * POST: g_stop was set. */
 static void *relay_thread(void *arg)
 {
     struct pollfd *pfd = NULL;
     int cap = 0, first = 0;
 
-    (void)arg;
+    OMXC_PRE(arg == NULL);
     while (!g_stop)
     {
-        int n, count = 1, i, j;
+        int n, count = 2, i, j;
 
         pthread_mutex_lock(&g_lock);
-        if (cap < g_nsrc + 1)
+        if (cap < g_nsrc + 2)
         {
             struct pollfd *bigger = realloc(pfd, (g_nsrc + 16) * sizeof(*pfd));
 
@@ -434,6 +546,9 @@ static void *relay_thread(void *arg)
         }
         pfd[0].fd = g_wake[0];
         pfd[0].events = POLLIN;
+        /* the controller only while something waits for it; poll leaves an fd below 0 out */
+        pfd[1].fd = g_queue_used > 0 ? g_client : -1;
+        pfd[1].events = POLLOUT;
         /* with no memory for a bigger set, the sources that fit are read this round and the next ones on the next */
         for (j = 0; j < g_nsrc && count < cap; j++)
         {
@@ -459,7 +574,10 @@ static void *relay_thread(void *arg)
                 ;
         }
         pthread_mutex_lock(&g_lock);
-        for (i = 1; i < count; i++)
+        /* another controller may have come since: then this asks its socket, which costs nothing */
+        if (pfd[1].revents && g_client >= 0 && !g_client_broken)
+            queue_flush();
+        for (i = 2; i < count; i++)
         {
             int k;
 
@@ -476,42 +594,92 @@ static void *relay_thread(void *arg)
         pthread_mutex_unlock(&g_lock);
     }
     free(pfd);
+    OMXC_POST(g_stop);
     return NULL;
 }
 
+/** relay_listen of relay.h.
+ * PRE: address and what are not NULL.
+ * POST: the socket listens, or -1 is answered, the reason is on stderr and none is left open. */
+int relay_listen(int port, const char *address, const char *what)
+{
+    struct sockaddr_in addr;
+    const int one = 1;
+    int fd;
+
+    OMXC_PRE(address != NULL && what != NULL);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)
+    {
+        fprintf(stderr, "%s: '%s' is not an IPv4 address\n", what, address);
+        return -1;
+    }
+    /* it never waits in accept: the callers wait in poll, with their own work to do meanwhile */
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd >= 0)
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, SOMAXCONN) < 0)
+    {
+        perror(what);
+        if (fd >= 0)
+            close(fd);
+        return -1;
+    }
+    OMXC_POST(fd >= 0);
+    return fd;
+}
+
+/** relay_start of relay.h.
+ * PRE: address is not NULL when port is not 0, and the relay is not running.
+ * POST: 0 with the thread running and the port, if any, listening; else -1. */
 int relay_start(int port, const char *address)
 {
+    OMXC_PRE((!port || address != NULL) && !g_thread_up);
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0)
         return -1;
     if (port)
     {
-        struct sockaddr_in addr;
-        int one = 1;
-
-        g_listen = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        g_listen = relay_listen(port, address, "feedback port");
         if (g_listen < 0)
             return -1;
-        setsockopt(g_listen, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-        memset(&addr, 0, sizeof(addr));
-        addr.sin_family = AF_INET;
-        if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)
-        {
-            fprintf(stderr, "feedback port: '%s' is not an IPv4 address\n", address);
-            return -1;
-        }
-        addr.sin_port = htons(port);
-        if (bind(g_listen, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(g_listen, 4) < 0)
-        {
-            perror("feedback port");
-            return -1;
-        }
     }
     if (pthread_create(&g_thread, NULL, relay_thread, NULL) != 0)
         return -1;
     g_thread_up = 1;
+    OMXC_POST(!port || g_listen >= 0);
     return 0;
 }
 
+/** The controller gets what is still queued as long as it takes it, for FINISH_MS at the most. g_lock is held.
+ * PRE: the relay's thread has ended.
+ * POST: the queue is empty: the controller took the rest, or did not in time. With nothing queued no clock was read. */
+static void queue_finish(void)
+{
+    struct timespec until, now;
+
+    OMXC_PRE(!g_thread_up);
+    if (g_queue_used > 0)
+    {
+        in_ms(&until, FINISH_MS);
+        do
+        {
+            struct pollfd p = { g_client, POLLOUT, 0 };
+
+            if (poll(&p, 1, 10) > 0)
+                queue_flush();
+            clock_gettime(CLOCK_MONOTONIC, &now);
+        } while (g_queue_used > 0 &&
+                 (now.tv_sec < until.tv_sec || (now.tv_sec == until.tv_sec && now.tv_nsec < until.tv_nsec)));
+    }
+    queue_empty();
+    OMXC_POST(g_queue_used == 0);
+}
+
+/** relay_finish of relay.h.
+ * PRE: none (a relay that never started is finished too).
+ * POST: no thread, no worker, no controller and no listening socket is left. */
 void relay_finish(void)
 {
     int i;
@@ -533,55 +701,118 @@ void relay_finish(void)
         gestures_end(&g_src[i]);
     }
     g_nsrc = 0;
+    queue_finish();
     if (g_client >= 0)
         close(g_client);
     g_client = -1;
+    while (g_nwaiting > 0)
+        close(g_waiting[--g_nwaiting]);
     if (g_listen >= 0)
         close(g_listen);
     g_listen = -1;
     pthread_mutex_unlock(&g_lock);
+    OMXC_POST(!g_thread_up && g_nsrc == 0 && g_client < 0 && g_listen < 0);
 }
 
-void relay_await_controller(volatile int *running)
+/** Takes the feedback connections that came since the last look, and closes those whose controller has closed them, or its
+ * sending side, before its turn: a connection that is dead belongs to nobody who still waits for a line.
+ * PRE: none.
+ * POST: the waiting list holds what is left, the oldest first. 0, or -1 when a connection is there that cannot be taken now (no
+ * file descriptor is free): it stays in the kernel's backlog, and the port stays readable. */
+static int waiting_refresh(void)
 {
-    int have;
+    struct pollfd p[WAITING_MAX];
+    int fd = 0, failed = 0, had, i;
 
-    if (g_listen < 0)
-        return;
-    pthread_mutex_lock(&g_lock);
-    have = g_client >= 0;
-    pthread_mutex_unlock(&g_lock);
-    while (!have && *running)
+    while (g_nwaiting < WAITING_MAX && fd >= 0)
     {
-        struct pollfd p = { g_listen, POLLIN, 0 };
-        int fd;
-
-        if (poll(&p, 1, 100) <= 0)
-            continue;
         fd = accept4(g_listen, NULL, NULL, SOCK_CLOEXEC);
-        if (fd < 0)
-            continue;
-        pthread_mutex_lock(&g_lock);
-        g_client = fd;
-        g_client_broken = 0;
-        pthread_mutex_unlock(&g_lock);
-        have = 1;
+        if (fd >= 0)
+            g_waiting[g_nwaiting++] = fd;
+        else
+            failed = errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
     }
+    for (had = 0; had < g_nwaiting; had++)
+    {
+        p[had].fd = g_waiting[had];
+        p[had].events = POLLRDHUP;
+        p[had].revents = 0;
+    }
+    if (had > 0 && poll(p, had, 0) > 0)
+        for (i = g_nwaiting = 0; i < had; i++)
+        {
+            if (p[i].revents)
+                close(p[i].fd);
+            else
+                g_waiting[g_nwaiting++] = p[i].fd;
+        }
+    OMXC_POST(g_nwaiting >= 0 && g_nwaiting <= WAITING_MAX);
+    return failed;
 }
 
+/** relay_await_controller of relay.h.
+ * PRE: running and tick are not NULL.
+ * POST: the controller's connection is held, or it left without one, or there is no feedback port, or the daemon ends. */
+void relay_await_controller(int command_fd, int tick_ms, volatile int *running, void (*tick)(void))
+{
+    OMXC_PRE(running != NULL && tick != NULL);
+    while (*running && g_listen >= 0 && g_client < 0 && !g_without)
+    {
+        const int refused = waiting_refresh() < 0;
+        /* with no file descriptor for the connection that waits, its port is left out for one tick: it would end every wait */
+        struct pollfd p[2] = { { command_fd, POLLRDHUP, 0 }, { refused ? -1 : g_listen, POLLIN, 0 } };
+        const int n = poll(p, 2, g_nwaiting > 0 ? 0 : tick_ms);
+
+        /* the controller's own end first: the connection that waits is the next one's when this one is gone */
+        if (n > 0 && p[0].revents)
+            g_without = 1;
+        else if (g_nwaiting > 0)
+        {
+            pthread_mutex_lock(&g_lock);
+            g_client = g_waiting[0];
+            g_client_broken = 0;
+            pthread_mutex_unlock(&g_lock);
+            memmove(g_waiting, g_waiting + 1, (size_t)--g_nwaiting * sizeof(g_waiting[0]));
+        }
+        else if (n == 0)
+            tick();
+    }
+    OMXC_POST(!*running || g_listen < 0 || g_client >= 0 || g_without);
+}
+
+/** relay_controller_gone of relay.h.
+ * PRE: none.
+ * POST: no controller holds the feedback port, and what waited for the one that did is dropped. */
 void relay_controller_gone(void)
 {
+    int waited;
+
     pthread_mutex_lock(&g_lock);
+    waited = g_queue_used > 0;
     if (g_client >= 0)
+    {
+        if (!g_client_broken)
+            queue_flush();
         close(g_client);
+    }
     g_client = -1;
+    queue_empty();
     pthread_mutex_unlock(&g_lock);
+    g_without = 0;
+    /* the thread waits for the closed connection to take more, and the controller sees no end before it lets it go */
+    if (waited)
+        wake();
+    OMXC_POST(g_client < 0 && !g_without);
 }
 
+/** relay_event of relay.h.
+ * PRE: line is not NULL.
+ * POST: none (as send_parts). */
 void relay_event(const char *line)
 {
+    OMXC_PRE(line != NULL);
     pthread_mutex_lock(&g_lock);
-    send_line(line, strlen(line) + 1);
+    send_parts(line, strlen(line) + 1, "", 0, 0);
     pthread_mutex_unlock(&g_lock);
 }
 
@@ -705,21 +936,18 @@ int relay_watch(int fd, const char *prefix)
     return 0;
 }
 
+/** relay_watched of relay.h.
+ * PRE: ms is not negative.
+ * POST: no watch is armed; the line answered is the caller's to free. */
 char *relay_watched(int ms)
 {
     struct timespec until;
     char *line;
     int i;
 
+    OMXC_PRE(ms >= 0);
     pthread_once(&g_watch_once, watch_init);
-    clock_gettime(CLOCK_MONOTONIC, &until);
-    until.tv_sec += ms / 1000;
-    until.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (until.tv_nsec >= 1000000000L)
-    {
-        until.tv_sec++;
-        until.tv_nsec -= 1000000000L;
-    }
+    in_ms(&until, ms);
     pthread_mutex_lock(&g_lock);
     for (i = 0; ms > 0 && !g_watch.line && i < g_nsrc; i++)
         if (g_src[i].fd == g_watch.fd && !g_src[i].eof)
@@ -732,6 +960,7 @@ char *relay_watched(int ms)
     g_watch.fd = -1;
     g_watch.prefix = NULL;
     g_watch.line = NULL;
+    OMXC_POST(g_watch.prefix == NULL && g_watch.line == NULL);
     pthread_mutex_unlock(&g_lock);
     return line;
 }

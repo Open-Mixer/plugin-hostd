@@ -17,12 +17,15 @@ FAKE = os.path.abspath(os.environ.get("FAKE_HOST", os.path.join(ROOT, "tests", "
 # omx-clap-host's FAKE_COMPRESSOR_CLAP and JACK_METER_SOURCE and is skipped without them; "info" one that needs its FAKE_CLAP; "presets" a jack test of tests/preset_round_trip_e2e.py that also needs its instruments (SURGE_CLAP, MDA_PIANO_URI) and is skipped without them; "lv2" is a jack test that also needs mod-host and
 # an LV2 bundle (MOD_HOST, LV2_DIR, LV2_URI, LV2_BUNDLE, LV2_PARAM) and is skipped without them; "readme" breaks README.md or BUILDING.md and runs
 # tests/readme_build.py, with no daemon to build; "probeschema" breaks protocol/probe-output.schema.json and runs
-# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "history" breaks src/history.c or src/fsutil.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging, a workflow or the scan itself and runs the tree's tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
+# tests/probe_schema.py; "relay" breaks src/relay.c and runs tests/relay_test.c; "relayseq" breaks src/relay.c and runs one test of tests/relay_seq_test.c; "history" breaks src/history.c, src/fsutil.c or src/words.c and runs tests/history_test.c; "proc" breaks src/proc.c and runs tests/proc_test.c; "conf" breaks src/conf.c, src/main.c, the search lists or a reader of them and runs tests/conf_test.c and tests/search_paths_once.py; "alloc" breaks src/relay.c, src/lv2.c or src/verbs.c and runs make test-alloc; "contract" breaks the probe runner or the generator and runs tests/contract_derived.py; "consumer" breaks the header and compiles tests/consumer.c against it; "probe" breaks src/probe.c and runs tests/probe_test.py; "nopins" breaks the packaging, a workflow or the scan itself and runs the tree's tests/no_pins.py; "ciguards" breaks a workflow and runs tests/ci_guards.py; "fixtures" breaks the Makefile's SABOTAGE_FIXTURES and runs tests/sabotage_fixtures.py;
 # "vocabulary" breaks the probe schema, its template or a copy of omx-contract's omx-vocabulary.schema.json and runs
 # tests/vocabulary_derived.py; "pool" breaks tests/sabotage_pool.py or the port range of
 # tests/harness.py and runs tests/sabotage_pool_test.py; "placement" breaks src/placement.c and runs tests/placement_test.c;
 # "timing" breaks how tests/harness.py reads the load, or a timing proof of tests/daemon_test.py, and runs
-# tests/timing_load_test.py (ruling 2026-11-11: a timing proof warns on a loaded node and fails on a quiet one)
+# tests/timing_load_test.py (ruling 2026-11-11: a timing proof warns on a loaded node and fails on a quiet one); "jalvfront"
+# breaks src/plugin-hostd-jalv and runs tests/jalv_front_test.py, with the daemon and the worker of the checkout;
+# "description" breaks when or how an added plugin's files are read and runs tests/description_test.py, which writes its
+# stores with the installed omx-panel-db
 # The declared protocol is plugin-hostd-protocol's. An arm that breaks one of its headers (include/plugin-hostd-protocol/ and a
 # name of PROTOCOL_HEADERS below) breaks a copy of the installed headers in the arm's tree, which -Iinclude finds before
 # the installed ones (tests/declared.py, overlay); an arm that breaks the domain plugin-hostd-protocol (the words of the protocol) breaks a copy of the
@@ -355,6 +358,12 @@ SABOTAGE = [
      "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
     ("the store writes a uri with a space unquoted", "src/pins.c", "    words_write(p->uri, uri, sizeof(uri));\n",
      "    snprintf(uri, sizeof(uri), \"%s\", p->uri);\n", "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
+    ("a quoted word is written with no escape", "src/words.c", "        return phd_word_quoted(buf, size, word);\n",
+     "    {\n        need = strlen(word) + 2;\n        if (need < size)\n        {\n            buf[0] = buf[need - 1] = '\"';\n            memcpy(buf + 1, word, need - 2);\n            buf[need] = '\\0';\n        }\n        return need;\n    }\n", "every_short_word_with_a_blank_a_quote_or_a_backslash_is_written_and_read_back", "history"),
+    ("a tab after an escaped backslash and its closing quote is no blank", "src/words.c", " || (quote && p[1] == '\\\\')", "",
+     "every_short_word_with_a_blank_a_quote_or_a_backslash_is_written_and_read_back", "history"),
+    ("a path with a quote goes to the worker as the controller spelt it", "src/formats.c", 'strpbrk(plain, "\\n\\r")', 'strpbrk(plain, "\\"\\\\\\n\\r")',
+     "a_plugin_in_a_folder_with_a_backslash_and_a_quote_is_the_same_plugin_after_the_store_is_read_back"),
     ("a pin line is cut at its spaces again", "src/pins.c", "    ntok = words_read(line, tok, 8);\n",
      "    {\n        char *sv = NULL, *t;\n\n        ntok = 0;\n        for (t = strtok_r(line, \" \\t\\r\\n\", &sv); t && ntok < 8; t = strtok_r(NULL, \" \\t\\r\\n\", &sv))\n            tok[ntok++] = t;\n    }\n",
      "a_plugin_in_a_folder_with_a_space_is_one_quoted_word_in_add_pin_set_and_a_pins_d_line"),
@@ -479,12 +488,12 @@ SABOTAGE = [
      "        if (!declared || full_path(root, files.name[n], full, sizeof(full)) != 0)",
      "first_use_learns_no_pin_outside_the_declared_search_path"),
     ("first use follows the listed file's own links (the old rule: a binary linked out of its bundle is refused)", "src/pins.c",
-     "    if (lexical_path(file, listed, sizeof(listed)) != 0)\n        return 0;",
-     "    if (!realpath(file, listed))\n        return 0;",
+     "    if (lexical_path(file, listed, sizeof(listed)) != 0)\n        c = NULL;",
+     "    if (!realpath(file, listed))\n        c = NULL;",
      "first_use_learns_a_binary_linked_out_of_a_bundle_in_the_search_path_by_the_file_it_resolves_to"),
     ("first use trusts a link put outside the search path that points into it", "src/pins.c",
-     "    if (lexical_path(file, listed, sizeof(listed)) != 0)\n        return 0;",
-     "    if (!realpath(file, listed) && lexical_path(file, listed, sizeof(listed)) != 0)\n        return 0;",
+     "    if (lexical_path(file, listed, sizeof(listed)) != 0)\n        c = NULL;",
+     "    if (!realpath(file, listed) && lexical_path(file, listed, sizeof(listed)) != 0)\n        c = NULL;",
      "first_use_learns_no_pin_outside_the_declared_search_path"),
     ("first use takes .. by following it on disk", "src/pins.c",
      "        else if (n == 2 && c[0] == '.' && c[1] == '.')",
@@ -578,7 +587,7 @@ SABOTAGE = [
      "lv2_worker_omx_clap_host_runs_the_plugin_in_the_clap_program_on_the_adapter_row"),
     ("a plugin's own lv2 worker is ignored", "src/lv2.c", "    return pick ? pick : conf->lv2_worker;", "    return conf->lv2_worker;",
      "a_plugin_can_be_given_its_own_lv2_worker_and_taken_back"),
-    ("lv2_worker_set takes any word", "src/lv2.c", "(!conf_lv2_worker_valid(worker) || strlen(worker) >= CONF_SIZE_word)", "strlen(worker) >= CONF_SIZE_word",
+    ("lv2_worker_set takes any word", "src/lv2.c", "(!conf_lv2_worker_valid(worker) || strlen(worker) >= CONF_SIZE_WORD)", "strlen(worker) >= CONF_SIZE_WORD",
      "a_plugin_can_be_given_its_own_lv2_worker_and_taken_back"),
     ("the adapter row's worker does not answer the instance verbs", "src/formats.c",
      "        .native_instance_verbs = 1,\n        .adapter = 1,", "        .native_instance_verbs = 0,\n        .param_info = lv2_param_info,\n        .adapter = 1,",
@@ -750,6 +759,37 @@ SABOTAGE = [
      "                shutdown(s->fd, SHUT_RDWR);\n", "", "relay_test", "relay"),
     ("the relay thread polls a set it had no memory for", "src/relay.c", "        if (cap == 0)\n", "        if (0)\n",
      "relay_test", "relay"),
+    # a controller's two connections, and none (docs/guide.md, "One controller")
+    ("while no controller is connected nobody supervises", "src/main.c",
+     "        idle_cb();\n        poll(&port, 1, g_conf.idle_ms);\n", "        poll(&port, 1, g_conf.idle_ms);\n",
+     "a_worker_that_dies_with_no_controller_connected_comes_back"),
+    ("while a client has no feedback connection nobody supervises", "src/relay.c",
+     "        else if (n == 0)\n            tick();\n", "",
+     "a_worker_that_dies_while_a_client_has_no_feedback_connection_comes_back"),
+    ("a feedback connection that was closed again is given to the next controller", "src/relay.c",
+     "            if (p[i].revents)\n", "            if (0)\n",
+     "a_connection_opened_and_closed_on_the_feedback_port_is_not_the_next_controllers"),
+    ("a client that left without a feedback connection is still waited for", "src/relay.c",
+     "        if (n > 0 && p[0].revents)\n", "        if (0)\n",
+     "a_client_that_leaves_without_a_feedback_connection_keeps_no_later_controller_waiting"),
+    ("a line to the controller waits until it reads", "src/relay.c",
+     "part, MSG_DONTWAIT | MSG_NOSIGNAL)", "part, MSG_NOSIGNAL)",
+     "a_controller_that_does_not_read_its_feedback_is_answered_and_every_worker_is_still_read"),
+    ("a line to the controller waits until it reads, in the relay alone", "src/relay.c",
+     "part, MSG_DONTWAIT | MSG_NOSIGNAL)", "part, MSG_NOSIGNAL)",
+     "a_controller_that_reads_nothing_holds_nobody", "relayseq"),
+    ("meters fill the room that is kept for the daemon's own events", "src/relay.c",
+     "    send_parts(line, len, \"\", 0, KEPT_ROOM);\n", "    send_parts(line, len, \"\", 0, 0);\n",
+     "a_controller_that_reads_nothing_holds_nobody", "relayseq"),
+    ("what a controller did not read goes to the next one", "src/relay.c",
+     "    g_client = -1;\n    queue_empty();\n", "    g_client = -1;\n",
+     "what_one_controller_did_not_read_never_reaches_the_next", "relayseq"),
+    ("a controller that closed its feedback connection is not known to be gone", "src/relay.c",
+     "            g_client_broken = 1;\n            queue_empty();\n            break;\n", "            break;\n",
+     "a_controller_that_is_gone_is_sent_nothing_more", "relayseq"),
+    ("a connection no file descriptor is free for ends every wait at once", "src/relay.c",
+     "{ refused ? -1 : g_listen, POLLIN, 0 }", "{ refused ? g_listen : g_listen, POLLIN, 0 }",
+     "a_connection_no_descriptor_is_free_for_stops_no_tick", "relayseq"),
     ("a pin whose verdict is refused admits the add", "src/pins.c",
      "    if (rc == SUCCESS && !strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))\n", "    if (0)\n",
      "a_pin_whose_verdict_is_refused_refuses_the_add_with_its_own_code"),
@@ -770,7 +810,7 @@ SABOTAGE = [
     ("a gesture the relay has no memory to hold takes the table with it", "src/relay.c",
      "        if (held == NULL)\n            return;\n", "", "alloc_test", "alloc"),
     ("a pick the lv2 table has no memory for takes the table with it", "src/lv2.c",
-     "        if (grown == NULL)\n            return -1;\n", "", "alloc_test", "alloc"),
+     "        if (grown == NULL)\n            goto done;\n", "", "alloc_test", "alloc"),
     ("a message there is no memory to copy is read anyway", "src/verbs.c", "    if (!line)\n", "    if (0)\n",
      "alloc_test", "alloc"),
     ("a message there is no memory to split is split anyway", "src/verbs.c", "    if (!copy)\n", "    if (0)\n",
@@ -885,7 +925,7 @@ SABOTAGE = [
     ("the probe's child runs unconfined", "src/probe.c", "            if (proc_confine(keep, nkeep) != 0)\n                _exit(120);\n", "            (void)keep;\n",
      "the_child_runs_confined_as_a_daemon_worker_does", "probe"),
     ("a child of a caller with no HOME runs with none (#414)", "src/confine.c",
-     "        if (!home || !*home)\n            (void)putenv(g_child_home);", "        (void)home;",
+     "    if (g_child_home[0] && !home_dir())\n        (void)putenv(g_child_home);\n", "",
      "a_child_gets_its_users_home_when_the_caller_gives_none", "probe"),
     ("the daemon decodes a clap uri before the probe decodes it again (#414)", "src/descriptors.c",
      "    return strdup(target);\n}", "    char plain[PATH_MAX + 512];\n\n    return strdup(clap_plain_target(target, plain, sizeof(plain)) == 0 ? plain : target);\n}",
@@ -1065,7 +1105,7 @@ SABOTAGE = [
      "(0 ? chain_update(c) : chain_form(c))",
      "a_chain_declared_again_keeps_its_running_worker_and_restarts_no_survivor"),
     ("a joining member's state is not loaded", "src/supervisor.c",
-     "join[k]->has_ckpt && ckpt_alone(join[k]->id, dir, sizeof(dir))",
+     "join[k]->ckpt_ns && ckpt_alone(join[k]->id, dir, sizeof(dir))",
      "0 && ckpt_alone(join[k]->id, dir, sizeof(dir))",
      "a_chain_declared_again_keeps_its_running_worker_and_restarts_no_survivor"),
     ("a joining member's state is loaded with every survivor's", "src/supervisor.c",
@@ -1077,9 +1117,27 @@ SABOTAGE = [
      "        if (0)\n            goto out;",
      "a_chain_declared_again_keeps_its_running_worker_and_restarts_no_survivor"),
     ("the running worker does not hold the new order", "src/supervisor.c",
-     "            w->inst[n++] = g_inst[c->ids[k]];",
-     "            n++;",
+     "        w->inst[n++] = i;\n",
+     "        n++;\n",
      "a_chain_declared_again_keeps_its_running_worker_and_restarts_no_survivor"),
+    ("a chain's new order is written over the other chains of a packed worker", "src/supervisor.c",
+     "        while (n < w->ninst && w->inst[n]->chain != c)\n            n++;\n",
+     "",
+     "an_order_for_one_chain_of_a_packed_worker_leaves_its_other_chains_as_they_are"),
+    ("a chain a member left is written over the other chains of a packed worker", "src/supervisor.c",
+     "        while (n < w->ninst && w->inst[n]->chain != c)\n            n++;\n",
+     "",
+     "a_member_taken_out_of_a_packed_chain_leaves_every_other_member_in_the_worker_once"),
+    ("a checkpoint the worker refused is taken as the instance's, and a respawn loses what was set since",
+     "src/supervisor.c",
+     "        if (code < 0 && i->ckpt_ns == before)\n",
+     "        if (0)\n",
+     "a_checkpoint_the_worker_refused_loses_no_setting_of_a_respawned_instance"),
+    ("a checkpoint the worker refused is taken as the instance's, and a move loses what was set since",
+     "src/supervisor.c",
+     "        if (code < 0 && i->ckpt_ns == before)\n",
+     "        if (0)\n",
+     "a_checkpoint_the_worker_refused_loses_no_setting_of_an_instance_that_moves"),
     ("two rows of one program are refused together", "src/supervisor.c",
      "    return a == b || (format_at(a)->native_chain",
      "    return a == b || (0 && format_at(a)->native_chain",
@@ -1141,8 +1199,8 @@ SABOTAGE = [
      '    for (k = 0; k < w->nchains; k++)',
      "a_chain_is_declared_over_existing_instances_and_each_refusal_is_named"),
     ('chain_formed is never written', "src/supervisor.c",
-     '    if (w->nchains)\n        chain_formed(w);\n}',
-     '    if (0)\n        chain_formed(w);\n}',
+     '    if (w->nchains)\n        chain_formed(w);\n    OMXC_POST',
+     '    if (0)\n        chain_formed(w);\n    OMXC_POST',
      "a_chain_is_declared_over_existing_instances_and_each_refusal_is_named"),
     ('a removed member stays in the chain', "src/supervisor.c",
      '    chain_leave(i);\n    ckpt_forget(id);\n',
@@ -1231,9 +1289,9 @@ SABOTAGE = [
     ("a descriptor_dir that cannot be written is let through", "src/descriptors.c",
      "    if (make_dirs(dir) != 0 || writable(dir) != 0)\n", "    if (make_dirs(dir) != 0 && 0)\n",
      "a_read_only_directory_stops_the_daemon_with_its_code_and_names_the_key"),
-    ("an empty descriptor_dir ignores $XDG_STATE_HOME", "src/descriptors.c",
-     "    if (state && *state)\n        snprintf(dir, size, \"%s/%s\", state, subdir);",
-     "    if (0)\n        snprintf(dir, size, \"%s/%s\", state, subdir);",
+    ("an empty descriptor_dir ignores $XDG_STATE_HOME", "src/home.h",
+     "    if (state)\n        made = snprintf(out, size, \"%s/%s\", state, name);",
+     "    if (0)\n        made = snprintf(out, size, \"%s/%s\", state, name);",
      "a_missing_key_falls_to_the_documented_default_and_the_key_holds_over_the_variable"),
     ("the binary of an LV2 plugin is looked for among its data files too", "src/lv2.c",
      "(!binary_only && !strcmp(t.text, RDFS_SEEALSO))", "!strcmp(t.text, RDFS_SEEALSO)",
@@ -1250,6 +1308,25 @@ SABOTAGE = [
      "        scan_failed(s, OMX_REPLY_PLUGIN_HOSTD_DIR_NOT_WRITABLE_RESP, why);\n        return;\n    }\n    log =",
      "        scan_failed(s, OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP, why);\n        return;\n    }\n    log =",
      "a_directory_that_turns_read_only_makes_the_scan_answer_its_code"),
+    # an add's reply waits for no file of the plugin (src/added.h)
+    ("an add's scan starts before its reply", "src/descriptors.c",
+     "    if (added_note(&g_added, uri, 0) != 0)\n", "    if (1)\n",
+     "an_adds_reply_and_the_command_after_it_wait_for_no_file_of_the_plugin", "description"),
+    ("an add's store entry is read before its reply", "src/descriptions.c",
+     "    if (added_note(&g_added, uri, ask) != 0)\n", "    if (1)\n",
+     "an_adds_reply_and_the_command_after_it_wait_for_no_file_of_the_plugin", "description"),
+    ("descriptor_get of an added plugin whose scan has not started is answered absent", "src/descriptors.c",
+     "    settle_plugin(uri);\n    if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)\n"
+     "        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);\n    if (lookup(",
+     "    if (!g_conf || identify(uri, target, sizeof(target), &format, &id, hash) != 0)\n"
+     "        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);\n    if (lookup(",
+     "an_adds_reply_and_the_command_after_it_wait_for_no_file_of_the_plugin", "description"),
+    ("a controller that never pauses holds an add's scan back for good", "src/added.c",
+     "(quiet || proc_now_ms() - list->first->at_ms >= ADDED_WAIT_MAX_MS)", "quiet",
+     "a_controller_that_never_pauses_holds_no_scan_back_and_the_ask_waits_for_it", "description"),
+    ("the ask of an add does not wait for a scan that has not started", "src/descriptors.c",
+     "    waits = added_waits(&g_added, uri);\n", "    waits = 0;\n",
+     "a_controller_that_never_pauses_holds_no_scan_back_and_the_ask_waits_for_it", "description"),
     # the declared verbs (the domain plugin-hostd-protocol) against the daemon on its socket, and the sources against the declaration
     ("a declared format is not the grammar the daemon answers", PROTOCOL_VERBS,
      '"x-format": "chain_get %i",', '"x-format": "chain_get %i %i",', "verbs_declared", "verbs"),
@@ -1382,13 +1459,13 @@ SABOTAGE = [
      '    (void)arg;\n    if (err)\n        g_dirty = 1;\n',
      '    (void)arg;\n    (void)err;\n',
      'a_save_that_fails_leaves_the_old_file_whole_and_is_tried_again', "history"),
-    ('the state home is not looked at', 'src/history.c',
-     '    else if (state && *state)',
-     '    else if (0 && state && *state)',
+    ('the state home is not looked at', 'src/home.h',
+     '    if (state)\n        made = snprintf(out, size, "%s/%s", state, name);',
+     '    if (0)\n        made = snprintf(out, size, "%s/%s", state, name);',
      'the_default_path_is_the_xdg_state_home_then_home_and_history_file_overrides_both', "history"),
     ('history_file does not override', 'src/history.c',
-     '    if (*configured)\n        snprintf(g_path, sizeof(g_path), "%s", configured);\n    else if',
-     '    if (0)\n        snprintf(g_path, sizeof(g_path), "%s", configured);\n    else if',
+     '    if (*configured)\n        snprintf(g_path, sizeof(g_path), "%s", configured);\n    else\n',
+     '    if (0)\n        snprintf(g_path, sizeof(g_path), "%s", configured);\n    else\n',
      'the_default_path_is_the_xdg_state_home_then_home_and_history_file_overrides_both', "history"),
     ("the stat line's fields are counted from the first parenthesis", 'src/proc.c',
      "const char *p = strrchr(text, ')');",
@@ -1410,6 +1487,31 @@ SABOTAGE = [
      '*seconds = (double)(u + s) / (double)hz;',
      '*seconds = (double)(u + s);',
      "proc_test", "proc"),
+    # the packages the daemon does not start beside an older one of (#508)
+    ("the daemon starts beside a package older than it needs", 'src/main.c',
+     '    if ((opt = floors_check()) != 0)\n        return opt;\n',
+     '    floors_check();\n',
+     'a_package_older_than_the_daemon_needs_refuses_the_start_and_is_named'),
+    ("an older version is not told from a newer one", 'src/floors.c',
+     'rc = have < want;',
+     'rc = 0;\n        if (have != want)\n            break;',
+     'a_package_older_than_the_daemon_needs_refuses_the_start_and_is_named'),
+    ("the exact floor is refused", 'src/floors.c',
+     '    OMXC_POST(rc == 0 || rc == 1);\n    return rc;',
+     '    return rc || (!*version && !*floor);',
+     'the_exact_floor_of_every_package_starts_the_daemon_and_a_later_version_too'),
+    ("a package that is not installed is passed over", 'src/floors.c',
+     '        else if (!found[row][0])\n',
+     '        else if (!found[row][0])\n            continue;\n        else if (0)\n',
+     'a_package_that_is_not_installed_refuses_the_start_with_its_own_words'),
+    ("versions that could not be compared are not mentioned", 'src/floors.c',
+     '    if (m == MANAGERS)\n        fprintf(stderr, "plugin-hostd: no package',
+     '    if (m == MANAGERS)\n        fprintf(fopen("/dev/null", "w"), "plugin-hostd: no package',
+     'versions_no_package_manager_knows_are_said_not_to_be_compared'),
+    ("a removed deb counts as installed", 'src/floors.c',
+     '                !strcmp(status, "config-files") || !strcmp(status, "half-installed"))',
+     '                !strcmp(status, "half-installed"))',
+     'a_removed_deb_whose_settings_remain_is_not_installed'),
     # one walk of the LV2 path finds a new plugin's bundle and its data bundles (#422)
     ("the walk for a plugin's bundle keeps none of its data bundles", 'src/proc.c',
      '    if (data_whole)\n        preset_memo_keep(',
@@ -1430,6 +1532,12 @@ SABOTAGE = [
      'snprintf(conf->clap_path, sizeof(conf->clap_path), "%s", env);', "conf_test", "conf"),
     ("lv2_extra is joined with no separator", 'src/conf.c', 'have ? ":" : "", conf->lv2_extra',
      '"", conf->lv2_extra', "conf_test", "conf"),
+    ("the settings' invariant is not checked", "src/conf.c", "    OMXC_INVARIANT(terminated);\n    OMXC_POST(terminated);\n",
+     "    (void)terminated;\n", "conf_test", "conf"),
+    ("a word longer than its setting is taken", "src/conf.c", "    if (strlen(value) >= size)\n        return -1;\n    strcpy(dest, value);\n",
+     "    snprintf(dest, size, \"%s\", value);\n", "conf_test", "conf"),
+    ("an lv2_extra that does not fit is cut", "src/conf.c",
+     "if (have + 1 + strlen(conf->lv2_extra) >= sizeof(conf->lv2_path))", "if (0)", "conf_test", "conf"),
     ("the daemon never merges lv2_extra", 'src/main.c',
      '    snprintf(lv2_path, sizeof(lv2_path), "%s", g_conf.lv2_path);\n    if (conf_merge_extra(&g_conf) != 0 || ',
      '    snprintf(lv2_path, sizeof(lv2_path), "%s", g_conf.lv2_path);\n    if (',
@@ -1475,8 +1583,8 @@ SABOTAGE = [
      '',
      'a_pinned_plugin_leaves_a_record_of_its_windows_alone_and_in_a_group'),
     ('the history is not written at quit', 'src/main.c',
-     '    sup_finish();\n    history_finish();',
-     '    sup_finish();',
+     '    qualcost_finish();\n    history_finish();',
+     '    qualcost_finish();',
      'the_history_is_written_when_the_daemon_quits_and_found_again_by_the_next_one'),
     ('a crash of a worker of its own is counted as a crash of a group', 'src/supervisor.c',
      'hist_crash(w->inst[0]->uri, 0);',
@@ -1804,13 +1912,29 @@ SABOTAGE = [
     ("--search-path prints lv2_path as the LV2 list searched, without lv2_extra", "src/main.c",
      "    print_list(lv2->declared(conf));", "    print_list(lv2_path);",
      "the LV2 list searched is lv2_path then lv2_extra", "searchpath"),
-    ("--search-path leaves ~ as written", "src/main.c",
-     "            if (c[0] == '~' && (n == 1 || c[1] == '/') && home && *home)",
-     "            if (0)",
+    ("--search-path leaves ~ as written", "src/home.h",
+     "    if (home_is_tilde(entry, n) && home)\n",
+     "    if (0)\n",
      "the default CLAP list has ~ expanded", "searchpath"),
     ("a record's id is matched in its own spelling only", "src/qualcost.c",
      "    if (phd_pin_path_decode(id, out, size) != 0)\n", "    if (1)\n",
      "a_percent_encoded_iri_finds_the_record_of_its_decoded_spelling", "qualcost"),
+    ('the store is opened for every read', 'src/qualcost.c',
+     'pqdb *kept = pqdb_changed(g_store) ? NULL : g_store;',
+     'pqdb *kept = NULL;',
+     'the_store_kept_is_opened_again_only_when_its_file_changed', "qualcost"),
+    ('a store whose file changed is still the one kept', 'src/qualcost.c',
+     'pqdb *kept = pqdb_changed(g_store) ? NULL : g_store;',
+     'pqdb *kept = g_store;',
+     'the_store_kept_is_opened_again_only_when_its_file_changed', "qualcost"),
+    ('the daemon opens the store for every read', 'src/qualcost.c',
+     'pqdb *kept = pqdb_changed(g_store) ? NULL : g_store;',
+     'pqdb *kept = NULL;',
+     'the_store_is_opened_once_for_every_read_and_again_only_when_its_file_changed'),
+    ("the daemon reads a replaced store's old figures", 'src/qualcost.c',
+     'pqdb *kept = pqdb_changed(g_store) ? NULL : g_store;',
+     'pqdb *kept = g_store;',
+     'the_store_is_opened_once_for_every_read_and_again_only_when_its_file_changed'),
     ('the rate is not read', 'src/qualcost.c',
      '    q.rate = rate;',
      '    q.rate = ((void)rate, -1);',
@@ -2068,6 +2192,9 @@ SABOTAGE = [
     # (the text is joined here, so that this line is not a second place it occurs)
     ("the last arm of the table is in no shard", "tests/sabotage.py", "if s " + "== k]",
      "if s == k and index != len(SABOTAGE) - 1]", "the_shards_of_the_real_table_are_the_table", "pool"),
+    ("a filter no arm answers to is a run that caught everything", "tests/sabotage.py",
+     'if all(' + 'selected(entry, index) == "" for', 'if False and all(selected(entry, index) == "" for',
+     "a_filter_that_selects_no_arm_is_red", "pool"),
     # a timing proof reads the load (ruling 2026-11-11): tests/timing_load_test.py, with a fake load
     ("a loaded node is never seen: a timing miss fails there too", "tests/harness.py",
      "            if load > cores:\n", "            if False:\n", "on a loaded node a missed bound and a wait past its bound do not fail the run", "timing"),
@@ -2107,6 +2234,12 @@ SABOTAGE = [
     ("a held instance answers instance_info with a dead worker's -503 (plugin-hostd-protocol#221)", "src/supervisor.c",
      "        if (!(held = held_state(i)))\n", "        if (1)\n",
      "a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112"),
+    ("pin_accept answers resp 0 when the add it made was refused", "src/supervisor.c",
+     "        rc = bypassed_promote(fwd);\n", "        (void)bypassed_promote(fwd);\n",
+     "pin_accept_answers_the_code_of_the_add_it_made_that_the_worker_refused"),
+    ("pin_accept answers the refused add of another plugin", "src/supervisor.c",
+     "code < 0 && accepted && !strcmp(i->uri, accepted))", "code < 0 && accepted)",
+     "pin_accept_answers_the_code_of_the_add_it_made_that_the_worker_refused"),
     ("a held instance whose check refused it reads as waiting for its check", "src/supervisor.c",
      "        return PHD_PIN_VERDICT_REFUSED;\n", "        return PHD_INSTANCE_STATE_NO_VERDICT;\n",
      "a_refused_verdict_keeps_the_insert_bypassed_until_pin_accept_R_112"),
@@ -2124,6 +2257,110 @@ SABOTAGE = [
     ("preset_load is not relayed to the worker that holds the instance", "src/verbs.c",
      "    EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE, EFFECT_BYPASS,", "    EFFECT_PRESET_SAVE, EFFECT_BYPASS,",
      "a_clap_instrument_saves_and_loads_back_its_values", "presets"),
+    ("a client name goes to the worker without its quotes (#102)", "src/supervisor.c", "client ? named : \"\"", "client ? client : \"\"",
+     "a_client_name_with_a_space_reaches_the_worker_as_one_word"),
+    # plugin-hostd-jalv, jalv's options, commands and lines over a daemon of its own (#96)
+    ("plugin-hostd-jalv drops the client's name", "src/plugin-hostd-jalv", "{placement}{quoted(client_name)}\"\n",
+     "x\"\n    return line\n", "start", "jalvfront"),
+    ("plugin-hostd-jalv ends once it has saved a preset", "src/plugin-hostd-jalv", "listed.count(entry) < 2",
+     "listed.count(f\"<{name}>\") == 1", "a_saved_preset_is_listed_once", "jalvfront"),
+    ("plugin-hostd-jalv lists a preset saved twice twice", "src/plugin-hostd-jalv", "        if f\"<{name}>\" not in listed:\n",
+     "        if name:\n", "a_saved_preset_is_listed_once", "jalvfront"),
+    ("plugin-hostd-jalv asks for a placement, and waits for its reasons", "src/plugin-hostd-jalv", "if PLACEMENT.match(client_name) else \"\"",
+     "", "no_plugin", "jalvfront"),
+    ("plugin-hostd-jalv has a client name taken for a placement", "src/plugin-hostd-jalv", "\"place=own \" if PLACEMENT.match(client_name) else \"\"",
+     "\"\"", "a_name_that_starts_as_a_placement", "jalvfront"),
+    ("plugin-hostd-jalv reads the LV2 folders before it asks for the plugin", "src/plugin-hostd-jalv", "        name = args.name\n",
+     "        name = args.name\n        Plugin(args.uri)\n", "loads_while_it_reads", "jalvfront"),
+    ("plugin-hostd-jalv looks from time to time whether its daemon has ended", "src/plugin-hostd-jalv", "                if not select.select([ended], [], [], 4)[0]:\n",
+     "                for _ in range(80):\n                    time.sleep(0.05)\n"
+     "                    if self.proc.poll() is not None:\n                        break\n                else:\n", "ends_at_once", "jalvfront"),
+    ("plugin-hostd-jalv frees what it read before it ends", "src/plugin-hostd-jalv", "    os._exit(status)\n",
+     "    sys.exit(status)\n", "ends_at_once", "jalvfront"),
+    ("plugin-hostd-jalv waits for ever for a daemon that does not end", "src/plugin-hostd-jalv", "                    self.proc.kill()\n",
+     "                    pass\n", "a_daemon_that_does_not_end", "jalvfront"),
+    ("plugin-hostd-jalv asks for a pin of its plugin", "src/plugin-hostd-jalv", "require_pins 0\\nask_unknown 0",
+     "require_pins 1\\nask_unknown 0", "start", "jalvfront"),
+    ("plugin-hostd-jalv names its client in characters JACK has no name with", "src/plugin-hostd-jalv", "re.sub(r\"[^A-Za-z0-9_.-]\", \"_\", plugin.name)",
+     "plugin.name", "the_name_without_an_option", "jalvfront"),
+    ("plugin-hostd-jalv numbers the ports marked notOnGUI", "src/plugin-hostd-jalv", " and not port.has_property(hidden)",
+     "", "numbering", "jalvfront"),
+    ("plugin-hostd-jalv numbers the properties in the order they are read", "src/plugin-hostd-jalv", "self.plugin.get_value(self.world.new_uri(predicate)), key=str)",
+     "self.plugin.get_value(self.world.new_uri(predicate)), key=str, reverse=True)", "numbering", "jalvfront"),
+    ("plugin-hostd-jalv sends a port four digits", "src/plugin-hostd-jalv", "{control.symbol} {value:.9g}",
+     "{control.symbol} {value:.4g}", "set_by_index_and_symbol", "jalvfront"),
+    ("plugin-hostd-jalv sends a path with a space as two words", "src/plugin-hostd-jalv", "{control.prop} {quoted(text)}",
+     "{control.prop} {text}", "set_by_index_and_symbol", "jalvfront"),
+    ("plugin-hostd-jalv forgets the value it set a port to", "src/plugin-hostd-jalv", "            self.values[control.symbol] = value\n\n    def set_symbol",
+     "\n    def set_symbol", "set_by_index_and_symbol", "jalvfront"),
+    ("plugin-hostd-jalv forgets that it bypassed the plugin", "src/plugin-hostd-jalv", "        self.bypassed = bypassed\n",
+     "", "bypass", "jalvfront"),
+    ("plugin-hostd-jalv takes a control index under 0 from the end", "src/plugin-hostd-jalv", "if 0 <= index < len",
+     "if index < len", "wrong_input", "jalvfront"),
+    ("plugin-hostd-jalv sends a word that is no number as 0", "src/plugin-hostd-jalv", "        if not match or control.kind == \"text\":\n            error(f\"wrong value type for control `{control.symbol}'\")\n            return\n        value = float(match.group())\n",
+     "        value = float(match.group()) if match else 0.0\n", "wrong_input", "jalvfront"),
+    ("plugin-hostd-jalv ends plugin-hostd's command at a NUL of its input", "src/plugin-hostd-jalv", "if \"\\0\" in line:",
+     "if False:", "a_line_with_a_nul", "jalvfront"),
+    ("plugin-hostd-jalv's help lost a command", "src/plugin-hostd-jalv", "  presetn URI       Set preset, never defaulting unset controls\n",
+     "", "help_text", "jalvfront"),
+    ("plugin-hostd-jalv says a text of the plugin's as 0", "src/plugin-hostd-jalv", "value = math.nan ",
+     "value = 0.0 ", "what_the_plugin_moves", "jalvfront"),
+    ("plugin-hostd-jalv takes another instance's line for its plugin's", "src/plugin-hostd-jalv", "if len(words) != 4 or words[1] != str(INSTANCE):",
+     "if len(words) != 4:", "what_the_plugin_moves", "jalvfront"),
+    ("plugin-hostd-jalv repeats a value the plugin says again", "src/plugin-hostd-jalv", "        if line != self.last_line:",
+     "        if True:", "the_same_line_once", "jalvfront"),
+    ("plugin-hostd-jalv prints the outputs nobody asked for", "src/plugin-hostd-jalv", "            if self.print_outputs:",
+     "            if True:", "outputs_only_when_asked", "jalvfront"),
+    ("plugin-hostd-jalv prints no output with -p", "src/plugin-hostd-jalv", "            if self.print_outputs:",
+     "            if False:", "outputs_as_they_move", "jalvfront"),
+    ("plugin-hostd-jalv stops at a wrong -c", "src/plugin-hostd-jalv", "                error(f\"Ignoring invalid value `{assignment}'\")\n",
+     "                error(f\"Ignoring invalid value `{assignment}'\")\n                break\n", "controls_on_the_command_line", "jalvfront"),
+    ("plugin-hostd-jalv lists a preset without its label", "src/plugin-hostd-jalv", "print(f\"#PRS> {uri} ({label})\", flush=True)\n        elif preset",
+     "print(f\"#PRS> {uri}\", flush=True)\n        elif preset", "presets", "jalvfront"),
+    ("plugin-hostd-jalv names a preset with a space as the worker does not read it", "src/plugin-hostd-jalv", "return uri.replace(\"%\", \"%25\")",
+     "return uri", "load_a_preset", "jalvfront"),
+    ("plugin-hostd-jalv forgets what a preset set a port to", "src/plugin-hostd-jalv", "                self.values[control.symbol] = ports[control.symbol]\n",
+     "", "load_a_preset", "jalvfront"),
+    ("plugin-hostd-jalv says nothing of a path the plugin holds", "src/plugin-hostd-jalv", "                    self.say(\"#CTR>\", control, path)\n",
+     "", "a_path_the_plugin_holds", "jalvfront"),
+    ("plugin-hostd-jalv repeats the path the plugin holds", "src/plugin-hostd-jalv", " and path not in (self.props.get(control.prop), self.paths.get(control.prop))",
+     "", "a_path_the_plugin_holds", "jalvfront"),
+    ("plugin-hostd-jalv's preset sets the ports it does not name", "src/plugin-hostd-jalv", "            elif reset and control.symbol",
+     "            elif control.symbol", "preset_keeps", "jalvfront"),
+    ("plugin-hostd-jalv's presetd leaves the ports it does not name", "src/plugin-hostd-jalv", "            elif reset and control.symbol",
+     "            elif False and control.symbol", "presetd_defaults", "jalvfront"),
+    ("plugin-hostd-jalv's presetn takes -D", "src/plugin-hostd-jalv", "{\"d\": True, \"n\": False}",
+     "{\"d\": True}", "presetn_keeps", "jalvfront"),
+    ("plugin-hostd-jalv's -D changes nothing", "src/plugin-hostd-jalv", "preset.group(1), self.reset_first)",
+     "preset.group(1), False)", "preset_defaults_with_D", "jalvfront"),
+    ("plugin-hostd-jalv says the values of a preset the worker refused", "src/plugin-hostd-jalv", "                raise\n            self.load_new_preset(uri)",
+     "                error('refused')\n                props = {}\n                ports = {'gain': 0.5}\n            else:\n                self.load_new_preset(uri)", "a_preset_that_does_not_load", "jalvfront"),
+    ("plugin-hostd-jalv keeps the return of a Windows line end", "src/plugin-hostd-jalv", ".rstrip(\"\\r\")",
+     "", "lines_as_they_come", "jalvfront"),
+    ("plugin-hostd-jalv drops the first half of a line that comes in two", "src/plugin-hostd-jalv", "(pending + chunk).split",
+     "chunk.split", "lines_as_they_come", "jalvfront"),
+    ("plugin-hostd-jalv ends with its input", "src/plugin-hostd-jalv", "                    watched.remove(source)\n",
+     "                    return\n", "the_end_of_the_input_ends_nothing", "jalvfront"),
+    ("plugin-hostd-jalv ends by SIGTERM itself", "src/plugin-hostd-jalv", "    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))\n",
+     "", "sigterm_ends_both", "jalvfront"),
+    ("plugin-hostd-jalv ends by SIGINT itself", "src/plugin-hostd-jalv", "    signal.signal(signal.SIGINT, lambda *_: sys.exit(0))\n",
+     "", "sigint_ends_both", "jalvfront"),
+    ("a killed plugin-hostd-jalv leaves its daemon", "src/plugin-hostd-jalv", ", preexec_fn=end_with_parent",
+     "", "sigkill_leaves_no_daemon", "jalvfront"),
+    ("a killed plugin-hostd-jalv leaves its configuration", "src/plugin-hostd-jalv", "suffix=\".conf\")",
+     "suffix=\".conf\", delete=False)", "sigkill_leaves_no_daemon", "jalvfront"),
+    ("plugin-hostd-jalv ends with 0 when its plugin died", "src/plugin-hostd-jalv", "        os.kill(os.getpid(), int(number))\n",
+     "        return 0\n", "a_plugin_that_dies_by_sigsegv", "jalvfront"),
+    ("plugin-hostd-jalv sets the signal no program can set", "src/plugin-hostd-jalv", "        if int(number) != signal.SIGKILL:",
+     "        if True:", "a_plugin_that_dies_by_sigkill", "jalvfront"),
+    ("plugin-hostd-jalv takes a daemon that ended for a clean end", "src/plugin-hostd-jalv", "                if lines is None:\n                    self.died = \"exit:1\"",
+     "                if lines is None:\n                    self.died = \"exit:0\"", "a_daemon_that_dies", "jalvfront"),
+    ("plugin-hostd-jalv ends with 0 for a plugin that is not installed", "src/plugin-hostd-jalv", "            raise HostError(f\"failed to find plugin <{args.uri}>\")",
+     "            return 0", "no_plugin", "jalvfront"),
+    ("plugin-hostd-jalv reads every installed bundle for the plugin of one", "src/plugin-hostd-jalv",
+     "            bundles = host.bundles()\n", "", "reads_the_bundles_of_its_plugin_alone", "jalvfront"),
+    ("plugin-hostd-jalv numbers a property that the bundles it read do not describe", "src/plugin-hostd-jalv",
+     "whole = bundles is None or all(", "whole = True or all(", "a_property_another_bundle_describes", "jalvfront"),
 ]
 
 
@@ -2143,9 +2380,10 @@ def rebuild(tree, jack):
 
 
 def reply_words_generator(tree):
-    """src/reply_words.h is written at build time (Makefile): the scratch tree holds the generator that writes it"""
+    """src/reply_words.h and src/floor_rows.h are written at build time (Makefile): the scratch tree holds their generators"""
     os.makedirs(os.path.join(tree, "tools"), exist_ok=True)
-    shutil.copy(os.path.join(ROOT, "tools", "reply-words.py"), os.path.join(tree, "tools"))
+    for f in ("reply-words.py", "floor-rows.py"):
+        shutil.copy(os.path.join(ROOT, "tools", f), os.path.join(tree, "tools"))
 
 
 DAEMON_TEST = os.path.join("tests", "plugin-hostd-test")
@@ -2153,7 +2391,7 @@ DAEMON_TEST = os.path.join("tests", "plugin-hostd-test")
 
 def build(tree):
     """the tree's test build of the daemon (the Makefile's PROG_TEST: the packaged daemon reads the installed contract directory
-    only, the test build the tree's copy of contract.d/machine, which the tree holds)"""
+    only, the test build the tree's TEST_CONTRACT_TREE, its own domains beside a copy of the installed ones)"""
     reply_words_generator(tree)
     pqdb_double(tree)
     if not os.path.isdir(os.path.join(tree, "contract.d")):
@@ -2217,9 +2455,8 @@ def run_history_test(tree):
     shutil.copy(os.path.join(ROOT, "tests", "history_test.c"), os.path.join(tree, "tests"))
     subprocess.run(["make", "-s", "-B", "PROTOCOL_DIR=" + PROTOCOL_DIR, "tests/history-test"], cwd=tree, check=True, stderr=subprocess.PIPE, text=True,
                    stdout=subprocess.DEVNULL)
-    # the host class's band words are the machine domain's: this checkout's document
-    p = subprocess.run([os.path.join(tree, "tests", "history-test")], capture_output=True, text=True, timeout=120,
-                       env=dict(os.environ, OMX_CONTRACT_PATH=os.path.join(ROOT, "contract.d")))
+    # the host class's band words are the machine domain's, read where it is installed (or from OMX_CONTRACT_PATH)
+    p = subprocess.run([os.path.join(tree, "tests", "history-test")], capture_output=True, text=True, timeout=120)
     return p.returncode, p.stdout
 
 
@@ -2312,6 +2549,8 @@ def run_test(tree, name, jack=False):
         return p.returncode, p.stdout + p.stderr
     if jack == "placement":
         return run_unit_test(tree, "tests/placement-test", "placement_test.c", name)
+    if jack == "relayseq":
+        return run_unit_test(tree, "tests/relay-seq-test", "relay_seq_test.c", name)
     if jack == "verbs":
         return run_verbs_test(tree, name)
     if jack == "consumer":
@@ -2360,6 +2599,17 @@ def run_test(tree, name, jack=False):
         p = subprocess.run([sys.executable, os.path.join(tree, "tests", "timing_load_test.py")], capture_output=True,
                            text=True, timeout=120)
         return p.returncode, p.stdout
+    if jack == "jalvfront":
+        env = dict(os.environ, ONLY=name, JALV_FRONT=os.path.join(tree, "src", "plugin-hostd-jalv"),
+                   PLUGIN_HOSTD=os.path.join(ROOT, DAEMON_TEST), FAKE_HOST=FAKE)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "jalv_front_test.py")], env=env, capture_output=True,
+                           text=True, timeout=300)
+        return p.returncode, p.stdout
+    if jack == "description":
+        env = dict(os.environ, ONLY=name, DESCRIPTION_TEST_REQUIRED="1", PLUGIN_HOSTD=os.path.join(tree, DAEMON_TEST), FAKE_HOST=FAKE)
+        p = subprocess.run([sys.executable, os.path.join(ROOT, "tests", "description_test.py")], env=env, capture_output=True,
+                           text=True, timeout=300)
+        return p.returncode, p.stdout + p.stderr
     if jack in ("nopins", "ciguards", "fixtures"):
         script = {"nopins": "no_pins.py", "ciguards": "ci_guards.py", "fixtures": "sabotage_fixtures.py"}[jack]
         p = subprocess.run([sys.executable, os.path.join(tree if jack == "nopins" else ROOT, "tests", script), tree], capture_output=True,
@@ -2376,6 +2626,10 @@ def run_test(tree, name, jack=False):
     p = subprocess.run(cmd, env=env, cwd=ROOT, capture_output=True, text=True, timeout=300)
     return p.returncode, p.stdout
 
+
+
+# the variables that choose arms (selected)
+FILTERS = ("SABOTAGE_ONLY", "SABOTAGE_FILE", "SABOTAGE_KIND")
 
 
 def selected(entry, index):
@@ -2436,10 +2690,12 @@ def pqdb_double(tree):
 
 def makefile(tree):
     """the Makefile into an arm's tree, with the spec it reads VERSION from: src/main.o and src/main-test.o depend on
-    packaging/plugin-hostd.spec (the daemon's --version is the spec's Version:), so a tree without it has no rule for them"""
+    packaging/plugin-hostd.spec (the daemon's --version is the spec's Version:), so a tree without it has no rule for them, and
+    packaging/deps.txt, whose floors src/floor_rows.h is written from"""
     shutil.copy(os.path.join(ROOT, "Makefile"), tree)
     os.makedirs(os.path.join(tree, "packaging"), exist_ok=True)
-    shutil.copy(os.path.join(ROOT, "packaging", "plugin-hostd.spec"), os.path.join(tree, "packaging"))
+    for f in ("plugin-hostd.spec", "deps.txt"):
+        shutil.copy(os.path.join(ROOT, "packaging", f), os.path.join(tree, "packaging"))
 
 
 
@@ -2482,36 +2738,38 @@ def arm(entry, tree):
         shutil.copy(os.path.join(ROOT, "protocol", "probe-output.schema.json"), os.path.join(tree, "protocol"))
     elif jack == "vocabulary":
         shutil.copytree(os.path.join(ROOT, "protocol"), os.path.join(tree, "protocol"))
-        # the machine words are plugin-hostd's own domain, the source the generated enums are held to
         shutil.copytree(os.path.join(ROOT, "contract.d"), os.path.join(tree, "contract.d"))
         datadir = subprocess.run(["pkg-config", "--variable=datadir", "omx-contract"], capture_output=True, text=True,
                                  check=True).stdout.strip()
         shutil.copy(os.path.join(datadir, "omx-vocabulary.schema.json"), tree)
-        # the qualification domain, plugin-qualification-contract's, copied into the tree (an arm breaks the copy, never the source)
+        # the domains of plugin-qualification-contract, the source the generated enums are held to, copied into the tree
+        # (an arm breaks the copy, never the source)
         sys.path.insert(0, os.path.join(ROOT, "tests"))
-        import qualification_source
-        if not os.path.isdir(os.path.join(tree, "contract.d", qualification_source.DOMAIN)):
-            shutil.copytree(os.path.join(qualification_source.source_dir(), qualification_source.DOMAIN),
-                            os.path.join(tree, "contract.d", qualification_source.DOMAIN))
+        import domain_source
+        for domain in ("machine", "qualification"):
+            shutil.copytree(os.path.join(domain_source.source_dir(domain), domain), os.path.join(tree, "contract.d", domain))
     elif jack == "contract":
         for d in ("src", "include", "tools", "protocol"):
             shutil.copytree(os.path.join(ROOT, d), os.path.join(tree, d))
         os.makedirs(os.path.join(tree, "tests"))
-        for f in ("contract_derived.py", "declared.py", "qualification_source.py"):
+        for f in ("contract_derived.py", "declared.py", "domain_source.py", "qualification_source.py"):
             shutil.copy(os.path.join(ROOT, "tests", f), os.path.join(tree, "tests"))
         makefile(tree)
-    elif jack in ("planner", "qualcost", "placement", "seam"):
+    elif jack in ("planner", "qualcost", "placement", "seam", "relayseq"):
         shutil.copytree(os.path.join(ROOT, "src"), os.path.join(tree, "src"))
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
         makefile(tree)
         if jack == "qualcost":
-            # tests/qualcost-test's other prerequisites: the store fixtures' writer, and the machine domain its
-            # contract tree is installed from (the Makefile's $(TEST_CONTRACT_TREE))
+            # tests/qualcost-test's other prerequisites: the store fixtures' writer, and the domains of this package its
+            # contract tree holds beside the installed ones (the Makefile's $(TEST_CONTRACT_TREE))
             os.makedirs(os.path.join(tree, "tests"), exist_ok=True)
             shutil.copy(os.path.join(ROOT, "tests", "qual_fixture.py"), os.path.join(tree, "tests"))
             shutil.copytree(os.path.join(ROOT, "contract.d"), os.path.join(tree, "contract.d"))
     elif jack == "consumer":
         shutil.copytree(os.path.join(ROOT, "include"), os.path.join(tree, "include"))
+    elif jack == "jalvfront":
+        os.makedirs(os.path.join(tree, "src"))
+        shutil.copy(os.path.join(ROOT, "src", "plugin-hostd-jalv"), os.path.join(tree, "src"))
     elif jack == "nopins":
         # the scan itself too: an arm may break tests/no_pins.py, and the tree's copy is the one that runs
         for f in ("packaging/plugin-hostd.spec", "debian/control", ".github/workflows/ci.yml", "tests/no_pins.py"):
@@ -2551,6 +2809,11 @@ def arm(entry, tree):
         # the tree is built again against the copy of the declared protocol, as it will be against the broken copy
         rebuild(tree, jack)
     code, out = run_test(tree, name, jack)
+    # a control that judged nothing on this host (harness.Skip: `SKIP <name>: <why>`) is said as such and counted apart: never
+    # a pass of the control, so the broken daemon is never read as "survived" from a test that skipped (#130)
+    if "SKIP " + name + ":" in out:
+        why = out.split("SKIP " + name + ":", 1)[1].splitlines()[0].strip()
+        return ("SKIP sabotage: %s (%s judged nothing here: %s)" % (what, name, why), 0)
     if code != 0 or "ok   " + name not in out:
         return ("FAIL control: %s does not pass on the unbroken daemon:\n%s" % (name, out), 1)
     src = open(os.path.join(tree, path)).read()
@@ -2563,12 +2826,14 @@ def arm(entry, tree):
     if jack in ("probe", "qualdomain"):
         build_probe(tree)
     elif jack not in ("readme", "nopins", "ciguards", "fixtures", "format", "relay", "history", "proc", "conf", "contract", "consumer", "probeschema", "vocabulary", "alloc",
-                      "verbtable", "planner", "qualcost", "placement", "pool", "timing", "seam"):
+                      "verbtable", "planner", "qualcost", "placement", "pool", "timing", "seam", "relayseq", "jalvfront"):
         for f in os.listdir(os.path.join(tree, "src")):
             if f.endswith(".o"):
                 os.unlink(os.path.join(tree, "src", f))
         build(tree)
     code, out = run_test(tree, name, jack)
+    if "SKIP " + name + ":" in out:
+        return ("FAIL sabotage not judged: %s (%s skipped on the broken tree: %s)" % (what, name, out.split("SKIP " + name + ":", 1)[1].splitlines()[0].strip()), 1)
     if code == 0:
         return ("FAIL sabotage survived: %s (%s still passes)" % (what, name), 1)
     return ("ok   sabotage caught: %s -> %s red" % (what, name), 0)
@@ -2581,15 +2846,18 @@ def table_name(job):
 
 
 def report(job, result):
-    global failed
+    global failed, skipped
     if isinstance(result, sabotage_pool.Failed):
         result = (str(result), 1)
     line, bad = result
     print(line, flush=True)
     failed += bad
+    if line.startswith("SKIP sabotage: "):
+        skipped += 1
 
 
 failed = 0
+skipped = 0   # arms whose control judged nothing on this host (harness.Skip): said in the last line, never a pass
 # the tests that need a directory root cannot be refused, and so skip themselves as root
 ROOT_WRITES_READ_ONLY = ("a_read_only_directory_stops_the_daemon_with_its_code_and_names_the_key",
                          "a_directory_that_turns_read_only_makes_the_scan_answer_its_code")
@@ -2612,6 +2880,10 @@ if __name__ == "__main__":
     if os.environ.get("SABOTAGE_LIST"):
         print("\n".join(["of %d" % len(SABOTAGE)] + [str(index) for index in shard]))
         sys.exit(0)
+    # a run that breaks nothing proves nothing: filters no arm of the table answers to are a mistake in the filters
+    if all(selected(entry, index) == "" for index, entry in enumerate(SABOTAGE)):
+        print("sabotage FAILED: no arm selected by %s" % " ".join("%s=%s" % (v, os.environ[v]) for v in FILTERS if v in os.environ))
+        sys.exit(1)
     # every arm of the shard in the order of the table; the arms run SABOTAGE_JOBS at a time (default: the cores, at
     # most 8; 1 is one after the other) and print in that order whichever finishes first
     plan = []
@@ -2632,5 +2904,6 @@ if __name__ == "__main__":
     k, n = sabotage_pool.shard_from(os.environ)
     if n > 1:
         print("sabotage shard %d/%d: %d of the table's %d arms" % (k, n, len(shard), len(SABOTAGE)))
-    print("sabotage FAILED (%d)" % failed if failed else "sabotage ok")
+    judged_nothing = " (%d arm%s judged nothing here: SKIP lines above)" % (skipped, "" if skipped == 1 else "s") if skipped else ""
+    print(("sabotage FAILED (%d)" % failed if failed else "sabotage ok") + judged_nothing)
     sys.exit(1 if failed else 0)

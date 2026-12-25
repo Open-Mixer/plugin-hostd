@@ -39,7 +39,7 @@ import tempfile
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_views  # noqa: E402
-import qualification_source  # noqa: E402
+import domain_source  # noqa: E402
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # the domain is plugin-hostd-protocol's, read where its contract package installs it (PROTOCOL_CONTRACT_DIR for a checkout's)
@@ -179,18 +179,11 @@ def renamed(doc):
 
 
 def search(probe_dir, tmp):
-    """the test entry of the probe and the generator: the probe domain under test first, then this checkout's other
-    domains, then the qualification domain; a probe-only directory is excluded when the domain is the thing
-    that is absent"""
-    only = os.path.join(tmp, "others")
-    if not os.path.isdir(only):
-        os.makedirs(only)
-        shutil.copytree(os.path.join(ROOT, "contract.d", "machine"), os.path.join(only, "machine"))
-    # the qualification domain alone (this checkout's contract.d holds the machine domain too), then the installed domains
-    # the generator reads beside them (plugin-db's, the pin domain) without the probe domain, which an absent one is not to find
-    qual = contract_views.domain_only(tmp, "qualification", qualification_source.source_dir())
-    others = contract_views.installed_without(tmp, ("probe", "machine", "qualification"))
-    return probe_dir + ":" + only + ":" + qual + ":" + others
+    """the test entry of the probe and the generator: the probe domain under test first, then the machine and the
+    qualification domain, each alone (the directory they come from may hold a probe domain too, which an absent one is not
+    to find), then the installed domains the generator reads beside them (plugin-db's, the pin domain) without the three"""
+    alone = [contract_views.domain_only(tmp, d, domain_source.source_dir(d)) for d in ("machine", "qualification")]
+    return ":".join([probe_dir, *alone, contract_views.installed_without(tmp, ("probe", "machine", "qualification"))])
 
 
 def run_probe(probe_dir, tmp, fault=None, extra=()):

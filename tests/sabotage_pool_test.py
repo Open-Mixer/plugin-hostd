@@ -228,6 +228,19 @@ def the_shards_of_the_real_table_are_the_table():
               % (n, sum(len(p) for p in parts), len(whole)))
 
 
+def a_filter_that_selects_no_arm_is_red():
+    """tests/sabotage.py itself, asked for a test no arm names: nothing is broken, so nothing is proven, and it says which
+    filter chose nothing (issue 66)"""
+    if not os.path.exists(os.path.join(HERE, "sabotage.py")):
+        print("skip a_filter_that_selects_no_arm_is_red: no sabotage.py beside this file")
+        return
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SABOTAGE_")}
+    p = subprocess.run([sys.executable, os.path.join(HERE, "sabotage.py")], env=dict(env, SABOTAGE_ONLY="no test of this name"),
+                       capture_output=True, text=True, timeout=120)
+    check(p.returncode == 1 and p.stdout == "sabotage FAILED: no arm selected by SABOTAGE_ONLY=no test of this name\n",
+          "exit %d: %s%s" % (p.returncode, p.stdout, p.stderr))
+
+
 def side_by_side_prints_what_one_after_the_other_prints():
     """tests/sabotage.py itself, over the arms that need no build: the same lines, in the same order, either way"""
     if not os.path.exists(os.path.join(HERE, "sabotage.py")):
@@ -265,7 +278,7 @@ TESTS = [a_slow_arm_does_not_reorder_the_output, one_job_runs_one_after_the_othe
          an_arm_whose_command_fails_is_a_named_fail_and_the_pool_goes_on,
          the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked, side_by_side_prints_what_one_after_the_other_prints,
          a_port_pair_inside_a_range_comes_from_that_range, the_shards_together_are_every_arm_once,
-         a_shard_is_k_of_n_or_refused, the_shards_of_the_real_table_are_the_table]
+         a_shard_is_k_of_n_or_refused, the_shards_of_the_real_table_are_the_table, a_filter_that_selects_no_arm_is_red]
 WORK = None
 
 if __name__ == "__main__":

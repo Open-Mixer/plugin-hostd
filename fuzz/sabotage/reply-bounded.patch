@@ -1,4 +1,4 @@
-Breaks the check of fuzz/fuzz_reply.c:348 (an unfinished line the relay keeps is never past the line limit).
+Breaks the check of fuzz/fuzz_reply.c:380 (an unfinished line the relay keeps is never past the line limit).
 Caught by the seed input "line-past-the-limit-in-parts" of fuzz_reply.
 
 diff --git a/src/relay.c b/src/relay.c

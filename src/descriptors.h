@@ -7,7 +7,8 @@
 
 /* The scanned descriptors of the plugins a controller adds: descriptor_dir, the scan an add runs
  * in a child of its own, and descriptor_get; the panel the same scan files under the descriptor's name, and panel_get.
- * A descriptor describes a plugin; it gates no load, so no add waits for its scan or is refused by it. */
+ * A descriptor describes a plugin; it gates no load, so no add waits for its scan or is refused by it, and no command
+ * sent after the add waits for the scan to start (added.h). */
 
 /** @file descriptors.h
  * @brief The declarations of descriptors.h.
@@ -30,11 +31,20 @@
  */
 int descriptors_init(conf_t *conf);
 
-/** @brief starts the scan of a plugin whose add was answered, unless its files have a descriptor or a scan of them runs
+/** @brief notes a plugin whose add was answered: its scan starts at a descriptors_settle, or when it is asked about
+ *
+ * The scan starts unless the plugin's files have a descriptor or a scan of them runs.
  *
  * @param uri the plugin.
  */
 void descriptors_add(const char *uri);
+
+/** @brief starts the scan of the oldest add that waits
+ *
+ * @param quiet 1 when no command waits; 0 starts only one that waited ADDED_WAIT_MAX_MS (added.h).
+ * @return 1 when an add left the list, else 0.
+ */
+int descriptors_settle(int quiet);
 
 /** @brief reaps the scans that ended: a descriptor is named and moved into place, a failure is recorded */
 void descriptors_tick(void);
@@ -78,7 +88,7 @@ typedef struct DESCRIPTORS_KEY_T {
 int descriptors_key(const char *uri, descriptors_key_t *k);
 
 /**
- * @brief Whether the scan of the plugin's files runs, or its file waits to be put in place.
+ * @brief Whether the scan of the plugin's files is to start, runs, or its file waits to be put in place.
  *
  * @param uri the plugin as an add names it
  * @return 1 while it does, else 0
@@ -99,7 +109,7 @@ int descriptors_busy(const char *uri);
  */
 int descriptors_source(const char *uri);
 
-/** @brief stops the scans still running and removes what they were writing */
+/** @brief stops the scans still running and removes what they were writing; the adds that wait start none */
 void descriptors_finish(void);
 
 #endif

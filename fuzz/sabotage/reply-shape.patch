@@ -1,14 +1,15 @@
-Breaks the check of fuzz/fuzz_reply.c:484 (a held gesture is ended with a line that ends it).
+Breaks the check of fuzz/fuzz_reply.c:543 (a held gesture is ended with a line that ends it).
 Caught by the seed input "controller-takes-a-few-bytes-a-send" of fuzz_reply.
 
 diff --git a/src/relay.c b/src/relay.c
-index ff852de..1b4a79e 100644
 --- a/src/relay.c
 +++ b/src/relay.c
-@@ -126,5 +126,5 @@ static void gesture_end(const char *held)
+@@ -409,7 +409,7 @@ static void watch_seen(source_t *s, const char *line)
+ static void gesture_end(const char *held)
  {
-     send_line(held, strlen(held));
--    send_line(" " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END));
-+    send_line(" " PHD_GESTURE_BEGIN, sizeof(" " PHD_GESTURE_BEGIN));
+     OMXC_PRE(held != NULL);
+-    send_parts(held, strlen(held), " " PHD_GESTURE_END, sizeof(" " PHD_GESTURE_END), 0);
++    send_parts(held, strlen(held), " " PHD_GESTURE_BEGIN, sizeof(" " PHD_GESTURE_BEGIN), 0);
  }
  
+ /* a worker that is gone ends every gesture it held, so no control stays held at the controller; g_lock is held */

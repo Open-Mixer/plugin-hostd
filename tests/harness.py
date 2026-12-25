@@ -65,6 +65,14 @@ class TimingMiss(Fail):
     pass
 
 
+# A test that cannot judge on this host (a shim not built, no room above its nice, a capability the identity holds, a tool not
+# installed) raises Skip and judges nothing: run_tests prints `SKIP <name>: <why>` and no `ok`, so a reader never takes a skip for
+# a pass. 2026-12-13 (#130): worker_env_reaches_new_and_running_workers printed "skip" and returned, run_tests printed "ok", and
+# the sabotage runner read the broken daemon as "survived" from a test that had judged nothing.
+class Skip(Exception):
+    pass
+
+
 def node_load():
     """(the 1-minute load average, the cores this process may use); HOSTD_TEST_LOADAVG fakes the load"""
     fake = os.environ.get("HOSTD_TEST_LOADAVG")
@@ -363,6 +371,7 @@ def run_tests(tests):
     only = os.environ.get("ONLY")
     failed = 0
     warned = []
+    skipped = []
     for name, fn in tests:
         if only and only != name:
             continue
@@ -370,6 +379,9 @@ def run_tests(tests):
         try:
             fn()
             print("ok   " + name, flush=True)
+        except Skip as e:
+            skipped.append(name)
+            print("SKIP %s: %s" % (name, e), flush=True)
         except TimingMiss as e:
             load, cores = node_load()
             if load > cores:
@@ -388,7 +400,8 @@ def run_tests(tests):
                 print("     " + getattr(d, "snap", "daemon not closed"), flush=True)
     warn = (", %d timing warning%s on a loaded node: rerun %s on a quiet node (ONLY=<name>)"
             % (len(warned), "" if len(warned) == 1 else "s", "it" if len(warned) == 1 else "them")) if warned else ""
-    print("%s (%d failed%s)" % ("plugin-hostd tests FAILED" if failed else "plugin-hostd tests ok", failed, warn))
+    skip = ", %d skipped (judged nothing on this host: SKIP lines above)" % len(skipped) if skipped else ""
+    print("%s (%d failed%s%s)" % ("plugin-hostd tests FAILED" if failed else "plugin-hostd tests ok", failed, warn, skip))
     return 1 if failed else 0
 
 

@@ -44,6 +44,17 @@ once both ports accept. No worker exists until the first
 .BR add .
 .B quit
 or SIGTERM stops every worker and the daemon.
+.PP
+Before it opens a port, the daemon asks the machine's package manager
+.RB ( dpkg\-query (1)
+or
+.BR rpm (8))
+for the installed version of every package it requires at a version: omx\-clap's contract, whose version is the CLAP
+worker's too, the protocol library, the library of omx\-panel's store and the others its own package states. One that is
+older than this daemon needs, or not installed, is a daemon that does not start: it exits with 78 and one line on
+standard error names each such package, the version found and the version needed. Where no package manager knows these
+packages (a build from source on another system) their versions cannot be compared; the daemon says so on standard error
+and starts. Nothing turns the comparison off: upgrade the named package.
 .SH OPTIONS
 .TP
 .BR \-p ", " \-\-socket\-port =\fIport\fR

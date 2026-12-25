@@ -1,4 +1,4 @@
-Breaks the check of fuzz/fuzz_command.c check_words_pin_set (the verdict and the pool, each the word the controller
+Breaks the check of fuzz/fuzz_command.c:654 (the verdict and the pool, each the word the controller
 wrote after its key).
 Caught by the seed input "plugin-hostd-pin_set-full" of fuzz_command.
 

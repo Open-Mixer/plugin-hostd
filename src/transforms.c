@@ -9,6 +9,7 @@
 
 #include "transforms.h"
 
+#include <omx-contract/check.h>
 #include <omx-contract/json_write.h>
 
 #include <math.h>
@@ -585,14 +586,17 @@ int transforms_role_to_meaning_inverse(const transforms_data_t *d, const char *v
 #define TRANSFORMS_ENTRY(name, in, inverse) { name, in, inverse },
 const transforms_entry_t transforms_list[] = { TRANSFORMS(TRANSFORMS_ENTRY) };
 #undef TRANSFORMS_ENTRY
-const size_t transforms_count = sizeof(transforms_list) / sizeof(transforms_list[0]);
+const size_t TRANSFORMS_COUNT = sizeof(transforms_list) / sizeof(transforms_list[0]);
 
 const transforms_entry_t *transforms_find(const char *name)
 {
+    const transforms_entry_t *found = NULL;
     size_t i;
 
-    for (i = 0; i < transforms_count; i++)
+    OMXC_PRE(name != NULL);
+    for (i = 0; i < TRANSFORMS_COUNT && found == NULL; i++)
         if (strcmp(transforms_list[i].name, name) == 0)
-            return &transforms_list[i];
-    return NULL;
+            found = &transforms_list[i];
+    OMXC_POST(found != NULL ? strcmp(found->name, name) == 0 : i == TRANSFORMS_COUNT);
+    return found;
 }

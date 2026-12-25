@@ -27,3 +27,8 @@
     a lv2:Plugin ;
     lv2:binary <plugin-hostd-fixture.so> ;
     rdfs:seeAlso <plugin-hostd-fixture.ttl> .
+
+<urn:plugin-hostd:test:controls>
+    a lv2:Plugin ;
+    lv2:binary <plugin-hostd-fixture.so> ;
+    rdfs:seeAlso <plugin-hostd-fixture.ttl> .

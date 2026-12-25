@@ -30,6 +30,7 @@
 
 #include "formats.h"
 #include "pins.h"
+#include "words.h"
 
 #define LV2_PREFIX  "lv2:"
 
@@ -159,25 +160,24 @@ int clap_plain_target(const char *uri, char *out, size_t size)
     return phd_clap_address_plain(uri, out, size);
 }
 
-/* The worker opens the path it is given: the percent-encoded form is this daemon's, one word in a pin and on the
- * controller's line, and its other names are not the worker's to guess (a file may be named a%20b.clap). A path with a
- * space goes as one quoted word, which mod-host's tokenizer reads. What cannot be said so goes as the uri is written, and
- * the worker answers for it. */
+/** @brief the word a worker is given for a plugin
+ *
+ * The worker opens the path it is given: the percent-encoded form is this daemon's, one word in a pin and on the
+ * controller's line, and its other names are not the worker's to guess (a file may be named a%20b.clap). The path goes as
+ * the one word words_write writes, which the worker's reader (strarr_split) reads back. A path no line can hold (a line
+ * end in it) goes as the uri is written, and the worker answers for it.
+ *
+ * PRE: uri and out are not NULL; size is not 0.
+ * POST: out is a word, cut at size only when it is the uri as written.
+ */
 static void clap_worker_word(const char *uri, char *out, size_t size)
 {
     char plain[PATH_MAX + 512];
-    size_t n;
 
-    if (clap_plain_target(uri, plain, sizeof(plain)) != 0 || strpbrk(plain, "\"\\\n\r"))
-    {
+    OMXC_PRE(uri != NULL && out != NULL && size > 0);
+    if (clap_plain_target(uri, plain, sizeof(plain)) != 0 || strpbrk(plain, "\n\r") || words_write(plain, out, size) >= size)
         snprintf(out, size, "%s", uri);
-        return;
-    }
-    n = strcspn(plain, " \t");
-    if (plain[n])
-        snprintf(out, size, "\"%s\"", plain);
-    else
-        snprintf(out, size, "%s", plain);
+    OMXC_POST(*out != '\0' || !*uri);
 }
 
 /* The built-in rows, in the order of PHD_FORMATS. */

@@ -90,7 +90,7 @@ typedef struct
 /** @brief The list of the transforms, in TRANSFORMS(X) order. */
 extern const transforms_entry_t transforms_list[];
 /** @brief The number of entries of transforms_list. */
-extern const size_t transforms_count;
+extern const size_t TRANSFORMS_COUNT;
 
 /**
  * @brief The transform of a name.
@@ -98,6 +98,7 @@ extern const size_t transforms_count;
  * @param name the name
  * @return the entry of transforms_list, or NULL when no transform has that name
  * @pre name is not NULL.
+ * @post the entry returned has that name; NULL only when no entry has it.
  */
 const transforms_entry_t *transforms_find(const char *name);
 

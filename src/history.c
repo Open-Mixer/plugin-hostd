@@ -31,10 +31,12 @@
 
 #include <plugin-hostd/vocabulary.h>
 #include <plugin-hostd-protocol/surface.h>
+#include <omx-contract/check.h>
 
 #include "fsutil.h"
 #include "writer.h"
 #include "history.h"
+#include "home.h"
 #include "words.h"
 
 #define HISTORY_LINE_MAX 8192
@@ -198,6 +200,11 @@ static void keys_write(FILE *out, const history_rec_t *r, char sep)
     }
 }
 
+/** @brief the line of a record, malloc'd; NULL when there is no memory
+ *
+ * PRE: r->uri is shorter than HISTORY_LINE_MAX, the longest line it is read from.
+ * POST: the uri is written whole.
+ */
 char *history_line(const history_rec_t *r)
 {
     char *buf = NULL;
@@ -206,10 +213,13 @@ char *history_line(const history_rec_t *r)
 
     if (!mem)
         return NULL;
-    char uri[HISTORY_LINE_MAX];
+    char uri[2 * HISTORY_LINE_MAX + 3];     /* each character escaped, the quotes and the NUL */
+
+    OMXC_PRE(strlen(r->uri) < HISTORY_LINE_MAX);
 
     /* a uri with a blank in it is one word only in quotes */
     words_write(r->uri, uri, sizeof(uri));
+    OMXC_POST(*uri != '\0');
     fprintf(mem, "%s %s %s %s", PHD_HISTORY_RECORD, uri, r->digest, r->klass);
     keys_write(mem, r, ' ');
     fputc('\n', mem);
@@ -277,18 +287,17 @@ int history_available(void)
 
 /* ---------------------------------------------------------------- reading and writing the file */
 
+/** the history file: the configured one, else history.json in the caller's state folder (home_state_path).
+ * PRE: configured is not NULL.
+ * POST: g_path, NUL-terminated; empty when nothing is configured and the caller has no state folder. */
 static const char *path_of(const char *configured)
 {
-    const char *state = getenv("XDG_STATE_HOME"), *home = getenv("HOME");
-
+    OMXC_PRE(configured != NULL);
     if (*configured)
         snprintf(g_path, sizeof(g_path), "%s", configured);
-    else if (state && *state)
-        snprintf(g_path, sizeof(g_path), "%s/" PHD_HISTORY_NAME, state);
-    else if (home && *home)
-        snprintf(g_path, sizeof(g_path), "%s/.local/state/" PHD_HISTORY_NAME, home);
     else
-        g_path[0] = '\0';
+        (void)home_state_path(g_path, sizeof(g_path), PHD_HISTORY_NAME);
+    OMXC_POST(memchr(g_path, '\0', sizeof(g_path)) != NULL);
     return g_path;
 }
 

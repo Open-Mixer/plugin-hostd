@@ -2,7 +2,7 @@ The panel a plugin publishes, served to a host
 ==============================================
 
 A plugin of omx-plugins states how its panel is laid out through the CLAP extension
-`org.openmixer.panel-description/1` (omx-clap-core's `include/omx-clap/ext.h`, omx-plugins' `include/omx_panel_description.h`):
+`org.openmixer.panel-description/1` (omx-clap's `include/omx-clap/ext.h`, omx-plugins' `include/omx_panel_description.h`):
 its family, a fingerprint, and five tables, the sections, the controls (each with its parameter, section, widget and
 visibility rule), the roles, the displays and the placement defaults. A host that draws the panel itself, such as
 Zynthian's engine, reads it from the daemon with `panel_get`.
@@ -27,14 +27,16 @@ one quoted word as `descriptor_get` answers its descriptor. The codes are `descr
 ## Where the panel comes from
 
 The answered `add` of a plugin whose files have no descriptor runs the scan, in a child of its own, as it does for
-`descriptor_get`. The scan has two stages:
+`descriptor_get`. Neither the add's reply nor the command sent after it waits for the plugin's files to be read: the
+scan starts when no command has come for `idle_ms`, when the plugin is asked about (`panel_get`, `descriptor_get`), or a
+second after the add when the commands never pause. The scan has two stages:
 
 1. `plugin-hostd-probe describe <target>`, whose stdout is the descriptor, filed as
    `<descriptor_dir>/<id>@<version>-<hash>.json`;
 2. once that file is in place, `plugin-hostd-probe panel <target>`, whose stdout is the panel, filed under the same
    name in `<descriptor_dir>/panels/`. Both are written once, atomically.
 
-`panel` runs `omx-clap-scan --json` on the plugin's file (omx-clap-core 0.20.0 or later) and copies the `panel` object
+`panel` runs `omx-clap-scan --json` on the plugin's file (omx-clap 0.20.0 or later) and copies the `panel` object
 the scan prints for the plugin's id, byte for byte, and beside it the plugin's clap.meters/1 meters that the panel's
 displays index, each as the descriptor's `meters[]` words it. The daemon never reads the plugin's `decl.json` and never calls the
 extension: what the scan printed is what a host gets. An add of a plugin whose descriptor is in place and whose panel
