@@ -22,14 +22,18 @@
  * @brief The qualify spool (R-112): one request per plugin that has no verdict, written whole beside the pin store.
  *
  * A request is written into the directory beside the pin store and announced on the feedback socket. The daemon runs
- * no probe, queue or judge and loads no plugin code; the service that watches the spool does the check and writes the
- * verdict.
+ * no probe, queue or judge and loads no plugin code; the service that watches the spool does the check, writes the
+ * verdict into the qualification store and puts an answer beside the request. The kernel tells the daemon when that
+ * answer lands (inotify): it asks for no file on its tick.
  */
 
 #ifndef QUALIFY_H
 #define QUALIFY_H
 
 #include "writer.h"
+
+/** @brief the suffix of the runner's answer to a request, beside it and otherwise of the same name (plugin-qualify-spool) */
+#define QUALIFY_ANSWER_SUFFIX ".verdict"
 
 /**
  * @brief The spool's directory, "\<the store's directory\>/qualify" (PHD_QUALIFY_SPOOL_DIR).
@@ -40,10 +44,11 @@
 const char *qualify_dir(void);
 
 /**
- * @brief Hands the request of a uri to the writer, unless one is asked or there.
+ * @brief Hands the request of a uri to the writer, unless one is asked or waits for its check.
  *
  * The writer writes a temporary file in the directory and renames it over the name, so the command loop never waits
- * on the disk.
+ * on the disk. A request of an earlier run that has its answer already is asked anew: the runner checks no request that
+ * has one, and the answer was about the files of then.
  *
  * @param uri the plugin's uri
  * @param done told on the loop when the request is on disk, with err 0 or the errno
@@ -63,12 +68,24 @@ int qualify_request(const char *uri, writer_done_fn done, void *arg);
 int qualify_asked(const char *uri);
 
 /**
- * @brief The request of the uri is answered (the verdict landed, or the operator chose): it is removed.
+ * @brief The request of the uri is answered (the verdict landed, or the operator chose): it is removed, with the
+ * runner's answer beside it.
  *
  * @param uri the plugin's uri
  * @return 1 when there was one, else 0
  * @note Not thread-safe: call on the daemon's main thread.
  */
 int qualify_answered(const char *uri);
+
+/**
+ * @brief Whether the check of a request ended since the last call: the kernel said that its answer landed in the spool.
+ *
+ * No file is asked for or read: a call is one read of the kernel's list, empty while nothing landed. What the answer says
+ * is not looked at, the verdict is the store's.
+ *
+ * @return 1 when an answer landed, else 0
+ * @note Not thread-safe: call on the daemon's main thread.
+ */
+int qualify_answer_landed(void);
 
 #endif

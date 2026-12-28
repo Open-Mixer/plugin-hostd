@@ -22,7 +22,10 @@
  * file OPEN_COUNT_LOG names (appended, one write each), so a test can tell how often one add reads a manifest or a
  * plugin's binary (plugin-hostd#422). The pid tells the daemon's opens from a worker's, which inherits the preload. With
  * either variable unset it changes nothing. fopen is replaced as well as open: glibc's fopen opens through its own
- * internal call, which a preloaded open would not reach. */
+ * internal call, which a preloaded open would not reach.
+ *
+ * With OPEN_COUNT_HASHES=1 the lines are the files the daemon hashes instead (a SHA-256 of libcrypto that ended over a
+ * descriptor, plugin-db's phd_pin_fd_digest), and no open is one. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
@@ -37,7 +40,14 @@
 
 static int (*real_open)(const char *, int, ...);
 
-static void note(const char *path)
+static int hashes_only(void)
+{
+    const char *on = getenv("OPEN_COUNT_HASHES");
+
+    return on && *on == '1';
+}
+
+static void put(const char *path)
 {
     static int fd = -2;
     const char *root = getenv("OPEN_COUNT_ROOT");
@@ -59,6 +69,47 @@ static void note(const char *path)
     n = snprintf(line, sizeof(line), "%d %s\n", (int)getpid(), path);
     if (n > 0 && (size_t)n < sizeof(line) && write(fd, line, (size_t)n) < 0)
         return;
+}
+
+static void note(const char *path)
+{
+    if (!hashes_only())
+        put(path);
+}
+
+/* the descriptor a file is read through from a place in it (plugin-db's digest: its header first, then its bytes), until a
+ * SHA-256 ends: that is the file it was taken of. A digest of words in memory places no descriptor and is no line */
+static __thread int g_placed = -1;
+
+__attribute__((visibility("default"))) off_t lseek(int fd, off_t offset, int whence)
+{
+    static off_t (*real)(int, off_t, int);
+
+    if (!real)
+        real = (off_t(*)(int, off_t, int))dlsym(RTLD_NEXT, "lseek");
+    g_placed = fd;
+    return real(fd, offset, whence);
+}
+
+__attribute__((visibility("default"))) int EVP_DigestFinal_ex(void *ctx, unsigned char *md, unsigned int *size)
+{
+    static int (*real)(void *, unsigned char *, unsigned int *);
+    char link[64], path[4096];
+    ssize_t n;
+
+    if (!real)
+        real = (int (*)(void *, unsigned char *, unsigned int *))dlsym(RTLD_NEXT, "EVP_DigestFinal_ex");
+    if (hashes_only() && g_placed >= 0)
+    {
+        snprintf(link, sizeof(link), "/proc/self/fd/%d", g_placed);
+        if ((n = readlink(link, path, sizeof(path) - 1)) > 0)
+        {
+            path[n] = '\0';
+            put(path);
+        }
+    }
+    g_placed = -1;
+    return real(ctx, md, size);
 }
 
 static mode_t mode_of(int flags, va_list ap)

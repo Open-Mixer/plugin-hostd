@@ -965,13 +965,76 @@ def kernel_grants(prefix, priority):
     return None if p.returncode == 0 else (p.stderr.strip() or "chrt exited %d" % p.returncode)
 
 
+# the caller's word that nothing plays on the machine: only with it the measurement takes the real-time grant
+QUIET = ("--quiet-machine",)
+
+
 def rt_run(prefix=(), extra=(), env=None):
+    """One measurement of the fake child, and what that child read of itself.
+
+    PRE: `extra` holds words of plugin-hostd-probe run.
+    POST: the document, valid against its schema, and the child's own reading (None when no child ran).
+    """
+    assert all(isinstance(w, str) for w in extra), "PRE: extra holds words"
     work = tempfile.mkdtemp(prefix="plugin-hostd-probe-rt.")
     seen = os.path.join(work, "limits.json")
     code, doc, _, _, err = run(extra=("--lock-preload", LOCK, *extra), env=dict(env or {}, PROBE_CHILD_LIMITS=seen), prefix=prefix)
     check(doc is not None, "no document: exit %d %s" % (code, err))
     valid(doc)
+    assert "run" in doc, "POST: a document of one run"
     return doc, (json.load(open(seen)) if os.path.exists(seen) else None)
+
+
+def a_grant():
+    """The words that start the runner with a real-time grant, and the priority it reaches.
+
+    PRE: none.
+    POST: (prefix, priority from 1 up) the kernel was seen to grant; a Skip (a failure under PROBE_REQUIRE_REALTIME) else.
+    """
+    hard = resource.getrlimit(resource.RLIMIT_RTPRIO)[1]
+    n = FIFO_MAX if cap_sys_nice_honoured() or hard == resource.RLIM_INFINITY else min(hard, FIFO_MAX)
+    prefix = []
+    if n < 1:
+        if not cap_sys_resource():
+            cannot("no CAP_SYS_NICE the kernel honours and an RLIMIT_RTPRIO hard limit of 0")
+        n, prefix = 10, ["prlimit", "--rtprio=10:10", "--"]
+    why = kernel_grants(prefix, n)
+    if why:
+        cannot("the kernel refuses SCHED_FIFO %d here (%s)" % (n, why))
+    assert n >= 1, "POST: a priority from 1 up"
+    return prefix, n
+
+
+def below_the_audio_threads(doc, seen, policy):
+    """The measurement took no real-time class, may take none, and the document says why.
+
+    PRE: `seen` is the child's own reading.
+    POST: none: a Fail names what is not so.
+    """
+    assert seen is not None, "PRE: the measured child ran"
+    rt = doc["run"]["realtime"]
+    check(seen["policy"] == policy and seen["priority"] == 0 and seen["rtprio"] == 0,
+          "the child runs %s and may take no priority: %s" % (policy, seen))
+    check(rt["class"] == "none" and rt["priority"] == 0 and rt["grantedBy"] == "none"
+          and rt["observed"] == {"policy": policy, "priority": 0}, "run.realtime %s" % rt)
+    check("--quiet-machine" in rt.get("reason", ""), "the reason names the word that was not said: %s" % rt)
+    check(doc["offer"]["realtime"] == "none", "offer.realtime %s" % doc["offer"]["realtime"])
+
+
+@test
+def with_nothing_said_a_measurement_stays_below_the_audio_threads_whatever_the_runner_may_do():
+    # plugin-hostd starts the check of an unknown plugin at SCHED_IDLE beside playing audio; on a box where it runs as
+    # root the runner may take SCHED_FIFO 99, above JACK and above every plugin that plays (#162)
+    prefix, _ = a_grant()
+    doc, seen = rt_run([*prefix, "chrt", "--idle", "0"])
+    below_the_audio_threads(doc, seen, "idle")
+
+
+@test
+def with_nothing_said_a_real_time_class_of_the_runner_is_given_up_in_the_measured_child():
+    prefix, n = a_grant()
+    doc, seen = rt_run([*prefix, "chrt", "-f", str(n)])
+    below_the_audio_threads(doc, seen, "other")
 
 
 def applied(doc, name):
@@ -992,7 +1055,7 @@ def with_the_grant_the_measurement_runs_fifo_at_the_highest_priority():
     why = kernel_grants(prefix, FIFO_MAX)
     if why:
         cannot("the kernel refuses SCHED_FIFO %d here (%s)" % (FIFO_MAX, why))
-    doc, seen = rt_run(prefix)
+    doc, seen = rt_run(prefix, extra=QUIET)
     rt = doc["run"]["realtime"]
     check(rt["class"] == "fifo" and rt["priority"] == FIFO_MAX and rt["requested"] == FIFO_MAX
           and rt["grantedBy"] == ("cap" if cap_sys_nice_honoured() else "rlimit"), "run.realtime %s" % rt)
@@ -1012,7 +1075,7 @@ def under_an_rtprio_rlimit_the_measurement_runs_fifo_at_the_rlimit_and_keeps_it_
     why = kernel_grants(prefix, n)
     if why:
         cannot("the kernel refuses SCHED_FIFO %d under the rlimit here (%s)" % (n, why))
-    doc, seen = rt_run(prefix)
+    doc, seen = rt_run(prefix, extra=QUIET)
     rt = doc["run"]["realtime"]
     check(rt == {"class": "fifo", "priority": n, "requested": FIFO_MAX, "grantedBy": "rlimit",
                  "capabilityBound": True, "observed": {"policy": "fifo", "priority": n}}, "run.realtime %s" % rt)
@@ -1043,7 +1106,7 @@ def a_root_runner_s_measured_child_keeps_no_capability_either():
 @test
 def without_a_grant_the_measurement_stays_at_none_and_says_why():
     prefix = [*without_cap(), "prlimit", "--rtprio=0:0", "--"]
-    doc, seen = rt_run(prefix)
+    doc, seen = rt_run(prefix, extra=QUIET)
     rt = doc["run"]["realtime"]
     check(rt["class"] == "none" and rt["priority"] == 0 and rt["grantedBy"] == "none" and rt["requested"] == FIFO_MAX,
           "run.realtime %s" % rt)
@@ -1061,12 +1124,33 @@ def the_rt_time_bound_is_the_wall_budget():
           "the document lists it: %s" % applied(doc, "rt-time"))
 
 
-@test
-def list_limits_prints_the_bounds_a_run_would_apply_here():
-    p = subprocess.run([*without_cap(), "prlimit", "--rtprio=0:0", "--", PROBE, "run", "--list-limits", "--wall-s", "7",
-                        "--lock-preload", LOCK, "--data-bytes", str(1 << 30)], capture_output=True, text=True)
+def listed(prefix, *words):
+    """The rows of --list-limits, by the limit's name.
+
+    PRE: `words` are options of plugin-hostd-probe run.
+    POST: at least the realtime row.
+    """
+    assert all(isinstance(w, str) for w in words), "PRE: words"
+    p = subprocess.run([*prefix, PROBE, "run", "--list-limits", "--lock-preload", LOCK, *words], capture_output=True, text=True)
     check(p.returncode == 0, "exit %d %s" % (p.returncode, p.stderr))
     rows = {l.split("\t")[0]: l.split("\t")[1:] for l in p.stdout.splitlines()}
+    assert "realtime" in rows, "POST: a realtime row"
+    return rows
+
+
+@test
+def list_limits_says_what_a_run_takes_with_and_without_the_word_that_the_machine_is_quiet():
+    prefix, n = a_grant()
+    quiet, playing = listed(prefix, *QUIET), listed(prefix)
+    check(quiet["realtime"][0] in ("cap", "rlimit") and quiet["realtime"][1] == "%d of %d" % (n, FIFO_MAX), "quiet: %s" % quiet["realtime"])
+    check(playing["realtime"][0] == "none" and playing["realtime"][1] == "0 of %d" % FIFO_MAX
+          and "--quiet-machine" in playing["realtime"][-1] and playing["rt-priority"] == ["rlimit", "0"],
+          "nothing said: %s %s" % (playing["realtime"], playing["rt-priority"]))
+
+
+@test
+def list_limits_prints_the_bounds_a_run_would_apply_here():
+    rows = listed([*without_cap(), "prlimit", "--rtprio=0:0", "--"], "--wall-s", "7", "--data-bytes", str(1 << 30), *QUIET)
     check(rows.get("rt-priority") == ["rlimit", "0"], "rt-priority %s" % rows.get("rt-priority"))
     check(rows.get("rt-time") == ["rlimit", "7000000 us"], "rt-time %s" % rows.get("rt-time"))
     check(rows.get("memory-lock", [None])[0] == "rlimit", "memory-lock %s" % rows.get("memory-lock"))
@@ -1100,7 +1184,7 @@ def the_measured_child_holds_no_cap_sys_nice_past_its_exec():
         if subprocess.run(["unshare", "-r", "true"], capture_output=True).returncode != 0:
             cannot("no CAP_SYS_NICE and no unprivileged user namespace to get one in")
         prefix = ["unshare", "-r"]
-    doc, seen = rt_run(prefix)
+    doc, seen = rt_run(prefix, extra=QUIET)
     check(seen["cap_sys_nice"] == "", "the child still holds CAP_SYS_NICE in %s" % seen["cap_sys_nice"])
 
 
@@ -1122,7 +1206,7 @@ def in_a_user_namespace_the_rlimit_is_the_grant_not_the_namespaces_cap_sys_nice(
     why = kernel_grants([*prefix, "unshare", "-r"], n)
     if why:
         cannot("the kernel refuses SCHED_FIFO %d in a user namespace here (%s)" % (n, why))
-    doc, seen = rt_run([*prefix, "unshare", "-r"])
+    doc, seen = rt_run([*prefix, "unshare", "-r"], extra=QUIET)
     rt = doc["run"]["realtime"]
     check(rt["class"] == "fifo" and rt["priority"] == n and rt["grantedBy"] == "rlimit", "run.realtime %s" % rt)
     check(seen["policy"] == "fifo" and seen["priority"] == n, "the child: %s" % seen)
@@ -1138,7 +1222,7 @@ def a_grant_the_kernel_refuses_is_recorded_as_none_with_the_refusal():
         # a process holding CAP_SYS_RESOURCE (root in a container) grants itself an rlimit for the kernel to refuse
         prefix = ["prlimit", "--rtprio=10:10", "--"]
     refuse = os.path.join(os.path.dirname(CHILD), "sched-refuse.so")
-    doc, seen = rt_run(prefix, env={"LD_PRELOAD": refuse})
+    doc, seen = rt_run(prefix, extra=QUIET, env={"LD_PRELOAD": refuse})
     rt = doc["run"]["realtime"]
     check(rt["class"] == "none" and rt["grantedBy"] == "none" and rt["priority"] == 0, "run.realtime %s" % rt)
     check("the kernel refused SCHED_FIFO" in rt.get("reason", "") and rt.get("observed") == {"policy": "other", "priority": 0},

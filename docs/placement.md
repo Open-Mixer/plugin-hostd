@@ -32,7 +32,8 @@ The policy
   audio cores alone once the threads fit again. The daemon stays on the reserved core throughout.
 - **Chains and isolated plugins.** A chain, whether declared by `chain` or a segment of a `plan`, is one worker. A
   plugin the planner leaves alone, an `isolated` verdict among them, gets a worker of its own, on the
-  audio cores as every other. Zynthian still sees one chain.
+  audio cores as every other. One isolated for real-time faults only shares the worker of its own chain, which no other
+  chain joins ([planner.md](planner.md), 2.2 rule 2). Zynthian still sees one chain.
 - **`worker_env`.** A format whose workers were given a cpu list by `worker_env` keeps that list: the policy does not
   move those workers, and they report no core.
 - **`placement none`** pins nothing. Nothing is pinned, the workers inherit the daemon's mask,
@@ -135,9 +136,13 @@ A worker's world is narrowed to the plugins it holds, so it may hold more than o
   so a pinned plugin of that row stays alone under `chain` and `pool` as before (`-501`, `auto` places it `own` with
   `not-qualified-shared`); the verb `chain` still forms a chain of them in a worker started in the union.
 
-The qualification still decides who may share: under `pin_mode first-use` a plugin of the `lv2-clap` row joins a chain or
-a pool only with an `in-process` verdict, as a CLAP plugin does; with none, or `isolated`, `add ... place=` refuses it
-by name (`-546 <mode> own not-qualified-shared`, or `needs-isolation`).
+The qualification still decides who may share: under `pin_mode first-use` a plugin of the `lv2-clap` row joins a chain
+or a pool only with an `in-process` verdict, as a CLAP plugin does; with none, or `isolated`, `add ... place=` refuses
+it by name (`-546 <mode> own not-qualified-shared`, or `needs-isolation`). A verdict the store isolates for real-time
+faults only is no obstacle to its own rack's chain: `auto` and `place=chain` place it `chain`, with the reason `pinned`
+and no `qualified-shared`; a pool, and `auto` with no rack, take it as any isolated plugin. Where the rack's chain runs
+in a worker beside another rack's, the plugin starts the rack's next segment in a worker of its own, since an add moves
+no running plugin.
 
 The placement is decided on the store's verdict of the plugin's files as they are now: `add ... to <rack>` and
 `add ... place=` look the plugin up in the qualification store (the lookup `pins_resolve`, section 4 of

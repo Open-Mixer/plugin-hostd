@@ -64,6 +64,8 @@ cleanup() {
 }
 trap cleanup EXIT
 export JACK_DEFAULT_SERVER=$server JACK_NO_AUDIO_RESERVATION=1 XDG_RUNTIME_DIR=$runtime
+# the daemon's sound server is this script's own (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=$server
 [ -n "${JACK2_LIBDIR:-}" ] && export LD_LIBRARY_PATH=$JACK2_LIBDIR${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
 mkdir -p "$runtime/log"
 

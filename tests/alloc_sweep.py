@@ -17,12 +17,6 @@ from plugin_hostd_protocol import clap_address  # the protocol's codec of a plug
 EXE = os.path.abspath(os.environ.get("ALLOC_SWEEP_DAEMON", "tests/plugin-hostd-alloc-fail"))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
 JOBS = int(os.environ.get("ALLOC_SWEEP_JOBS", "4"))
-# The daemons of this sweep run side by side, and their workers take ports the kernel hands out. A daemon's command port from
-# that same range can be given to a worker of the next daemon, and the protocol library opens its ports with SO_REUSEPORT:
-# on one address the kernel shares connections between the two, and a controller lands on somebody else's worker. So the
-# command ports come from below the kernel's range (tests/sabotage_pool.py draws arms from there too).
-os.environ.setdefault("PLUGIN_HOSTD_TEST_PORT_BASE", "20000")
-os.environ.setdefault("PLUGIN_HOSTD_TEST_PORT_SPAN", "12000")
 LV2_URI = "urn:plugin-hostd:test:pinned"
 LV2_URI_2 = "urn:plugin-hostd:test:second"
 WAIT = "wait"
@@ -115,23 +109,24 @@ def one_run(site=None, nth=1, every_after=False):
         # the workers are found on PATH; one younger than FAKE_CONNECT_AFTER_MS refuses a connect, as a jack client does
         env = dict(os.environ, ALLOC_FAIL_LOG=log, FAKE_CRASH_AFTER_MS="1", FAKE_CONNECT_AFTER_MS="15",
                    PATH=os.path.dirname(FAKE) + ":" + os.environ["PATH"])
+        harness.private_server(env)
         env["PLUGIN_HOSTD_TEST_QUALIFICATION_STORE"] = "%s/qualification.sqlite" % tmp
         if site:
             env.update(ALLOC_FAIL_SITE=site, ALLOC_FAIL_NTH=str(nth))
         if every_after:
             env["ALLOC_FAIL_ALL"] = "1"
-        cmd, fb = harness.port_pair()
         out = open("%s/daemon.out" % tmp, "w+")
-        p = subprocess.Popen([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", conf], stdout=out, stderr=subprocess.STDOUT,
-                             env=env, start_new_session=True)
-        deadline = time.monotonic() + 10
-        while harness.READY_LINE not in open(out.name).read().splitlines():
-            if p.poll() is not None:
-                # it may say it cannot start, and exit; a signal is the thing this test exists for
-                return (None if p.returncode > 0 else "at start, exit %d: %s" % (p.returncode, tail(out)), None, None, None)
-            if time.monotonic() > deadline:
-                return ("no ready line in 10 s: " + tail(out), None, None, None)
-            time.sleep(0.005)
+        with harness.port_pair() as (cmd, fb):
+            p = subprocess.Popen([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", conf], stdout=out, stderr=subprocess.STDOUT,
+                                 env=env, start_new_session=True)
+            deadline = time.monotonic() + 10
+            while harness.READY_LINE not in open(out.name).read().splitlines():
+                if p.poll() is not None:
+                    # it may say it cannot start, and exit; a signal is the thing this test exists for
+                    return (None if p.returncode > 0 else "at start, exit %d: %s" % (p.returncode, tail(out)), None, None, None)
+                if time.monotonic() > deadline:
+                    return ("no ready line in 10 s: " + tail(out), None, None, None)
+                time.sleep(0.005)
         s = socket.create_connection(("127.0.0.1", cmd), timeout=5)
         f = socket.create_connection(("127.0.0.1", fb), timeout=5)
         last = None

@@ -74,7 +74,11 @@ typedef struct ENTRY_T {
 struct WORKER_T;
 struct CHAIN_T;
 
-/** @brief One plugin instance the controller added: what it is, where it runs and what rebuilds it. */
+/**
+ * @brief One plugin instance the controller added: what it is, where it runs and what rebuilds it.
+ *
+ * @invariant `ledger-room`: each list of the ledger (tail, conns, props) holds no more entries than the room allocated for it.
+ */
 typedef struct INSTANCE_T {
     int id;                     /**< the instance number the controller gave it, 0 to MAX_INSTANCE - 1 */
     int fmt;                    /**< the row of formats.h that hosts it (format_at) */
@@ -105,6 +109,9 @@ typedef struct INSTANCE_T {
     entry_t *props;
     int nprops,                 /**< the entries in props */
         capprops;               /**< the room allocated for props, in entries */
+    /** the code its chain's worker refused it with as a member at the last replay (a rack with ports=member), 0 for none:
+     * it goes on in a worker of its own (unfit_own) */
+    int unfit;
     struct CHAIN_T *chain;      /**< the chain it is a member of, NULL for none */
     int bypassed;               /**< it has no verdict and no worker: its insert passes dry, its quick check is asked for
                                  * (R-112); w is NULL until its verdict is a pass or the user accepted it */
@@ -113,15 +120,17 @@ typedef struct INSTANCE_T {
     char *byp_client;           /**< the client name the add asked for; NULL when it named none */
 } instance_t;
 
-/** @brief One worker process, or the place one is to run again: its sockets, its instances and its death record. */
+/**
+ * @brief One worker process, or the place one is to run again: its sockets, its instances and its death record.
+ *
+ * @invariant `one-process`: a new process is started only once the one that is leaving is gone.
+ */
 typedef struct WORKER_T {
     int k;                      /**< its number, as "w\<k\>" in worker_list; from 1, never used twice */
     int fmt;                    /**< the row of formats.h it runs */
     pid_t pid;                  /**< its process, meaningful while it runs */
     int fd;                     /**< its command socket, -1 for none */
-    int port;                   /**< the port of its command socket, as proc_spawn reported it */
     int fb_fd;                  /**< its feedback socket, read by the relay */
-    int fb_port;                /**< the port of its feedback socket */
     int state;                  /**< one of the W_ states */
     int pool;                   /**< 1 when place is a pool */
     /** 1 once the worker refused chain_expect: its chain adds take the add and the order */
@@ -163,9 +172,18 @@ typedef struct WORKER_T {
     unsigned long long xr_base;
 } worker_t;
 
-/** @brief The instances a chain verb declared, in order; the ones not quarantined run in its worker. */
+/** the size of a JACK client's name with its NUL, jack_client_name_size() of both servers */
+#define RACK_CLIENT_SIZE 64
+
+/**
+ * @brief The instances a chain verb declared, in order; the ones not quarantined run in its worker.
+ *
+ * @invariant `own-number`: wire is id, or a number from MAX_INSTANCE on that no other chain has, so a worker that runs
+ * several chains of one rack knows them apart.
+ */
 typedef struct CHAIN_T {
     int id;                     /**< the chain's number: the id of the chain verb, or of the plan it is a segment of */
+    int wire;                   /**< the number its worker knows it by, the same as long as the chain is there */
     int *ids;                   /**< the member instance ids, in the order declared */
     int n;                      /**< the entries in ids */
     worker_t *w;                /**< NULL while no worker holds it */
@@ -180,6 +198,9 @@ typedef struct CHAIN_T {
     /** a rack's segment past its first (docs/groupings.md, "A rack longer than one chain"): id is the rack's number,
      * seg its place from 1, and no row of the table of chains holds it; the rack's first is the chain of its number */
     int racked;
+    /** the JACK client its members have their ports on, \<client\>:\<member\>:\<port\>, in a rack with ports=member; empty
+     * for a chain with its outer ports alone, whose order the worker is told */
+    char client[RACK_CLIENT_SIZE];
     int64_t forming_ms;         /**< when its forming began, on the clock of proc_now_ms; 0 once formed */
     int stall_said;             /**< 1 once the chain_stalled event was said for this attempt */
     int stall_member;           /**< the member that last held its forming; -1 for no one member */
@@ -236,6 +257,17 @@ void sup_finish(void);
  */
 char *sup_resp(int code);
 /**
+ * @brief The text "resp \<code\> \<reason\>": a refusal that says why, after the code a client reads.
+ *
+ * PRE: code is a refusal; why is not NULL and is one line.
+ * POST: the code stands alone when why is empty; a reason longer than a line is cut.
+ *
+ * @param code the refusal
+ * @param why the reason, pins_why's or a worker's
+ * @return the text, malloc'd; NULL when memory ran out
+ */
+char *sup_resp_why(int code, const char *why);
+/**
  * @brief The text "resp 0 \"\<text\>\"": a reply line whose value is one quoted word, as phd_word_quoted writes it.
  *
  * @param text the value, NUL-terminated
@@ -275,24 +307,32 @@ char *sup_add(const char *uri, int id, const char *placement, const char *client
  * @param uri the plugin, as the add names it.
  * @param id the instance number.
  * @param rack the rack, -1 for none.
+ * @param seg the segment named after it, to \<rack\>.\<k\>, in a rack with ports=member; -1 for none named.
  * @param mode the place= mode, NULL for none (the rack's placement=, auto when it named none).
  * @param client the jack client name, NULL for none.
  * @return the reply, malloc'd: the add's, the placement and its reasons; -546 \<mode\> own \<reason\> on a safety
- *         conflict; -501 for chain with no rack; -902 for a rack or a mode that is none.
+ *         conflict; -501 for chain with no rack; -902 for a rack, a segment or a mode that is none, and for a client name,
+ *         given or the default one, that is the client of a rack with ports=member or of one of its segments.
  * PRE: uri is not NULL.
  * POST: a malloc'd reply, or NULL when memory ran out; the rack keeps the request, never the decision.
  */
-char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client);
+char *sup_add_placed(const char *uri, int id, int rack, int seg, const char *mode, const char *client);
 /**
- * @brief Moves a running plugin to the placement a mode gives: place \<instance\> \<mode\>.
+ * @brief Moves a running plugin to the placement a mode gives: place \<instance\> \<mode\> [to \<rack\>[.\<k\>]].
  *
  * @param id the instance.
  * @param mode auto, own, chain, pool or pool:\<name\>.
- * @return resp 0 \<placement\> \<reasons\> restart|unchanged, malloc'd; -546, -501, -1 or -902 as the protocol says.
+ * @param rack the rack named after to, its own; -1 for none named.
+ * @param seg the segment of it, in a rack with ports=member; -1 for none named: segment 0 when a rack is, else the one it
+ *        was last put in.
+ * @return resp 0 \<placement\> \<reasons\> restart|unchanged, malloc'd; -546, -501, -1 or -902 as the protocol says, and
+ *         the worker's code when it refuses the plugin as a member of the segment.
  * PRE: mode is not NULL.
- * POST: a malloc'd reply; on restart the instance runs where the mode places it, its state, ledger and links replayed.
+ * POST: a malloc'd reply; on restart the instance runs where the mode places it, its state, ledger and links replayed. On a
+ *       refusal its request and its segment are the ones of before; it runs where it ran, or in a worker of its own when it
+ *       was the worker of the segment that refused it.
  */
-char *sup_place(int id, const char *mode);
+char *sup_place(int id, const char *mode, int rack, int seg);
 /**
  * @brief A rack's default placement: rack_set \<rack\> placement=\<mode\>.
  *
@@ -302,10 +342,28 @@ char *sup_place(int id, const char *mode);
  */
 char *sup_rack_set(int rack, const char *mode);
 /**
+ * @brief Gives the members of a rack ports of their own: rack_set \<rack\> ports=member client=\<name\>.
+ *
+ * Its segment 0 runs in the JACK client name, its segment k in name_k; a member's port is \<client\>:\<member\>:\<port\>,
+ * and the links between them, made by the controller, are the order they run in. It holds until the last member is removed:
+ * the rack is then an ordinary one, and is named again before its next first member to have ports of its own.
+ *
+ * @param rack the rack, with no member.
+ * @param client the name; the same name again changes nothing.
+ * @return resp 0, malloc'd; -902 for a rack that is none or has members or a chain, and for a name that is empty, has a
+ *         colon or a space, is too long for JACK with its _\<k\>, or is another rack's or an instance's.
+ * PRE: client is not NULL.
+ * POST: a malloc'd reply, or NULL when memory ran out; a refusal changes nothing.
+ */
+char *sup_rack_set_ports(int rack, const char *client);
+/**
  * @brief A rack read back: rack_get \<rack\>.
  *
  * @param rack the rack.
- * @return resp 0 \<placement\> \<instance\>/\<request\>/\<placed\>,... (- for none), malloc'd.
+ * @return resp 0 \<placement\> \<instance\>/\<request\>/\<placed\>,... (- for none); in a rack with ports=member, when a
+ * member runs own because no segment could hold it, then \<instance\>/chain-refused:\<code\>,... of each; malloc'd.
+ * PRE: none (a rack that is none is refused with -902).
+ * POST: a malloc'd reply, or NULL when memory ran out; nothing is changed.
  */
 char *sup_rack_get(int rack);
 
@@ -533,6 +591,17 @@ char *sup_pin_reload(void);
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_pins_poll(void);
+/**
+ * @brief Looks at the pins as sup_pins_poll does, once each time a check the daemon asked for has ended.
+ *
+ * Called on every tick: it costs one read of the kernel's list of what landed in the qualify spool, and reads no file
+ * while nothing did.
+ *
+ * PRE: none is being promoted.
+ * POST: the same; the inserts the new verdict admits are live.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+void sup_check_ended(void);
 
 /** @brief The pins were changed by a verb: the bypassed inserts are looked at again (R-112). */
 void sup_pins_applied(void);
@@ -626,7 +695,8 @@ char *sup_chain_get(int id);
  * @return "resp 0 \<segments\> \<cores\>"; invalid-operation for a bad id or count; chain-unknown-instance,
  *         chain-duplicate or chain-instance-busy for a member that cannot be planned; the planner's refusal; NULL when
  *         memory ran out
- * @pre ids holds n ids.
+ * PRE: ids holds n ids.
+ * POST: on resp 0 the plan is kept under its number, and applied while grouping is on; a refusal changes nothing.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_plan(int id, const int *ids, int n);
@@ -710,7 +780,7 @@ char *sup_history_clear(const char *uri);
  *
  * PRE: none (the daemon's main thread, as the note says).
  * POST: every dead worker is reaped and every due one respawned or given up; the due plans, gatherings and checkpoints
- *       are done.
+ *       are done; a member its chain's worker refused at a replay runs own.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_tick(void);

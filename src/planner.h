@@ -44,6 +44,9 @@ enum {
     PLANNER_PIN_NO_VERDICT,     /**< a pin without a verdict: one the daemon learned on first use */
     PLANNER_PIN_IN_PROCESS,     /**< a pin whose verdict lets the plugin share a worker */
     PLANNER_PIN_ISOLATED,       /**< a pin whose verdict keeps the plugin alone (verdict-isolated) */
+    /** a pin whose verdict is isolated for real-time faults only: it shares the worker of its own chain and no other, so it
+     * is cut from no neighbour of its rack (docs/planner.md, 2.2 rule 2b) */
+    PLANNER_PIN_OWN_CHAIN,
     PLANNER_PIN_REFUSED         /**< a pin that refuses the plugin (refused) */
 };
 
@@ -61,17 +64,23 @@ enum {
     PLANNER_REASON_FORMAT_WORLD,        /**< alone: pins are required and its world_ok is 0 */
     PLANNER_REASON_HISTORY_CRASHED,     /**< alone: its history says crashed */
     PLANNER_REASON_HISTORY_XRUNS,       /**< alone: its history says raises_xruns */
-    PLANNER_REASON_COST_OVER,           /**< alone: its known cost is above group_cost_max */
+    PLANNER_REASON_COST_OVER,           /**< said no more: a cost leaves no member alone */
     PLANNER_REASON_SIBLING,             /**< starts a segment: it takes no output of the member before it */
     PLANNER_REASON_FORMAT_MIXED,        /**< starts a segment: its class is not that of the segment before it */
-    PLANNER_REASON_GROUP_FULL,          /**< starts a segment: the one before it holds group_max members */
-    PLANNER_REASON_GROUP_COST,          /**< starts a segment: its cost would take the last past group_cost_max */
+    PLANNER_REASON_GROUP_FULL,          /**< starts a segment: the one before it holds its chain_members */
+    PLANNER_REASON_GROUP_COST,          /**< said no more: a cost starts no segment */
     PLANNER_REASON_COST_ASSUMED,        /**< shares a segment with a cost nobody measured, while grouping is on */
     PLANNER_REASON_NO_NEIGHBOUR,        /**< a segment of one that no rule above made */
     PLANNER_REASON_HISTORY_UNAVAILABLE, /**< the plan was made without the history, and no rule above spoke */
     PLANNER_REASON_PLAN_REFUSED,        /**< a refused plan: planner_format_reasons writes it, planner_plan never */
+    /** stays in its segment, which passes the deadline with it: the figure of the members up to it (planner_figure) is
+     * over the settings' deadline (docs/planner.md 7(e)); cost cuts no chain, the word tells */
+    PLANNER_REASON_DEADLINE_OVER,
     PLANNER_REASON_COUNT                /**< the number of reasons */
 };
+
+/* PLANNER_REASON_COST_OVER and PLANNER_REASON_GROUP_COST are words of the domain a plan no longer says (plugin-hostd#163:
+ * cost cuts no chain); they stay for the order of the words and for a reader of an older daemon. */
 
 /**
  * @brief What the history of a plugin on this host class comes to, for the rules that read it.
@@ -97,8 +106,15 @@ typedef struct PLANNER_MEMBER_T {
     int pin;                    /**< PLANNER_PIN_* */
     /** a world holding this plugin can be built for a shared worker, or none needs building */
     int world_ok;
-    /** a fraction of one core at the daemon's rate and quantum, PLANNER_COST_UNKNOWN for none */
+    /** the 95th percentile of its block, a fraction of one core at the running rate and quantum, PLANNER_COST_UNKNOWN
+     * for none: its peak figure */
     double cost;
+    /** the median of its block, a fraction of one core at the running rate and quantum, PLANNER_COST_UNKNOWN for none:
+     * what it takes in the common block; its peak is cost less this */
+    double median;
+    /** the most members its worker program runs in one chain (chain_members of its --capabilities), 0 for no limit: a
+     * segment of its class never holds more (group-full) */
+    int chain_members;
     const planner_history_t *history; /**< its history, NULL for none */
     /** the edge before it: 1 when it takes no output of the member before it (a source, an instrument, a member beside
      * the others), 0 when it takes that member's output, which is the default a zeroed member has, so a caller that
@@ -111,8 +127,9 @@ typedef struct PLANNER_MEMBER_T {
 typedef struct PLANNER_SETTINGS_T {
     int require_pins;           /**< the pin rules are read only while this is set */
     int pins_first_use;         /**< pin_mode is first-use, else strict */
-    int group_max;              /**< most members of a segment, 0 for no limit */
-    double group_cost_max;      /**< most the costs of a segment add to, a fraction of one core, 0 for no limit */
+    /** the most of the period a segment's figure (planner_figure) may come to before its members say deadline-over, a
+     * fraction of one core (PHD_DEADLINE_MAX_PERCENT / 100); 0 for no deadline. It cuts nothing: docs/planner.md 2.1 */
+    double deadline;
     int history_unavailable;    /**< the history is blocked or off: the plan is made without it, and says so */
 } planner_settings_t;
 
@@ -137,9 +154,11 @@ int planner_sibling(const planner_member_t *m);
  * @brief Plans n members into segments.
  *
  * A member a rule leaves alone is a segment of one; a sibling starts a segment of its own (it says sibling, the first
- * member excepted); the others join the segment before them while their class, the group_max and the group_cost_max
- * allow. A sibling's cost is never added to a segment it is not in. In a segment a member of unknown cost counts as the median of the known
- * costs of the members before it in the segment (0 when none is known), and the first member of a segment as 0.
+ * member excepted); the others join the segment before them while their class and the chain_members of that class
+ * allow. No cost cuts a segment (docs/planner.md 2.1, plugin-hostd#163): a member whose segment passes the settings'
+ * deadline with it (planner_figure of the members up to it, above s->deadline when that is set) stays in it and says
+ * PLANNER_REASON_DEADLINE_OVER; a member of unknown cost in a segment of two or more says PLANNER_REASON_COST_ASSUMED.
+ * A sibling's cost is never added to a segment it is not in.
  *
  * @param s the settings
  * @param m the members, in signal order
@@ -149,20 +168,42 @@ int planner_sibling(const planner_member_t *m);
  * @pre s, m and out are not NULL; m holds n members, each with a klass. m[0].sibling is read as 0: nothing is before it.
  * @post on 0: the segment lengths add to n; every member of a segment but its first has sibling 0, so two members
  *       share a segment only along an unbroken serial run; every sibling after m[0] that no rule leaves alone says
- *       PLANNER_REASON_SIBLING; with every sibling 0 the plan is the one made before the edge was read.
+ *       PLANNER_REASON_SIBLING; no reason of the plan is PLANNER_REASON_COST_OVER or PLANNER_REASON_GROUP_COST; a
+ *       segment holds at most the chain_members of its first member when that is set; with every sibling 0 the plan
+ *       is the one made before the edge was read.
  */
 int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, planner_plan_t *out);
 
 /**
+ * @brief The figure of a serial run of members: what the chain they make takes of the period, as docs/planner.md 7(e)
+ * counts it.
+ *
+ * The medians add. The peaks, each member's cost less its median, add as rare independent events do: by the square
+ * root of the sum of their squares (the sum of the 95th percentiles would count every peak in every block; the medians
+ * plus one peak would count them never together). A member whose cost (planner_member_cost) is known and whose median
+ * is not counts its whole cost among the medians and no peak; a member with no cost at all counts the median of the
+ * known medians of the run (0 when none is known) and no peak, as planner_plan assumes it (cost-assumed).
+ *
+ * @param m the members of the run, in signal order
+ * @param n how many, 0 or more: a rack or a packed worker may hold more members than one plan
+ * @return a fraction of one core, 0 or more; 0 for no member or no known figure
+ * @pre m is not NULL when n > 0.
+ * @post the result is at least the medians added (the assumed ones included) and at most those plus the peaks added;
+ *       nothing is written.
+ */
+double planner_figure(const planner_member_t *m, int n);
+
+/**
  * @brief The reason one member would be left alone whatever its neighbours, as planner_plan judges it.
  *
- * A placement decides from it (the add of a rack, src/supervisor.c): its pin, its world, its history and its own cost
- * against group_cost_max, before any neighbour is weighed.
+ * A placement decides from it (the add of a rack, src/supervisor.c): its pin, its world and its history, before any
+ * neighbour is weighed. Its cost never leaves it alone (plugin-hostd#163).
  *
  * @param s the settings
  * @param m the member
- * @return PLANNER_REASON_REFUSED to PLANNER_REASON_COST_OVER, or PLANNER_REASON_NONE when no rule leaves it alone
+ * @return PLANNER_REASON_REFUSED to PLANNER_REASON_HISTORY_XRUNS, or PLANNER_REASON_NONE when no rule leaves it alone
  * @pre s and m are not NULL.
+ * @post the result is one of those and never PLANNER_REASON_COST_OVER; nothing is written.
  */
 int planner_alone_reason(const planner_settings_t *s, const planner_member_t *m);
 
@@ -233,7 +274,8 @@ typedef struct PLANNER_CLIENT_T {
     /** a placement a person or a controller's policy chose (own, chain, pool:\<name\>, a rack's placement=): never
      * packed with another client; the supervisor keeps it where it was put */
     int pinned;
-    /** an isolation pin (verdict-isolated, a quarantine, a pool=cores thread-pool grant): a worker of its own */
+    /** a member with an isolated verdict, PLANNER_PIN_ISOLATED or PLANNER_PIN_OWN_CHAIN, or one that no client may share
+     * with for another reason (a quarantine): a worker of its own */
     int isolated;
     /** a member with crash history on this host class and server (crashes_solo + crashes_grouped + quarantines > 0
      * within history_keep_days): a worker of its own and no client beside it (the blast radius, ruled 2026-12-08) */
@@ -246,8 +288,9 @@ typedef struct PLANNER_CLIENT_T {
 /** @brief The hard limits a pack is made under. */
 typedef struct PLANNER_PACK_SETTINGS_T {
     int chains_ceiling;         /**< most clients of one worker (PHD_WORKER_CHAINS_CEILING), at least 1 */
-    /** most the known costs of one worker's clients add to, a fraction of one core; 0 for no limit (slice (e) gives it
-     * from the deadline). A client of unknown cost counts 0: admitted provisionally (cost-assumed, section 2.1) */
+    /** most the known costs of one worker's clients add to, a fraction of one core; 0 for no limit (the deadline,
+     * PHD_DEADLINE_MAX_PERCENT / 100, docs/planner.md 7(e)). A client's cost is the figure of its members
+     * (planner_figure); a client of unknown cost counts 0: admitted provisionally (cost-assumed, section 2.1) */
     double worker_cost_max;
 } planner_pack_settings_t;
 

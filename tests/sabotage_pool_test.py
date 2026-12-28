@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The pool tests/sabotage.py runs its arms in (tests/sabotage_pool.py): what it prints is the table's order, its arms never
-# share a tree, a port range or a jack server, and one run side by side prints what one run after another prints.
+# share a tree or a jack server, and one run side by side prints what one run after another prints.
 #
 #   sabotage_pool_test.py [<test>]     one test by name, or all; the end-to-end one needs the checkout around this file
 import os, subprocess, sys, tempfile, time
@@ -31,12 +31,6 @@ def own_tree(arm):
     with open(os.path.join(tree, "marker")) as f:
         mine = f.read()
     return {"tree": tree, "wrote": arm, "read": int(mine), "files": sorted(os.listdir(tree)), "pid": os.getpid()}
-
-
-def ports(arm):
-    time.sleep(0.2)
-    return {"base": int(os.environ["PLUGIN_HOSTD_TEST_PORT_BASE"]), "span": int(os.environ["PLUGIN_HOSTD_TEST_PORT_SPAN"]),
-            "pid": os.getpid()}
 
 
 def window(arm):
@@ -110,21 +104,6 @@ def the_tree_of_an_arm_is_named_by_its_place_in_the_table():
     check(os.path.dirname(sabotage_pool.arm_tree("/w", 7)) == "/w", "inside the work directory")
 
 
-def arms_running_together_draw_their_ports_from_ranges_of_their_own():
-    got = run(list(range(16)), ports, 8)
-    ranges = {(r["base"], r["span"]) for _, r in got}
-    check(len(ranges) == 8, "eight jobs, eight ranges: %s" % sorted(ranges))
-    spans = sorted(ranges)
-    for (b1, s1), (b2, _) in zip(spans, spans[1:]):
-        check(b1 + s1 <= b2, "the ranges %d+%d and %d overlap" % (b1, s1, b2))
-    check(spans[0][0] >= sabotage_pool.PORT_BASE and spans[-1][0] + spans[-1][1] <= 32768,
-          "below the range the kernel hands out for bind(0)")
-    per_process = {}
-    for _, r in got:
-        per_process.setdefault(r["pid"], set()).add(r["base"])
-    check(all(len(v) == 1 for v in per_process.values()), "a process keeps its range")
-
-
 def an_arm_whose_command_fails_is_a_named_fail_and_the_pool_goes_on():
     got = run([0, 1, 2], fails_on_its_own_command, 3)
     check([a for a, _ in got] == [0, 1, 2], "every arm reported, in order: %s" % [a for a, _ in got])
@@ -160,7 +139,6 @@ def the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked():
     check(sabotage_pool.jobs_from({}, cpus=1) == 1, "one core")
     check(sabotage_pool.jobs_from({"SABOTAGE_JOBS": "3"}, cpus=24) == 3, "asked for")
     check(sabotage_pool.jobs_from({"SABOTAGE_JOBS": "12"}, cpus=2) == 12, "asked for more than the cores")
-    check(sabotage_pool.jobs_from({"SABOTAGE_JOBS": "100000"}, cpus=2) == sabotage_pool.MAX_JOBS, "the ports bound it")
     for bad in ("0", "-1", "many", ""):
         try:
             n = sabotage_pool.jobs_from({"SABOTAGE_JOBS": bad}, cpus=4)
@@ -241,6 +219,19 @@ def a_filter_that_selects_no_arm_is_red():
           "exit %d: %s%s" % (p.returncode, p.stdout, p.stderr))
 
 
+def a_name_that_selects_no_test_is_red():
+    """tests/harness.py, asked for a test the file does not have (a name cut short): nothing ran, so nothing is proven; the
+    whole name runs that test alone"""
+    if not os.path.exists(os.path.join(HERE, "harness.py")):
+        print("skip a_name_that_selects_no_test_is_red: no harness.py beside this file")
+        return
+    run = "import harness, sys; sys.exit(harness.run_tests([('one_test', lambda: None), ('another', lambda: None)]))"
+    for only, code, out in (("one_tes", 1, "plugin-hostd tests FAILED: no test of this file is named by ONLY=one_tes\n"),
+                            ("one_test", 0, "ok   one_test\nplugin-hostd tests ok (0 failed)\n")):
+        p = subprocess.run([sys.executable, "-c", run], cwd=HERE, env=dict(os.environ, ONLY=only), capture_output=True, text=True, timeout=120)
+        check((p.returncode, p.stdout) == (code, out), "ONLY=%s: exit %d: %s%s" % (only, p.returncode, p.stdout, p.stderr))
+
+
 def side_by_side_prints_what_one_after_the_other_prints():
     """tests/sabotage.py itself, over the arms that need no build: the same lines, in the same order, either way"""
     if not os.path.exists(os.path.join(HERE, "sabotage.py")):
@@ -259,26 +250,14 @@ def side_by_side_prints_what_one_after_the_other_prints():
         check(len(lines) > 1 and all(l.startswith("ok   sabotage caught: ") for l in lines[:-1]), "%s: %s" % (kind, lines))
 
 
-def a_port_pair_inside_a_range_comes_from_that_range():
-    if not os.path.exists(os.path.join(HERE, "harness.py")):
-        print("skip a_port_pair_inside_a_range_comes_from_that_range: no harness.py beside this file")
-        return
-    env = dict(os.environ, PLUGIN_HOSTD_TEST_PORT_BASE="21000", PLUGIN_HOSTD_TEST_PORT_SPAN="50")
-    p = subprocess.run([sys.executable, "-c", "import harness; print(*harness.port_pair())"], cwd=HERE, env=env,
-                       capture_output=True, text=True, timeout=60)
-    check(p.returncode == 0, p.stderr)
-    a, b = map(int, p.stdout.split())
-    check(a != b and 21000 <= a < 21050 and 21000 <= b < 21050, "ports %d %d" % (a, b))
-
-
 TESTS = [a_slow_arm_does_not_reorder_the_output, one_job_runs_one_after_the_other, no_two_arms_share_a_tree,
          the_tree_of_an_arm_is_named_by_its_place_in_the_table,
-         arms_running_together_draw_their_ports_from_ranges_of_their_own,
          an_exclusive_arm_never_runs_beside_another_exclusive_arm, an_arm_that_raises_ends_the_run_with_its_error,
          an_arm_whose_command_fails_is_a_named_fail_and_the_pool_goes_on,
          the_number_of_jobs_is_the_cores_to_eight_or_what_is_asked, side_by_side_prints_what_one_after_the_other_prints,
-         a_port_pair_inside_a_range_comes_from_that_range, the_shards_together_are_every_arm_once,
-         a_shard_is_k_of_n_or_refused, the_shards_of_the_real_table_are_the_table, a_filter_that_selects_no_arm_is_red]
+         the_shards_together_are_every_arm_once,
+         a_shard_is_k_of_n_or_refused, the_shards_of_the_real_table_are_the_table, a_filter_that_selects_no_arm_is_red,
+         a_name_that_selects_no_test_is_red]
 WORK = None
 
 if __name__ == "__main__":

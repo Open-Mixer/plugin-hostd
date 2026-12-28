@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.27.1
+Version: 0.29.0
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -13,6 +13,7 @@ BuildRequires: gcc
 BuildRequires: make
 BuildRequires: diffutils
 BuildRequires: python3
+BuildRequires: systemd-rpm-macros
 # <plugin-db/pin.h>, and through it libcrypto
 BuildRequires: plugin-db-devel
 BuildRequires: cjson-devel
@@ -49,7 +50,7 @@ BuildRequires: omx-panel-db-devel
 # the shared libraries the daemon links are required through rpm's automatic soname dependencies. The two below are
 # required at a version as well: a soname does not say how old the library is, and the daemon does not start beside one
 # older than it needs (src/floors.c, plugin-hostd#508). The floors are packaging/deps.txt's, rendered by deps-render
-Requires: plugin-hostd-protocol >= 0.25.0
+Requires: plugin-hostd-protocol >= 0.29.0
 Requires: omx-panel-db >= 0.19.0
 # omx-clap-core is a build dependency of the check stage only: the CLAP worker and the fixtures the real-worker
 # tests drive. A build with `--without check` needs nothing of omx-clap-core, so plugin-hostd and omx-clap-core
@@ -75,7 +76,7 @@ BuildRequires: plugin-db-contract
 # the one Python codec: the daemon test and the grouping domain read the daemon's replies with plugin-hostd-protocol's
 # package, and this tree keeps no codec (make test-daemon)
 BuildRequires: python3-plugin-hostd-protocol
-# lilv's own Python module, which plugin-hostd-jalv reads a plugin's description with (make test-jalv-front)
+# lilv's own Python module, for src/plugin-hostd-jalv, which is tested here and not installed (make test-jalv-front)
 BuildRequires: python3-lilv
 BuildRequires: lilv-devel
 %endif
@@ -103,6 +104,9 @@ Recommends: plugin-qualification-db-base
 # benchmark (bench/run.sh), measured when it is installed. Nothing else uses it, so it is only suggested; a machine that
 # runs a published benchmark installs mod-host (and jalv) itself.
 Suggests: mod-host
+# it started a daemon of its own beside the one of its sound server, where a second one no longer starts (src/claim.h)
+Obsoletes: %{name}-jalv < 0.28.0
+%{?systemd_requires}
 
 %description
 plugin-hostd keeps your effects and instruments running when one of them
@@ -152,26 +156,6 @@ running history and the reasons a plan gives for a plugin it leaves alone (the
 domains plugin-hostd/history and plugin-hostd/grouping), under
 %{omx_contract_dir}/plugin-hostd. A program that reads them at run
 time requires this package, never the development one.
-Its documentation is on openmixer.org.
-
-%package jalv
-Summary: Run one LV2 plugin with jalv's options and commands, behind plugin-hostd
-BuildArch: noarch
-# it starts the daemon of its own build, and that daemon starts the worker: with no omx-clap-host it runs no plugin
-Requires: %{name} = %{version}-%{release}
-Requires: omx-clap-host
-Requires: python3
-Requires: python3-lilv
-# Fedora's python3-lilv opens liblilv-0.so, the development link (lilv.py, CDLL("liblilv-0.so")), which lilv-devel owns:
-# without it the program stops at "import lilv" on a clean install (seen in a clean fedora:45 container, 2026-12-23)
-Requires: lilv-devel
-
-%description jalv
-plugin-hostd-jalv runs one LV2 plugin as a JACK client. It takes jalv's
-options, reads jalv's commands and prints jalv's lines, so a program that
-drives jalv can use it instead. The plugin runs in omx-clap-host, in a
-process of its own behind a plugin-hostd of its own. If the plugin crashes,
-the program ends by the same signal.
 Its documentation is on openmixer.org.
 
 %package tests
@@ -226,6 +210,25 @@ sed -i 's,LDFLAGS += -s,LDFLAGS +=,g' Makefile
 make test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE=recorded
 %endif
 
+# enabled by their presets, and started by their sound server from its next start on. An upgrade leaves the running daemon
+# alone, for the plugins of a show would go silent with it: the new one runs from the next start
+%post
+%systemd_post %{name}.service
+%systemd_user_post %{name}.service
+
+%preun
+%systemd_preun %{name}.service
+%systemd_user_preun %{name}.service
+
+%postun
+%systemd_postun %{name}.service
+%systemd_user_postun %{name}.service
+
+# %%systemd_post applies the presets at a first install alone, and the versions up to 0.28.1 had no units
+%triggerun -- %{name} <= 0.28.1-99
+systemctl --no-reload preset %{name}.service >/dev/null 2>&1 || :
+systemctl --global preset %{name}.service >/dev/null 2>&1 || :
+
 %files
 %license COPYING
 %doc README.md
@@ -240,14 +243,13 @@ make test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE
 %{_datadir}/plugin-hostd/probe-protocol.json
 %{_mandir}/man1/plugin-hostd.1*
 %{_mandir}/man1/plugin-hostd-probe.1*
+# the units: a session's PipeWire, and the machine's JACK service
+%{_userunitdir}/plugin-hostd.service
+%{_unitdir}/plugin-hostd.service
+%{_userpresetdir}/80-plugin-hostd.preset
+%{_presetdir}/80-plugin-hostd.preset
 # the read-only pins of packages: a package that ships pins co-owns it with %dir
 %dir %{_datadir}/plugin-hostd/pins.d
-
-%files jalv
-%license COPYING
-%doc README.md
-%{_bindir}/plugin-hostd-jalv
-%{_mandir}/man1/plugin-hostd-jalv.1*
 
 %files tests
 %license COPYING
@@ -292,6 +294,50 @@ make test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE
 %{omx_contract_dir}/plugin-hostd/
 
 %changelog
+* Mon Dec 28 2026 Pau Aliagas <linuxnow@gmail.com> - 0.29.0-1
+- The packages bring systemd units. The daemon starts with the sound server,
+  in the session beside PipeWire and in the machine beside its JACK service,
+  from the server's next start on. With no port named it takes the first
+  free pair from 5555 and 5556.
+- The ports serve only the daemon's own user and root. client_users in the
+  configuration names more.
+- A refused add says why. A plugin rated unsuitable is refused, also when a
+  run of it alone went well.
+- A plugin whose uri begins with lv2:// is found by its whole uri.
+- plugin-hostd-jalv: a port that LV2 marks notOnGUI is numbered after the
+  others; a preset sets and keeps it, and hidden prints it. omx-clap-host
+  0.45.2 refuses a set of it by name.
+- Asks for plugin-hostd-protocol 0.29.0 or newer.
+
+* Sun Dec 27 2026 Pau Aliagas <linuxnow@gmail.com> - 0.28.1-1
+- The daemon is that of 0.28.0. Its tests now pass where the arm64 packages
+  are built under emulation, whose kernel serves no ptrace; there one
+  check, of what a worker may not call, is skipped by name.
+
+* Sun Dec 27 2026 Pau Aliagas <linuxnow@gmail.com> - 0.28.0-1
+- One daemon for each sound server: a second one names the first one's
+  process and port and ends with status 75. plugin-hostd-jalv is no longer
+  installed or packaged, for it started a daemon of its own.
+- A rack can be one JACK client whose members have ports of their own
+  (rack_set ports=member): the links are its order, and a link follows its
+  member to another worker and back.
+- Plugins load quicker: the qualification store stays open, an add hashes
+  each file of its plugin once, and an answer goes out when its write has
+  landed.
+- Cost never cuts a chain: an add that would take a rack over its deadline
+  is refused by name (-547). group_max and group_cost_max are retired, and a
+  settings file that names them is refused.
+- A rack is heard in its order when a member runs in a worker of its own.
+- A plugin isolated for real-time faults only runs in the worker of its own
+  chain, and a learned pin follows its LV2 plugin when only the text beside
+  its code changed.
+- A slow state, preset or window no longer costs a plugin its worker, and a
+  mistyped name in a plugin's description no longer stops the daemon.
+- Plugins with no stored description are qualified and described one at a
+  time, however many are added at once, and one that takes too long or too
+  much memory is stopped with every process it started.
+- Asks for plugin-hostd-protocol 0.28.0 or newer.
+
 * Thu Dec 24 2026 Pau Aliagas <linuxnow@gmail.com> - 0.27.1-1
 - A slow, gone or half connected controller no longer stops the daemon: it
   never waits for the reader of its feedback port, and a crashed plugin comes

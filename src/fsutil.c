@@ -18,6 +18,8 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <omx-contract/check.h>
+
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -106,26 +108,25 @@ int fs_write_atomic(const char *path, const char *bytes, size_t len)
     return 0;
 }
 
+/** a written file synced and put in place over the one that has its name
+ * PRE: tmp and final are not NULL.
+ * POST: the answer is 0 or an errno. */
 int fs_into_place(const char *tmp, const char *final)
 {
     int fd, err = 0;
 
+    OMXC_PRE(tmp != NULL && final != NULL);
     if ((fd = open(tmp, O_RDONLY | O_CLOEXEC)) < 0)
         return errno;
     if (fsync(fd) != 0)
         err = errno;
     close(fd);
-    if (err)
-        return err;
-    if (access(final, F_OK) == 0)
-    {
-        unlink(tmp);
-        return 0;
-    }
-    if (rename(tmp, final) != 0)
-        return errno;
-    fs_sync_dir(final);
-    return 0;
+    if (!err && rename(tmp, final) != 0)
+        err = errno;
+    if (!err)
+        fs_sync_dir(final);
+    OMXC_POST(err >= 0);
+    return err;
 }
 
 uint64_t fs_fnv1a64(uint64_t basis, const char *text)

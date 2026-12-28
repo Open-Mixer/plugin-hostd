@@ -34,6 +34,7 @@
 #include <unistd.h>
 
 #include <omx-contract/check.h>
+#include <plugin-hostd-protocol/socket.h>
 #include <plugin-hostd-protocol/surface.h>
 
 #include "relay.h"
@@ -598,37 +599,88 @@ static void *relay_thread(void *arg)
     return NULL;
 }
 
+/** The socket relay_listen gives.
+ * PRE: address is not NULL.
+ * POST: the socket listens; or -1, none is left open and errno says why, EINVAL for an address that is not one. */
+static int listen_on(int port, const char *address)
+{
+    struct sockaddr_in addr;
+    const int one = 1;
+    int fd, err;
+
+    OMXC_PRE(address != NULL);
+    memset(&addr, 0, sizeof(addr));
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    errno = EINVAL;
+    if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)
+        return -1;
+    /* it never waits in accept: the callers wait in poll, with their own work to do meanwhile */
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+    if (fd < 0)
+        return -1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, SOMAXCONN) == 0)
+        return fd;
+    err = errno;
+    close(fd);
+    errno = err;
+    OMXC_POST(errno != 0);
+    return -1;
+}
+
 /** relay_listen of relay.h.
  * PRE: address and what are not NULL.
  * POST: the socket listens, or -1 is answered, the reason is on stderr and none is left open. */
 int relay_listen(int port, const char *address, const char *what)
 {
-    struct sockaddr_in addr;
-    const int one = 1;
+    struct in_addr parsed;
     int fd;
 
     OMXC_PRE(address != NULL && what != NULL);
-    memset(&addr, 0, sizeof(addr));
-    addr.sin_family = AF_INET;
-    addr.sin_port = htons(port);
-    if (inet_pton(AF_INET, address, &addr.sin_addr) != 1)
+    if (inet_pton(AF_INET, address, &parsed) != 1)
     {
         fprintf(stderr, "%s: '%s' is not an IPv4 address\n", what, address);
         return -1;
     }
-    /* it never waits in accept: the callers wait in poll, with their own work to do meanwhile */
-    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
-    if (fd >= 0)
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    if (fd < 0 || bind(fd, (struct sockaddr *)&addr, sizeof(addr)) < 0 || listen(fd, SOMAXCONN) < 0)
-    {
+    fd = listen_on(port, address);
+    if (fd < 0)
         perror(what);
-        if (fd >= 0)
-            close(fd);
-        return -1;
-    }
-    OMXC_POST(fd >= 0);
+    OMXC_POST(fd >= -1);
     return fd;
+}
+
+/** Whether another socket has the port of `address`: nothing else that refuses it counts.
+ * PRE: address is not NULL.
+ * POST: 1 or 0; the socket opened to ask is closed again. */
+static int port_taken(int port, const char *address)
+{
+    int fd;
+
+    OMXC_PRE(address != NULL);
+    fd = listen_on(port, address);
+    OMXC_POST(fd >= -1);
+    if (fd < 0)
+        return errno == EADDRINUSE;
+    close(fd);
+    return 0;
+}
+
+/** relay_free_pair of relay.h.
+ * PRE: address is not NULL.
+ * POST: port, or one of the RELAY_PORT_PAIRS pairs from it on with both ports free. */
+int relay_free_pair(int port, const char *address)
+{
+    int k;
+
+    OMXC_PRE(address != NULL);
+    for (k = 0; k < RELAY_PORT_PAIRS; k++)
+        if (!port_taken(port + 2 * k, address) && !port_taken(port + 2 * k + 1, address))
+            break;
+    if (k == RELAY_PORT_PAIRS)
+        k = 0;
+    OMXC_POST(k >= 0 && k < RELAY_PORT_PAIRS);
+    return port + 2 * k;
 }
 
 /** relay_start of relay.h.
@@ -715,22 +767,25 @@ void relay_finish(void)
 }
 
 /** Takes the feedback connections that came since the last look, and closes those whose controller has closed them, or its
- * sending side, before its turn: a connection that is dead belongs to nobody who still waits for a line.
- * PRE: none.
+ * sending side, before its turn: a connection that is dead belongs to nobody who still waits for a line. One of a user who
+ * is not served is closed by socket_accept, unread.
+ * PRE: the feedback port listens.
  * POST: the waiting list holds what is left, the oldest first. 0, or -1 when a connection is there that cannot be taken now (no
  * file descriptor is free): it stays in the kernel's backlog, and the port stays readable. */
 static int waiting_refresh(void)
 {
     struct pollfd p[WAITING_MAX];
-    int fd = 0, failed = 0, had, i;
+    int fd = 0, failed = 0, tries = WAITING_MAX, had, i;
 
-    while (g_nwaiting < WAITING_MAX && fd >= 0)
+    OMXC_PRE(g_listen >= 0);
+    /* so many at most in one look, or a user who is not served and connects without end would hold the caller here */
+    while (g_nwaiting < WAITING_MAX && tries-- > 0 && (fd >= 0 || errno == EACCES))
     {
-        fd = accept4(g_listen, NULL, NULL, SOCK_CLOEXEC);
+        fd = socket_accept(g_listen);
         if (fd >= 0)
             g_waiting[g_nwaiting++] = fd;
         else
-            failed = errno == EAGAIN || errno == EWOULDBLOCK ? 0 : -1;
+            failed = errno == EAGAIN || errno == EWOULDBLOCK || errno == EACCES ? 0 : -1;
     }
     for (had = 0; had < g_nwaiting; had++)
     {

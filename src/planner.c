@@ -18,11 +18,12 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
-#include <assert.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <string.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd/vocabulary.h>
 #include <plugin-hostd-protocol/surface.h>
 
@@ -68,12 +69,19 @@ static int history_reason(const planner_member_t *m)
 
 /* ---------------------------------------------------------------- the rules */
 
-/* The rules that leave a member alone, in the order of the design note's table, the first that matches deciding. The
- * pin rules are read only while require_pins is on, as the daemon reads a pin only then. */
+/**
+ * @brief The rules that leave a member alone, in the order of the design note's table, the first that matches deciding.
+ *
+ * The pin rules are read only while require_pins is on, as the daemon reads a pin only then.
+ *
+ * PRE: s and m are not NULL.
+ * POST: PLANNER_REASON_NONE or a reason that leaves a member alone, never PLANNER_REASON_COST_OVER; nothing is written.
+ */
 static int alone_reason(const planner_settings_t *s, const planner_member_t *m)
 {
     int r;
 
+    OMXC_PRE(s != NULL && m != NULL);
     if (s->require_pins)
     {
         if (m->pin == PLANNER_PIN_REFUSED)
@@ -88,12 +96,10 @@ static int alone_reason(const planner_settings_t *s, const planner_member_t *m)
         if (!m->world_ok)
             return PLANNER_REASON_FORMAT_WORLD;
     }
+    /* no cost leaves a member alone (docs/planner.md 2.1, plugin-hostd#163): the history is the last rule */
     r = history_reason(m);
-    if (r != PLANNER_REASON_NONE)
-        return r;
-    if (s->group_cost_max > 0 && member_cost(m) != PLANNER_COST_UNKNOWN && member_cost(m) > s->group_cost_max)
-        return PLANNER_REASON_COST_OVER;
-    return PLANNER_REASON_NONE;
+    OMXC_POST(r == PLANNER_REASON_NONE || r == PLANNER_REASON_HISTORY_CRASHED || r == PLANNER_REASON_HISTORY_XRUNS);
+    return r;
 }
 
 /* whether a reason is one of the rules that leave a member alone whatever its neighbours */
@@ -102,10 +108,14 @@ static int is_alone_reason(int r)
     return r >= PLANNER_REASON_REFUSED && r <= PLANNER_REASON_COST_OVER;
 }
 
-/* the median of the costs the segment holds that are known; 0 when none is: a member of unknown cost counts as that */
 int planner_alone_reason(const planner_settings_t *s, const planner_member_t *m)
 {
-    return alone_reason(s, m);
+    int r;
+
+    OMXC_PRE(s != NULL && m != NULL);
+    r = alone_reason(s, m);
+    OMXC_POST(r == PLANNER_REASON_NONE || (is_alone_reason(r) && r != PLANNER_REASON_COST_OVER));
+    return r;
 }
 
 int planner_sibling(const planner_member_t *m)
@@ -118,21 +128,116 @@ double planner_member_cost(const planner_member_t *m)
     return member_cost(m);
 }
 
-static double assumed_cost(const planner_member_t *m, int first, int count)
-{
-    double known[PLANNER_MEMBERS_MAX];
-    int k, j, n = 0;
+/* ---------------------------------------------------------------- the figure of a run (docs/planner.md 7(e)) */
 
-    for (k = first; k < first + count; k++)
-        if (member_cost(&m[k]) != PLANNER_COST_UNKNOWN)
-        {
-            for (j = n++; j > 0 && known[j - 1] > member_cost(&m[k]); j--)
-                known[j] = known[j - 1];
-            known[j] = member_cost(&m[k]);
-        }
-    if (!n)
+/**
+ * @brief The median a member counts among a run's medians: its own; its whole cost when it has a cost and no median, so
+ * nothing of it is lost.
+ *
+ * PRE: m is not NULL.
+ * POST: 0 or more, or PLANNER_COST_UNKNOWN when it has neither; nothing is written.
+ */
+static double member_median(const planner_member_t *m)
+{
+    double median;
+
+    OMXC_PRE(m != NULL);
+    median = m->median != PLANNER_COST_UNKNOWN ? m->median : member_cost(m);
+    OMXC_POST(median >= 0 || median == PLANNER_COST_UNKNOWN);
+    return median;
+}
+
+/**
+ * @brief The peak a member adds to a run: its cost over its median.
+ *
+ * PRE: m is not NULL.
+ * POST: 0 or more; 0 when either is unknown or the cost is not over the median; nothing is written.
+ */
+static double member_peak(const planner_member_t *m)
+{
+    double cost;
+
+    OMXC_PRE(m != NULL);
+    cost = member_cost(m);
+    if (cost == PLANNER_COST_UNKNOWN || m->median == PLANNER_COST_UNKNOWN || cost <= m->median)
         return 0;
-    return n % 2 ? known[n / 2] : (known[n / 2 - 1] + known[n / 2]) / 2;
+    OMXC_POST(cost > m->median);
+    return cost - m->median;
+}
+
+/**
+ * @brief The known median of rank `rank` (0 the smallest) among the members m[first .. first + count).
+ *
+ * PRE: m holds those members, and more than rank of them have a known median.
+ * POST: 0 or more; nothing is written.
+ */
+static double median_of_rank(const planner_member_t *m, int first, int count, int rank)
+{
+    double found = PLANNER_COST_UNKNOWN;
+    int k, j;
+
+    OMXC_PRE(m != NULL && rank >= 0 && rank < count);
+    for (k = first; k < first + count && found == PLANNER_COST_UNKNOWN; k++)
+    {
+        double v = member_median(&m[k]);
+        int under = 0, same = 0;
+
+        for (j = first; j < first + count && v != PLANNER_COST_UNKNOWN; j++)
+        {
+            double o = member_median(&m[j]);
+
+            under += o != PLANNER_COST_UNKNOWN && o < v;
+            same += o == v;
+        }
+        if (v != PLANNER_COST_UNKNOWN && under <= rank && rank < under + same)
+            found = v;
+    }
+    OMXC_POST(found >= 0);
+    return found;
+}
+
+/**
+ * @brief The median of the known medians of the members m[first .. first + count): what a member of unknown cost counts
+ * as (cost-assumed).
+ *
+ * PRE: m holds those members.
+ * POST: 0 or more; 0 when none is known; nothing is written.
+ */
+static double assumed_median(const planner_member_t *m, int first, int count)
+{
+    double assumed = 0;
+    int k, n = 0;
+
+    OMXC_PRE(m != NULL && first >= 0);
+    for (k = first; k < first + count; k++)
+        n += member_median(&m[k]) != PLANNER_COST_UNKNOWN;
+    if (n)
+        assumed = (median_of_rank(m, first, count, (n - 1) / 2) + median_of_rank(m, first, count, n / 2)) / 2;
+    OMXC_POST(assumed >= 0);
+    return assumed;
+}
+
+double planner_figure(const planner_member_t *m, int n)
+{
+    double medians = 0, squares = 0, assumed, median, peak, figure;
+    int k;
+
+    OMXC_PRE(m != NULL || n <= 0);
+    if (n <= 0)
+        return 0;
+    assumed = assumed_median(m, 0, n);
+    for (k = 0; k < n; k++)
+    {
+        median = member_median(&m[k]);
+        medians += median == PLANNER_COST_UNKNOWN ? assumed : median;
+        peak = member_peak(&m[k]);
+        squares += peak * peak;
+    }
+    /* the peaks are rare and fall together seldom: they add by the root of the sum of their squares, which is at most
+     * their sum (every peak in every block) and at least the largest of them (never together) */
+    figure = medians + sqrt(squares);
+    OMXC_POST(figure >= medians && medians >= 0);
+    return figure;
 }
 
 /* planner_plan's postcondition, checked on every plan it answers: the lengths add to n, no member but a segment's first
@@ -156,9 +261,9 @@ static int plan_post(const planner_member_t *m, int n, const planner_plan_t *out
 
 int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, planner_plan_t *out)
 {
-    int k, first = 0, open = 0;     /* the open segment: m[first .. first + open) */
-    double sum = 0;                 /* what its members' costs add to, the assumed ones included */
+    int k, rc, first = 0, open = 0;     /* the open segment: m[first .. first + open) */
 
+    OMXC_PRE(s != NULL && m != NULL && out != NULL);
     if (n < 1 || n > PLANNER_MEMBERS_MAX)
         return -1;
     memset(out, 0, sizeof(*out));
@@ -168,7 +273,6 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
     for (k = 0; k < n; k++)
     {
         int r = alone_reason(s, &m[k]);
-        double cost = member_cost(&m[k]);
 
         if (r != PLANNER_REASON_NONE)
         {
@@ -179,7 +283,6 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
             out->reason[k] = r;
             first = k + 1;
             open = 0;
-            sum = 0;
             continue;
         }
         /* a sibling takes no output of the member before it: it starts a segment of its own, whatever follows, and
@@ -193,18 +296,15 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
         }
         else if (open)
         {
-            double own = cost == PLANNER_COST_UNKNOWN ? assumed_cost(m, first, open) : cost;
-
+            /* no cost cuts a segment (docs/planner.md 2.1): only its class, and what its worker program runs in one
+             * chain, end the open one */
             if (strcmp(m[first].klass, m[k].klass))
                 r = PLANNER_REASON_FORMAT_MIXED;
-            else if (s->group_max > 0 && open >= s->group_max)
+            else if (m[first].chain_members > 0 && open >= m[first].chain_members)
                 r = PLANNER_REASON_GROUP_FULL;
-            else if (s->group_cost_max > 0 && sum + own > s->group_cost_max)
-                r = PLANNER_REASON_GROUP_COST;
             if (r == PLANNER_REASON_NONE)
             {
                 open++;
-                sum += own;
                 continue;
             }
             /* it starts a new segment, and says why */
@@ -212,19 +312,20 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
             out->reason[k] = r;
             first = k;
             open = 0;
-            sum = 0;
         }
         if (!open)
         {
             first = k;
             open = 1;
-            sum = cost == PLANNER_COST_UNKNOWN ? 0 : cost;
         }
     }
     if (open)
         out->seg_len[out->nseg++] = open;
 
-    /* what the members that said nothing have to say */
+    /* what the members that said nothing have to say: a member with which its segment passes the deadline (the figure
+     * of the members up to it, 7(e)) stays in it and says so; a plan made without the history says so of every member
+     * that has nothing harder to say; a segment of one that no rule made has no neighbour; a member of unknown cost in
+     * a segment of two or more joined on an assumption */
     for (k = 0, first = 0; first < out->nseg; first++)
     {
         int len = out->seg_len[first], j;
@@ -233,8 +334,9 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
         {
             if (out->reason[j] != PLANNER_REASON_NONE)
                 continue;
-            /* a plan made without the history says so of every member that has nothing harder to say */
-            if (s->history_unavailable)
+            if (s->deadline > 0 && planner_figure(m + k, j - k + 1) > s->deadline)
+                out->reason[j] = PLANNER_REASON_DEADLINE_OVER;
+            else if (s->history_unavailable)
                 out->reason[j] = PLANNER_REASON_HISTORY_UNAVAILABLE;
             else if (len == 1)
                 out->reason[j] = PLANNER_REASON_NO_NEIGHBOUR;
@@ -243,7 +345,9 @@ int planner_plan(const planner_settings_t *s, const planner_member_t *m, int n, 
         }
         k += len;
     }
-    return plan_post(m, n, out);
+    rc = plan_post(m, n, out);
+    OMXC_POST(rc != 0 || (out->nseg >= 1 && out->nseg <= n));
+    return rc;
 }
 
 /* ---------------------------------------------------------------- the text of a plan */

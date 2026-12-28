@@ -1,0 +1,36 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
+#
+# The one plugin-hostd of a JACK server that runs as a service of the machine, under any of the names such a service has.
+# On a machine with none of them nothing starts it. A session's PipeWire has its own: ../user/plugin-hostd.service.
+
+[Unit]
+Description=plugin-hostd, the plugins of the machine's JACK server
+Documentation=man:plugin-hostd(1) https://www.openmixer.org/projects/plugin-hostd
+# mod-host.service: a mod-host the machine already starts keeps port 5555, and this daemon takes the next free pair
+After=jack2.service jackd.service jack.service mod-host.service
+PartOf=jack2.service jackd.service jack.service
+# no limit on the starts: a sound server that comes up only at its sixth try finds its daemon starting too
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# with no port named it takes the first free pair from 5555 and 5556, so the daemon of another server is no obstacle
+ExecStart=/usr/bin/plugin-hostd
+# a JACK server is its user's: where the service has a User=, a drop-in gives this one the same. Named, so HOME is set
+User=root
+# it comes back however it ends, by the quit verb too, and is asked to stop only by systemctl
+Restart=always
+RestartSec=1
+# 75: the server has its plugin-hostd already. 78: a package older than this daemon needs. Neither changes by trying again
+SuccessExitStatus=75
+RestartPreventExitStatus=75 78
+# the daemon ends its own workers, and what is left after that is killed
+KillMode=mixed
+TimeoutStopSec=15
+# what a plugin's audio thread asks for, as JACK's own service grants itself
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=jack2.service jackd.service jack.service

@@ -1,2 +1,6 @@
 # published from a git tag, not uploaded to Debian: no bug to close
 plugin-hostd: initial-upload-closes-no-bugs
+# the unit belongs to the machine's JACK server, which starts it, not to a boot target
+plugin-hostd: systemd-service-file-refers-to-unusual-wantedby-target jack.service [usr/lib/systemd/system/plugin-hostd.service]
+plugin-hostd: systemd-service-file-refers-to-unusual-wantedby-target jack2.service [usr/lib/systemd/system/plugin-hostd.service]
+plugin-hostd: systemd-service-file-refers-to-unusual-wantedby-target jackd.service [usr/lib/systemd/system/plugin-hostd.service]

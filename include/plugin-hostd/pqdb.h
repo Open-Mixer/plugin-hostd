@@ -165,6 +165,20 @@ typedef struct { const char *verdict, *pool; } pqdb_pin;
 /** PRE: db, r, host and out are not NULL. POST: 0 and *out the pin words by the rule above; 1 when the record gives no whole pin, both words NULL; else a refusal status. */
 int  pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class, pqdb_pin *out);
 
+/* Whether a record whose pin's verdict is `isolated` (pqdb_pin_of of the same arguments) is isolated for real-time faults
+   only, so that the plugin may run in the worker of its own chain (plugin-hostd's docs/planner.md, 2.2 rule 2b). 1 when
+   all of these hold, from the stored rows: that word is `isolated`; the host's verdict is measured and `conditional`;
+   each of its reasons of rating `conditional` has a groupable code or one of the qualification domain's
+   QUALIFICATION_OWN_CHAIN_CONDITIONAL_CODES, read at open, and at least one has one of the latter; no reason of it has
+   the rating `unknown` or `unsuitable`, so a check that did not end is not among them; and the history block the pin
+   takes its adjustment from (the latest of `history_class` that holds a verdict of the host) neither counts a crash of
+   the plugin nor moved the verdict; a block that says nothing against the plugin, or none, leaves the answer. 0
+   otherwise, for every record under a domain that does not have that item, and for a record that gives no whole pin; a
+   refusal status otherwise. plugin-hostd asks it only of a reader that has it: without it every `isolated` plugin runs
+   alone. */
+/** PRE: db, r and host are not NULL. POST: 1 when the record's pin is isolated for real-time faults only, by the rule above; 0 when not; else a refusal status. */
+int  pqdb_own_chain_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class);
+
 /* A quick check that ran and ended with no figures (section 6.0; plugin-hostd's pins-from-the-store spec, section 9
    point 7, decided by the coordinator, the owner to confirm): 1 when a layer holds one of the plugin (format, the CLAP id
    or the LV2 URI) for the host whose file list is exactly these `n` files and SHA-256s, in their order, with `*reason`

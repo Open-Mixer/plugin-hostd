@@ -22,7 +22,11 @@ MULTIARCH_TEST = tests/multiarch-test
 PLANNER_TEST = tests/planner-test
 PLACEMENT_TEST = tests/placement-test
 QUALCOST_TEST = tests/qualcost-test
+# the test counts the queries src/qualcost.c asks of the reader, refuses one, and reads the store as a reader older than the
+# optional pqdb_own_chain_of does (tests/qualcost_test.c)
+QUALCOST_WRAP = -Wl,--wrap=pqdb_each -Wl,--wrap=pqdb_pin_of -Wl,--wrap=pqdb_own_chain_of -Wl,--wrap=dlsym
 RELAY_TEST = tests/relay-test
+CLAIM_TEST = tests/claim-test
 GESTURE_ALLOC_TEST = tests/gesture-alloc-test
 LV2_ALLOC_TEST = tests/lv2-alloc-test
 VERBS_ALLOC_TEST = tests/verbs-alloc-test
@@ -156,7 +160,7 @@ LDFLAGS += -Wl,--no-undefined
 
 # source and object files
 SRC = src/main.c src/conf.c src/proc.c src/confine.c src/supervisor.c src/verbs.c src/pins.c src/pin_words.c src/relay.c src/formats.c src/lv2.c \
-      src/added.c src/descriptors.c src/descriptions.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c src/floors.c
+      src/added.c src/descriptors.c src/descriptions.c src/proctree.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c src/floors.c src/claim.c
 OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
@@ -214,14 +218,14 @@ $(TEST_CONTRACT_EMPTY):
 # store of its own (tests/qual_fixture.py). A packaged daemon is built with neither: it opens the store of its scope (pqdb_open)
 # and reads no path and no environment variable
 src/main-test.o: src/main.c $(TEST_CONTRACT_TREE)
-	$(CC) $(INCS) $(CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
+	$(CC) $(INCS) $(CFLAGS) $(DEPFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_TREE)"' -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
 
 src/main-test-empty.o: src/main.c $(TEST_CONTRACT_EMPTY)
-	$(CC) $(INCS) $(CFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_EMPTY)"' -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
+	$(CC) $(INCS) $(CFLAGS) $(DEPFLAGS) -DOMX_CONTRACTDIR='"$(TEST_CONTRACT_EMPTY)"' -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
 
 # the reader of the test builds: the double (PQDB_TEST_SONAME), never the installed library
-src/pqdb_load-test.o: src/pqdb_load.c include/plugin-hostd/pqdb.h
-	$(CC) $(INCS) $(CFLAGS) $(PQDB_TEST_DEF) -c -o $@ src/pqdb_load.c
+src/pqdb_load-test.o: src/pqdb_load.c
+	$(CC) $(INCS) $(CFLAGS) $(DEPFLAGS) $(PQDB_TEST_DEF) -c -o $@ src/pqdb_load.c
 
 $(PROG_TEST): $(TEST_OBJ) $(PROTOCOL_LIB) $(PQDB_DOUBLE)
 	$(CC) $(TEST_OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
@@ -232,7 +236,7 @@ $(PROG_TEST_EMPTY): $(TEST_OBJ_EMPTY) $(PROTOCOL_LIB) $(PQDB_DOUBLE)
 # the probe runner: it loads no plugin and links nothing of the daemon or of the protocol library
 # describe reads the installed table of a format by default (docs/formats.md)
 PROBE_SRC = src/probe.c src/confine.c src/probe_cgroup.c src/json.c src/describe.c src/transforms.c src/machine.c src/probe_words.c src/scan_words.c src/domain_words.c src/qualification_words.c
-$(PROBE): $(PROBE_SRC) src/confine.h src/probe_cgroup.h src/json.h src/describe.h src/pages.h src/transforms.h src/machine.h src/probe_words.h src/scan_words.h src/domain_words.h src/qualification_words.h src/probe_lock.h $(PROTOCOL_HEADERS) $(RENDERED)
+$(PROBE): $(PROBE_SRC) $(wildcard src/*.h) $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -Isrc $(CONTRACT_CFLAGS) $(OMXDSP_CFLAGS) $(DOMAIN_CFLAGS) $(CFLAGS) -D_GNU_SOURCE -DPROBE_VERSION='"$(VERSION)"' \
 	  -DPROBE_CONTRACTDIR='"$(CONTRACTDIR)"' \
 	  -DPROBE_PROTOCOL_DOC='"$(DATADIR)/plugin-hostd/probe-protocol.json"' -DPROBE_LOCK_PRELOAD='"$(LIBEXECDIR)/plugin-hostd/probe-lock.so"' -o $@ $(PROBE_SRC) -lm $(PIN_LIBS) $(DOMAIN_LIBS) $(CJSON_LIBS)
@@ -263,13 +267,15 @@ src/main.o src/main-test.o src/main-test-empty.o: packaging/plugin-hostd.spec
 # daemon and the probe are spelled by omx-contract's one writer, <omx-contract/json_write.h> (check-no-json-escape-loop)
 src/machine.o src/json.o src/transforms.o: INCS += $(CONTRACT_CFLAGS)
 
-src/descriptors.o: src/added.h src/descriptors.h src/describe.h src/json.h src/formats.h src/supervisor.h
-src/added.o src/descriptions.o: src/added.h
-src/describe.o src/lv2.o: src/pages.h
+# the headers an object is built from: the compiler writes them beside it (src/<name>.d), never a list by hand, so a changed
+# header compiles every source that reads it, through other headers too (test-header-deps)
+DEPFLAGS = -MMD -MP
+HEADER_DEPS = $(wildcard src/*.d tests/installed/*.d)
+-include $(HEADER_DEPS)
 
 # meta-rule to generate the object files
 %.o: %.c
-	$(CC) $(INCS) $(CFLAGS) -c -o $@ $<
+	$(CC) $(INCS) $(CFLAGS) $(DEPFLAGS) -c -o $@ $<
 
 # install rule
 PREFIX = /usr/local
@@ -281,11 +287,10 @@ DATADIR = $(PREFIX)/share
 INCLUDEDIR = $(PREFIX)/include
 LIBEXECDIR = $(PREFIX)/libexec
 
-install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_protocol install_vocabulary_domains install_tests
+install: $(PROG) $(PROBE) $(PROBE_LOCK) install_man install_units install_protocol install_vocabulary_domains install_tests
 	install -d $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROG) $(DESTDIR)$(BINDIR)
 	install -m 755 $(PROBE) $(DESTDIR)$(BINDIR)
-	install -m 755 src/plugin-hostd-jalv $(DESTDIR)$(BINDIR)
 	install -d $(DESTDIR)$(LIBEXECDIR)/plugin-hostd
 	install -m 644 $(PROBE_LOCK) $(DESTDIR)$(LIBEXECDIR)/plugin-hostd/probe-lock.so
 
@@ -465,11 +470,11 @@ STORE_TESTS_OBJ = $(filter-out src/main.o src/pqdb_load.o,$(OBJ)) $(STORE_TESTS_
 
 $(STORE_TESTS_BUILD)/main.o: src/main.c packaging/plugin-hostd.spec
 	@mkdir -p $(@D)
-	$(CC) $(INCS) $(VERSION_DEF) $(CFLAGS) -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
+	$(CC) $(INCS) $(VERSION_DEF) $(CFLAGS) $(DEPFLAGS) -DOMX_QUALIFICATION_TEST_STORE -c -o $@ src/main.c
 
-$(STORE_TESTS_BUILD)/pqdb_load.o: src/pqdb_load.c include/plugin-hostd/pqdb.h
+$(STORE_TESTS_BUILD)/pqdb_load.o: src/pqdb_load.c
 	@mkdir -p $(@D)
-	$(CC) $(INCS) $(CFLAGS) $(STORE_TESTS_DEF) -c -o $@ src/pqdb_load.c
+	$(CC) $(INCS) $(CFLAGS) $(DEPFLAGS) $(STORE_TESTS_DEF) -c -o $@ src/pqdb_load.c
 
 $(STORE_TESTS_BUILD)/plugin-hostd-test: $(STORE_TESTS_OBJ) $(PROTOCOL_LIB)
 	$(CC) $(STORE_TESTS_OBJ) $(PROTOCOL_LIBS) $(LDFLAGS) -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) -lm -o $@
@@ -478,7 +483,7 @@ $(STORE_TESTS_BUILD)/qualcost-test: tests/qualcost_test.c src/qualcost.c src/qua
 	@mkdir -p $(@D)
 	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror $(STORE_TESTS_DEF) \
 	    -DQUAL_FIXTURE='"$(TESTSDIR)/qual_fixture.py"' -DTEST_CONTRACT_TREE=NULL \
-	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
+	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(QUALCOST_WRAP) $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 
 $(STORE_TESTS_BUILD)/plugin-hostd-store-tests: tests/plugin-hostd-store-tests.in
 	@mkdir -p $(@D)
@@ -516,8 +521,20 @@ check-tests-package: store-tests
 
 # the man pages carry @VERSION@ in their .TH line: the spec's Version: is written in at install and in the published
 # reference, never kept by hand (MAN_SUBST)
-MAN_PAGES = $(wildcard doc/*.1)
+# plugin-hostd-jalv starts a daemon of its own for one plugin, and a sound server has one daemon (src/claim.h): it is not
+# installed, nor its page. Its source and its tests stay for the program that takes a plugin to the daemon that is there
+MAN_PAGES = $(filter-out doc/plugin-hostd-jalv.1,$(wildcard doc/*.1))
 MAN_SUBST = sed -e 's,@VERSION@,$(VERSION),g'
+# the units that start the daemon with its sound server, a session's and the machine's, and the presets that enable them
+UNITDIR = $(PREFIX)/lib/systemd
+.PHONY: install_units
+install_units:
+	for k in user system; do \
+	    install -d $(DESTDIR)$(UNITDIR)/$$k $(DESTDIR)$(UNITDIR)/$$k-preset && \
+	    sed 's,^ExecStart=/usr/bin/,ExecStart=$(BINDIR)/,' packaging/systemd/$$k/plugin-hostd.service > $(DESTDIR)$(UNITDIR)/$$k/plugin-hostd.service && \
+	    chmod 644 $(DESTDIR)$(UNITDIR)/$$k/plugin-hostd.service && \
+	    install -m 644 packaging/systemd/$$k/80-plugin-hostd.preset $(DESTDIR)$(UNITDIR)/$$k-preset || exit 1; done
+
 install_man:
 	install -d $(DESTDIR)$(MANDIR)
 	for f in $(MAN_PAGES); do $(MAN_SUBST) $$f > $(DESTDIR)$(MANDIR)/$${f##*/} && chmod 644 $(DESTDIR)$(MANDIR)/$${f##*/} || exit 1; done
@@ -667,8 +684,8 @@ fuzz-corpus-check:
 
 # clean rule
 clean:
-	@rm -f src/*.o $(REPLY_WORDS) $(FLOOR_ROWS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
-	@rm -rf build $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs $(STORE_TESTS_BUILD)
+	@rm -f $(CLAIM_TEST) src/*.o src/*.d $(REPLY_WORDS) $(FLOOR_ROWS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/order.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
+	@rm -rf build tests/service-units $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs $(STORE_TESTS_BUILD)
 
 # the daemon against workers that are not plugin hosts at all (tests/fake-host speaks the same protocol and can be
 # made to die on cue): placement, forwarding, ledger, replay, attribution, the storm bound; no jack, no plugin
@@ -691,7 +708,7 @@ test-no-sha256-copy:
 TEST_WORDS = test-plugin-db-words-home test-format-coverage test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-schema-ids test-install-schemas
 # TEST_SOAK: the socket soak, the allocation sweeps and the timing under load
 TEST_SOAK = test-socket test-alloc test-alloc-sweep test-timing-load
-TEST_ALL = test-plugin-db-words-home test-bounded-install test-pi-chain-on-debs test-bundle-rule test-description test-no-sha256-copy test-fuzz-no-openssl test-fuzz-seeds test-fuzz-record-lines test-protocol-lib test-plan-refused test-sabotage-pool test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-jalv-front test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-no-home-read check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-no-reader-build-dep check-tests-package check-ci-guards check-sabotage-fixtures check-sabotage-texts test-socket check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat check-identity test-verbs-contract
+TEST_ALL = test-plugin-db-words-home test-bounded-install test-pi-chain-on-debs test-bundle-rule test-header-deps test-description test-no-sha256-copy test-fuzz-no-openssl test-fuzz-seeds test-fuzz-record-lines test-protocol-lib test-plan-refused test-sabotage-pool test-harness-ports test-history test-proc test-proc-term test-conf test-own-host-probe-teardown test-voices-cores-diag test-jalv-cwd test-jalv-front test-planner test-placement test-transforms test-format-coverage test-describe test-describe-pages test-relay test-alloc test-alloc-sweep test-format test-ready-connect test-ready-connect-sabotage test-bind test-bind-sabotage test-property-ledger test-property-ledger-sabotage test-daemon test-timing-load test-verbs-declared check-rendered test-rendered-at-tag test-grouping-domain test-format-domains check-generated check-no-protocol-copy check-no-json-escape-loop check-no-home-read check-domain-x-since test-probe-schema test-vocabulary test-machine-domain test-probe-domain check-machine-codes test-probe-owner test-qualification-domain test-qualification-domain-owned test-qualification-pin-from test-probe test-contract test-perturb-contract test-consumer test-consumer-errors test-perturbation check-readme check-own-host-page check-no-pins check-no-test-seam check-no-reader-build-dep check-tests-package check-ci-guards check-sabotage-fixtures check-sabotage-texts test-socket check-schema-ids test-install-schemas check-readme-facts test-pin-files test-search-path test-check-conf check-no-moved-packages test-no-backcompat check-identity test-verbs-contract test-claim
 test: $(TEST_ALL)
 .PHONY: test-verbs-contract print-test-words print-test-soak print-test-rest
 test-verbs-contract:
@@ -727,6 +744,25 @@ test-rpm-job-lists:
 	python3 tests/rpm_job_lists.py
 TEST_ALL += test-rpm-job-lists
 
+# systemd takes the units as they are installed, and they do not start the daemon again beside another one
+.PHONY: test-service-units
+test-service-units: $(PROG)
+	rm -rf tests/service-units && $(MAKE) --no-print-directory install_units DESTDIR=tests/service-units PREFIX=/usr >/dev/null
+	python3 tests/service_units.py tests/service-units $(PROG)
+TEST_ALL += test-service-units
+
+# the benchmark harness and the report writer, over documents and stand-ins: no host and no JACK server, half a minute
+# together. bench.yml's dispatch run has the rest: the tests over a real server, the sabotage arms, one scenario per host
+.PHONY: test-bench
+test-bench:
+	python3 -I -m unittest discover -s bench/report
+	python3 -I bench/tests/test_bench.py
+	python3 -I bench/tests/test_native.py
+	python3 -I bench/tests/test_matrix.py
+	python3 -I bench/tests/test_worker_profile.py
+	python3 -I tools/zynthian/test_matrix.py
+TEST_ALL += test-bench
+
 .PHONY: test-protocol-lib
 test-protocol-lib:
 	python3 tests/protocol_lib.py
@@ -745,7 +781,8 @@ test-ready-connect: $(PROG_TEST) $(FAKE)
 test-ready-connect-sabotage: $(PROG_TEST) $(FAKE) $(TEST_CONTRACT_TREE)
 	python3 tests/ready_connect_sabotage.py ./$(PROG_TEST) $(FAKE) "$(CC)" "$(CFLAGS) $(INCS) $(VERSION_DEF_Q) -DOMX_CONTRACTDIR='\"$(TEST_CONTRACT_TREE)\"' -DOMX_QUALIFICATION_TEST_STORE" "$(OBJ)" "$(PROTOCOL_LIBS) $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS) $(LDFLAGS)"
 
-# who reaches the ports: 127.0.0.1 by default, other addresses only when asked (tests/bind_test.py), and the same test
+# who reaches the ports: 127.0.0.1 by default and there the served users, other addresses only when asked
+# (tests/bind_test.py; a second user needs root, a container's is enough), and the same test
 # against a daemon built with each guard taken out, which must fail
 .PHONY: test-bind test-bind-sabotage
 test-bind: $(PROG_TEST) $(FAKE)
@@ -768,13 +805,17 @@ test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(OPEN_COUNT)
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
 # ask and description_changed, over a store of each test's own written with the installed omx-panel-db command
 # (tests/description_test.py). Required here: a build host with no omx-panel-db fails it rather than skipping it
-test-description: $(PROG_TEST) $(FAKE)
+test-description: $(PROG_TEST) $(FAKE) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap
 	DESCRIPTION_TEST_REQUIRED=1 PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/description_test.py
 
 # a timing proof reads the load (ruling 2026-11-11): on a node loaded past its cores a missed bound warns, naming the
 # load, for the gate to rerun on a quiet node; on a quiet node it fails (tests/timing_load_test.py, with a fake load)
 test-timing-load:
 	python3 tests/timing_load_test.py
+
+# the ports the harness hands out are held until what it starts on them listens (tests/harness_ports_test.py)
+test-harness-ports:
+	python3 tests/harness_ports_test.py
 
 # the declared verbs on the daemon's socket (tests/verbs_declared.py): each answers its declared reply and codes, the
 # daemon answers no undeclared word itself, and a verb both hosts owe answers in one shape from both; omx-clap-core's
@@ -892,10 +933,10 @@ $(QUALCOST_TEST): tests/qualcost_test.c tests/qual_fixture.py src/qualcost.c src
 	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror $(PQDB_TEST_DEF) \
 	    -DQUAL_FIXTURE='"$(abspath tests/qual_fixture.py)"' \
 	    -DQUALCOST_SOURCE='"$(abspath src/qualcost.c)"' -DTEST_CONTRACT_TREE='"$(TEST_CONTRACT_TREE)"' \
-	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
+	    -o $@ tests/qualcost_test.c src/qualcost.c src/pqdb_load.c src/json.c $(QUALCOST_WRAP) $(PIN_LIBS) $(CJSON_LIBS) -pthread -ldl -lm
 
 $(PLANNER_TEST): tests/planner_test.c src/planner.c src/planner.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) -Isrc $(CFLAGS) -Werror -o $@ tests/planner_test.c src/planner.c $(PIN_LIBS)
+	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(CONTRACT_CFLAGS) -Isrc $(CFLAGS) -Werror -o $@ tests/planner_test.c src/planner.c $(PIN_LIBS) -lm
 
 # the core placement (src/placement.c, docs/placement.md), on its own: the cpu lists and the audio and reserved cores of
 # a mask
@@ -920,11 +961,18 @@ test-relay: $(RELAY_TEST) $(RELAY_SEQ_TEST)
 
 # the relay under the seq extension, and with a controller that reads nothing, is gone or is late: built into the test itself
 $(RELAY_SEQ_TEST): tests/relay_seq_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_seq_test.c -pthread $(PIN_LIBS)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_seq_test.c -pthread $(PROTOCOL_LIBS) $(PIN_LIBS)
+
+# the claim of a sound server (src/claim.c, built into the test): the names of one server, and who holds it
+.PHONY: test-claim
+test-claim: $(CLAIM_TEST)
+	./$(CLAIM_TEST)
+$(CLAIM_TEST): tests/claim_test.c src/claim.c src/claim.h
+	$(CC) -Isrc $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -o $@ tests/claim_test.c -ldl
 
 $(RELAY_TEST): tests/relay_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
 	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(CONTRACT_CFLAGS) $(CFLAGS) -Werror -Drealloc=relay_test_realloc -c -o tests/relay-test-relay.o src/relay.c
-	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_test.c tests/relay-test-relay.o -pthread $(PIN_LIBS)
+	$(CC) -Iinclude -Isrc $(PROTOCOL_CFLAGS) $(CFLAGS) -Werror -o $@ tests/relay_test.c tests/relay-test-relay.o -pthread $(PROTOCOL_LIBS) $(PIN_LIBS)
 # the whole daemon when memory runs out: built with every allocation of its own sources going through tests/alloc_fail.c,
 # and the scenario of tests/alloc_sweep.py run with each allocation refused in turn
 ALLOC_SWEEP_DAEMON = tests/plugin-hostd-alloc-fail
@@ -962,7 +1010,7 @@ test-alloc: $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) $(VERBS_ALLOC_TEST)
 	./$(VERBS_ALLOC_TEST)
 
 $(GESTURE_ALLOC_TEST): tests/gesture_alloc_test.c src/relay.c src/relay.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(CONTRACT_CFLAGS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -o $@ tests/gesture_alloc_test.c -pthread $(PIN_LIBS)
+	$(CC) -Iinclude $(PROTOCOL_CFLAGS) $(PIN_CFLAGS) $(CONTRACT_CFLAGS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -o $@ tests/gesture_alloc_test.c -pthread $(PROTOCOL_LIBS) $(PIN_LIBS)
 
 $(LV2_ALLOC_TEST): tests/lv2_alloc_test.c src/lv2.c src/formats.h src/domain_words.c src/domain_words.h
 	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -Drealloc=alloc_test_realloc -Dasprintf=alloc_test_asprintf -c -o tests/lv2-alloc-lv2.o src/lv2.c
@@ -973,6 +1021,10 @@ $(VERBS_ALLOC_TEST): tests/verbs_alloc_test.c src/verbs.c src/verbs.h $(FORMAT_O
 	  -Dcalloc=alloc_test_calloc -Dfree=alloc_test_free -o $@ tests/verbs_alloc_test.c $(FORMAT_OBJ) $(PROTOCOL_LIBS) -pthread -lm $(PIN_LIBS) $(DOMAIN_LIBS) -ldl $(PANEL_STORE_LIBS) $(CJSON_LIBS)
 
 tests/stress.clap: tests/stress_plugin.c
+	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
+
+# the plugin whose place in a rack is heard at the rack's end (tests/jack_e2e.py)
+tests/order.clap: tests/order_plugin.c
 	$(CC) $(CLAP_CFLAGS) $(CFLAGS) -Werror -shared -o $@ $<
 
 # every guard broken on purpose, one at a time: its test must go red
@@ -994,8 +1046,8 @@ tests/curve_reply: tests/curve_reply.c
 	@test -n "$(OMXDSP_TEST_CFLAGS)" || { echo "tests/curve_reply needs omx-dsp-devel" >&2; exit 1; }
 	$(CC) -std=gnu99 -Wall -Wextra -Werror -O2 $(OMXDSP_TEST_CFLAGS) $(PROTOCOL_CFLAGS) -o $@ $< -lm
 
-test-jack: $(PROG_TEST) tests/stress.clap tests/jack_levels tests/host_scenarios tests/curve_reply
-	CURVE_REPLY=$(abspath tests/curve_reply) \
+test-jack: $(PROG_TEST) $(PROBE) tests/stress.clap tests/order.clap tests/jack_levels tests/host_scenarios tests/curve_reply
+	CURVE_REPLY=$(abspath tests/curve_reply) ORDER_CLAP=$(abspath tests/order.clap) PLUGIN_HOSTD_PROBE=$(abspath $(PROBE)) \
 	JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=./$(PROG_TEST) STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) \
 	HOST_SCENARIOS=$(abspath tests/host_scenarios) SCENARIOS=$(abspath $(PROTOCOL_SCENARIOS)) ./tests/jack_e2e.sh
 
@@ -1056,6 +1108,17 @@ test-pack: $(PROG_TEST) $(PROBE) tests/stress.clap tests/jack_levels
 
 test-pack-jack2:
 	$(MAKE) test-pack JACK_SERVER=jackd
+
+# a rack whose members have ports of their own (rack_set ports=member; tests/member_ports_e2e.py), the real worker and
+# omx-clap-host-tests' plugins: a member crashes, the controller names the next segment, and the samples are those of a
+# chain that never crashed; the time it took is the CRASH-ROW line; on PipeWire's jack (default) or JACK2's jackd
+test-member-ports: $(PROG_TEST) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=member_ports_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	OMX_CLAP_HOST_TESTS=$(OMX_CLAP_HOST_TESTS) STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) \
+	./tests/jack_e2e.sh
+
+test-member-ports-jack2:
+	$(MAKE) test-member-ports JACK_SERVER=jackd
 
 # whether the jack server runs separate clients in parallel (the grouping planner, design v2.1 §5 2c; owner ruling Q6:
 # measured first, published either way; docs/groupings.md, Parallel clients by server): PAR_N stress instances spinning
@@ -1442,6 +1505,15 @@ test-consumer-errors:
 test-pin-files: $(PROG_TEST)
 	sh tests/pin_files_test.sh ./$(PROG_TEST)
 
+# a changed header compiles every source that includes it (tests/header_deps_test.sh); its sabotage arm drops what the
+# compiler wrote and must go red
+.PHONY: test-header-deps
+test-header-deps: $(PROG) $(PROG_TEST) $(PROBE)
+	sh tests/header_deps_test.sh '$(MAKE)' $(PROG) $(PROG_TEST) $(PROBE)
+	@if sh tests/header_deps_test.sh '$(MAKE) HEADER_DEPS=' $(PROG) $(PROG_TEST) $(PROBE) >/dev/null 2>&1; then \
+	  echo "FAIL the sabotage arm: without the compiler's lists the test stays green"; exit 1; \
+	else echo "ok   without the compiler's lists the test goes red"; fi
+
 # which bundle an LV2 uri is when several name it: plugin-db's declared rule, newest version then search path and byte
 # order (#57)
 test-bundle-rule: $(PROG_TEST) $(SCANDIR_LISTING)
@@ -1478,5 +1550,5 @@ test-reader-optional: $(PROG)
 # empty there, and the LV2 fixture was built only by the tests that ran before it in one job.
 SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) $(MULTIARCH_TEST) \
 	$(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so \
-	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply
+	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply tests/order.clap
 sabotage: $(SABOTAGE_FIXTURES)

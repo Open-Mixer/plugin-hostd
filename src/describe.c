@@ -28,6 +28,7 @@
 #include "describe.h"
 #include "pages.h"
 #include "transforms.h"
+#include "uri_prefix.h"
 
 /* a literal into a string that grows */
 #define SBL(b, lit) sb_put(b, lit, sizeof(lit) - 1)
@@ -41,6 +42,21 @@ static const scan_words *g_scopes;
 void describe_scopes(const scan_words *words)
 {
     g_scopes = words;
+}
+
+/* the scanner that made the dump, as the JSON object a descriptor carries it in (describe_scanner) */
+static const char *g_scanner;
+
+/** @brief names the scanner that made the dump; describe.h says more
+ *
+ * PRE: scan is NULL or not empty.
+ * POST: the descriptors written from here on carry it, or none.
+ */
+void describe_scanner(const char *scan)
+{
+    OMXC_PRE(scan == NULL || *scan);
+    g_scanner = scan;
+    OMXC_POST(g_scanner == scan);
 }
 
 static const char *scope_word(enum scan_scope s)
@@ -1328,6 +1344,9 @@ static const char *manifest_of(const scan_t *s, char *buf, size_t size)
     return buf[0] ? buf : NULL;
 }
 
+/** writes the descriptor of the scan's records
+ * PRE: s holds the global record at least; target is the address of a plugin of t's format.
+ * POST: 0 with a text in b, or -1 with the reason in g_why. */
 static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_t *b)
 {
     entry_t *g = &s->e[0], *plugin = NULL, **controls = calloc(s->n, sizeof(entry_t *)), **ports = calloc(s->n, sizeof(entry_t *));
@@ -1337,6 +1356,7 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
     char manifest[PATH_MAX + 32];
     int first;
 
+    OMXC_PRE(t != NULL && s != NULL && s->n > 0 && target != NULL && b != NULL);
     for (i = 1; i < s->n; i++)
     {
         entry_t *e = &s->e[i];
@@ -1367,6 +1387,8 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
     if (uri == NULL && (v = get(g, "plugin.id")) == NULL)
         return refuse("the dump states no plugin id (clap_plugin_descriptor.id)");
     sb_printf(b, "{\n  \"$schema\": \"%s\",\n  \"origin\": \"scanned\",\n", SCHEMA_URL);
+    if (g_scanner)
+        sb_printf(b, "  \"scan\": %s,\n", g_scanner);
     SBL(b, "  \"plugin\": {\"id\": ");
     if (uri)
         sb_str(b, uri);
@@ -1531,6 +1553,7 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
         SBL(b, "\n  }}");
     }
     SBL(b, "\n}\n");
+    OMXC_POST(b->len > 0);
     return 0;
 }
 
@@ -1538,35 +1561,32 @@ static int write_descriptor(const table_t *t, scan_t *s, const char *target, sb_
 
 const char *describe_format(const char *target)
 {
+    const char *rest, *id, *format = NULL;
     char path[PATH_MAX];
-    const char *id;
 
     OMXC_PRE(target != NULL);
     /* a CLAP target is an address with an id, read by the protocol's codec */
     if (phd_clap_address_parse(target, path, sizeof(path), &id) == 0 && id)
-        return "clap";
-    if (!strncmp(target, "lv2:", 4) && target[4])
-        return "lv2";
-    return NULL;
+        format = "clap";
+    else if ((rest = uri_after_prefix(target, LV2_PREFIX)) != NULL && *rest)
+        format = "lv2";
+    OMXC_POST(format == NULL || !strncmp(target, format, strlen(format)));
+    return format;
 }
 
 const char *describe_id(const char *target)
 {
-    const char *format;
+    const char *format, *id = NULL;
+    char path[PATH_MAX];
 
     OMXC_PRE(target != NULL);
     format = describe_format(target);
-
-    if (format == NULL)
-        return NULL;
-    if (!strcmp(format, "clap"))
-    {
-        char path[PATH_MAX];
-        const char *id;
-
-        return phd_clap_address_parse(target, path, sizeof(path), &id) == 0 ? id : NULL;
-    }
-    return target + 4;
+    if (format != NULL && strcmp(format, "clap"))
+        id = uri_after_prefix(target, LV2_PREFIX);
+    else if (format != NULL && phd_clap_address_parse(target, path, sizeof(path), &id) != 0)
+        id = NULL;
+    OMXC_POST((id == NULL) == (format == NULL));
+    return id;
 }
 
 int describe_dump(const char *table_text, const char *dump_text, const char *target, const char *roles_dir, sb_t *out,

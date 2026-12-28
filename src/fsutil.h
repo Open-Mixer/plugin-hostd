@@ -55,7 +55,7 @@ int fs_write_atomic(const char *path, const char *bytes, size_t len);
 
 /** @brief puts a written file in place: fsynced, renamed to its final path and the directory fsynced
  *
- * When final is there already it is kept and tmp removed.
+ * It takes the place of a file that has the name, at once: a reader sees the old one whole or the new one whole.
  *
  * @param tmp the file written.
  * @param final the path it takes.

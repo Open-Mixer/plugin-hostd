@@ -30,7 +30,7 @@ import harness  # puts PLUGIN_HOSTD_CLIENT_DIR, when set, on sys.path
 import plugin_hostd_client  # the protocol's, python3-plugin-hostd-client
 import scan_fixture
 from desc_store_fixture import Store
-from harness import Daemon, Fail, check, wait_for
+from harness import REASONED, Daemon, Fail, check, wait_for
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", os.path.join(ROOT, "plugin-hostd")))
@@ -271,7 +271,7 @@ def token_rx(token):
 
 def shaped(reply, declared):
     """whether reply is declared's shape: its literal words, one word per placeholder, and a last ... the placeholder
-    before it again none or more times; a count in second place (resp <n> or resp <count>) is a whole number and the
+    before it again none or more times, a last word in [ ] there or not; a count in second place (resp <n> or resp <count>) is a whole number and the
     words after it are that many records"""
     got, want = words(reply), declared.split()
     if len(got) < 2 or got[0] != want[0]:
@@ -279,6 +279,8 @@ def shaped(reply, declared):
     # a last ... repeats the placeholder before it none or more times (hello's extensions)
     if want[-1] == "...":
         want = want[:-2] + want[-2:-1] * max(0, len(got) - (len(want) - 2))
+    if want[-1].startswith("[") and want[-1].endswith("]"):
+        want = want[:-1] + ([want[-1][1:-1]] if len(got) >= len(want) else [])
     if want[1].startswith("<"):
         if not re.fullmatch(r"[0-9]+", got[1]):
             return False
@@ -305,10 +307,16 @@ def takes(fmt, line):
 # the code words the declarations hold, of either package (main fills it): a refusal may carry one after its number
 CODE_WORDS = set()
 
+# the refusals that say why in free words after their number: the harness holds which
+REASONED_CODES = {int(r.split()[1]) for r in REASONED}
+
 
 def code(reply):
     """the refusal number of a reply; param_set_many's carries the position of the pair it refused after it, and a
-    refusal may carry a declared code word after it (resp -902 hosting.window.no-display)"""
+    refusal may carry a declared code word after it (resp -902 hosting.window.no-display) or, one of REASONED, its reason"""
+    m = re.fullmatch(r"resp (-[0-9]+) \S.*", reply)
+    if m and int(m.group(1)) in REASONED_CODES:
+        return int(m.group(1))
     m = re.fullmatch(r"resp (-[0-9]+)(?: [1-9][0-9]*| (\S+))?", reply)
     if not m or (m.group(2) is not None and m.group(2) not in CODE_WORDS):
         return None
@@ -451,10 +459,16 @@ def check_verbs(declared, shared):
 # ---------------------------------------------------------------- what the daemon answers itself
 
 def binary_words(exe):
-    """every lower-case word the binary holds as a C string: each word the daemon compares a verb with is one"""
+    """every lower-case word that ends a C string of the binary: each word the daemon compares a verb with is one. The
+    linker keeps a string that ends a longer one only as that end ("chain" in "!sibling || !i->chain"), so a word counts
+    after any character no word starts behind, and each end of a word with underscores counts too"""
     with open(exe, "rb") as f:
         data = f.read()
-    return sorted({w.decode() for w in re.findall(rb"(?<=\x00)([a-z][a-z0-9_]{2,40})(?=\x00)", data)})
+    words = set()
+    for m in re.finditer(rb"[a-z0-9_]+(?=\x00)", data):
+        parts = m.group().decode().split("_")
+        words |= {"_".join(parts[i:]) for i in range(len(parts))}
+    return sorted(w for w in words if re.fullmatch(r"[a-z][a-z0-9_]{2,40}", w))
 
 
 def answered_by_daemon(candidates):
@@ -505,20 +519,20 @@ class Worker:
     """tests/fake-host on ports of its own, as a daemon starts it; it answers once a controller holds both"""
 
     def __init__(self):
-        self.port, fb = harness.port_pair()
-        self.proc = subprocess.Popen([FAKE, "-p", str(self.port), "-f", str(fb)], stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
-        end = time.monotonic() + 10
-        while True:
-            try:
-                self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
-                self.client = plugin_hostd_client.Client(self.sock)
-                self.fb = socket.create_connection(("127.0.0.1", fb), timeout=10)
-                break
-            except OSError:
-                if time.monotonic() > end:
-                    raise Fail("the fake worker does not listen on %d and %d" % (self.port, fb))
-                time.sleep(0.02)
+        with harness.port_pair() as (self.port, fb):
+            self.proc = subprocess.Popen([FAKE, "-p", str(self.port), "-f", str(fb)], stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL)
+            end = time.monotonic() + 10
+            while True:
+                try:
+                    self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=10)
+                    self.client = plugin_hostd_client.Client(self.sock)
+                    self.fb = socket.create_connection(("127.0.0.1", fb), timeout=10)
+                    break
+                except OSError:
+                    if time.monotonic() > end:
+                        raise Fail("the fake worker does not listen on %d and %d" % (self.port, fb))
+                    time.sleep(0.02)
 
     def send(self, msg):
         try:

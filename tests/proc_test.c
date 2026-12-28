@@ -22,11 +22,15 @@
  * command name holds spaces and parentheses, an smaps_rollup with its Pss_ lines, and then the two files of this very
  * process, whose CPU time is spent here and counted by the CPU it used, not by the clock. */
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
 #include <sys/resource.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -186,7 +190,7 @@ static void test_one_walk_finds_both(void)
         "<p.ttl> a <http://lv2plug.in/ns/ext/presets#Preset> ; lv2:appliesTo <http://example.org/organ> .\n";
     static const char *const other = "<http://example.org/other> a lv2:Plugin ; lv2:binary <o.so> .\n";
     char root[] = "/tmp/proc_test.XXXXXX", dir[PATH_MAX], name[64], what[128], *found;
-    unsigned long reads;
+    unsigned long reads, looks;
     int k, seen = 0;
 
     check(mkdtemp(root) != NULL, "a scratch directory");
@@ -206,15 +210,177 @@ static void test_one_walk_finds_both(void)
     snprintf(what, sizeof(what), "the walk read each of the 42 manifests once: %lu reads", proc_manifest_reads - reads);
     check(proc_manifest_reads - reads == 42, what);
     reads = proc_manifest_reads;
+    looks = proc_path_looks;
     check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 1 && seen == 1,
           "its one data bundle, found by the walk that found its binary");
     snprintf(what, sizeof(what), "and no manifest read again for them: %lu reads", proc_manifest_reads - reads);
     check(proc_manifest_reads == reads, what);
+    check(proc_path_looks == looks, "nor the path's manifests gone over again");
     /* a bundle added since: the walk is made again, and finds it */
     write_manifest(dir, "user-presets.lv2", preset);
     seen = 0;
     check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 2 && seen == 2,
           "a data bundle added since the walk is found");
+}
+
+/* the bundle of the plugin `uri` on `path` is `want` there (none: NULL), and the lookup read `reads` manifests */
+static void check_lookup(const char *path, const char *uri, const char *want, unsigned long reads, const char *what)
+{
+    const unsigned long before = proc_manifest_reads;
+    char *found = proc_find_lv2_bundle(path, uri, NULL), text[512];
+    const char *name = found ? strrchr(found, '/') + 1 : NULL;
+
+    snprintf(text, sizeof(text), "%s: %s, wanted %s; %lu manifests read, wanted %lu", what, name ? name : "none",
+             want ? want : "none", proc_manifest_reads - before, reads);
+    check((want ? name && !strcmp(name, want) && !strncmp(found, path, strlen(path)) : !name) &&
+          proc_manifest_reads - before == reads, text);
+    free(found);
+}
+
+/* `text` in the manifest that is there, written over in its place, and its change time another one: a file system's clock
+ * may be coarser than the time between two writes */
+static void write_over(const char *dir, const char *bundle, const char *text)
+{
+    char path[PATH_MAX];
+    struct stat was, now;
+
+    snprintf(path, sizeof(path), "%s/%s/manifest.ttl", dir, bundle);
+    check(stat(path, &was) == 0, "the manifest is there");
+    do
+    {
+        usleep(1000);
+        write_manifest(dir, bundle, text);
+    } while (stat(path, &now) == 0 && now.st_ctim.tv_sec == was.st_ctim.tv_sec && now.st_ctim.tv_nsec == was.st_ctim.tv_nsec);
+}
+
+/* a plugin looked up for the first time is found in the manifests the last lookup read (plugin-hostd#173: ten new plugins
+ * read the 931 manifests of a Zynthian's path ten times), and the answer is the disk's: a manifest written over, taken
+ * away or put in a bundle that had none is read, and it alone; a bundle added, another path and a directory that cannot be
+ * listed are listed again */
+static void test_a_new_plugin_reads_no_manifest_again(void)
+{
+    static const char *const text = "<http://example.org/p%02d> a lv2:Plugin ; lv2:binary <p.so> .\n";
+    char root[] = "/tmp/proc_test.XXXXXX", dir[PATH_MAX], second[PATH_MAX], path[PATH_MAX * 2 + 1], name[64], uri[64];
+    char manifest[128];
+    struct timespec times[2];
+    struct stat st;
+    FILE *file;
+    int k, seen = 0;
+    unsigned long reads;
+
+    check(mkdtemp(root) != NULL, "a scratch directory");
+    snprintf(dir, sizeof(dir), "%s/lv2", root);
+    snprintf(second, sizeof(second), "%s/second", root);
+    mkdir(dir, 0755);
+    mkdir(second, 0755);
+    for (k = 0; k < 40; k++)
+    {
+        snprintf(name, sizeof(name), "p%02d.lv2", k);
+        snprintf(manifest, sizeof(manifest), text, k);
+        write_manifest(dir, name, manifest);
+    }
+    snprintf(path, sizeof(path), "%s/bare.lv2", dir);
+    mkdir(path, 0755);
+    check_lookup(dir, "http://example.org/p00", "p00.lv2", 41, "the first plugin");
+    for (k = 1; k < 20; k++)
+    {
+        snprintf(uri, sizeof(uri), "http://example.org/p%02d", k);
+        snprintf(name, sizeof(name), "p%02d.lv2", k);
+        check_lookup(dir, uri, name, 0, "each plugin after it");
+    }
+    reads = proc_manifest_reads;
+    check(proc_lv2_preset_bundles(dir, "http://example.org/p20", count_bundle, &seen) == 0 && proc_manifest_reads == reads,
+          "a plugin's data bundles are looked for in the same manifests");
+    check_lookup(dir, "http://example.org/none", NULL, 0, "a plugin that is not there");
+    write_over(dir, "p21.lv2", "<http://example.org/q21> a lv2:Plugin ; lv2:binary <p.so> .\n");
+    check_lookup(dir, "http://example.org/q21", "p21.lv2", 1, "the plugin of a manifest written over, its size the same");
+    check_lookup(dir, "http://example.org/p21", NULL, 0, "the plugin it named before");
+    write_manifest(dir, "bare.lv2", "<http://example.org/bare> a lv2:Plugin ; lv2:binary <p.so> .\n");
+    check_lookup(dir, "http://example.org/bare", "bare.lv2", 1, "the plugin of a bundle that had no manifest");
+    snprintf(path, sizeof(path), "%s/p22.lv2/manifest.ttl", dir);
+    check(unlink(path) == 0, "a manifest taken away");
+    check_lookup(dir, "http://example.org/p22", NULL, 1, "its plugin");
+    write_manifest(dir, "added.lv2", "<http://example.org/added> a lv2:Plugin ; lv2:binary <p.so> .\n");
+    check_lookup(dir, "http://example.org/added", "added.lv2", 42, "the plugin of a bundle added");
+    /* an archive unpacked over the directory gives it the archive's time again: the directory changed all the same */
+    check(stat(dir, &st) == 0, "the directory's time");
+    write_manifest(dir, "unpacked.lv2", "<http://example.org/unpacked> a lv2:Plugin ; lv2:binary <p.so> .\n");
+    times[0] = st.st_atim;
+    times[1] = st.st_mtim;
+    check(utimensat(AT_FDCWD, dir, times, 0) == 0, "the directory's time set back");
+    check_lookup(dir, "http://example.org/unpacked", "unpacked.lv2", 43, "the plugin of a bundle unpacked with its directory's time");
+    /* the same directory by another name: the bundle is answered under the name asked */
+    snprintf(path, sizeof(path), "%s/link", root);
+    check(symlink(dir, path) == 0, "a link to the directory");
+    check_lookup(path, "http://example.org/p24", "p24.lv2", 43, "a plugin on a path that is a link to the last one");
+    write_manifest(second, "other.lv2", "<http://example.org/p23> a lv2:Plugin ; lv2:binary <p.so> .\n");
+    check_lookup(second, "http://example.org/p23", "other.lv2", 1, "the plugin on another path");
+    check_lookup(dir, "http://example.org/p23", "p23.lv2", 43, "the same plugin on the first path");
+    /* a file where a directory of the path should be: what it holds is not known, so nothing is kept of the path */
+    snprintf(path, sizeof(path), "%s/file", root);
+    file = fopen(path, "w");
+    check(file != NULL, "a file on the path");
+    if (file)
+        fclose(file);
+    snprintf(path, sizeof(path), "%s:%s/file", second, root);
+    check_lookup(path, "http://example.org/one", NULL, 1, "a plugin on a path that cannot all be listed");
+    check_lookup(path, "http://example.org/two", NULL, 1, "the next one, the path listed again");
+}
+
+/* whether a program that is told the port binds it, with this one socket option and no other; 0 for none */
+static int binds(int port, int option)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    int one = 1, bound, fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (option)
+        setsockopt(fd, SOL_SOCKET, option, &one, sizeof(one));
+    bound = bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    close(fd);
+    return bound;
+}
+
+/* whether the kernel gives the port to another daemon that holds one for its own worker: a socket with both options that
+ * asks for any port, out of a range of this one alone. -1 on a kernel that narrows no socket's range (before Linux 6.3) */
+static int given(int port)
+{
+    struct sockaddr_in addr = { .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    uint32_t range = (uint32_t)port << 16 | (uint32_t)port;
+    int one = 1, got = -1, fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
+    if (setsockopt(fd, IPPROTO_IP, 51 /* IP_LOCAL_PORT_RANGE */, &range, sizeof(range)) == 0)
+        got = bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0;
+    close(fd);
+    return got;
+}
+
+/* a worker's ports are nobody else's from the moment they are chosen until the daemon is connected to the worker or gives
+ * it up (issue 145): let go of in between, they went to another daemon's worker now and then. /bin/true stands for a
+ * worker that never listens */
+static void test_a_workers_ports_are_held_for_it(void)
+{
+    conf_t conf = { .ready_timeout_ms = 20000 };
+    worker_ports_t ports;
+    pid_t pid = 0;
+    int fb_fd = 0, k;
+
+    check(proc_spawn(&conf, "true", NULL, NULL, NULL, "/dev/null", &pid, &ports) == 0 && pid > 0, "a process is started");
+    check(ports.port > 0 && ports.fb_port > 0 && ports.port != ports.fb_port, "two ports");
+    for (k = 0; k < 2; k++)
+    {
+        int port = k ? ports.fb_port : ports.port;
+
+        check(given(port) != 1, "another daemon is not given a held port");
+        check(binds(port, SO_REUSEADDR), "a worker that binds with SO_REUSEADDR gets the port it is told");
+        check(binds(port, SO_REUSEPORT), "and so does one that binds with SO_REUSEPORT");
+    }
+    check(proc_connect(&conf, pid, &ports, "/dev/null", &fb_fd) == PROC_EXITED && fb_fd == -1, "the process was gone before it listened");
+    check(ports.hold == -1 && ports.fb_hold == -1 && binds(ports.port, 0) && binds(ports.fb_port, 0), "then nobody holds its ports");
+    check(given(ports.port) != 0 && given(ports.fb_port) != 0, "and they go to whoever asks");
+    check(proc_spawn(&conf, "true", NULL, NULL, NULL, "/no/such/folder/log", &pid, &ports) == -1, "a log that cannot be made");
+    check(ports.hold == -1 && ports.fb_hold == -1 && binds(ports.port, 0) && binds(ports.fb_port, 0), "leaves no port held");
 }
 
 int main(void)
@@ -228,6 +394,8 @@ int main(void)
     test_bundle_lookup_remembers();
     test_preset_bundles_remembered();
     test_one_walk_finds_both();
+    test_a_new_plugin_reads_no_manifest_again();
+    test_a_workers_ports_are_held_for_it();
     check(proc_parse_stat("1234 (plain) S 1 1234 1234 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0 100 1000000 50\n", &u, &s) == 0 &&
           u == 7 && s == 3, "utime 7 and stime 3 of a plain stat line");
     u = s = -1;

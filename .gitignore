@@ -1,4 +1,5 @@
 src/*.o
+src/*.d
 /plugin-hostd
 tests/fake-host
 tests/plugin-hostd-alloc-fail
@@ -40,6 +41,7 @@ fuzz/findings/
 tests/planner-test
 tests/qualcost-test
 tests/sched-refuse.so
+tests/service-units/
 tests/slow-fsync.so
 tests/waitid-count.so
 src/reply_words.h
@@ -50,3 +52,5 @@ tests/plugin-hostd-test-empty
 tests/contract-tree/
 tests/contract-empty/
 tests/installed/
+tests/placement-test
+tests/claim-test

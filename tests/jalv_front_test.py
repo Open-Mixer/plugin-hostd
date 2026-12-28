@@ -19,6 +19,8 @@ import tempfile
 import threading
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import ports_given  # noqa: E402
+import harness  # noqa: E402
 from harness import Fail, alive, check, run_tests, wait_for  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -53,6 +55,7 @@ class Front:
         e = dict(os.environ, PLUGIN_HOSTD=self.path("wrapper"), LV2_PATH=self.path("lv2"), PWD=self.work,
                  FAKE_LOG=self.log_path, FAKE_SAY=self.say_path, HOME=self.tmp, XDG_RUNTIME_DIR=self.tmp,
                  PLUGIN_HOSTD_TEST_QUALIFICATION_STORE=self.path("qualification.sqlite"), **(env or {}))
+        harness.private_server(e)
         self.lines, self.seen, self.ended = [], 0, False
         with open(self.err_path, "w") as err:
             self.proc = subprocess.Popen(
@@ -93,7 +96,8 @@ class Front:
 
     def wrapper(self):
         """Post: a program that starts the daemon's test build with the options it is given, the worker added to the
-        configuration they name, and keeps the options in the file args and the configuration as it came in conf."""
+        configuration they name, and keeps the options in the file args and the configuration as it came in conf. With
+        AT_START in the environment, a Python program that is given the options first, and what it says is in at_start."""
         lines = {"mod_host": WORKER, "clap_host": WORKER, "lv2_worker": "omx-clap-host" if REAL_WORKER else "mod-host", "state_root": self.tmp,
                  "ready_timeout_ms": 20000, "rpc_timeout_ms": 10000, "backoff_base_ms": 20, "pins_dir": "",
                  "descriptor_dir": self.path("descriptors"), "probe": self.path("no-probe"),
@@ -102,8 +106,9 @@ class Front:
             f.writelines("%s %s\n" % line for line in lines.items())
         with open(self.path("wrapper"), "w") as f:
             f.write('#!/bin/sh\nprintf "%%s\\n" "$@" > "%s/args"\nfor conf; do :; done\ncp "$conf" "%s/conf"\n'
-                    'cat "$conf" "%s/add.conf" > "%s/both.conf"\nexec "%s" "$@" -c "%s/both.conf"\n'
-                    % (self.tmp, self.tmp, self.tmp, self.tmp, DAEMON, self.tmp))
+                    'cat "$conf" "%s/add.conf" > "%s/both.conf"\n[ -z "$AT_START" ] || "%s" "$AT_START" "$@" > "%s/at_start"\n'
+                    'exec "%s" "$@" -c "%s/both.conf"\n'
+                    % (self.tmp, self.tmp, self.tmp, self.tmp, sys.executable, self.tmp, DAEMON, self.tmp))
         os.chmod(self.path("wrapper"), 0o755)
 
     def read(self):
@@ -200,12 +205,14 @@ def descendants(pid):
 
 
 def daemon_and_worker(front):
-    """(the daemon's process, the worker's)."""
-    names = {}
+    """(the daemon's process, the worker's). Under qemu-user the first word is the emulator's and the program comes after it."""
+    programs = [os.path.basename(DAEMON), os.path.basename(WORKER)]
+    found = {}
     for pid in front.children:
         with open("/proc/%d/cmdline" % pid, "rb") as f:
-            names[os.path.basename(f.read().split(b"\0")[0]).decode()] = pid
-    return names[os.path.basename(DAEMON)], names[os.path.basename(WORKER)]
+            words = [os.path.basename(word) for word in f.read().decode(errors="replace").split("\0")]
+        found.update({name: pid for name in [word for word in words if word in programs][:1]})
+    return found[programs[0]], found[programs[1]]
 
 
 def test(*options, **how):
@@ -244,6 +251,18 @@ def start(front):
     equal(front.errors(), [], "no error")
 
 
+@test(env={"AT_START": os.path.join(HERE, "ports_given.py")})
+def the_ports_of_its_daemon_are_held(front):
+    """No other program is given one of the two ports before the daemon listens on it (plugin-hostd#145): the daemon would
+    end, or the program would be connected to a stranger. Once the daemon listens the program holds neither."""
+    ports_given.can_ask()
+    with open(front.path("at_start")) as f:
+        equal(f.read(), "given [[], []]\n", "who was given them at the daemon's start")
+    fds = "/proc/%d/fd" % front.proc.pid
+    sockets = [fd for fd in os.listdir(fds) if os.readlink(os.path.join(fds, fd)).startswith("socket:")]
+    equal(len(sockets), 2, "the program's sockets, its two connections to the daemon")
+
+
 @test()
 def the_name_without_an_option(front):
     """The client has the plugin's name in characters a client name may have."""
@@ -262,6 +281,39 @@ def numbering(front):
     equal(front.ask("controls"), CONTROLS, "what can be set")
     equal([line.split("=")[0] for line in front.ask("monitors")], ["#MON> 1#level", "#MON> 6#rate", "#MON> 7#seen"],
           "what can be read")
+
+
+@test()
+def a_port_marked_not_on_gui_is_set_read_and_restored(front):
+    """trim is notOnGUI: jalv's numbers and the lists of controls and monitors stay as they were, and the port is the
+    last number, set by index and by symbol, read by `hidden` with the hint (#HID>), moved by the plugin, and given its
+    value by a preset."""
+    equal(front.ask("hidden"), ["#HID> 8#trim=0.500000"], "read at the start (its default)")
+    equal(front.ask("set trim 0.25"), [], "set by symbol")
+    equal(front.worker_lines()[-1], "param_set 0 trim 0.25", "it reaches the plugin")
+    equal(front.ask("set 8 0.75"), [], "set by index")
+    equal(front.worker_lines()[-1], "param_set 0 trim 0.75", "it reaches the plugin by index")
+    equal(front.ask("hidden"), ["#HID> 8#trim=0.750000"], "read after a set")
+    equal(front.ask("controls"), CONTROLS, "the list jalv prints has no hidden port")
+    equal(front.says("param_set 0 trim 0.5"), ["#HID> 8#trim=0.500000"], "a value the plugin moved")
+    equal(front.ask("preset " + preset(front, "half")), ["#CTR> 0#gain=0.500000", "#HID> 8#trim=0.125000"],
+          "a preset gives it its value")
+    equal(front.ask("hidden"), ["#HID> 8#trim=0.125000"], "read after the preset")
+    equal(front.errors(), [], "no error")
+
+
+@test()
+def an_unknown_port_among_known_ones_loses_none_of_them(front):
+    """Three commands in one write, the middle one naming no port: the first and the last are done, the middle one is
+    one error line."""
+    front.proc.stdin.write(b"gain=0.5\nnoport=1\ntrim=0.25\n")
+    front.proc.stdin.flush()
+    wait_for(lambda: front.worker_lines()[-1] == "param_set 0 trim 0.25", "the last command", timeout=20)
+    equal([l for l in front.worker_lines() if l.startswith("param_set ")], ["param_set 0 gain 0.5", "param_set 0 trim 0.25"],
+          "what reached the plugin")
+    equal(front.errors(), ["unknown control `noport'"], "the one refused")
+    equal(front.ask("controls")[0], "#CTR> 0#gain=0.500000", "the first kept")
+    equal(front.ask("hidden"), ["#HID> 8#trim=0.250000"], "the last kept")
 
 
 @test()
@@ -301,9 +353,8 @@ def wrong_input(front):
     for line, said in (
             ("set nothing 1", "unknown control `nothing'"),
             ("nothing=1", "unknown control `nothing'"),
-            ("trim=1", "unknown control `trim'"),
             ("chunk=1", "unknown control `chunk'"),
-            ("set 8 1", "control index out of range"),
+            ("set 9 1", "control index out of range"),
             ("set -1 1", "control index out of range"),
             ("set 0 loud", "wrong value type for control `gain'"),
             ("gain=", "wrong value type for control `gain'"),
@@ -422,9 +473,33 @@ def a_path_the_plugin_holds(front):
     """A path nobody here set, at the start or after a preset, is said once and is what controls prints."""
     own = "#CTR> 4#file=/a sound/of its own.wav"
     equal(front.ask("controls"), [own, *CONTROLS[:3], own, *CONTROLS[4:]], "the start and controls")
-    equal(front.ask("preset " + preset(front, "half")), ["#CTR> 0#gain=0.500000"], "a preset that leaves it there")
+    equal(front.ask("preset " + preset(front, "half")), ["#CTR> 0#gain=0.500000", "#HID> 8#trim=0.125000"], "a preset that leaves it there")
     equal(front.ask("preset " + preset(front, "whole%20tone"))[2:],
           ["#CTR> 4#file=" + front.path("lv2", "controls-presets.lv2", "a sound.wav"), own], "a preset the plugin answers its own way")
+
+
+@test()
+def the_plugin_tells_what_a_preset_gave(front):
+    """The worker tells the values of a preset on the feedback connection after the load (omx-clap-host 0.45): they were said
+    with the preset, so they are said once; the next word of the control, and another value, are news."""
+    equal(front.ask("preset " + preset(front, "whole%20tone"))[1], "#CTR> 3#amount=0.750000", "the preset's lines")
+    equal(front.says("patch_set 0 %s#amount f 0.75000001" % URI,
+                     "patch_set 0 %s#file p %s" % (URI, front.path("lv2", "controls-presets.lv2", "a sound.wav"))),
+          [], "what the preset said already")
+    equal(front.says("patch_set 0 %s#amount f 0.75" % URI), ["#CTR> 3#amount=0.750000"], "a second time")
+    front.ask("preset " + preset(front, "half"))
+    equal(front.says("param_set 0 gain 0.75"), ["#CTR> 0#gain=0.750000"], "another value than the preset's")
+
+
+@test()
+def a_value_set_after_a_preset_stays(front):
+    """The plugin's late word of what a preset gave does not take the place of a value set since."""
+    front.ask("preset " + preset(front, "half"))
+    with open(front.say_path, "w") as f:
+        f.write("param_set 0 gain 0.5\nparam_set 0 rate 7\n")
+    front.send("gain=1.5")
+    equal(front.until("#CTR> 6#rate=7.000000"), ["#CTR> 6#rate=7.000000"], "the lines")
+    equal(front.ask("controls")[0], "#CTR> 0#gain=1.500000", "the value set")
 
 
 def defaulting(command, resets):
@@ -432,7 +507,7 @@ def defaulting(command, resets):
     def body(front):
         front.ask("mode=4")
         front.ask("amount=1")
-        want = ["#CTR> 0#gain=0.500000"] + (["#CTR> 2#mode=2.000000"] if resets else [])
+        want = ["#CTR> 0#gain=0.500000"] + (["#CTR> 2#mode=2.000000"] if resets else []) + ["#HID> 8#trim=0.125000"]
         equal(front.ask("%s %s" % (command, preset(front, "half"))), want, "the lines")
         sets = [line for line in front.worker_lines()[-3:] if line == "param_set 0 mode 2"]
         equal(len(sets), int(resets), "the unnamed port at the plugin")
@@ -537,14 +612,52 @@ for number in (signal.SIGSEGV, signal.SIGABRT, signal.SIGFPE, signal.SIGKILL):
     test()(body)
 
 
+def no_traceback(front):
+    """Fail when the program's standard error holds a traceback: the daemon's end is said, never shown as a crash."""
+    with open(front.err_path, errors="replace") as f:
+        text = f.read()
+    check("Traceback" not in text, "a traceback on the standard error: %r" % text[-400:])
+
+
 @test()
 def a_daemon_that_dies(front):
-    """plugin-hostd itself gone: an exit status of 1, not a program that hangs."""
+    """plugin-hostd itself gone: an exit status of 1, not a program that hangs, and no traceback."""
     front.ask("controls")  # its answer comes from the loop that waits for both, which has to notice
     daemon, worker = daemon_and_worker(front)
     os.kill(daemon, signal.SIGKILL)
     equal(front.proc.wait(20), 1, "the exit status")
+    no_traceback(front)
     if alive(worker):  # the daemon had no time to end it
+        os.kill(worker, signal.SIGKILL)
+
+
+def unread_bytes(port):
+    """The bytes waiting unread in the daemon's end of its command connection.
+    PRE: port is the daemon's command port, with one connection at most.
+    POST: 0 with no connection."""
+    waiting = [unread for unread, _ in harness.server_ends(port).values()]
+    assert len(waiting) <= 1
+    return sum(waiting)
+
+
+@test()
+def a_daemon_that_dies_with_a_command_unread(front):
+    """plugin-hostd gone with a command of ours still unread in its socket: the kernel resets the connection instead of
+    ending it, and the exit status is 1 all the same, said, with no traceback (plugin-hostd#143: under load the reset
+    path kept a status of its own, so a sabotage of the clean end's status lived). The daemon is stopped, a command
+    sent, the bytes seen waiting in its socket, then it is killed: the reset every time, no load needed."""
+    daemon, worker = daemon_and_worker(front)
+    with open(front.path("args")) as f:
+        args = f.read().split("\n")
+    port = int(args[args.index("-p") + 1])
+    os.kill(daemon, signal.SIGSTOP)
+    front.send("gain=0.25")  # param_set goes to the daemon, which cannot read it; the program waits for the reply
+    wait_for(lambda: unread_bytes(port) > 0, "the command waiting unread in the daemon's socket", timeout=10)
+    os.kill(daemon, signal.SIGKILL)
+    equal(front.proc.wait(20), 1, "the exit status")
+    check(any(e.startswith("plugin-hostd is gone: ") for e in front.errors()), "the end said: %s" % front.errors())
+    no_traceback(front)
+    if alive(worker):
         os.kill(worker, signal.SIGKILL)
 
 
@@ -655,6 +768,28 @@ def ends_at_once(front):
     front.proc.terminate()
     equal(front.end(), 0, "the exit status")
     equal(front.errors(), [], "no wait of its own")
+
+
+@with_lilv(after="""
+import signal, subprocess
+terminate = subprocess.Popen.terminate
+def ended_since(daemon):
+    os.kill(daemon.pid, signal.SIGKILL)
+    while daemon.poll() is None:
+        time.sleep(0.01)
+    terminate(daemon)
+subprocess.Popen.terminate = ended_since
+""")
+def a_daemon_that_ends_while_it_is_ended(front):
+    """The daemon ends between the program's look and its signal, and the signal's own look takes its exit status: the
+    program ends as it would have, with no traceback (plugin-hostd#143: a daemon killed while it closes its connections
+    was seen alive, then had no pid to open)."""
+    worker = daemon_and_worker(front)[1]
+    front.proc.terminate()
+    equal(front.end(), 0, "the exit status")
+    no_traceback(front)
+    if alive(worker):
+        os.kill(worker, signal.SIGKILL)
 
 
 @test()

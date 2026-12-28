@@ -5,7 +5,7 @@
 # The grouping words are the domain plugin-hostd/grouping (contract.d/plugin-hostd/grouping/grouping.json), the call-level
 # test of the sorting pass row V17:
 #   a. golden: planner_reason_word, the planner's real read (compiled against the committed vocabulary header), gives the
-#      16 reasons frozen from data/grouping.json at 2235c68, in that order, and the domain holds them with their groups
+#      16 reasons frozen from data/grouping.json at 2235c68 and deadline-over (#163), in that order, and the domain holds them with their groups
 #   b. the committed include/plugin-hostd/vocabulary.h is the render of the domain, byte for byte (the
 #      render with --with-domain for each domain), and data/grouping.json is gone
 #   c. sabotage: a scratch domain with no-pin renamed no-pin-x renders a header whose planner_reason_word says no-pin-x,
@@ -25,11 +25,12 @@ from domain_render import env, render
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DOMAIN = os.path.join(ROOT, "contract.d", "plugin-hostd", "grouping", "grouping.json")
 HEADER = os.path.join(ROOT, "include", "plugin-hostd", "vocabulary.h")
-GOLDEN = [  # data/grouping.json at 2235c68: (word, group)
+GOLDEN = [  # data/grouping.json at 2235c68, then deadline-over (#163): (word, group)
     ("refused", "final"), ("no-pin", "final"), ("no-verdict", "retry"), ("verdict-isolated", "final"),
     ("format-world", "final"), ("history-crashed", "final"), ("history-xruns", "final"), ("cost-over", "final"), ("sibling", "final"),
     ("format-mixed", "final"), ("group-full", "final"), ("group-cost", "final"), ("cost-assumed", "final"),
     ("no-neighbour", "final"), ("history-unavailable", "final"), ("plan-refused", "retry"),
+    ("deadline-over", "final"),
 ]
 fails = 0
 
@@ -52,7 +53,7 @@ def planner_words(include):
         exe = os.path.join(tmp, "words")
         cmd = [env("CC", "cc")] + ["-I" + include] + env("CFLAGS", "").split() + ["-I" + os.path.join(ROOT, "src"), "-o", exe, c,
                os.path.join(ROOT, "src", "planner.c")] + subprocess.run(["pkg-config", "--libs", "plugin-db"],
-                                                                         capture_output=True, text=True).stdout.split()
+                                                                         capture_output=True, text=True).stdout.split() + ["-lm"]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode:
             return None, r.stderr
@@ -68,8 +69,8 @@ reasons = items["PLUGIN_HOSTD_GROUPING_REASONS"]["oneOf"]
 
 # a
 words, err = planner_words(os.path.join(ROOT, "include"))
-check(words == [w for w, _ in GOLDEN], "a. planner_reason_word gives the 16 golden reasons in order: %s %s" % (words, err))
-check([(e["const"], e["x-group"]) for e in reasons] == GOLDEN, "a. the domain holds the 16 reasons and their groups")
+check(words == [w for w, _ in GOLDEN], "a. planner_reason_word gives the 17 golden reasons in order: %s %s" % (words, err))
+check([(e["const"], e["x-group"]) for e in reasons] == GOLDEN, "a. the domain holds the 17 reasons and their groups")
 check([e["const"] for e in items["PLUGIN_HOSTD_GROUPING_REASON_GROUPS"]["oneOf"]] == ["retry", "final"],
       "a. the domain holds the two groups, retry and final")
 
@@ -113,7 +114,7 @@ finally:
 try:
     import plugin_hostd_protocol as client
     gr = {k: v for k, v in vars(client.GroupingReason).items() if not k.startswith("_")}
-    check(list(gr.values()) == [w for w, _ in GOLDEN], "d. plugin-hostd-protocol's GroupingReason holds the domain's 16 words in order")
+    check(list(gr.values()) == [w for w, _ in GOLDEN], "d. plugin-hostd-protocol's GroupingReason holds the domain's 17 words in order")
     check(tuple(client.RETRY_REASONS) == tuple(w for w, g in GOLDEN if g == "retry"), "d. its RETRY_REASONS are the domain's retry group")
 except ImportError as e:
     check(False, "d. plugin-hostd-protocol's Python client is not importable (python3-plugin-hostd-protocol 0.8.0): %s" % e)

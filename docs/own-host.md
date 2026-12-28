@@ -12,6 +12,10 @@ The first line of the block is a helper, not counted: one protocol message in, t
 byte, which `printf` adds). A trailing `# resp ...` or `# has ...` is the reply or output CI expects; to you it is a
 comment.
 
+The package also installs the daemon as a service of the sound server, which starts it for you
+([guide.md](guide.md#install)). This page starts both by hand, on a machine where neither runs; where the service already
+runs the daemon, a second one ends with status 75 and names the port to send to.
+
 The commands, in order. Run them as a normal user with `sudo`, or as root:
 
 ```sh own-host
@@ -108,8 +112,9 @@ the plugin's own pages of controls; the machine-readable protocol at
 Measuring plugins at real-time priority
 ---------------------------------------
 
-`plugin-hostd-probe` measures a plugin on a SCHED_FIFO thread at the highest priority it is granted, with its memory
-locked, as JACK or PipeWire runs it; without a grant the figures are taken at ordinary priority, and the record says so
+`plugin-hostd-probe run --quiet-machine` measures a plugin on a SCHED_FIFO thread at the highest priority it is granted,
+with its memory locked, as JACK or PipeWire runs it. That priority is above JACK and above every plugin that plays, so the
+word is for a machine with no audio on it; without it the probe takes no real-time priority, whoever runs it. Without a grant the figures are taken at ordinary priority, and the record says so
 (`run.realtime.class: none` and the reason). On Zynthian and on the console, plugin-qualify's sync service
 (`plugin-qualify-sync.service`) runs the probe; it passes the grant with a drop-in,
 `/etc/systemd/system/plugin-qualify-sync.service.d/realtime.conf`:
@@ -128,13 +133,13 @@ then `sudo systemctl daemon-reload`. Where the distribution lets a service hold 
 and no CAP_SYS_RESOURCE runs the probe's real-time arm on that route, so the record's `grantedBy: cap` is measured on every
 push. A unit without `User=` runs the probe as root: the measured child then has every capability and the bounding set dropped, and `run.realtime.capabilityBound` says whether that held (`false` when the runner lacks `CAP_SETPCAP`, where only a `User=` with `AmbientCapabilities=` keeps the bound). `plugin-qualify --all`, run by hand,
 gets the grant of the user's login session: the `rtprio` and `memlock` of `/etc/security/limits.d/`, as for JACK (for
-example the `audio` group's). `plugin-hostd-probe run --list-limits` prints what a run would get: the `realtime` line
+example the `audio` group's). `plugin-hostd-probe run --quiet-machine --list-limits` prints what such a run would get: the `realtime` line
 names the grant and the priority, or why there is none.
 
 The descriptions store's ask (`docs/guide.md`, The descriptions store) runs `plugin-qualify-sync --plugin` as a child of
-plugin-hostd: it inherits plugin-hostd's own grant (its unit's `LimitRTPRIO=` and `LimitMEMLOCK=`, or the session's),
-and starts at nice 19 under `SCHED_IDLE` and the idle I/O class, since the engine plays meanwhile; its figures are
-recorded as measured under load and the next scan measures them again. The drop-in above stays for the batch sync.
+plugin-hostd, at nice 19 under `SCHED_IDLE` and the idle I/O class, since the engine plays meanwhile. Its measured child
+stays there: plugin-hostd's own real-time grant (its unit's `LimitRTPRIO=`, the session's, or root's) is not used for it,
+only its `LimitMEMLOCK=` for the memory lock. Its figures are recorded as measured under load and the next scan measures them again. The drop-in above stays for the batch sync.
 
 The probe's memory limit is `memory.max` of a cgroup it makes for the measured child. A service running as root needs nothing
 for that. A service under another user needs `Delegate=memory` in the same drop-in; without it the limit is `RLIMIT_DATA`, and

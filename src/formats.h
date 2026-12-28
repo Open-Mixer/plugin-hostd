@@ -75,6 +75,10 @@ typedef struct FORMAT_T {
     /** the one file the host loads the plugin's code from, as a path: what the name of its scanned descriptor hashes.
      * 0, or -1 when it cannot be told; NULL for a format whose plugins get no descriptor */
     int (*binary)(const char *uri, const char *search, char *path, size_t size);
+    /** whether a file pin_collect names, by the name it gives it, is text that describes the plugin beside its code (the
+     * Turtle of an LV2 bundle): a pin the daemon learned follows a plugin of which only such files changed
+     * (plugin-hostd#174); NULL for a format with none, whose learned pins follow nothing */
+    int (*pin_text)(const char *name);
     int layout_check;               /**< the worker takes pin_expect before the add and pin_layout after it */
     /** a pinned plugin's pin holds only in a world narrowed to the plugins of its worker (narrow_world) */
     int pinned_own_only;
@@ -156,13 +160,16 @@ int format_by_name(const char *name);
 /**
  * @brief The format a uri belongs to, and the uri as the worker is given it.
  *
- * The format is the first row whose prefix the uri starts with, else the fallback row.
+ * The format is the first row whose prefix the uri starts with, else the fallback row. `lv2://host/a` is a whole uri, with
+ * no prefix (uri_prefix.h).
+ *
+ * PRE: uri is not NULL.
+ * POST: the index is of the table, or -1; *worker_uri points into uri.
  *
  * @param uri the uri
  * @param[out] worker_uri the uri without the prefix when the format strips it, else the uri itself; a pointer into
  *             uri; may be NULL
  * @return the format's index, or -1 when no prefix claims it and no row is the fallback
- * @pre uri is not NULL.
  * @note Not thread-safe: the table has no lock.
  */
 int format_of_uri(const char *uri, const char **worker_uri);
@@ -222,6 +229,16 @@ int clap_binary(const char *uri, const char *search, char *path, size_t size);
  * @note Not thread-safe: it uses proc_find_lv2_bundle.
  */
 int lv2_binary(const char *uri, const char *search, char *path, size_t size);
+
+/**
+ * @brief The LV2 format's text: the Turtle files of a plugin's bundle (format_t's pin_text).
+ *
+ * @param name a file as lv2_pin_collect names it
+ * @return 1 for a name that ends in .ttl, else 0; what the file holds is not looked at
+ * PRE: name is not NULL.
+ * POST: 0 or 1.
+ */
+int lv2_pin_text(const char *name);
 /**
  * @brief The LV2 format's pin root and files: the bundle's directory, its manifest and the files the manifest names.
  *

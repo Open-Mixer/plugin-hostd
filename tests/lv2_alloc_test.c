@@ -111,6 +111,20 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
     return 0;
 }
 
+struct stat proc_file_now(const char *bundle, const char *name)
+{
+    struct stat none = { 0 };
+
+    (void)bundle;
+    (void)name;
+    return none;
+}
+
+int proc_same_file(const struct stat *a, const struct stat *b)
+{
+    return a->st_ino == b->st_ino;
+}
+
 const char *sup_instance_uri(int id)
 {
     return id == 0 && g_bundle[0] ? "urn:test:param" : NULL;

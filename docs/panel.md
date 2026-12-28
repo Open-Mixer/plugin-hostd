@@ -18,7 +18,7 @@ one quoted word as `descriptor_get` answers its descriptor. The codes are `descr
 
 | Code | When |
 |---|---|
-| `-529` | no descriptor, or a descriptor with no panel beside it, for the plugin's binary as it is now: no add since it changed, a binary that cannot be found, a descriptor filed by a daemon that predates `panel_get` |
+| `-529` | no descriptor, or a descriptor with no panel beside it, for the plugin's binary as it is now: no add since it changed, a binary that cannot be found, a descriptor another scanner wrote (`formats.md`, "Which scanner made a descriptor"), a descriptor filed by a daemon that predates `panel_get` |
 | `-530` | the scan of its add has not filed the panel yet: ask again |
 | `-531` | the last scan filed no panel: the descriptor failed, or the panel stage did (the scanner states no panel, see below); the next add scans again |
 | `-528` | descriptor_dir could not be written |
@@ -34,7 +34,9 @@ second after the add when the commands never pause. The scan has two stages:
 1. `plugin-hostd-probe describe <target>`, whose stdout is the descriptor, filed as
    `<descriptor_dir>/<id>@<version>-<hash>.json`;
 2. once that file is in place, `plugin-hostd-probe panel <target>`, whose stdout is the panel, filed under the same
-   name in `<descriptor_dir>/panels/`. Both are written once, atomically.
+   name in `<descriptor_dir>/panels/`. Both are put in place whole, over the files of an earlier scan.
+   That scan's panel is taken away before the new descriptor is filed, so a panel never lies beside a descriptor of
+   another scan.
 
 `panel` runs `omx-clap-scan --json` on the plugin's file (omx-clap 0.20.0 or later) and copies the `panel` object
 the scan prints for the plugin's id, byte for byte, and beside it the plugin's clap.meters/1 meters that the panel's

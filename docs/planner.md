@@ -53,13 +53,15 @@ never dispatches, pins no core of its own choosing ([placement.md](placement.md)
 
 ### 2.1 Chain cuts, inside a rack, along serial edges
 
-A rack is one chain unless cut by a safety reason (`refused`, `verdict-isolated`, `no-verdict`, `format-world` → `own`),
-by `format-mixed`, by the host's `chain_members` (plugin-hostd#398, `chain:<rack>.<k>`), or by the deadline on the serial
-sum (section 7(e): a chain over the period cannot be saved by a cut, so `auto` refuses it). A **sibling**, a source by its
-descriptor or a member the live graph shows taking no rack member's output, never joins the open chain: it gets a client
-of its own in the rack. An instrument heading its effects is the chain's first member, not a sibling: `[I F F]` is one
-chain, Zynthian's today. A **layer** (omx-clap#303) and a **parallel branch** are siblings. The words are the domain
-`plugin-hostd/grouping` ([contract.d](../contract.d/plugin-hostd/grouping/grouping.json)); `sibling` is 0.2.0's.
+A rack is one chain unless cut by a safety reason (`refused`, `verdict-isolated`, `no-verdict`, `format-world` → `own`;
+a verdict that is isolated for real-time faults only cuts nothing, 2.2 rule 2b), by `format-mixed`, by the host's
+`chain_members` (plugin-hostd#398, `chain:<rack>.<k>`), or by the deadline on the serial sum (section 7(e): a chain over
+the period cannot be saved by a cut, so `auto` refuses it; built in #163, with the figure 7(e) gives, and no cost cuts
+anything any more). A **sibling**, a source by its descriptor or a member the
+live graph shows taking no rack member's output, never joins the open chain: it gets a client of its own in the rack. An
+instrument heading its effects is the chain's first member, not a sibling: `[I F F]` is one chain, Zynthian's today. A
+**layer** (omx-clap#303) and a **parallel branch** are siblings. The words are the domain `plugin-hostd/grouping`
+([contract.d](../contract.d/plugin-hostd/grouping/grouping.json)); `sibling` is 0.2.0's.
 
 ### 2.2 Worker packing: which clients share a process
 
@@ -69,7 +71,22 @@ Hard, in order:
 
 1. **A manual placement is pinned.** An explicit `own`, `chain`, `pool:<name>` from a person or a controller's policy,
    or a rack's `placement=`, is never moved; the planner packs around it. `auto` is the only movable word.
-2. **An isolation pin** (`verdict-isolated`, a quarantine, a `pool=cores` thread-pool grant) → a worker of its own.
+2. **An isolated verdict**, by what it is for (ruled 2026-12-25):
+   - **a. A crash, or a check that did not end** (every isolated verdict but b's, a quarantine, crash history) → a
+     worker of its own, always. A `pool=cores` grant is no such pin: the plugin's chain then runs in a worker with the
+     thread pool (plugin-hostd#355), and it joins no pool.
+   - **b. Real-time faults only** (inside its audio call it asked for memory, waited or locked, and nothing else is held
+     against it) → the worker of its OWN chain. It shares with the members of its chain and with nobody else: no other
+     chain joins that worker, and it joins no pool. What it risks is a late block, and JACK makes the whole chain wait
+     for it wherever it runs; in the chain's worker the chain loads faster and holds one process (Raspberry Pi 5, a
+     chain of 8 with two such plugins: 629 ms against 727 to add, 2.75 % against 3.30 % of the period, 53 MB in 1
+     process against 104 MB in 5). A crash there restarts the chain, not the plugin alone (0.6 to 0.7 s against 0.31 s),
+     and from then on a names it and it runs alone, until a person clears its quarantine, as any plugin.
+
+   The store says which of the two it is, from the codes the qualification domain names
+   (`QUALIFICATION_OWN_CHAIN_CONDITIONAL_CODES`, `pqdb_own_chain_of`). A pin written by hand (`verdict=isolated` in a
+   pin file or a `pin_set`), a store or a reader that does not say it, and any other fault beside the real-time ones are
+   a.
 3. **A named pool** → that pool's workers and cap only.
 4. **One format per worker.**
 5. **The per-worker deadline and the live RAM** (`MemAvailable` or the cgroup; no static budget, owner 2026-12-05).
@@ -98,7 +115,8 @@ Soft:
 | FX channel fed by 4 sends | one chain, a join after its feeders | packed; its cost sits on the critical path after the feeders' max |
 | a layer I2 after head I1 | `[I1 F…]` + `[I2]` sibling client | the rack's worker (one failure domain per channel) |
 | a parallel branch | its own client, `sibling` | the rack's worker |
-| an isolation pin, or a plugin with crash history | its own client | its own worker, always |
+| an isolated verdict (2.2 rule 2a), or a plugin with crash history | its own client | its own worker, always |
+| a verdict isolated for real-time faults only (2.2 rule 2b) | in its chain, as any member | its chain's worker, which no other chain joins |
 | a named pool `pool:fx` | one client per member, as today | that pool's workers only, its cap, `#2` past it; never moved |
 | a rare type (cost unknown) | its chain | its own worker until measured (section 4), then packed |
 
@@ -106,7 +124,8 @@ Soft:
 unbroken serial run in one rack; two chains share a worker only under every hard constraint; a pinned placement is where
 the person put it; a plan of serial members with every edge 1 is byte for byte the plan before this design; a worker's
 client costs sum to at most D·period; chains per worker at most the ceiling; no worker holds a plugin with crash history
-beside another chain.
+or with an isolated verdict of either kind beside another chain; a plugin isolated for anything but real-time faults has
+no worker mate at all.
 
 ## 3. The loop: place fast, observe, re-plan on events, migrate — RULED 2026-12-08
 
@@ -248,22 +267,23 @@ callbacks and the rate, quantum and server on the history window, which (c) and 
 
 ### (b) Apply to NEW adds, several chains per worker — BUILT (plugin-hostd#484, plugin-hostd-protocol#258 and #262)
 
-`planner_pack` is pure, `planner_pack_admits` the single copy of the hard rules (pinned, isolated or crashed → alone; one
-class per worker; at most the ceiling; cost within the limit when set); a worker runs several chains, one client each,
-keyed `pack:<k>`; an `auto` rack chain starts in the first packed worker that admits it, one with the same head plugin
-first, else a new one; a person's placement is never packed; running members never move. Crash attribution per worker:
-an attributed crash quarantines its culprit and the pack's other chains come back in order, and the culprit's next
-chain runs alone (`history_crashed`). The demo of 2026-12-09 (a container, real omx-clap-host workers, a JACK2 dummy driver) found and
-#484 fixed: `plan_get` with no argument now lists every rack an `auto` add placed, packs included (it answered `resp 0`);
-a pack that dies with no culprit (a kill from outside, no verb in flight) starts again as the same pack, one process,
-nobody quarantined, the log saying `pack:<k> w<k> died with no culprit: its members … start again together`, and only a
-second such death within `storm_window_ms` splits it so the next death names its culprit (it had dissolved into nine
-`own` workers for good); `pack:<k>` entered the `worker_list` reply shape and the codec fixtures as a result word, not a
-mode. Proof: 65 planner tests, 0 failed; `make test-pack` with real workers and the in-tree stress plugin (a SIGKILL
-gives the same pack back; a crash-parameter write gives `signal:6`, `instance_quarantined`, the culprit `own` and the
-other two in one `pack:1`); 24 strip chains take 3 workers, never 1; 9 racks give packs of 8 and 1. Deferred from (b),
-`design`: the host's `CHAINS_MAX` read through `--capabilities` (the declared 8 is under the host's 64), and the
-pss-weighted binary affinity (the soft key is the head plugin).
+`planner_pack` is pure, `planner_pack_admits` the single copy of the hard rules (a client that is pinned, or holds an
+isolated or a crashed plugin → alone; one class per worker; at most the ceiling; cost within the limit when set); a
+worker runs several chains, one client each, keyed `pack:<k>`; an `auto` rack chain starts in the first packed worker
+that admits it, one with the same head plugin first, else a new one; a person's placement is never packed; running
+members never move. Crash attribution per worker: an attributed crash quarantines its culprit and the pack's other
+chains come back in order, and the culprit's next chain runs alone (`history_crashed`). The demo of 2026-12-09 (a
+container, real omx-clap-host workers, a JACK2 dummy driver) found and #484 fixed: `plan_get` with no argument now lists
+every rack an `auto` add placed, packs included (it answered `resp 0`); a pack that dies with no culprit (a kill from
+outside, no verb in flight) starts again as the same pack, one process, nobody quarantined, the log saying `pack:<k>
+w<k> died with no culprit: its members … start again together`, and only a second such death within `storm_window_ms`
+splits it so the next death names its culprit (it had dissolved into nine `own` workers for good); `pack:<k>` entered
+the `worker_list` reply shape and the codec fixtures as a result word, not a mode. Proof: 65 planner tests, 0 failed;
+`make test-pack` with real workers and the in-tree stress plugin (a SIGKILL gives the same pack back; a crash-parameter
+write gives `signal:6`, `instance_quarantined`, the culprit `own` and the other two in one `pack:1`); 24 strip chains
+take 3 workers, never 1; 9 racks give packs of 8 and 1. Deferred from (b), `design`: the host's `CHAINS_MAX` read
+through `--capabilities` (the declared 8 is under the host's 64), and the pss-weighted binary affinity (the soft key is
+the head plugin).
 
 ### (c) Make-before-break migration and the event loop — `design` (plugin-hostd#478)
 
@@ -280,15 +300,37 @@ Section 4. Proof: the 16-24-channel show; after two windows every omx-strip, rev
 `W_SPAWN` in the log, the add latency measured); workers homogeneous (`worker_list` type sets); the outlier alone until
 measured, then migrated in by (c); the spare dropped first under RAM pressure (a sabotage arm).
 
-### (e) Deadline admission and live RAM — `design` (plugin-hostd#480)
+### (e) Deadline admission and live RAM — the serial half BUILT (plugin-hostd#163), the rest `design` (plugin-hostd#81)
 
-Costs at the running rate per server; the critical path including joins; a HEFT prediction on the live cores; `auto`
-refuses over D with `reply.plugin-hostd.deadline-over` (ruled), a person's mode placed and told; `deadline_max` a
-declaration (60 % of the period on the live cores, #473) retiring `group_cost_max`, `group_rate`, `group_quantum`,
-`ram_budget_mb`, `pool_max` and `group_max`, refused at once with (a)'s sweep and release check; the same function caps a
-worker's sum. Fix A (siblings to the pool) came before fix B (deadline admission), as ruled 2026-12-08. Proof: v1's
-makespan tests; a ninth 25 % instrument on P = 3 admitted iff D ≥ 75 %; the Pi refuses the add that would pass D before an
-xrun.
+Built, 2026-12-26 (#163): **cost cuts no chain.** A plan never says `cost-over`, `group-cost` or `group-full` for a
+cost; the only count limit of a segment is what its worker program holds in one chain (`chain_members` of its
+`--capabilities`, said as `group-full`). Cost decides one thing: whether the rack's serial chain, with the member in it,
+fits the deadline. The serial chain is every member that takes the rack's signal: all its segments, and a member
+that runs own among them, since each waits for the one before it in the same period. **The deadline** is `PHD_DEADLINE_MAX_PERCENT` of the period, a declaration of plugin-hostd-protocol
+(60), never a setting. **The figure of a serial chain** is read at the rate and quantum of the running server (the
+daemon's own JACK client; with no server, `group_rate` and `group_quantum`, which stay until the workers carry the
+server's): the medians of its members add, and their peaks (the 95th percentile less the median, each) add as rare
+independent events do, by the square root of the sum of their squares. The sum of the 95th percentiles would count every
+peak in every block and refuses chains that run clean (the 24 LV2 plugins of #163 at 48000/256: 0.43 of the period by
+that sum, 12.3 % measured); the medians plus one peak counts them never together. A member with no record counts the
+median of its chain's known medians and no peak (`cost-assumed`); a chain with no record at all has the figure 0 and
+is admitted. Under `auto` a member in series whose chain would pass the deadline is refused by name,
+`resp -547` (`reply.plugin-hostd.deadline-over`, the rack, the percent and the deadline), and nothing is started; a
+mode a person names is placed and told (`deadline-over` in the reasons). A sibling is never added to the chain's
+figure. The same figure, over every member of a worker, caps a packed worker (`worker_cost_max` of `planner_pack`).
+`group_cost_max` and `group_max` are retired: unknown to the daemon, refused at once (`--check`, `tools/check-confs.sh`).
+Proof: `tests/planner_test.c` (the figure's three rules, a segment over the deadline is one segment and says so, the
+capacity cut, a figure of more members than one plan), `tests/daemon_test.py` (the refusal with the rack's percent and
+nothing started; every segment and a member that runs own counted, a member placed again counted once, a sibling never;
+a person's `chain` placed and told; two chains whose figures pass the deadline together never share a worker; the retired
+settings refused), `tests/jack_e2e.py` (the figures read at the running server's quantum), the sabotage rows of each.
+Open from the built half: the running chain's own measured block time, which the worker does not report yet (it writes
+`xruns <n>` only): when it does, the measured figure replaces the estimated one for the members that run.
+
+Still `design` (#81): the critical path including joins; a HEFT prediction on the live cores; live RAM admission
+(`MemAvailable` or the cgroup); retiring `group_rate`, `group_quantum`, `ram_budget_mb` and `pool_max`. Fix A (siblings
+to the pool) came before fix B (deadline admission), as ruled 2026-12-08. Proof: v1's makespan tests; a ninth 25 %
+instrument on P = 3 admitted iff D ≥ 75 %; the Pi refuses the add that would pass D before an xrun.
 
 ## 8. The console and Zynthian send racks — `design` (plugin-hostd#481), amended by the 12-08 and 12-09 rulings
 
@@ -312,11 +354,15 @@ snapshot replay. Zynthian's placement view (zynthian-ui#230) reads the same thre
 ## 9. The words, for the owner, and what is declared where
 
 - Reason words (`plugin-hostd/grouping`, read by controllers, retyped by none): `sibling` (ruled), `measure-first`
-  (section 4, `design`), `no-move:state` (section 5, `design`), `deadline-over` with `reply.plugin-hostd.deadline-over`
-  and `makespan_percent` (7(e), `design`). There is no `after=` word (#473).
+  (section 4, `design`), `no-move:state` (section 5, `design`), `deadline-over` (built, 7(e): a member whose segment
+  passes the deadline with it; the add's reply carries the percent) with `reply.plugin-hostd.deadline-over` (built,
+  -547). `cost-over`, `group-cost` and the protocol's placement reason `cost-over` are said by no daemon from 0.28 on and
+  stay declared for readers of older daemons; `group-full` now means the worker program's chain is full. There is no
+  `after=` word (#473).
 - Declarations, in plugin-hostd-protocol, never settings (derive, don't configure): `PHD_WORKER_CHAINS_CEILING` (built,
-  8), `PHD_PLACE_PACK_PREFIX` (built, `pack:`), `PHD_MIGRATE_MIN_GAIN`, `PHD_MIGRATE_COOLDOWN`, `PHD_MIGRATES_IN_FLIGHT`,
-  `PHD_MIGRATE_FADE_FRAMES`, `PHD_MIGRATE_LINK_TIMEOUT` (section 5, `design`), `deadline_max` (7(e), `design`).
-- Settings this design retires, refused at once when their slice lands: `grouping` (done in (a)); `group_cost_max`,
-  `group_rate`, `group_quantum`, `ram_budget_mb`, `pool_max`, `group_max` (7(e)).
+  8), `PHD_PLACE_PACK_PREFIX` (built, `pack:`), `PHD_DEADLINE_MAX_PERCENT` (built, 60), `PHD_MIGRATE_MIN_GAIN`,
+  `PHD_MIGRATE_COOLDOWN`, `PHD_MIGRATES_IN_FLIGHT`, `PHD_MIGRATE_FADE_FRAMES`, `PHD_MIGRATE_LINK_TIMEOUT` (section 5,
+  `design`).
+- Settings this design retires, refused at once when their slice lands: `grouping` (done in (a)); `group_cost_max` and
+  `group_max` (done in 7(e)'s serial half); `group_rate`, `group_quantum`, `ram_budget_mb`, `pool_max` (7(e), the rest).
 - Events: `instance_moving` (section 5, `design`), `instance_restored` (exists), `plan_reason` (exists).

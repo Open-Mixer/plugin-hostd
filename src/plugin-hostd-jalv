@@ -12,6 +12,7 @@ A wrong command prints a line on the standard error and changes nothing.
 
 import argparse
 import base64
+import contextlib
 import ctypes
 import json
 import math
@@ -30,6 +31,7 @@ from urllib.parse import quote, unquote, unquote_to_bytes
 INSTANCE = 0
 START_TIMEOUT = 15.0   # seconds plugin-hostd may take to say it is ready
 CALL_TIMEOUT = 40.0    # seconds a reply may take: above plugin-hostd's own limit for an add
+LOAD_TOLD = 5.0        # seconds after a preset the worker may still tell the values it gave: above omx-clap-host's 2
 NUMBER = re.compile(r"\s*[-+]?(\d+\.?\d*([eE][-+]?\d+)?|\.\d+([eE][-+]?\d+)?|inf|nan)", re.IGNORECASE)
 PREFIXES = """@prefix atom: <http://lv2plug.in/ns/ext/atom#> .
 @prefix lv2: <http://lv2plug.in/ns/lv2core#> .
@@ -66,6 +68,7 @@ HELP = """Commands:
   set INDEX VALUE   Set control value by port index
   set SYMBOL VALUE  Set control value by symbol
   SYMBOL=VALUE      Set control value by symbol
+  hidden            Print the values of the controls LV2 marks not on the GUI
   bypass 0|1        Let the sound through as it came in"""
 
 
@@ -215,8 +218,8 @@ def error(text):
 class Control:
     """One control. Invariant: kind is "number", "path" or "text"; a port is a number, writable or readable, not both."""
 
-    def __init__(self, index, symbol, writable, readable, kind="number", prop=None):
-        """PRE: kind is "number", "path" or "text"; index is not negative.
+    def __init__(self, index, symbol, writable, readable, kind="number", prop=None, hidden=False):
+        """PRE: kind is "number", "path" or "text"; index is not negative; hidden is a port marked notOnGUI.
         POST: the invariant holds."""
         assert kind in ("number", "path", "text") and index >= 0, "Control: a kind and an index"
         self.index = index
@@ -224,6 +227,7 @@ class Control:
         self.writable = writable
         self.readable = readable
         self.kind = kind
+        self.hidden = hidden  # a hint for drawing: the control is numbered after the ones jalv numbers and listed by `hidden`
         self.prop = prop  # the URI of a patch property, None for a port
         assert self.prop or (self.kind == "number" and self.writable != self.readable), "Control: a port is one number"
 
@@ -232,7 +236,9 @@ class Plugin:
     """The controls and presets of a plugin, read from its LV2 description.
 
     Invariant: controls[i].index == i. jalv's order: control ports in port order, inputs and outputs, without the ones
-    marked notOnGUI, then the writable patch properties, then the ones that are only readable."""
+    marked notOnGUI, then the writable patch properties, then the ones that are only readable, then the ports marked
+    notOnGUI (hidden controls): jalv leaves them out of its list, so they take the last numbers and the numbers jalv
+    gives stay as they are. A hidden control is set and read like any other, and `hidden` lists it."""
 
     def __init__(self, uri, bundles=()):
         """Read the plugin's description, from bundles when they hold all of it, else from every installed bundle.
@@ -250,13 +256,18 @@ class Plugin:
         ns = self.world.ns
         core = "http://lv2plug.in/ns/lv2core#"
         hidden = self.world.new_uri("http://lv2plug.in/ns/ext/port-props#notOnGUI")
+        shown, not_on_gui = [], []
         for i in range(self.plugin.get_num_ports()):
             port = self.plugin.get_port_by_index(i)
-            if port.is_a(self.world.new_uri(core + "ControlPort")) and not port.has_property(hidden):
+            if port.is_a(self.world.new_uri(core + "ControlPort")):
                 is_input = port.is_a(self.world.new_uri(core + "InputPort"))
-                self._add(str(port.get_symbol()), is_input, not is_input)
+                (not_on_gui if port.has_property(hidden) else shown).append((str(port.get_symbol()), is_input))
+        for symbol, is_input in shown:
+            self._add(symbol, is_input, not is_input)
         self._add_properties(WRITABLE, True)
         self._add_properties(READABLE, False)
+        for symbol, is_input in not_on_gui:
+            self._add(symbol, is_input, not is_input, "number", None, True)
         self.by_symbol = {}
         for control in self.controls:
             self.by_symbol.setdefault(control.symbol, control)
@@ -432,22 +443,25 @@ def end_with_parent():
     assert done == 0, "end_with_parent: prctl took the signal"
 
 
-def free_ports(count):
-    """count different ports of this machine that nothing listened on a moment ago.
+@contextlib.contextmanager
+def held_ports(count):
+    """count free ports of this machine, bound and not listening until the block ends: the kernel gives them to no program
+    that asks for any port meanwhile. plugin-hostd, which is told their numbers, listens on them all the same.
 
     PRE: count is at least 1.
-    POST: count ports, all different."""
-    assert count >= 1, "free_ports: at least one"
+    POST: count ports, all different; once the block ends this program holds none of them."""
+    assert count >= 1, "held_ports: at least one"
     held = [socket.socket() for _ in range(count)]
     try:
         for sock in held:
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)  # as plugin-hostd binds them
             sock.bind(("127.0.0.1", 0))
         ports = [sock.getsockname()[1] for sock in held]
+        assert len(set(ports)) == count, "held_ports: count different ports"
+        yield ports
     finally:
         for sock in held:
             sock.close()
-    assert len(set(ports)) == count, "free_ports: count different ports"
-    return ports
 
 
 class Host:
@@ -461,8 +475,8 @@ class Host:
         file is gone, so that a program killed later leaves none. HostError when it does not start or does not
         answer."""
         assert isinstance(program, str) and program, "Host: the daemon's program"
-        port, feedback = free_ports(2)
-        with tempfile.NamedTemporaryFile("w", prefix="plugin-hostd-jalv-", suffix=".conf") as conf:
+        with (held_ports(2) as (port, feedback),
+              tempfile.NamedTemporaryFile("w", prefix="plugin-hostd-jalv-", suffix=".conf") as conf):
             conf.write("require_pins 0\nask_unknown 0\n")
             conf.flush()
             try:
@@ -570,7 +584,10 @@ class Host:
         PRE: the feedback connection is made.
         POST: each line is whole, without the NUL that ended it."""
         assert self.feedback is not None, "events: the feedback connection"
-        chunk = self.feedback.recv(65536)
+        try:
+            chunk = self.feedback.recv(65536)
+        except ConnectionResetError:  # the daemon died with bytes unread in a socket of ours: its end, as an empty read is
+            return None
         if not chunk:
             return None
         *lines, self.event_buf = (self.event_buf + chunk).split(b"\0")
@@ -585,9 +602,10 @@ class Host:
         POST: the daemon has ended, and its workers with it."""
         assert self.proc is not None, "close: a daemon"
         if self.proc.poll() is None:
-            self.proc.terminate()
+            # before the signal: terminate() looks too, and a daemon that ended since the look above has no pid after it
             ended = os.pidfd_open(self.proc.pid)  # wakes at the end; wait(timeout) looks every 0.05 s before Python 3.15
             try:
+                self.proc.terminate()
                 if not select.select([ended], [], [], 4)[0]:
                     self.proc.kill()
             finally:
@@ -597,6 +615,18 @@ class Host:
 
 
 # ---- jalv's side: its commands in, its lines out ----
+
+def same_value(one, other):
+    """Whether two values of a control are one: two texts alike, or two numbers a plugin's 32-bit float does not tell apart.
+
+    PRE: each is a number or a text.
+    POST: a truth value."""
+    assert isinstance(one, (int, float, str)) and isinstance(other, (int, float, str)), "same_value: two values"
+    same = one == other if isinstance(one, str) or isinstance(other, str) else \
+        math.isclose(one, other, rel_tol=1e-6, abs_tol=5e-7)
+    assert isinstance(same, bool), "same_value: yes or no"
+    return same
+
 
 class Bridge:
     """Invariant: values has the value of every control input port and props the one of every property that is known,
@@ -618,6 +648,7 @@ class Bridge:
         self.props = plugin.property_defaults()    # property URI -> last value
         self.paths = {}                            # property URI -> the last path sent
         self.last_line = None
+        self.loaded = {}        # control index -> the value a preset gave it and until when the plugin's word of it is due
         self.died = None        # the signal or exit code the plugin's worker ended with
         host.reply()
         for control in plugin.controls:
@@ -636,9 +667,33 @@ class Bridge:
         POST: the line is out, as one line."""
         assert isinstance(value, (int, float, str)), "say: a value"
         text = value if isinstance(value, str) else f"{value:f}"
+        prefix = "#HID>" if control.hidden else prefix  # the hint: a front that draws leaves these lines out
         line = f"{prefix} {control.index}#{control.symbol}={text}"
         print(line, flush=True)
         assert "\n" not in line, "say: one line"
+
+    def say_loaded(self, control, value):
+        """Say the value a preset gave a control. The worker tells the same value on the feedback connection, up to
+        LOAD_TOLD seconds later: that one is told_by_load's.
+
+        PRE: value is a number or a text.
+        POST: the line is out, and the plugin's own word of this value is waited for."""
+        assert isinstance(value, (int, float, str)), "say_loaded: a value"
+        self.say("#CTR>", control, value)
+        self.loaded[control.index] = (value, time.monotonic() + LOAD_TOLD)
+        assert control.index in self.loaded, "say_loaded: the plugin's word is waited for"
+
+    def told_by_load(self, control, value):
+        """Whether a value the plugin tells is the one the last preset gave the control, which was said with the preset.
+        It is no news then, and older than what the control was set to since.
+
+        PRE: value is a number or a text.
+        POST: a truth value; the control's next value is news."""
+        assert isinstance(value, (int, float, str)), "told_by_load: a value"
+        loaded, until = self.loaded.pop(control.index, (None, 0.0))
+        told = loaded is not None and time.monotonic() < until and same_value(value, loaded)
+        assert control.index not in self.loaded, "told_by_load: once for a load"
+        return told
 
     def say_change(self, prefix, control, value):
         """As say, without the repeat of a line that was just said.
@@ -738,13 +793,13 @@ class Bridge:
         for control in self.plugin.controls:
             if control.prop in props:
                 self.props[control.prop] = props[control.prop]
-                self.say("#CTR>", control, props[control.prop])
+                self.say_loaded(control, props[control.prop])
             elif control.symbol in ports and control.symbol in defaults and not control.prop:
                 self.values[control.symbol] = ports[control.symbol]
-                self.say("#CTR>", control, ports[control.symbol])
+                self.say_loaded(control, ports[control.symbol])
             elif reset and control.symbol in defaults and not control.prop:
                 self.set_control(control, repr(defaults[control.symbol]))
-                self.say("#CTR>", control, defaults[control.symbol])
+                self.say_loaded(control, defaults[control.symbol])
         self.ask_paths()
         assert all(symbol in self.values for symbol in defaults), "load_preset: every input port has a value"
 
@@ -925,13 +980,17 @@ class Bridge:
             self.set_symbol(assign.group(1), line[assign.end():])
         elif line == "controls":
             for control in self.plugin.controls:
-                if control.writable:
+                if control.writable and not control.hidden:
                     self.say("#CTR>", control, self.value_of(control))
             print(f"bypass={int(self.bypassed)}", flush=True)
         elif line == "monitors":
             for control in self.plugin.controls:
-                if control.readable:
+                if control.readable and not control.hidden:
                     self.say("#MON>", control, self.value_of(control))
+        elif line == "hidden":
+            for control in self.plugin.controls:
+                if control.hidden:
+                    self.say("#HID>", control, self.value_of(control))
         elif line == "presets":
             for uri, label in self.plugin.presets():
                 print(f"#PRS> {uri} ({label})", flush=True)
@@ -978,6 +1037,8 @@ class Bridge:
             value = installed(text) if control.kind == "path" else float(text)
         except ValueError:
             value = math.nan  # a text, which jalv has no number for
+        if self.told_by_load(control, value):
+            return
         if control.prop:
             self.props[control.prop] = value
             self.say_change("#CTR>", control, value)
@@ -990,6 +1051,17 @@ class Bridge:
                 self.say("#MON>", control, value)
         assert (control.prop in self.props) if control.prop else \
             (control.symbol in (self.values if control.writable else self.outputs)), "event: the value is known"
+
+    def daemon_ended(self):
+        """plugin-hostd itself is gone: its feedback ended, or a connection of ours was reset (it died with a command of
+        ours unread in its socket, the kernel's rule). The exit status is 1 whichever way its end reached this process:
+        ONE place, so that a test of the clean end judges every path (plugin-hostd#143: under load the reset path kept
+        a status of its own and a sabotage of this one lived).
+
+        PRE: died is unknown or the worker's end. POST: died is known."""
+        assert self.died is None or isinstance(self.died, str), "PRE: died is unknown or the worker's end"
+        self.died = self.died or "exit:1"  # the daemon's end, one place for every path (plugin-hostd#143)
+        assert isinstance(self.died, str) and self.died, "POST: the end is known"
 
     def run(self):
         """Serve until the input's owner ends this process or the plugin dies. The end of the input ends nothing.
@@ -1005,7 +1077,7 @@ class Bridge:
             if self.host.feedback in ready:
                 lines = self.host.events()
                 if lines is None:
-                    self.died = "exit:1"
+                    self.daemon_ended()
                     return
                 for line in lines:
                     self.event(line)
@@ -1072,11 +1144,13 @@ def main():
             bridge.ask_paths()
             bridge.run()
         except (ConnectionError, socket.timeout) as e:
-            error(e)
+            error(f"plugin-hostd is gone: {e}")
             select.select([host.feedback], [], [], 1.0)
             for line in host.events() or []:
                 bridge.event(line)
-        died = bridge.died or "exit:1"
+            bridge.daemon_ended()
+        died = bridge.died
+        assert died is not None, "main: how the worker or the daemon ended is known"
     except HostError as e:
         error(e)
         return 1

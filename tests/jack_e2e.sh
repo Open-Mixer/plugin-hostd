@@ -9,6 +9,8 @@
 # PLUGIN_HOSTD   the daemon (default ./plugin-hostd)
 # OMX_CLAP_HOST  omx-clap-host, the CLAP worker (required)
 # STRESS_CLAP    tests/stress.clap
+# ORDER_CLAP     tests/order.clap, for jack_e2e.py
+# PLUGIN_HOSTD_PROBE  the probe that scans a plugin before an auto add (default ./plugin-hostd-probe)
 # MOD_HOST       mod-host, the LV2 worker; with LV2_DIR, LV2_URI, LV2_BUNDLE and LV2_PARAM (a stereo effect of the path, its bundle, a control) it adds the LV2 steps
 # JACK_LEVELS    tests/jack_levels
 # FAKE_COMPRESSOR_CLAP, JACK_METER_SOURCE  omx-clap-host's tests/fake_compressor.clap and tests/jack_meter_source: with
@@ -31,6 +33,8 @@ here=$(cd "$(dirname "$0")" && pwd)
 root=$(dirname "$here")
 export PLUGIN_HOSTD=${PLUGIN_HOSTD:-$root/plugin-hostd}
 export STRESS_CLAP=${STRESS_CLAP:-$here/stress.clap}
+export ORDER_CLAP=${ORDER_CLAP:-$here/order.clap}
+export PLUGIN_HOSTD_PROBE=${PLUGIN_HOSTD_PROBE:-$root/plugin-hostd-probe}
 export JACK_LEVELS=${JACK_LEVELS:-$here/jack_levels}
 
 if [ -z "${JACK_E2E_INSIDE:-}" ]; then
@@ -48,11 +52,13 @@ if [ -z "${JACK_E2E_INSIDE:-}" ]; then
         }
     done
     export OMX_CLAP_HOST=$(readlink -f "$OMX_CLAP_HOST")
-    exec env JACK_E2E_INSIDE=1 unshare --user --map-root-user --net --pid --fork --mount-proc "$0" "$@"
+    exec env JACK_E2E_INSIDE=1 unshare --user --map-root-user --net --pid --fork --kill-child --mount-proc "$0" "$@"
 fi
 
 runtime=$(mktemp -d /tmp/plugin-hostd-e2e.XXXXXX)
 export XDG_RUNTIME_DIR=$runtime PIPEWIRE_RUNTIME_DIR=$runtime PULSE_RUNTIME_PATH=$runtime/pulse
+# the daemons of these tests are for the server started here (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=$runtime
 unset DBUS_SESSION_BUS_ADDRESS
 # pid 1 of the namespace: every process in it dies with this script, the trap only makes it orderly
 cleanup() {

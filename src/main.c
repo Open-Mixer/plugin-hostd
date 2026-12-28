@@ -18,9 +18,11 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <errno.h>
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
+#include <pwd.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -32,6 +34,7 @@
 #include <plugin-hostd-protocol/socket.h>
 #include <plugin-hostd-protocol/utils.h>
 
+#include "claim.h"
 #include "conf.h"
 #include "confine.h"
 #include "descriptions.h"
@@ -56,6 +59,10 @@
 #error "VERSION is passed by the Makefile from packaging/plugin-hostd.spec"
 #endif
 
+#ifndef SOCKET_HAS_USERS
+#error "the ports serve the daemon's own user, root and client_users: build against a plugin-hostd-protocol whose socket.h has socket_accept"
+#endif
+
 #define SOCKET_DEFAULT_PORT     PHD_DEFAULT_COMMAND_PORT
 /* the long options with no short one */
 #define OPT_PLACEMENT           256
@@ -63,6 +70,8 @@
 #define OPT_SEARCH_PATH         258
 #define OPT_CHECK               259
 #define SOCKET_MSG_BUFFER_SIZE  PHD_LINE_MAX
+/* how often an answer that waits for the disk is looked at: its write ends long before the next tick may come */
+#define ANSWER_WAIT_MS          1
 
 static volatile int running;
 static conf_t g_conf;
@@ -70,8 +79,24 @@ static conf_t g_conf;
  * work goes on while no controller is connected */
 static int g_commands = -1;
 static int64_t g_command_at;    /* when the last command ended (proc_now_ms) */
+static int64_t g_tick_at;       /* when the last whole tick began (proc_now_ms) */
+static int g_looking;           /* the socket is waited on for ANSWER_WAIT_MS: an answer waits for the disk */
 
 #ifdef OMX_QUALIFICATION_TEST_STORE
+/** Whether the test that started this daemon named the sound server it is for: PLUGIN_HOSTD_TEST_SERVER is set by the one
+ * helper that gives a daemon a server of its own (tests/harness.py, private_server) and by the scripts that start a server.
+ * PRE: none. POST: 1, or 0 with the reason on stderr: a test build is never started on the server of whoever runs it. */
+static int test_names_server(void)
+{
+    const int named = getenv("PLUGIN_HOSTD_TEST_SERVER") != NULL;
+
+    if (!named)
+        fprintf(stderr, "plugin-hostd (test build): the test names no sound server of its own (PLUGIN_HOSTD_TEST_SERVER): "
+                "start it through private_server of tests/harness.py\n");
+    OMXC_POST(named == 0 || named == 1);
+    return named;
+}
+
 /* The test build's seam for the qualification store (the Makefile's PROG_TEST and the other test builds of the daemon, never
  * installed or packaged): the store is the file the test names in PLUGIN_HOSTD_TEST_QUALIFICATION_STORE, opened as the base
  * with no user layer, so each test has a store of its own; no variable names no file, which is an absent store: it opens
@@ -107,6 +132,23 @@ static int open_test_descriptions(omx_panel_store **s, omx_panel_store_error *er
     snprintf(sys, sizeof(sys), "%s/system.sqlite", dir);
     snprintf(user, sizeof(user), "%s/user.sqlite", dir);
     return omx_panel_store_open_at(base, sys, user, NULL, s, err);
+}
+
+/** a number a test names in the environment of the daemon it starts, beside the stores
+ * PRE: name is not NULL.
+ * POST: 0 when the test names none, never negative. */
+static long long test_number(const char *name)
+{
+    const char *said;
+    long long number;
+
+    OMXC_PRE(name != NULL);
+    said = getenv(name);
+    number = said ? atoll(said) : 0;
+    if (number < 0)
+        number = 0;
+    OMXC_POST(number >= 0);
+    return number;
 }
 #endif
 
@@ -184,21 +226,45 @@ static void added_tick(void)
     int quiet = proc_now_ms() - g_command_at >= g_conf.idle_ms;
 
     OMXC_PRE(g_conf.idle_ms >= 0);
-    /* the scan first: the ask of an add waits for it */
-    if (!descriptors_settle(quiet))
+    /* the scan first: the ask of an add waits for it. Both wait for the daemon to know the installed scanner */
+    if (descriptors_ready() && !descriptors_settle(quiet))
         descriptions_settle(quiet);
     OMXC_POST(g_command_at <= proc_now_ms());
 }
 
-/** One tick of the daemon's own work: it runs while no command is being answered.
+/** Sets how long the socket is waited on before the next look at the daemon's own work: until the next tick, or a moment
+ * while an answer waits for the disk, so it goes out when its write has landed and not a tick later.
+ * PRE: none.
+ * POST: the wait is short exactly while an answer waits. */
+static void await_next(void)
+{
+    const int waiting = verbs_waiting() && g_conf.idle_ms > ANSWER_WAIT_MS;
+
+    OMXC_PRE(g_conf.idle_ms >= 0);
+    if (waiting != g_looking)
+        socket_set_idle_interval(waiting ? ANSWER_WAIT_MS : g_conf.idle_ms);
+    g_looking = waiting;
+    OMXC_POST(!g_looking || verbs_waiting());
+}
+
+/** One tick of the daemon's own work: it runs while no command is being answered. While an answer waits for the disk it is
+ * called far more often, and only looks whether that answer can go until a whole tick is due.
  * PRE: the daemon is initialised.
  * POST: none: on quit `running` is 0 and every write that was handed over has landed. */
 static void idle_cb(void)
 {
+    const int64_t now = proc_now_ms();
+    const int looking = g_looking && !g_quitting && now - g_tick_at < g_conf.idle_ms;
+
     OMXC_PRE(g_conf.idle_ms >= 0);
-    /* the writes that ended since the last tick, then the answers that waited for them */
+    /* the writes that ended since the last look, then the answers that waited for them */
     writer_poll();
     verbs_flush();
+    await_next();
+    if (looking)
+        return;
+    g_tick_at = now;
+    sup_check_ended();
     sup_tick();
     added_tick();
     descriptors_tick();
@@ -224,6 +290,46 @@ static void receive(msg_t *msg)
     relay_await_controller(msg->sender_id, g_conf.idle_ms, &running, idle_cb);
     verbs_receive(msg);
     g_command_at = proc_now_ms();
+}
+
+/** Has the two ports serve the users client_users names, beside the daemon's own and root.
+ * PRE: names is not NULL: names or numbers with commas between them, white space around them left out.
+ * POST: 0 with every one of them served; or -1, and stderr names the one that is no user of this machine, or is one too many. */
+static int serve_client_users(const char *names)
+{
+    char list[sizeof(g_conf.client_users)], *rest = list, *name, *end;
+
+    OMXC_PRE(names != NULL);
+    snprintf(list, sizeof(list), "%s", names);
+    while ((name = strsep(&rest, ",")) != NULL)
+    {
+        const struct passwd *user;
+        unsigned long uid;
+
+        name += strspn(name, " \t");
+        name[strcspn(name, " \t")] = '\0';
+        if (!*name)
+            continue;
+        errno = 0;
+        uid = strtoul(name, &end, 10);
+        if (name[0] < '0' || name[0] > '9' || *end || errno || uid >= (uid_t)-1)
+        {
+            user = getpwnam(name);
+            if (!user)
+            {
+                fprintf(stderr, "client_users: '%s' is not a user of this machine\n", name);
+                return -1;
+            }
+            uid = user->pw_uid;
+        }
+        if (socket_serve_user((unsigned int)uid) != 0)
+        {
+            fprintf(stderr, "client_users names more than %d users\n", SOCKET_USERS_MAX);
+            return -1;
+        }
+    }
+    OMXC_POST(rest == NULL);
+    return 0;
 }
 
 /** Waits until a controller has connected to the command port; meanwhile the daemon reaps, respawns and checkpoints as it does
@@ -359,7 +465,7 @@ int main(int argc, char **argv)
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
-    int opt, opt_index = 0, socket_port = SOCKET_DEFAULT_PORT, feedback_port = 0, nofork = 0;
+    int opt, opt_index = 0, socket_port = SOCKET_DEFAULT_PORT, feedback_port = 0, nofork = 0, port_named = 0, first_port;
     const char *config = getenv("PLUGIN_HOSTD_CONF"), *placement = NULL, *pin_files = NULL, *bind_address = NULL;
     int search_path = 0;
     const char *check = NULL;
@@ -390,9 +496,11 @@ int main(int argc, char **argv)
                 break;
             case 'p':
                 socket_port = atoi(optarg);
+                port_named = 1;
                 break;
             case 'f':
                 feedback_port = atoi(optarg);
+                port_named = 1;
                 break;
             case 'b':
                 bind_address = optarg;
@@ -418,7 +526,7 @@ int main(int argc, char **argv)
             case 'h':
             default:
                 printf("Usage: %s [-n] [-p <port>] [-f <port>] [-b <address>] [-c <file>] [--placement=spread|none]\n"
-                       "  -p, --socket-port=<port>       command port (default %d)\n"
+                       "  -p, --socket-port=<port>       command port (default %d, or the next free pair)\n"
                        "  -f, --feedback-port=<port>     feedback port (default port+1 unless -n)\n"
                        "  -b, --bind-address=<address>   IPv4 address both ports listen on (default " PHD_DEFAULT_BIND_ADDRESS ",\n"
                        "                                 this machine alone; 0.0.0.0 is every address); over the file\n"
@@ -496,10 +604,25 @@ int main(int argc, char **argv)
     /* beside a package older than this daemon needs it does not start: no store, no port, no worker (floors.h) */
     if ((opt = floors_check()) != 0)
         return opt;
+#ifdef OMX_QUALIFICATION_TEST_STORE
+    if (!test_names_server())
+        return EXIT_FAILURE;
+#endif
+    /* the daemon of another sound server may have the default ports: one that was given none takes the next free pair */
+    first_port = socket_port;
+    if (!port_named && (socket_port = relay_free_pair(first_port, g_conf.bind_address)) != first_port && feedback_port)
+        feedback_port = socket_port + 1;
+    /* one daemon for each sound server: beside another one it does not start either (claim.h) */
+    if ((opt = claim_start(socket_port)) != 0)
+        return opt;
+    if (socket_port != first_port)
+        fprintf(stderr, "plugin-hostd: port %d or %d is taken: this daemon's command port is %d\n", first_port, first_port + 1,
+                socket_port);
     /* the directories of what an add gathers are made, or the daemon does not start: never a silent fallback */
 #ifdef OMX_QUALIFICATION_TEST_STORE
     qualcost_use_opener(open_test_store);
     descriptions_use_opener(open_test_descriptions);
+    descriptions_use_limits(test_number("PLUGIN_HOSTD_TEST_ASK_MS"), test_number("PLUGIN_HOSTD_TEST_ASK_KB"));
 #endif
     if (descriptors_init(&g_conf) != 0)
         return EXIT_FAILURE;
@@ -521,6 +644,8 @@ int main(int argc, char **argv)
         return EXIT_FAILURE;
     /* the feedback port is the relay's: the daemon's events and the workers' lines go out on it through one writer.
      * Both return once the port listens, and a port that cannot is a daemon that does not start. */
+    if (serve_client_users(g_conf.client_users) != 0)
+        return EXIT_FAILURE;
     g_commands = relay_listen(socket_port, g_conf.bind_address, "command port");
     if (g_commands < 0 || socket_adopt(g_commands, -1, SOCKET_MSG_BUFFER_SIZE) != 0 ||
         relay_start(feedback_port, g_conf.bind_address) < 0)
@@ -554,6 +679,7 @@ int main(int argc, char **argv)
         session_reset();
     }
 
+    claim_leave();
     socket_finish();
     /* every write lands before the state its ends report to is freed; the history's last one lands before the exit */
     writer_drain();

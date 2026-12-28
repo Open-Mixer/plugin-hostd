@@ -25,7 +25,9 @@ def bench(cls, scens, id="rpi5-20261027-1"):
             "software": {"plugin-hostd": "0.12.0", "omx-clap-host": "0.22.1", "mod-host": None, "jalv": "1.6.8", "jack": "1.9.22"}, "scenarios": scens}
 
 
-class Case(unittest.TestCase):
+class Files(unittest.TestCase):
+    """a scratch folder with the report's inputs, and the report run over it"""
+
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()
         self.d = self.t.name
@@ -51,6 +53,8 @@ class Case(unittest.TestCase):
         return m.main(["--bench", os.path.join(self.d, "b"), "--results", results or self.empty, "--earlier", self.empty,
                        "--qualification", self.empty, "--facts", FACTS, "--out", os.path.join(self.d, "o")] + list(extra))
 
+
+class Case(Files):
     def test_no_default_location_under_home(self):
         src = open(m.__file__).read()
         for bad in ("expanduser", "HOME", "zynthian-results", "~/"):
@@ -375,25 +379,19 @@ class Case(unittest.TestCase):
             m.fetch_prs(facts, out, run=lambda *a, **k: R(1, ""))
 
 
-class RatingWords(Case):
+class RatingWords(Files):
     """The verdict ratings are the words of the `qualification` domain (QUALIFICATION_MEASUREMENT_VERDICT_RATINGS, owner
-    plugin-hostd), read through the report's own reader; none is typed here. The golden words were frozen from the domain
-    when plugin-qualify owned it (1.4.0, plugin-qualify 2d6aefc)."""
+    plugin-qualification), read through the report's own reader; none is typed here. The golden words were frozen from the
+    domain when plugin-qualify owned it (1.4.0, plugin-qualify 2d6aefc)."""
 
     GOLDEN = {"suitable": "suitable", "conditional": "conditional", "unknown": "unknown", "unsuitable": "unsuitable"}
 
     def scratch_domain(self, rename):
-        """a contract directory holding this checkout's domain with rating words renamed ({old: new}); the path of the directory"""
+        """a contract directory holding a domain with these rating words, renamed as {old: new} says; the directory's path"""
         out = os.path.join(self.d, "contract")
-        shutil.copytree(os.path.join(m.REPO, "contract.d", "qualification"), os.path.join(out, "qualification"))
-        path = os.path.join(out, "qualification", "qualification.json")
-        with open(path) as f:
-            doc = json.load(f)
-        for e in doc["components"]["schemas"]["QUALIFICATION_MEASUREMENT_VERDICT_RATINGS"]["oneOf"]:
-            if e["const"] in rename:
-                e["const"] = rename[e["const"]]
-        with open(path, "w") as f:
-            json.dump(doc, f)
+        words = [{"title": t, "const": rename.get(w, w)} for t, w in self.GOLDEN.items()]
+        self.write("contract/qualification/qualification.json",
+                   {"components": {"schemas": {"QUALIFICATION_MEASUREMENT_VERDICT_RATINGS": {"oneOf": words}}}})
         return out
 
     @contextlib.contextmanager
@@ -434,7 +432,7 @@ class RatingWords(Case):
     def test_a_domain_without_the_ratings_is_refused_by_name(self):
         empty = os.path.join(self.d, "none")
         os.makedirs(empty)
-        with self.contract_path(empty), unittest.mock.patch.object(m, "REPO", empty):
+        with self.contract_path(empty), unittest.mock.patch.object(m, "CONTRACT_DIR", empty):
             with self.assertRaises(SystemExit) as raised:
                 m.rating_words()
         self.assertIn("qualification", str(raised.exception))

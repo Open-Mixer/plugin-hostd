@@ -5,12 +5,6 @@
 import multiprocessing, os, shutil, subprocess
 from concurrent.futures import ProcessPoolExecutor
 
-# every slot owns this many ports below the range the kernel hands out for bind(0) (32768 and up), starting here:
-# two arms never draw the same one, and neither draws one an arm of the unbroken kind already holds
-PORT_BASE = 20000
-PORTS_PER_SLOT = 200
-MAX_JOBS = (32768 - PORT_BASE) // PORTS_PER_SLOT
-
 
 class Failed(str):
     """the FAIL line of an arm whose command exited non-zero: what the pool emits for that arm in place of its result"""
@@ -25,14 +19,14 @@ def failure_line(label, e):
 
 
 def jobs_from(env, cpus=None):
-    """SABOTAGE_JOBS, else min(the cores this process may run on, 8); never under 1, never over what the ports allow"""
+    """SABOTAGE_JOBS, else min(the cores this process may run on, 8); never under 1"""
     if cpus is None:
         cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else (os.cpu_count() or 1)
     raw = env.get("SABOTAGE_JOBS")
     if raw:
         if not raw.isdigit() or int(raw) < 1:
             raise SystemExit("SABOTAGE_JOBS must be a whole number of 1 or more, not '%s'" % raw)
-        return min(int(raw), MAX_JOBS)
+        return int(raw)
     return max(1, min(cpus, 8))
 
 
@@ -67,16 +61,12 @@ def arm_tree(work, index):
     return os.path.join(work, "arm%04d" % index)
 
 
-_slots = None
 _exclusive = None
 
 
-def _start(slots, exclusive):
-    global _slots, _exclusive
-    _slots, _exclusive = slots, exclusive
-    slot = slots.get()
-    os.environ["PLUGIN_HOSTD_TEST_PORT_BASE"] = str(PORT_BASE + slot * PORTS_PER_SLOT)
-    os.environ["PLUGIN_HOSTD_TEST_PORT_SPAN"] = str(PORTS_PER_SLOT)
+def _start(exclusive):
+    global _exclusive
+    _exclusive = exclusive
 
 
 def _call(fn, arm, exclusive, label):
@@ -101,11 +91,7 @@ def run(arms, fn, jobs, emit, exclusive=lambda arm: False, label=str):
     `arms`, each as soon as it and every arm before it is done. An arm whose command exits non-zero yields a Failed
     result named by label(arm); any other exception ends the run with it."""
     ctx = multiprocessing.get_context("fork")
-    slots = ctx.Queue()
-    for n in range(jobs):
-        slots.put(n)
-    lock = ctx.Lock()
-    pool = ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_start, initargs=(slots, lock))
+    pool = ProcessPoolExecutor(max_workers=jobs, mp_context=ctx, initializer=_start, initargs=(ctx.Lock(),))
     try:
         futures = [(arm, pool.submit(_call, fn, arm, exclusive(arm), label)) for arm in arms]
         for arm, future in futures:

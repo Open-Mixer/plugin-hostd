@@ -41,6 +41,7 @@
 #include "descriptors.h"
 #include "formats.h"
 #include "proc.h"
+#include "proctree.h"
 #include "relay.h"
 #include "supervisor.h"
 
@@ -52,6 +53,19 @@ static const char *const ASK_GENERATORS[] = { "omx-complement-sync", "omx-modgui
 #define ASK_GENERATORS_N (sizeof(ASK_GENERATORS) / sizeof(ASK_GENERATORS[0]))
 #define ASK_STEPS_MAX   (2 + ASK_GENERATORS_N)
 #define ASK_ARGS_MAX    12
+
+/* What one program of an ask may take, with every process it starts. The time is counted from its start: the qualification
+ * measures a plugin in up to 16 cells of 60 s each, and gets twice that less a little; the others read one plugin's files,
+ * seconds of work, and get what a loaded box needs at idle priority. A qualification that waits so long for another one's
+ * lock (a package's own sync, which measures this plugin too) ends as well.
+ * The memory is a part of the machine's: plugin-hostd-probe holds a measured plugin to half of it and records a verdict
+ * when it needs more, so the qualification may take that half and an eighth for itself; the others a quarter. */
+#define ASK_QUALIFY_MS          (30 * 60 * 1000LL)
+#define ASK_OTHER_MS            (10 * 60 * 1000LL)
+#define ASK_QUALIFY_EIGHTHS     5
+#define ASK_OTHER_EIGHTHS       2
+#define ASK_LOOK_MS             1000        /* its memory is read this often */
+#define ASK_FINISH_MS           1000        /* at the daemon's end: what SIGTERM is given, then what SIGKILL is */
 
 /* the lowest priority a child is given: nice 19, SCHED_IDLE, and the idle I/O class (linux/ioprio.h) */
 #define ASK_NICE                19
@@ -65,9 +79,12 @@ typedef struct KNOWN_T {
     desc_groups_t *groups;      /* NULL: no grouped verdict, the declared groups */
 } known_t;
 
-enum { ASK_WAITING, ASK_RUNNING, ASK_ENDED };
+enum { ASK_WAITING, ASK_QUEUED, ASK_RUNNING, ASK_ENDED };
 
-/* the ask of one key: it waits for the add's scan, runs its programs one after the other, and ends once */
+/** the ask of one key: it waits for the add's scan, then for its turn, runs its programs one after the other, and ends
+ * once. One runs at a time, and g_asks is the queue, in the order of the adds: each measures its plugin, and two at once
+ * would measure each other, and take the memory of the box between them.
+ * @invariant `child-of-one-that-runs`: only an ask that runs has a child (asks_invariant: one of g_asks at most runs). */
 typedef struct ASK_T {
     descriptors_key_t key;
     char *uri;                  /* the add's uri: what description_changed names */
@@ -75,6 +92,8 @@ typedef struct ASK_T {
     char *argv[ASK_STEPS_MAX][ASK_ARGS_MAX];
     int steps, step;
     pid_t pid;
+    long long began_ms, looked_ms;  /* the step's start, and when its memory was read last */
+    char stopped[160];              /* why the step was stopped; its child is reaped at a later tick */
 } ask_t;
 
 static int (*g_opener)(omx_panel_store **out, omx_panel_store_error *err);
@@ -84,6 +103,7 @@ static added_list_t g_added;    /* the adds whose store entry is not read yet */
 static ask_t **g_asks;
 static int g_nasks;
 static int g_said_absent;
+static long long g_limit_ms, g_limit_kb;        /* the test builds' own limits; 0: those above */
 static int g_ask_unknown = DESC_ASK_DEFAULT;     /* the setting ask_unknown, as an ask word: auto is DESC_ASK_DEFAULT */
 
 void descriptions_ask_unknown(const char *setting)
@@ -95,6 +115,18 @@ void descriptions_ask_unknown(const char *setting)
 void descriptions_use_opener(int (*opener)(omx_panel_store **out, omx_panel_store_error *err))
 {
     g_opener = opener;
+}
+
+/** @brief the test builds' limits of a program of the ask; descriptions_open.h says more
+ *
+ * PRE: neither is negative.
+ * POST: none: a program that runs is held to them from the next tick on.
+ */
+void descriptions_use_limits(long long ms, long long kb)
+{
+    OMXC_PRE(ms >= 0 && kb >= 0);
+    g_limit_ms = ms;
+    g_limit_kb = kb;
 }
 
 /* ---------------------------------------------------------------- the store */
@@ -259,6 +291,90 @@ static ask_t *ask_of(const descriptors_key_t *k)
     return NULL;
 }
 
+/** whether the ask runs, its invariant checked
+ * PRE: a is not NULL.
+ * POST: 1 when it runs; 0 when it does not, and it has no child then. */
+static int ask_runs(const ask_t *a)
+{
+    OMXC_PRE(a != NULL);
+    OMXC_INVARIANT(a->state == ASK_RUNNING || a->pid <= 0);
+    OMXC_POST(a->state != ASK_ENDED || a->pid <= 0);
+    return a->state == ASK_RUNNING;
+}
+
+/** the invariant of g_asks, called at the end of every function here that changes an ask's state or the list
+ * PRE: none.
+ * POST: one ask at most runs, and no other has a child. */
+static void asks_invariant(void)
+{
+    int n, running = 0;
+
+    for (n = 0; n < g_nasks; n++)
+        running += ask_runs(g_asks[n]);
+    OMXC_POST(running <= 1);
+}
+
+/** the ask that runs
+ * PRE: none.
+ * POST: an ask in ASK_RUNNING, or NULL when none is. */
+static ask_t *ask_running(void)
+{
+    ask_t *a = NULL;
+    int n;
+
+    for (n = 0; n < g_nasks && !a; n++)
+        if (g_asks[n]->state == ASK_RUNNING)
+            a = g_asks[n];
+    OMXC_POST(!a || a->state == ASK_RUNNING);
+    return a;
+}
+
+/** whether an instance has the ask's plugin still
+ * PRE: a is not NULL.
+ * POST: 1 or 0. */
+static int ask_wanted(const ask_t *a)
+{
+    const char *uri, *of;
+    int id, wanted = 0;
+
+    OMXC_PRE(a != NULL);
+    uri = worker_form(a->uri);
+    for (id = 0; id < MAX_INSTANCE && !wanted; id++)
+        wanted = (of = sup_instance_uri(id)) != NULL && !strcmp(of, uri);
+    OMXC_POST(wanted == 0 || wanted == 1);
+    return wanted;
+}
+
+/** frees an ask
+ * PRE: a is not NULL and has no child.
+ * POST: none. */
+static void ask_free(ask_t *a)
+{
+    size_t s, w;
+
+    OMXC_PRE(a != NULL && a->pid <= 0);
+    for (s = 0; s < ASK_STEPS_MAX; s++)
+        for (w = 0; w < ASK_ARGS_MAX; w++)
+            free(a->argv[s][w]);
+    free(a->uri);
+    free(a);
+}
+
+/** takes the ask out of the queue as if it had never been made: the plugin's next add asks again
+ * PRE: n is an ask's place in g_asks; it does not run.
+ * POST: the list is one shorter. */
+static void ask_drop(int n)
+{
+    const int before = g_nasks;
+
+    OMXC_PRE(n >= 0 && n < g_nasks && g_asks[n]->state != ASK_RUNNING);
+    ask_free(g_asks[n]);
+    memmove(&g_asks[n], &g_asks[n + 1], (size_t)(g_nasks - n - 1) * sizeof(*g_asks));
+    g_nasks--;
+    asks_invariant();
+    OMXC_POST(g_nasks == before - 1);
+}
+
 /* one program of the ask, its words copied; the program is left out when it is not installed */
 static void step_add(ask_t *a, const char *const *words)
 {
@@ -300,13 +416,17 @@ static void ask_plan(ask_t *a)
     }
 }
 
-/* the child of a step: the lowest priority, then confined, then the program */
+/** the child of a step: the lowest priority, the first to go when the kernel is out of memory, confined, then the program,
+ * at the head of a process group of its own (proctree.h)
+ * PRE: a runs, and its step is one of its programs.
+ * POST: the child's pid, or -1 when none could be forked. */
 static pid_t step_start(ask_t *a)
 {
     char log[PATH_MAX];
-    int out, null;
+    int out, null, oom;
     pid_t pid;
 
+    OMXC_PRE(a != NULL && a->state == ASK_RUNNING && a->step < a->steps);
     snprintf(log, sizeof(log), "%s/ask-%s-%s.log", sup_root(), a->key.format, a->key.sha256);
     out = open(log, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     null = open("/dev/null", O_RDWR | O_CLOEXEC);
@@ -318,6 +438,14 @@ static pid_t step_start(ask_t *a)
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() == 1)
             _exit(127);
+        setpgid(0, 0);
+        if ((oom = open("/proc/self/oom_score_adj", O_WRONLY | O_CLOEXEC)) >= 0)
+        {
+            ssize_t told = write(oom, "1000", 4);   /* a kernel that has none leaves it as it is */
+
+            (void)told;
+            close(oom);
+        }
         dup2(null, STDIN_FILENO);
         dup2(out >= 0 ? out : null, STDOUT_FILENO);
         dup2(out >= 0 ? out : null, STDERR_FILENO);
@@ -334,17 +462,21 @@ static pid_t step_start(ask_t *a)
         close(out);
     if (null >= 0)
         close(null);
+    OMXC_POST(pid != 0);
     return pid;
 }
 
-/* the ask ended, whatever its programs did: the key is not asked again while the daemon runs. Its entry is read
- * again, the plugin's next pages are cut from it, and the clients are told when there is one */
+/** the ask ended, whatever its programs did: the key is not asked again while the daemon runs. Its entry is read
+ * again, the plugin's next pages are cut from it, and the clients are told when there is one
+ * PRE: a is not NULL and its child, if it had one, is reaped.
+ * POST: the ask has ended: the next one may run. */
 static void ask_end(ask_t *a, const char *why)
 {
     descriptors_key_t k;
     desc_groups_t *groups = NULL;
     char layer[16];
 
+    OMXC_PRE(a != NULL);
     a->state = ASK_ENDED;
     a->pid = 0;
     if (why)
@@ -359,17 +491,119 @@ static void ask_end(ask_t *a, const char *why)
             relay_event(line);
         }
     }
+    asks_invariant();
+    OMXC_POST(a->state == ASK_ENDED);
 }
 
+/** starts the ask's next program, or ends the ask when none is left
+ * PRE: a runs and has no child.
+ * POST: it has a child, or has ended. */
 static void ask_next(ask_t *a)
 {
+    OMXC_PRE(a != NULL && a->state == ASK_RUNNING && a->pid <= 0);
     for (; a->step < a->steps; a->step++)
     {
         if ((a->pid = step_start(a)) > 0)
+        {
+            a->began_ms = a->looked_ms = proc_now_ms();
+            asks_invariant();
+            OMXC_POST(a->state == ASK_RUNNING);
             return;
+        }
         fprintf(stderr, "plugin-hostd: %s: %s could not be started\n", a->uri, a->argv[a->step][0]);
     }
     ask_end(a, NULL);
+    OMXC_POST(a->state == ASK_ENDED);
+}
+
+/** stops the ask's program when it takes more than it may, with every process it started: a later tick reaps it and ends
+ * the ask with the reason
+ * PRE: a has a child, which is not reaped.
+ * POST: none. */
+static void ask_hold(ask_t *a)
+{
+    const int qualify = !strcmp(a->argv[a->step][0], ASK_QUALIFY);
+    const long long now = proc_now_ms();
+    const long long ram_kb = (long long)sysconf(_SC_PHYS_PAGES) * (sysconf(_SC_PAGESIZE) / 1024);
+    const long long most_ms = g_limit_ms ? g_limit_ms : qualify ? ASK_QUALIFY_MS : ASK_OTHER_MS;
+    const long long most_kb = g_limit_kb ? g_limit_kb : ram_kb / 8 * (qualify ? ASK_QUALIFY_EIGHTHS : ASK_OTHER_EIGHTHS);
+    long long kb;
+
+    OMXC_PRE(a->state == ASK_RUNNING && a->pid > 0);
+    if (*a->stopped)
+        return;
+    if (now - a->began_ms > most_ms)
+        snprintf(a->stopped, sizeof(a->stopped), "%s was stopped: it ran longer than %lld s", a->argv[a->step][0], most_ms / 1000);
+    else if (now - a->looked_ms >= ASK_LOOK_MS)
+    {
+        a->looked_ms = now;
+        if ((kb = proctree_kb(a->pid)) > most_kb && most_kb > 0)
+            snprintf(a->stopped, sizeof(a->stopped), "%s was stopped: it and its children held %lld MB, and may hold %lld MB",
+                     a->argv[a->step][0], kb / 1024, most_kb / 1024);
+    }
+    if (*a->stopped)
+        proctree_kill(a->pid);
+}
+
+/** reaps the ask's program when it ended and starts the next one, or ends the ask; holds one that runs to its limits
+ * PRE: a runs and has a child.
+ * POST: it has a child, or has ended. */
+static void ask_watch(ask_t *a)
+{
+    siginfo_t ended = { 0 };
+    char why[PATH_MAX];
+    int status = 0;
+
+    OMXC_PRE(a != NULL && a->state == ASK_RUNNING && a->pid > 0);
+    if (waitid(P_PID, (id_t)a->pid, &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid == 0)
+    {
+        ask_hold(a);
+        return;
+    }
+    /* what it left running ends with it, before its pid, their group's number, is given back */
+    proctree_kill(a->pid);
+    waitpid(a->pid, &status, 0);
+    a->pid = 0;
+    if (*a->stopped)
+        ask_end(a, a->stopped);
+    else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+    {
+        snprintf(why, sizeof(why), "%s %s %d", a->argv[a->step][0], WIFSIGNALED(status) ? "was killed by signal" : "exited",
+                 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+        ask_end(a, why);
+    }
+    else
+    {
+        a->step++;
+        ask_next(a);
+    }
+    OMXC_POST(a->state == ASK_ENDED || a->pid > 0);
+}
+
+/** whether the ask at n is to run still, asked when its scan ended and again when its turn came: one whose plugin no
+ * instance has is dropped, one whose files are gone or whose key a layer holds by now ends
+ * PRE: n is the place in g_asks of an ask that waits or is queued.
+ * POST: 1 with its key as its files are now; 0 when it was dropped or has ended. */
+static int ask_stands(int n)
+{
+    const int before = g_nasks;
+    ask_t *a;
+    char layer[16];
+    int stands = 0;
+
+    OMXC_PRE(n >= 0 && n < g_nasks && g_asks[n]->state < ASK_RUNNING);
+    a = g_asks[n];
+    if (!ask_wanted(a))
+        ask_drop(n);
+    else if (descriptors_key(a->uri, &a->key) != 0)
+        ask_end(a, "the plugin's files are gone");
+    /* a CLAP plugin is read by the descriptor its scan wrote: one a layer holds asks nothing */
+    else if (store_read(&a->key, layer, sizeof(layer), NULL) == 0)
+        ask_end(a, NULL);
+    else
+        stands = 1;
+    OMXC_POST(stands == (g_nasks == before && g_asks[n]->state < ASK_RUNNING));
+    return stands;
 }
 
 /** reads the store entry of a plugin an add named, and asks for one no layer holds
@@ -418,6 +652,7 @@ static void entry_added(const char *uri, int ask)
     a->key = k;
     a->state = ASK_WAITING;
     g_asks[g_nasks++] = a;
+    asks_invariant();
 }
 
 /** @brief notes the add; with no memory to note it its entry is read at once
@@ -465,52 +700,43 @@ static void settle_plugin(const char *uri)
     OMXC_POST(!added_waits(&g_added, uri));
 }
 
+/** @brief one step of the asks; descriptions.h says which
+ *
+ * PRE: none.
+ * POST: one ask at most runs, and the one that does has a child.
+ */
 void descriptions_tick(void)
 {
-    int n, status;
+    ask_t *a = ask_running();
+    int n;
 
+    if (a)
+        ask_watch(a);
+    /* a scan that ended: an ask whose key a layer holds with the descriptor it wrote ends now, whatever runs */
     for (n = 0; n < g_nasks; n++)
-    {
-        ask_t *a = g_asks[n];
-
-        if (a->state == ASK_WAITING && !descriptors_busy(a->uri))
+        if (g_asks[n]->state == ASK_WAITING && !descriptors_busy(g_asks[n]->uri))
         {
-            /* the scan ended: the key again, with the descriptor it wrote */
-            if (descriptors_key(a->uri, &a->key) != 0)
-            {
-                ask_end(a, "the plugin's files are gone");
-                continue;
-            }
-            /* a CLAP plugin is read by the descriptor its scan wrote: one a layer holds asks nothing */
-            {
-                char layer[16];
+            const int before = g_nasks;
 
-                if (store_read(&a->key, layer, sizeof(layer), NULL) == 0)
-                {
-                    ask_end(a, NULL);
-                    continue;
-                }
-            }
-            a->state = ASK_RUNNING;
-            ask_plan(a);
-            ask_next(a);
+            if (ask_stands(n))
+                g_asks[n]->state = ASK_QUEUED;
+            else if (g_nasks < before)
+                n--;        /* dropped: the next one is in its place */
         }
-        else if (a->state == ASK_RUNNING && a->pid > 0 && waitpid(a->pid, &status, WNOHANG) == a->pid)
+    for (n = 0; n < g_nasks && !ask_running(); n++)
+        if (g_asks[n]->state == ASK_QUEUED)
         {
-            a->pid = 0;
-            if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+            if (ask_stands(n))
             {
-                char why[PATH_MAX];
-
-                snprintf(why, sizeof(why), "%s %s %d", a->argv[a->step][0], WIFSIGNALED(status) ? "was killed by signal" : "exited",
-                         WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
-                ask_end(a, why);
-                continue;
+                a = g_asks[n];
+                a->state = ASK_RUNNING;
+                ask_plan(a);
+                ask_next(a);
             }
-            a->step++;
-            ask_next(a);
+            break;
         }
-    }
+    asks_invariant();
+    OMXC_POST((a = ask_running()) == NULL || a->pid > 0);
 }
 
 /* ---------------------------------------------------------------- description_get */
@@ -538,33 +764,48 @@ char *descriptions_get(const char *uri)
         return reply;
     }
     a = ask_of(&k);
-    return sup_resp(a && a->state != ASK_ENDED ? OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_PENDING_RESP : OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
+    /* one that has its turn before it and no instance any more is dropped when that comes */
+    return sup_resp(a && (a->state == ASK_RUNNING || (a->state != ASK_ENDED && ask_wanted(a))) ? OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_PENDING_RESP : OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
 }
 
-/** @brief stops the asks and drops the adds that wait
+/** whether the child ends within ASK_FINISH_MS; it is not reaped
+ * PRE: pid is a child's.
+ * POST: 1 when it has ended, else 0. */
+static int ends_soon(pid_t pid)
+{
+    const long long until = proc_now_ms() + ASK_FINISH_MS;
+    siginfo_t ended = { 0 };
+
+    OMXC_PRE(pid > 0);
+    while (waitid(P_PID, (id_t)pid, &ended, WEXITED | WNOHANG | WNOWAIT) == 0 && ended.si_pid == 0 && proc_now_ms() < until)
+        usleep(10000);
+    OMXC_POST(ended.si_pid == 0 || ended.si_pid == pid);
+    return ended.si_pid == pid;
+}
+
+/** @brief stops the ask that runs and drops the asks and the adds that wait
  *
  * PRE: none.
  * POST: no ask and no groups are kept and no add waits.
  */
 void descriptions_finish(void)
 {
+    ask_t *a = ask_running();
     int n;
-    size_t s, w;
 
     added_clear(&g_added);
-    for (n = 0; n < g_nasks; n++)
+    if (a && a->pid > 0)
     {
-        if (g_asks[n]->pid > 0)
-        {
-            kill(g_asks[n]->pid, SIGTERM);
-            waitpid(g_asks[n]->pid, NULL, 0);
-        }
-        for (s = 0; s < ASK_STEPS_MAX; s++)
-            for (w = 0; w < ASK_ARGS_MAX; w++)
-                free(g_asks[n]->argv[s][w]);
-        free(g_asks[n]->uri);
-        free(g_asks[n]);
+        /* asked to end, then made to, with every process it started; the daemon's end waits for neither for long */
+        kill(a->pid, SIGTERM);
+        ends_soon(a->pid);
+        proctree_kill(a->pid);
+        if (ends_soon(a->pid))
+            waitpid(a->pid, NULL, 0);
+        a->pid = 0;
     }
+    for (n = 0; n < g_nasks; n++)
+        ask_free(g_asks[n]);
     free(g_asks);
     g_asks = NULL;
     g_nasks = 0;
@@ -576,5 +817,5 @@ void descriptions_finish(void)
     free(g_known);
     g_known = NULL;
     g_nknown = 0;
-    OMXC_POST(!g_added.first);
+    OMXC_POST(!g_added.first && !g_nasks);
 }

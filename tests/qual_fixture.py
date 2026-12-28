@@ -112,12 +112,22 @@ def build(out, cells, user_version=None, bad_word=False):
     return None
 
 
+def own_chain_verdict():
+    """The keys of a build_pins record whose verdict is isolated for real-time faults only: a real store holds the code of
+    the fault the check saw, the double's fixture the answer"""
+    return {"rating": "conditional", "reasons": [("conditional", "hosting.rt-safety.violations-in-run")],
+            "steps": [("isolated", "isolated")], "own_chain": 1}
+
+
 def build_pins(out, records, user_version=None, no_figures=()):
     """Write a fixture of records that give pins (docs/pins-from-the-store.md): each record a dict of format, uri (the
     CLAP id or the LV2 URI), files [(path, sha256)] (the first is the binary), layout (scheme, sha256), rating (the
     omx-clap-host verdict's), and optionally measured (1), reasons [(rating, code)], steps [(step, result)], history
-    [(history class, [(host, measured, adjusted)])], unpinnable, host_class (x86-64). One cell, 48000/256. no_figures:
-    the quick checks that ended with no figures, (format, uri, host, reason, [(path, sha256)])"""
+    [(history class, [(host, measured, adjusted)])], the blocks of a plugin that crashed (a writer of a real store says so
+    in their summary), unpinnable, host_class (x86-64). One cell, 48000/256. own_chain (0) is
+    what the double answers of a conditional verdict, which it cannot judge from the codes in reasons: 1 for real-time
+    faults only (own_chain_verdict). A writer of a real store takes no notice of it, its reader judges the codes.
+    no_figures: the quick checks that ended with no figures, (format, uri, host, reason, [(path, sha256)])"""
     w = _writer()
     if w:
         return w.build_pins(out, records, user_version=user_version, no_figures=no_figures)
@@ -128,7 +138,8 @@ def build_pins(out, records, user_version=None, no_figures=()):
             "files": [list(f) for f in sorted(files)],
             "unpinnable": 1 if r.get("unpinnable") else 0,
             "verdicts": {"omx-clap-host": {"rating": r["rating"], "measured": r.get("measured", 1),
-                                           "reasons": [list(x) for x in r.get("reasons", ())]}},
+                                           "reasons": [list(x) for x in r.get("reasons", ())],
+                                           "own_chain": 1 if r.get("own_chain") else 0}},
             "steps": dict(r.get("steps", ())),
             "history": [[klass, [[host, adjusted] for host, _measured, adjusted in verdicts]]
                         for klass, verdicts in r.get("history", ())]})

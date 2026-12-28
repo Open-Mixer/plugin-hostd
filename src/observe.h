@@ -58,6 +58,24 @@ int observe_start(const char *name);
 int observe_open(void);
 
 /**
+ * @brief The sample rate of the running server, as the client read it when it opened.
+ *
+ * @return the rate in Hz, 0 with no client
+ * @pre none.
+ * @post nothing is written.
+ */
+int observe_rate(void);
+
+/**
+ * @brief The quantum of the running server, as the client read it when it opened or the server last changed it.
+ *
+ * @return the quantum in frames, 0 with no client
+ * @pre none.
+ * @post nothing is written.
+ */
+int observe_quantum(void);
+
+/**
  * @brief Takes the mark a callback left: whether the graph changed since the last call.
  *
  * @return 1 once for any number of callbacks since the last call, 0 when none fired (and always 0 with no client)

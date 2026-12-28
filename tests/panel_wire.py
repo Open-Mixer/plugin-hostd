@@ -35,6 +35,7 @@ NO_PANEL_CLAP = os.environ.get("NO_PANEL_CLAP", os.path.join(FIXTURES, "fake_com
                                + "#org.omx-clap-host.test.compressor")
 WRAPPER = """#!/bin/sh
 # this tree's probe; describe reads this tree's clap table
+if [ "$2" = --scanner ]; then exec %(probe)s describe --scanner; fi
 if [ "$1" = describe ]; then shift; exec %(probe)s describe --table %(table)s "$@"; fi
 exec %(probe)s "$@"
 """

@@ -52,7 +52,11 @@ set a control at the start; it may be given more than once.
 print the options and end.
 .SH COMMANDS
 One on each line of the standard input. The controls are numbered as jalv numbers them: the control ports in their
-order, then the properties the plugin lets a host write, then the ones a host can only read.
+order, then the properties the plugin lets a host write, then the ones a host can only read, then the control ports the
+plugin marks notOnGUI. jalv leaves those last out; here they take the last numbers, so the numbers jalv gives stay.
+.B hidden
+prints them. A preset sets them; a set by name is refused when the worker does not serve hidden parameters, as
+omx-clap-host 0.45.2 does not.
 .TP
 .B help
 print the commands.
@@ -63,6 +67,12 @@ print the value of each control that can be set, and
 .TP
 .B monitors
 print the value of each control that can be read.
+.TP
+.B hidden
+print the value of each control port the plugin marks notOnGUI, inputs and outputs. They are in neither
+.B controls
+nor
+.BR monitors .
 .TP
 .B presets
 print the presets of the plugin.
@@ -94,6 +104,11 @@ a value a preset set, or one the plugin moved itself.
 .TP
 .BI #MON>\  index # symbol = value
 the value of an output.
+.TP
+.BI #HID>\  index # symbol = value
+the value of a port marked notOnGUI, whichever way it came: the answer to
+.BR hidden ,
+a value a preset set, or one the plugin moved itself. A front that draws the plugin leaves these lines out of its page.
 .TP
 .BI #PRS>\  uri\  ( label )
 a preset.

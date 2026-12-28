@@ -718,6 +718,7 @@
           "minimum": 0
         },
         "requested": {
+          "description": "the priority a measurement alone on its machine asks for (run --quiet-machine); one that says nothing of the machine takes no real-time class",
           "type": "integer",
           "minimum": 1
         },

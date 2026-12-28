@@ -26,6 +26,7 @@
  * single-file format does), no layout check, pools allowed, the worker answers the instance verbs. It is served by
  * tests/fake-host, given on the command line. */
 
+#include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -143,6 +144,32 @@ static void rejected_row(const format_t *f, const char *what)
     check(formats_count() == before, "a refused row leaves the table as it was");
 }
 
+/* lv2://host/a is a plugin's own uri: only a prefix written in front of one is taken off, and once */
+static void a_uri_whose_scheme_is_the_prefix_is_whole(void)
+{
+    static const char *const is[][2] = { { "lv2://host/a", "lv2://host/a" }, { "lv2:lv2://host/a", "lv2://host/a" },
+                                         { "lv2:urn:a", "urn:a" }, { "lv2:http://host/a", "http://host/a" }, { "urn:a", "urn:a" } };
+    const char *worker_uri;
+    size_t n;
+
+    for (n = 0; n < sizeof(is) / sizeof(is[0]); n++)
+    {
+        check(format_of_uri(is[n][0], &worker_uri) == format_by_name(PHD_FORMAT_LV2), "the uri is an LV2 plugin's");
+        check(!strcmp(worker_uri, is[n][1]), is[n][0]);
+    }
+}
+
+/* the answer carries the reason of the very refusal it is about, on one line whatever a file is called */
+static void a_refusal_keeps_its_reason_for_the_answer(void)
+{
+    int code = pin_refuse("urn:a", "odd\nname.so", "changed");
+
+    check(!strcmp(pins_why("urn:a", code), "odd name.so changed"), "the reason is one line");
+    check(!strcmp(pins_why("lv2:urn:a", code), "odd name.so changed"), "the plugin's other spelling has it too");
+    check(!*pins_why("urn:b", code), "another plugin has no reason of this one");
+    check(!*pins_why("urn:a", code - 1), "nor has another code");
+}
+
 /* the reason of an adapter refusal is the whole reply line after the error code: omx-clap-core names the features it
  * is missing after hosting.features.missing, and the reason is that line, never its first word. A line longer than the
  * buffer keeps the whole words that fit, never a word cut */
@@ -234,6 +261,59 @@ static int contains(char *text, const char *needle)
     return found;
 }
 
+/* the digest of the file at `path`, asked as the daemon asks it */
+static int digest(const char *path, char hex[PHD_SHA256_HEX_LEN + 1])
+{
+    int fd = open(path, O_RDONLY | O_CLOEXEC), rc = -1;
+    struct stat st;
+
+    if (fd >= 0 && fstat(fd, &st) == 0)
+        rc = pins_fd_digest(fd, &st, hex);
+    if (fd >= 0)
+        close(fd);
+    return rc;
+}
+
+/* a digest kept in a hold is given for the very file it was taken of and for no other: another file, a file renamed over it
+ * and one whose bytes were replaced in place are hashed */
+static void a_digest_kept_in_a_hold_is_of_that_file_as_it_was(const char *root)
+{
+    char one[PATH_MAX], two[PATH_MAX], hex[PHD_SHA256_HEX_LEN + 1], want[PHD_SHA256_HEX_LEN + 1];
+    struct stat before, now;
+    int tries;
+
+    snprintf(one, sizeof(one), "%s/kept.one", root);
+    snprintf(two, sizeof(two), "%s/kept.two", root);
+    write_file(one, "the first");
+    write_file(two, "the other");
+    pins_hold();
+    phd_sha256_hex("the first", 9, want);
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: a file has its own");
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: and the same when it is asked again");
+    phd_sha256_hex("the other", 9, want);
+    check(digest(two, hex) == 0 && !strcmp(hex, want), "kept digest: another file of that size has its own");
+    /* the same inode and size: only its change time tells, which a clock of whole ticks moves at the next one */
+    stat(one, &before);
+    for (tries = 0, now = before; tries < 1000 && now.st_ctim.tv_sec == before.st_ctim.tv_sec &&
+                                  now.st_ctim.tv_nsec == before.st_ctim.tv_nsec; tries++)
+    {
+        usleep(1000);
+        write_file(one, "the third");
+        stat(one, &now);
+    }
+    check(now.st_ino == before.st_ino && now.st_size == before.st_size, "kept digest: replaced in place, the same size");
+    phd_sha256_hex("the third", 9, want);
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: a file whose bytes were replaced is hashed again");
+    check(rename(two, one) == 0, "kept digest: another file is renamed over it");
+    phd_sha256_hex("the other", 9, want);
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: a file renamed over it has its own");
+    pins_release();
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: with no add being answered a file has its own, and none is kept");
+    check(digest(root, hex) == -1, "kept digest: what cannot be read has none");
+    unlink(one);
+    unlink(two);
+}
+
 int main(int argc, char **argv)
 {
     char root[PATH_MAX], plugin[PATH_MAX], uri[PATH_MAX + 16], store[PATH_MAX], files[PATH_MAX + 128], hex[PHD_SHA256_HEX_LEN + 1];
@@ -257,12 +337,15 @@ int main(int argc, char **argv)
 
     capabilities_are_required();
     the_refusal_reason_is_the_whole_line();
+    a_digest_kept_in_a_hold_is_of_that_file_as_it_was(root);
 
     index = formats_register(&f);
     check(index == formats_count() - 1 && index >= 2, "the third format joins the table");
     check(format_by_name("fake3") == index, "it is found by its name");
     check(format_of_uri(uri, NULL) == index, "its uri reaches it");
     check(format_of_uri("urn:some:lv2", NULL) == format_by_name(PHD_FORMAT_LV2), "a bare uri is still the fallback's");
+    a_uri_whose_scheme_is_the_prefix_is_whole();
+    a_refusal_keeps_its_reason_for_the_answer();
 
     conf_defaults(&conf);
     snprintf(conf.state_root, sizeof(conf.state_root), "%s", root);
@@ -291,7 +374,7 @@ int main(int argc, char **argv)
     snprintf(files, sizeof(files), "plugin.f3" PHD_PIN_DIGEST_SEPARATOR "%s", hex);
 
     /* add: no pin, no worker */
-    check_reply(sup_add(uri, 0, NULL, NULL), "resp -508", "an unpinned plugin of the new format is refused");
+    check_reply(sup_add(uri, 0, NULL, NULL), "resp -508 no pin", "an unpinned plugin of the new format is refused");
     check(pins_set(uri, files, layout, NULL, NULL) == SUCCESS, "pin: the pin of the new format's plugin is taken");
     check_reply(sup_add(uri, 0, NULL, NULL), "resp 0", "add: the pinned plugin is added");
     check(contains(sup_worker_list(), ":fake3:"), "the worker list names the new format");
@@ -301,7 +384,7 @@ int main(int argc, char **argv)
 
     /* pin: a changed file is refused by the rule of the table's row, with no worker for it */
     write_file(plugin, "third format, build two");
-    check_reply(sup_add(uri, 1, NULL, NULL), "resp -509", "pin: a changed file of the new format is refused");
+    check_reply(sup_add(uri, 1, NULL, NULL), "resp -509 plugin.f3 differs from its pin", "pin: a changed file of the new format is refused");
     write_file(plugin, "third format, build one");
     check_reply(sup_add(uri, 1, NULL, NULL), "resp 1", "pin: the file back, the add passes");
 

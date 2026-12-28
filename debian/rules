@@ -21,6 +21,11 @@ ifeq (,$(filter nocheck,$(DEB_BUILD_OPTIONS)))
 	$(MAKE) test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE=recorded
 endif
 
+# the sound server starts the daemon, from its next start on: an install starts nothing, and an upgrade leaves the running
+# daemon alone, for the plugins of a show would go silent with it (the session's unit is dh_installsystemduser's)
+override_dh_installsystemd:
+	dh_installsystemd --no-start --no-stop-on-upgrade
+
 # what is read, never run, has no execute bit under libexec, where dh_fixperms sets it on every file: the shell
 # protocol client (sourced), the store suite's modules (imported by tests/store_tests.py, the one script of them) and
 # the planner gates' table (lintian: executable-not-elf-or-script, which the build fails on)

@@ -41,6 +41,8 @@
  *                               plugin does in a callback
  *                               (once only when FAKE_CRASH_ONCE names a file: it is created by the crash)
  *   state_save <dir>            aborts before the reply while the file FAKE_SAVE_CRASH_FILE names exists (only in a worker that holds the instance the file names)
+ *   state_save, state_load, preset_load, preset_save    answered FAKE_STATE_MS later, as a plugin with a sample set does
+ *   show_external_ui <n>        answered FAKE_WINDOW_MS later, as a window that loads its pictures and its toolkit does
  *   state_save (FAKE_REFUSE_SAVE=<file>) while the file exists, the instance it names (every one when it names none) is
  *                               not saved, its earlier file left as it is, and the answer is
  *                               OMX_REPLY_HOST_STATE_SAVE_FAILED_RESP, the others saved, as omx-clap-host answers for a
@@ -118,8 +120,11 @@
  *                               "synth_full", OMX_REPLY_HOST_NO_NOTE_INPUT_RESP for any other; the fake
  *                               plays nothing (FAKE_LOG shows what it was sent)
  *   chain <chain> <n> ...       "resp 0" when it holds every <n>, -3 when not, -902 while the file FAKE_REFUSE_CHAIN
- *                               names exists, as an omx-clap-host that will not run them as one answers it; the fake
- *                               runs nothing in order (FAKE_LOG shows what it was sent)
+ *                               names exists, as an omx-clap-host that will not run them as one answers it; -902 too
+ *                               for an <n> that stands in another chain, as omx-clap-host answers it: the fake keeps
+ *                               which chain each instance stands in and who its head is (remove <head> ends the chain,
+ *                               remove <member> takes it out of its chain). It runs nothing in order (FAKE_LOG shows
+ *                               what it was sent)
  *   set_bpm, set_bpb, transport, transport_sync   exit with no answer while the file FAKE_DIE_ON_SETTINGS names exists;
  *                               else "resp 0", as mod-host answers them, -902 with FAKE_REFUSE_SETTINGS, as
  *                               omx-clap-host answers them; the fake keeps nothing of them
@@ -204,6 +209,8 @@ static char g_expect[MAX_INST][PHD_SHA256_HEX_LEN + 64];
 static int g_chain_expect[MAX_INST];
 
 static inst_t g_inst[MAX_INST];
+/* the chain each instance stands in, plus one: 0 when none; and whether it is the chain's head */
+static struct { int chain, head; } g_in_chain[MAX_INST];
 /* each instance's curve bindings (curve_bind): per display its kind and family and the role.index of each term */
 #define CURVE_DISPLAYS 4
 #define CURVE_TERMS    256
@@ -352,6 +359,110 @@ static int chain_holds(char **tok, int ntok, int instance)
         if (atoi(tok[k]) == instance)
             return 1;
     return 0;
+}
+
+/* whether a file holds a number, one of its words. PRE: none; no path or no file holds none. POST: 0 or 1. */
+static int file_names(const char *path, int number)
+{
+    FILE *f = path ? fopen(path, "r") : NULL;
+    int n, found = 0;
+
+    while (f && !found && fscanf(f, "%d", &n) == 1)
+        found = n == number;
+    if (f)
+        fclose(f);
+    return found;
+}
+
+/* whether a chain line names an instance that stands in another chain than the line's: omx-clap-host refuses it (-902) */
+static int chain_takes_from_another(char **tok, int ntok)
+{
+    int k;
+
+    for (k = 2; k < ntok; k++)
+        if (g_in_chain[atoi(tok[k])].chain && g_in_chain[atoi(tok[k])].chain != atoi(tok[1]) + 1)
+            return 1;
+    return 0;
+}
+
+/* whether a chain stands here, named as g_in_chain does: an add that expects one that does not is refused (-902) */
+static int chain_stands(int chain)
+{
+    int k;
+
+    for (k = 0; k < MAX_INST; k++)
+        if (g_in_chain[k].chain == chain && g_in_chain[k].head)
+            return 1;
+    return 0;
+}
+
+/* the client a chain's members have their ports on (chain_ports), "" for a chain with none; the declaration stands while
+ * the worker runs, as omx-clap-host's does */
+#define MAX_PORT_CHAINS 64
+static struct { int chain; char client[64]; } g_port_chain[MAX_PORT_CHAINS];
+static int g_nport_chain;
+
+/* the client of a chain declared with chain_ports, or NULL; chain is its number.
+ * PRE: none. POST: nothing changed. */
+static char *chain_ports_client(int chain)
+{
+    int k;
+
+    for (k = 0; k < g_nport_chain; k++)
+        if (g_port_chain[k].chain == chain)
+            return g_port_chain[k].client;
+    return NULL;
+}
+
+/* chain_ports <chain> member <client>: 1 when it is taken, 0 when it is refused (-902): a name no client can have, a chain
+ * that runs in its head's client, another name while the chain has members.
+ * PRE: tok has 4 words. POST: when taken, the chain's client is the name. */
+static int chain_ports_set(char **tok)
+{
+    char *client = chain_ports_client(atoi(tok[1]));
+    int k, members = 0;
+
+    for (k = 0; k < MAX_INST; k++)
+        members += g_in_chain[k].chain == atoi(tok[1]) + 1;
+    if (strcmp(tok[2], "member") || !tok[3][0] || strchr(tok[3], ':') || strlen(tok[3]) >= sizeof(g_port_chain[0].client))
+        return 0;
+    if (members && (!client || strcmp(client, tok[3])))
+        return 0;
+    if (!client && g_nport_chain == MAX_PORT_CHAINS)
+        return 0;
+    if (!client)
+    {
+        g_port_chain[g_nport_chain].chain = atoi(tok[1]);
+        client = g_port_chain[g_nport_chain++].client;
+    }
+    snprintf(client, sizeof(g_port_chain[0].client), "%s", tok[3]);
+    return 1;
+}
+
+/* a chain line that is taken: its members stand in the chain, the first at its head, and the ones it leaves out are alone */
+static void chain_set(char **tok, int ntok)
+{
+    int k;
+
+    for (k = 0; k < MAX_INST; k++)
+        if (g_in_chain[k].chain == atoi(tok[1]) + 1)
+            g_in_chain[k].chain = g_in_chain[k].head = 0;
+    for (k = 2; k < ntok; k++)
+    {
+        g_in_chain[atoi(tok[k])].chain = atoi(tok[1]) + 1;
+        g_in_chain[atoi(tok[k])].head = k == 2;
+    }
+}
+
+/* an instance that is removed leaves its chain; with the head the chain ends, and each of the others is alone again */
+static void chain_leave(int instance)
+{
+    int k, chain = g_in_chain[instance].chain;
+
+    for (k = 0; k < MAX_INST && g_in_chain[instance].head; k++)
+        if (k != instance && g_in_chain[k].chain == chain)
+            g_in_chain[k].chain = 0;
+    g_in_chain[instance].chain = g_in_chain[instance].head = 0;
 }
 
 /* the hosting code omx-clap-host's LV2 adapter refuses a plugin with, by a word in its uri: "" for a refusal that
@@ -566,6 +677,11 @@ static void receive(msg_t *msg)
     }
     n = ntok > 1 ? atoi(tok[1]) : -1;
 
+    if ((verb_is(verb, STATE_SAVE) || verb_is(verb, STATE_LOAD) || verb_is(verb, EFFECT_PRESET_LOAD) ||
+         verb_is(verb, EFFECT_PRESET_SAVE)) && getenv("FAKE_STATE_MS"))
+        usleep((useconds_t)atol(getenv("FAKE_STATE_MS")) * 1000);
+    if (verb_is(verb, PHD_VERB_SHOW_EXTERNAL_UI) && getenv("FAKE_WINDOW_MS"))
+        usleep((useconds_t)atol(getenv("FAKE_WINDOW_MS")) * 1000);
     if (verb_is(verb, OMX_VERB_PIN_EXPECT) && getenv("FAKE_NO_PIN_EXPECT"))
         answer(fd, "resp -902");
     else if (verb_is(verb, OMX_VERB_PIN_EXPECT) && getenv("FAKE_PIN_EXPECT_HANG"))
@@ -582,6 +698,9 @@ static void receive(msg_t *msg)
         g_chain_expect[n] = atoi(tok[2]) + 1;
         answer(fd, "resp 0");
     }
+    /* FAKE_NO_CHAIN_PORTS: a host older than the verb */
+    else if (!strcmp(verb, OMX_VERB_CHAIN_PORTS))
+        answer(fd, !getenv("FAKE_NO_CHAIN_PORTS") && ntok == 4 && chain_ports_set(tok) ? "resp 0" : "resp -902");
     else if (verb_is(verb, OMX_VERB_PIN_LAYOUT) && getenv("FAKE_NO_PIN_LAYOUT"))
         answer(fd, "resp -902");
     else if (verb_is(verb, OMX_VERB_PIN_LAYOUT) && ntok == 2 && n >= 0 && n < MAX_INST && g_inst[n].exists)
@@ -640,11 +759,17 @@ static void receive(msg_t *msg)
         }
         else if (id < 0 || id >= MAX_INST || g_inst[id].exists)
             answer(fd, "resp -2");
+        /* FAKE_REFUSE_PORT_MEMBER=<file>: the instances it names are refused as members of a chain_ports chain */
+        else if (expected && chain_ports_client(expected - 1) && file_names(getenv("FAKE_REFUSE_PORT_MEMBER"), id))
+            answer(fd, "resp -902");
+        else if (expected && !chain_ports_client(expected - 1) && !chain_stands(expected))
+            answer(fd, "resp -902");
         else
         {
             load_plugin(tok[1]);
             memset(&g_inst[id], 0, sizeof(inst_t));
             g_inst[id].exists = 1;
+            g_in_chain[id].chain = expected;
             g_expect[id][0] = '\0';
             g_inst[id].nostate = strstr(tok[1], "nostate") != NULL;
             snprintf(g_inst[id].uri, sizeof(g_inst[id].uri), "%s", tok[1]);
@@ -707,9 +832,15 @@ static void receive(msg_t *msg)
         else if (n >= 0 && n < MAX_INST)
             memset(g_curve[n], 0, sizeof(g_curve[n]));
         if (n == -1)
+        {
             memset(g_inst, 0, sizeof(g_inst));
+            memset(g_in_chain, 0, sizeof(g_in_chain));
+        }
         else if (n >= 0 && n < MAX_INST && g_inst[n].exists)
+        {
             g_inst[n].exists = 0;
+            chain_leave(n);
+        }
         else
         {
             answer(fd, "resp -3");
@@ -736,7 +867,15 @@ static void receive(msg_t *msg)
 
         for (k = 2; k < ntok; k++)
             held &= atoi(tok[k]) >= 0 && atoi(tok[k]) < MAX_INST && g_inst[atoi(tok[k])].exists;
-        answer(fd, held ? "resp 0" : "resp -3");
+        if (!held)
+            answer(fd, "resp -3");
+        else if (chain_ports_client(atoi(tok[1])) || chain_takes_from_another(tok, ntok))
+            answer(fd, "resp -902");
+        else
+        {
+            chain_set(tok, ntok);
+            answer(fd, "resp 0");
+        }
     }
     else if (verb_is(verb, EFFECT_SET_BPM) || verb_is(verb, EFFECT_SET_BPB) || verb_is(verb, TRANSPORT) ||
              verb_is(verb, TRANSPORT_SYNC))
@@ -1252,7 +1391,7 @@ int main(int argc, char **argv)
         if (opt == 'C')
         {
             /* omx-clap-host's words, and with FAKE_CHAIN_MEMBERS=<n> the most members of a chain, chain_members=<n> */
-            printf("chain_expect\nmono_in_stereo\nmixed_width\n");
+            printf("chain_expect\nmono_in_stereo\nmixed_width\n%s", getenv("FAKE_NO_CHAIN_PORTS") ? "" : "member_ports\n");
             if (getenv("FAKE_CHAIN_MEMBERS"))
                 printf("chain_members=%s\n", getenv("FAKE_CHAIN_MEMBERS"));
             return 0;
@@ -1286,8 +1425,8 @@ int main(int argc, char **argv)
             printf("%s\n", pin);
             return 0;
         }
-    /* the ports a daemon hands a worker were free when it picked them, not when the worker binds: a worker that
-     * finds one taken exits before it listens. FAKE_BIND_FAIL_ONCE=<file> is that, once; FAKE_BIND_FAIL_ALWAYS, always */
+    /* the daemon holds a worker's ports against whoever asks for any port, not against a program that is told the number: a
+     * worker that finds one taken exits before it listens. FAKE_BIND_FAIL_ONCE=<file> is that, once; FAKE_BIND_FAIL_ALWAYS, always */
     if (getenv("FAKE_BIND_FAIL_ALWAYS"))
         return EXIT_FAILURE;
     if (getenv("FAKE_BIND_FAIL_ONCE") && access(getenv("FAKE_BIND_FAIL_ONCE"), F_OK) != 0)

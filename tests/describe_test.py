@@ -399,6 +399,51 @@ def main():
         r = describe("lv2:urn:example:missing", extra=["--child", child])
         check(r.returncode == 3 and "made no dump" in r.stderr and not r.stdout,
               "a child that fails: exit 3, no descriptor (%d: %s)" % (r.returncode, r.stderr.strip()))
+        # which scanner wrote it (omx-contract docs/descriptors.md, scan): the two words the child's --json states for a
+        # directory without a plugin, never a word of the prober's. A child that names none gives a descriptor without them
+        recorded = json.load(open(os.path.join(FIELDS, "lv2-compressor.json")))
+
+        def named(name, answer):
+            """a child that dumps the compressor and answers --json with that; it wants an empty directory there"""
+            path = scratch(tmp, name, "#!/bin/sh\nif [ \"$1\" = --json ]; then [ -d \"$2\" ] && [ -z \"$(ls -A \"$2\")\" ] || "
+                           "exit 9; echo \"$2\" >>'%s'; printf '%%s' '%s'; exit 0; fi\ncat '%s'\n"
+                           % (os.path.join(tmp, "asked"), answer, os.path.join(FIELDS, "lv2-compressor.tsv")))
+            os.chmod(path, stat.S_IRWXU)
+            return path
+
+        def scanner(child):
+            return subprocess.run([PROBE, "describe", "--child", child, "--scanner"], capture_output=True, text=True, timeout=60)
+
+        scratch(tmp, "asked", "")
+        words = {"scanner": "omx-clap-scan", "version": "9.9.9 \"x\""}
+        child_named = named("omx-clap-scan-named", json.dumps(dict(words, files=[])))
+        r = describe(CASES["lv2-compressor"], extra=["--child", child_named])
+        doc = json.loads(r.stdout or "null")
+        check(r.returncode == 0 and doc == dict(recorded, scan=words),
+              "the descriptor names the scanner that made it, and is the recorded one else (%d: %s)" % (r.returncode, r.stderr.strip()))
+        errors = [e.message for e in validator.iter_errors(doc)]
+        check(errors == [], "it validates against the schema: %s" % errors[:2])
+        r = scanner(child_named)
+        check(r.returncode == 0 and json.loads(r.stdout or "null") == words, "--scanner prints the same two words (%d: %s%s)"
+              % (r.returncode, r.stdout, r.stderr.strip()))
+        r = describe(CASES["lv2-compressor"], extra=["--child", child_named, "--pages"])
+        check(r.returncode == 0 and '"scan"' not in r.stdout, "--pages writes no descriptor and names no scanner (%d)" % r.returncode)
+        r = describe(CASES["lv2-compressor"], os.path.join(FIELDS, "lv2-compressor.tsv"), extra=["--child", child_named])
+        check(r.returncode == 0 and json.loads(r.stdout or "null") == recorded,
+              "a dump out of a file names no scanner: no child made it (%d)" % r.returncode)
+        for what, answer in (("says nothing", ""), ("is cut short", '{"scanner":"omx-clap-scan","ver'),
+                             ("has no version", '{"scanner":"omx-clap-scan","files":[]}'),
+                             ("has an empty version", '{"scanner":"omx-clap-scan","version":"","files":[]}'),
+                             ("states a number", '{"scanner":"omx-clap-scan","version":45,"files":[]}')):
+            quiet = named("omx-clap-scan-quiet", answer)
+            r = describe(CASES["lv2-compressor"], extra=["--child", quiet])
+            check(r.returncode == 0 and json.loads(r.stdout or "null") == recorded,
+                  "a child whose preamble %s: a descriptor that names no scanner (%d: %s)" % (what, r.returncode, r.stderr.strip()))
+            r = scanner(quiet)
+            check(r.returncode == 3 and not r.stdout and "which scanner" in r.stderr,
+                  "and --scanner prints nothing, exit 3 (%d: %s)" % (r.returncode, r.stderr.strip()))
+        asked = open(os.path.join(tmp, "asked")).read().split()
+        check(len(asked) == 12 and not any(os.path.exists(a) for a in asked), "every directory it was asked with is gone: %s" % asked)
         # a dump past 4 MiB is read whole: LSP Multi-Sampler x48's is 4.7 MB (13 068 parameters), and the runner kept the
         # first 4 MiB of it and dropped the rest unsaid, so describe refused a parameter cut in half ("param:11644 is a
         # travel that states no minimum"). Rows the table drops (rdf:type ev:Event) pad the recorded dump past 4 MiB

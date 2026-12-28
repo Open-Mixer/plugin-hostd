@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # plugin-hostd against workers that are not plugin hosts (tests/fake-host). No jack, no plugin: the daemon's own
 # behaviour, over the wire, the way a controller sees it. tests/jack_e2e.sh runs the real workers.
-import errno, json, os, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, time
+import ctypes, errno, json, os, random, re, resource, shutil, signal, socket, struct, subprocess, sys, tempfile, time, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
@@ -52,14 +52,28 @@ def open_files(pid):
     return out
 
 
+def ptrace_errno():
+    """the errno of this process's own ptrace(PTRACE_PEEKUSER) of its untraced self, under no filter of the daemon: ESRCH
+    on a real kernel"""
+    import ctypes
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.ptrace.argtypes = [ctypes.c_long, ctypes.c_long, ctypes.c_void_p, ctypes.c_void_p]
+    libc.ptrace.restype = ctypes.c_long
+    return ctypes.get_errno() if libc.ptrace(3, os.getpid(), None, None) == -1 else 0
+
+
 @test
 def a_worker_gets_no_new_privileges_no_daemon_descriptor_and_no_debugging_syscalls():
     """the least privilege a worker runs plugin code under (docs/threat-model.md): no_new_privs set before the exec, no
     descriptor of the daemon's past stdin, stdout and stderr (the command socket, a controller's, another worker's), and
     a seccomp filter that answers EPERM to ptrace, process_vm_readv/writev, mount, kexec, module loading and the like;
-    nothing a JACK client's real-time audio needs"""
-    d = daemon()
+    nothing a JACK client's real-time audio needs. The daemon's own sockets are close-on-exec; the pipe it inherited here
+    from what started it is not, and only the close before the exec keeps it from a worker"""
+    held, given = os.pipe()
+    d = daemon(pass_fds=(given,))
     try:
+        inherited = os.readlink("/proc/self/fd/%d" % given)
+        check(inherited in open_files(d.proc.pid).values(), "the daemon holds the pipe it was given: %s" % inherited)
         d.expect("add clap:/x.clap#first 0", "resp 0")
         d.expect("add clap:/x.clap#second 1", "resp 1")
         daemon_files = set(v for v in open_files(d.proc.pid).values() if v.startswith(("socket:", "pipe:", "anon_inode:")))
@@ -75,18 +89,24 @@ def a_worker_gets_no_new_privileges_no_daemon_descriptor_and_no_debugging_syscal
             # what the worker inherits is stdin, stdout and stderr; everything else it opened itself after the exec
             check(mine.get(1) == mine.get(2) and "/" in mine.get(1, ""), "%s writes its log on 1 and 2: %s" % (k, mine))
             check(mine.get(0) == "/dev/null", "%s reads nothing on stdin, not the daemon's: %s" % (k, mine.get(0)))
+        # an emulated kernel (qemu-user) never passes ptrace on, so no filter of ours can be seen there
+        if ptrace_errno() == errno.ENOSYS:
+            raise harness.Skip("this kernel serves no ptrace (emulated), so the filter's answer cannot be seen; the rest held")
         # the filter answers, it does not kill: a ptrace of the worker's own (untraced) self is ESRCH without it
         d.expect("param_get 0 ptrace", "resp 0 %d" % errno.EPERM)
         d.expect("param_get 1 ptrace", "resp 0 %d" % errno.EPERM)
         check(len(d.workers()) == 2, "both workers live on: %s" % d.workers())
     finally:
         d.close()
+        os.close(held)
+        os.close(given)
 
 
 def worker_answers(lines):
     """what a fake worker, built on the protocol library, answers each line on its own socket, no daemon between"""
     import socket
-    port, _ = harness.port_pair()
+    held = harness.hold_port()
+    port = held.getsockname()[1]
     w = subprocess.Popen([FAKE, "-n", "-p", str(port)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         c = None
@@ -111,6 +131,7 @@ def worker_answers(lines):
         c.close()
         return out
     finally:
+        held.close()
         w.kill()
         w.wait()
 
@@ -634,6 +655,124 @@ def sigkill_of_the_daemon_takes_the_workers_with_it():
         wait_for(lambda: not alive(pid), "the orphaned worker to exit (PR_SET_PDEATHSIG)", 5)
     finally:
         d.close()
+
+
+def one_server(name):
+    """the environment of the daemons of one sound server, a server of this test's own"""
+    return harness.private_server({}, "plugin-hostd-%s-%d" % (name, os.getpid()))
+
+
+@test
+def a_second_daemon_on_a_sound_server_does_not_start_and_names_the_first():
+    """it stops with a status of its own before it reads a setting or makes a directory, and says the process and the
+    port of the daemon that has the server; the first one goes on"""
+    env = one_server("held")
+    d = daemon(env=env)
+    never = os.path.join(d.tmp, "a-second-daemons")
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        rc, out = start_refused({"descriptor_dir": never}, env=env)
+        check(rc == 75, "the second daemon ends with 75: %r %r" % (rc, out))
+        check("process %d, command port %d." % (d.proc.pid, d.cmd_port) in out, "it names the first one: %r" % out)
+        check(harness.READY_LINE not in out and not os.path.exists(never), "it opened nothing: %r" % out)
+        check(d.holder(0)[1]["state"] == "up", "the first has its worker: %s" % d.workers())
+    finally:
+        d.close()
+
+
+@test
+def two_sound_servers_have_a_daemon_each():
+    a = daemon(env=one_server("one"))
+    b = None
+    try:
+        b = daemon(env=one_server("other"))
+        for d in (a, b):
+            d.expect("add fake:a 0", "resp 0")
+    finally:
+        a.close()
+        if b:
+            b.close()
+
+
+@test
+def a_killed_daemon_leaves_its_sound_server_free_at_once():
+    """with two workers up: the claim is the daemon's alone, so the next one starts at once, whatever still runs of the
+    first"""
+    env = one_server("killed")
+    d = daemon(env=env)
+    n = None
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        d.expect("add fake:b 1", "resp 1")
+        for w in d.workers().values():
+            os.kill(w["pid"], signal.SIGSTOP)
+        d.proc.kill()
+        d.proc.wait()
+        n = daemon(env=env)
+        n.expect("add fake:a 0", "resp 0")
+    finally:
+        d.close()
+        if n:
+            n.close()
+
+
+def port_open(port):
+    try:
+        socket.create_connection(("127.0.0.1", port), 1).close()
+        return True
+    except OSError:
+        return False
+
+
+@test
+def a_daemon_started_while_the_one_before_it_ends_waits_for_it():
+    """the first closes its ports, then gives a worker that does not leave its two seconds: whoever saw the ports close starts
+    the next one meanwhile, and that one has the server when the first is gone, instead of being refused"""
+    env = one_server("ending")
+    d = daemon(env=env)
+    n = None
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        os.kill(d.holder(0)[1]["pid"], signal.SIGSTOP)
+        d.proc.terminate()
+        wait_for(lambda: not port_open(d.cmd_port), "the first to close its port", 5)
+        check(d.proc.poll() is None, "the first is still ending its worker")
+        n = daemon(env=env)
+        check(d.proc.poll() is not None, "the next one started after the end of the first")
+        n.expect("add fake:a 0", "resp 0")
+    finally:
+        d.close()
+        if n:
+            n.close()
+
+
+@test
+def a_test_daemon_whose_test_names_no_sound_server_does_not_start():
+    """so no test runs its daemon on the server of whoever started it, beside the daemon there"""
+    rc, out = start_refused({}, env={"PLUGIN_HOSTD_TEST_SERVER": None})
+    check(rc == 1 and "PLUGIN_HOSTD_TEST_SERVER" in out, "it says what is missing: %r %r" % (rc, out))
+
+
+@test
+def a_test_that_is_killed_leaves_no_daemon_and_no_worker():
+    code = """import signal, sys, harness
+d = harness.Daemon(sys.argv[1], sys.argv[2])
+d.expect("add fake:a 0", "resp 0")
+print(d.proc.pid, list(d.workers().values())[0]["pid"], d.tmp, flush=True)
+signal.pause()"""
+    p = subprocess.Popen([sys.executable, "-c", code, EXE, FAKE], cwd=os.path.dirname(os.path.abspath(__file__)),
+                         env=harness.private_server(dict(os.environ, PYTHONPATH=os.path.dirname(os.path.abspath(__file__)))),
+                         stdout=subprocess.PIPE, text=True)
+    pid, worker, tmp = p.stdout.readline().split()
+    p.kill()
+    p.wait()
+    try:
+        wait_for(lambda: not alive(int(pid)), "the daemon to end with its test", 5)
+        wait_for(lambda: not alive(int(worker)), "the worker to end with the daemon", 5)
+    finally:
+        if alive(int(pid)):
+            os.kill(int(pid), signal.SIGKILL)
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 WAITID_COUNT = os.path.abspath(os.environ.get("WAITID_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "waitid-count.so")))
@@ -1985,6 +2124,21 @@ def dial(d, port):
     return socket.create_connection(("127.0.0.1", port), timeout=10)
 
 
+def wait_taken(d, port, s):
+    """Waits until the daemon holds its end of `s`: before that a connection waits in the kernel, and one closed there has
+    no user any more, so accept refuses it and nothing behind accept sees it.
+    PRE: s is connected to `port` of the daemon and open.
+    POST: a descriptor of the daemon is its end of s, else a failure."""
+    assert s.getpeername()[1] == port
+    mine = s.getsockname()[1]
+    def taken():
+        """whether the daemon's end of s has an inode and the daemon a descriptor of it"""
+        _, inode = harness.server_ends(port).get(mine, (0, 0))
+        return inode and "socket:[%d]" % inode in open_files(d.proc.pid).values()
+    wait_for(taken, "the daemon to take the connection from port %d" % mine)
+    assert s.fileno() >= 0
+
+
 def killed_and_told(d, inst):
     """the worker of `inst` is killed; the controller reads on its feedback port that the instance is back"""
     mark = d.mark()
@@ -2016,8 +2170,8 @@ def a_worker_that_dies_with_no_controller_connected_comes_back():
 
 @test
 def a_connection_opened_and_closed_on_the_feedback_port_is_not_the_next_controllers():
-    """something looks whether the feedback port is open and goes, with a controller connected and with none: the next
-    controller still gets its events"""
+    """something looks whether the feedback port is open and goes, with a controller connected and with none, before the
+    daemon has taken its connection and while it waits behind another's: the next controller still gets its events"""
     d = daemon()
     try:
         d.expect("add fake:a 0", "resp 0")
@@ -2031,14 +2185,25 @@ def a_connection_opened_and_closed_on_the_feedback_port_is_not_the_next_controll
         d.reconnect()
         d.expect("param_set 0 gain 0.3000", "resp 0")
         killed_and_told(d, 0)
+        # two connections before one client: it gets the first, and the second waits in the daemon for the next controller
+        hang_up(d)
+        first, second = dial(d, d.fb_port), dial(d, d.fb_port)
+        client = dial(d, d.cmd_port)
+        client.sendall(b"worker_list\0")
+        wait_taken(d, d.fb_port, second)
+        for s in (second, first, client):
+            s.close()
+        d.reconnect()
+        d.expect("param_set 0 gain 0.4000", "resp 0")
+        killed_and_told(d, 0)
     finally:
         d.close()
 
 
 @test
 def a_client_that_leaves_without_a_feedback_connection_keeps_no_later_controller_waiting():
-    """a client sends a command, never opens the feedback port and goes: the next controller is answered and gets its
-    events"""
+    """a client sends a command, never opens the feedback port and goes, before the daemon has taken its connection or
+    while the daemon waits for its feedback connection: the next controller is answered and gets its events"""
     d = daemon()
     try:
         d.expect("add fake:a 0", "resp 0")
@@ -2048,6 +2213,14 @@ def a_client_that_leaves_without_a_feedback_connection_keeps_no_later_controller
         s.close()
         d.reconnect()
         d.expect("param_set 0 gain 0.2000", "resp 0")
+        killed_and_told(d, 0)
+        hang_up(d)
+        s = dial(d, d.cmd_port)
+        s.sendall(b"worker_list\0")
+        wait_taken(d, d.cmd_port, s)
+        s.close()
+        d.reconnect()
+        d.expect("param_set 0 gain 0.3000", "resp 0")
         killed_and_told(d, 0)
     finally:
         d.close()
@@ -2350,6 +2523,125 @@ def an_lv2_instance_answers_remote_pages_from_the_groups_of_its_bundle_and_param
         d.close()
         if os.path.exists(log):
             os.unlink(log)
+
+
+TTL_HEADS = "@prefix lv2: <http://lv2plug.in/ns/lv2core#> .\n@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n"
+STRAY = "<urn:t:other> rdfs:seeAlso <http://x.org/>> .\n"
+
+
+def one_port_bundle(top, data, manifest_ends="", data_ends=""):
+    """x.lv2 in `top`: one plugin with the port `g`, whose data file the manifest names `data`; the texts end as told."""
+    path = os.path.join(top, "x.lv2")
+    os.mkdir(path)
+    open(os.path.join(path, "x.so"), "w").close()
+    with open(os.path.join(path, "manifest.ttl"), "w") as f:
+        f.write(TTL_HEADS + "<urn:t:p> a lv2:Plugin ; lv2:binary <x.so> ; rdfs:seeAlso <%s> .\n" % data + manifest_ends)
+    with open(os.path.join(path, urllib.parse.unquote(data)), "w") as f:
+        f.write(TTL_HEADS + "<urn:t:p> lv2:port [ a lv2:InputPort , lv2:ControlPort ; lv2:index 0 ; lv2:symbol \"g\" ; lv2:name \"G\" ;\n"
+                "  lv2:minimum 0.0 ; lv2:maximum 2.0 ; lv2:default 0.5 ] .\n" + data_ends)
+
+
+def an_lv2_port_is_answered(**bundle):
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as top:
+        one_port_bundle(top, **bundle)
+        d = daemon(conf={"lv2_path": top})
+        try:
+            d.expect("add lv2:urn:t:p 0", "resp 0")
+            d.expect("param_info 0 g", 'resp 0 "none" linear 0 2 0.5 0 g')
+            d.expect("remote_page_get 0 0", 'resp 0 0 "" "Controls" g - - - - - - -')
+        finally:
+            d.close()
+
+
+@test
+def a_closing_bracket_too_many_in_a_bundle_s_manifest_leaves_the_daemon_answering():
+    an_lv2_port_is_answered(data="x.ttl", manifest_ends=STRAY)
+
+
+@test
+def a_closing_bracket_too_many_in_a_bundle_s_data_file_leaves_the_daemon_answering():
+    an_lv2_port_is_answered(data="x.ttl", data_ends=STRAY)
+
+
+@test
+def the_ports_of_a_bundle_are_read_from_a_data_file_with_a_space_in_its_name():
+    an_lv2_port_is_answered(data="my%20plugin.ttl")
+
+
+PORT = ("<%s> lv2:port [ a lv2:InputPort , lv2:ControlPort ; lv2:index 0 ; lv2:symbol \"g\" ; lv2:name \"G\" ;\n"
+        "  lv2:minimum 0.0 ; lv2:maximum %s ; lv2:default 0.5 ] .\n")
+
+
+def two_plugin_bundle(top):
+    """two.lv2 in `top` with the plugins urn:t:p and urn:t:q; p's port `g` ends at 2.0 and stands in p.ttl, which a question
+    reads, q's at 5.0 in q.ttl. Answers the bundle."""
+    path = os.path.join(top, "two.lv2")
+    os.mkdir(path)
+    write(os.path.join(path, "x.so"), b"")
+    write(os.path.join(path, "manifest.ttl"), (TTL_HEADS + "".join(
+        "<urn:t:%s> a lv2:Plugin ; lv2:binary <x.so> ; rdfs:seeAlso <%s.ttl> .\n" % (n, n) for n in "pq")).encode())
+    for n, most in (("p", "2.0"), ("q", "5.0")):
+        write(os.path.join(path, n + ".ttl"), (TTL_HEADS + PORT % ("urn:t:" + n, most)).encode())
+    return path
+
+
+@test
+def an_lv2_plugin_s_description_is_read_once_for_all_that_is_asked_of_it():
+    """a controller asks for the pages, each page and each control after an add, hundreds of questions for a large
+    plugin; the daemon's one loop read the whole bundle for each of them, 80 s for a multiband compressor"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as top:
+        two_plugin_bundle(top)
+        count = os.path.join(top, "opens.log")
+        d = daemon(conf={"lv2_path": top}, env={"LD_PRELOAD": OPEN_COUNT, "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": top})
+        try:
+            d.expect("add lv2:urn:t:p 0", "resp 0")
+            d.expect("param_info 0 g", 'resp 0 "none" linear 0 2 0.5 0 g')
+            since = os.path.getsize(count)
+            for _ in range(5):
+                d.expect("remote_pages 0", "resp 1")
+                d.expect("remote_page_get 0 0", 'resp 0 0 "" "Controls" g - - - - - - -')
+                d.expect("param_info 0 g", 'resp 0 "none" linear 0 2 0.5 0 g')
+                d.expect("property_list 0", "resp 0")
+            with open(count) as f:
+                f.seek(since)
+                read = [l for l in f.read().splitlines() if l.startswith("%d " % d.proc.pid) and l.endswith("/p.ttl")]
+            check(not read, "20 more questions read the plugin's data file %d times" % len(read))
+        finally:
+            d.close()
+
+
+@test
+def a_changed_data_file_of_a_bundle_and_another_plugin_of_it_are_answered_from_their_own_text():
+    """the description the daemon keeps is the plugin's own and the one its files hold now: replaced, written over, gone
+    and there again, and with the other plugin of the bundle asked in between"""
+    with tempfile.TemporaryDirectory(dir=os.environ.get("TMPDIR")) as top:
+        data = os.path.join(two_plugin_bundle(top), "p.ttl")
+        d = daemon(conf={"lv2_path": top})
+
+        def most(n, value):
+            d.expect("param_info %d g" % n, 'resp 0 "none" linear 0 %s 0.5 0 g' % value)
+        try:
+            d.expect("add lv2:urn:t:p 0", "resp 0")
+            d.expect("add lv2:urn:t:q 1", "resp 1")
+            for _ in range(2):
+                most(0, "2")
+                most(1, "5")
+            most(0, "2")
+            write(data + ".new", (TTL_HEADS + PORT % ("urn:t:p", "3.0")).encode())
+            os.replace(data + ".new", data)
+            most(0, "3")
+            time.sleep(0.05)
+            with open(data, "r+") as f:
+                f.write(TTL_HEADS + PORT % ("urn:t:p", "4.0"))
+            most(0, "4")
+            os.rename(data, data + ".away")
+            d.expect("remote_pages 0", "resp 0")
+            os.rename(data + ".away", data)
+            most(0, "4")
+        finally:
+            d.close()
 
 
 @test
@@ -3287,9 +3579,69 @@ def an_add_waits_add_timeout_ms_for_a_slow_instantiation_where_other_commands_wa
         check(not [l for l in d.log().splitlines() if "did not answer 'add" in l],
               "neither the add nor its replay was stopped: %s" % d.log()[-400:])
         r = d.send("param_set 0 wedge 1")
-        check(r == resp("VERB_DROPPED"), "any other command still waits rpc_timeout_ms: " + r)
+        check(r == resp("VERB_DROPPED"), "a param_set that is not answered is dropped: " + r)
+        waited = re.search(r"did not answer 'param_set 0 wedge 1' in (\d+) ms", d.log())
+        check(waited and 300 <= int(waited.group(1)) < 3000, "it waited rpc_timeout_ms, not as long as an add: %s" % d.log()[-400:])
         r = d.send("add fake:slow_add_4000 1")
         check(r == "resp -102", "an add slower than add_timeout_ms is stopped: " + r)
+    finally:
+        d.close()
+
+
+@test
+def a_slow_state_or_preset_waits_as_an_add_does_and_does_not_cost_the_worker():
+    """a plugin whose state or preset takes longer than rpc_timeout_ms to load or to save (Dexed after a cartridge, a
+    sample set) keeps its worker: the preset_load of a controller, the daemon's own checkpoint and the state_load of a
+    replay each wait add_timeout_ms. One slower than add_timeout_ms is stopped, and the log names the command"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000, "checkpoint_ms": 200}, env={"FAKE_STATE_MS": "900"})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        k, w = d.wait_up(0)
+        r = d.send("preset_load 0 fake:slow_bank")
+        check(r == "resp 0", "the preset is loaded: " + r)
+        d.expect("param_set 0 gain 0.7500", "resp 0")
+        saved = os.path.join(d.tmp, "slow_state")
+        r = d.send("state_save " + saved)
+        check(r == "resp 0", "the state is saved: " + r)
+        d.send("preset_save 0 slow %s slow.ttl" % d.tmp)
+        check("did not answer" not in d.log(), "the preset is saved, or refused by the worker, never cut: %s" % d.log()[-400:])
+        wait_for(lambda: os.path.exists(os.path.join(d.tmp, "plugin-hostd", str(d.proc.pid), "ckpt", "effect_0.fakestate")),
+                 "the daemon's own checkpoint")
+        check(alive(w["pid"]), "the worker is the one that was started: %s" % d.log()[-400:])
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        d.expect("param_get 0 gain", "resp 0 0.7500")
+        check("did not answer" not in d.log(), "no worker was stopped for a slow state: %s" % d.log()[-400:])
+    finally:
+        d.close()
+    # far slower than add_timeout_ms: a daemon the machine kept waiting takes a reply that is there when it wakes, and rightly
+    d = daemon(conf={"rpc_timeout_ms": 200, "add_timeout_ms": 500}, env={"FAKE_STATE_MS": "60000"})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        r = d.send("preset_load 0 fake:slow_bank")
+        check(r == resp("VERB_DROPPED"), "a preset slower than add_timeout_ms is stopped: " + r)
+        check("did not answer 'preset_load 0 fake:slow_bank'" in d.log(), "the log names the command: %s" % d.log()[-400:])
+    finally:
+        d.close()
+
+
+@test
+def a_slow_window_waits_as_an_add_does_and_does_not_cost_the_worker():
+    """a plugin whose window takes longer than rpc_timeout_ms to open (its pictures, its fonts, a toolkit started for the
+    first time) keeps its worker, and so does one whose window a replay opens again"""
+    d = daemon(conf={"rpc_timeout_ms": 300, "add_timeout_ms": 3000}, env=dict(DISPLAY_ENV, FAKE_WINDOW_MS="900"))
+    try:
+        d.expect("add clap:fake#a 0", "resp 0")
+        k, w = d.wait_up(0)
+        r = d.send("show_external_ui 0")
+        check(r == "resp 0", "the window is open: " + r)
+        check(alive(w["pid"]), "the worker is the one that was started: %s" % d.log()[-400:])
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        d.expect("param_set 0 gain 0.7500", "resp 0")
+        check("did not answer" not in d.log(), "no worker was stopped for a slow window: %s" % d.log()[-400:])
     finally:
         d.close()
 
@@ -3654,7 +4006,7 @@ def a_pin_whose_verdict_is_refused_refuses_the_add_with_its_own_code():
         check(refused is not None, "the protocol declares PIN_REFUSED: %s" % sorted(harness.CODE))
         d.expect(p.clap_pin() + " verdict=refused", "resp 0")
         r = d.send("add %s 0" % p.clap_uri)
-        check(r == "resp %d" % refused, "the add of a refused plugin answers PIN_REFUSED: %r" % r)
+        check(harness.answered(r, "resp %d" % refused), "the add of a refused plugin answers PIN_REFUSED: %r" % r)
         check(d.workers() == {} and p.received() == [], "no worker started, none was told: %s %s" % (d.workers(), p.received()))
         # positive control: the same bytes qualified again run
         d.expect(p.clap_pin() + " verdict=isolated", "resp 0")
@@ -3802,7 +4154,7 @@ def a_pins_d_pin_admits_its_plugin_and_of_two_files_the_last_by_name_wins():
         check(r == "resp 0", "the later file's good pin holds over the earlier bad one: %r" % r)
         pins_d(p, {"10-a.pins": [pin_line(p)], "20-b.pins": [pin_line(p, good=False)]})
         r = add_answer(p, {})
-        check(r == resp("PIN_BINARY_MISMATCH"), "the later file's bad pin holds over the earlier good one: %r" % r)
+        check(harness.answered(r, resp("PIN_BINARY_MISMATCH")), "the later file's bad pin holds over the earlier good one: %r" % r)
         pins_d(p, {"10-a.pins": [pin_line(p, good=False), pin_line(p)]})
         r = add_answer(p, {})
         check(r == "resp 0", "in one file the later line holds: %r" % r)
@@ -4121,7 +4473,7 @@ def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
     """plugin-hostd#422: the add of an LV2 plugin the daemon has not loaded before walks the LV2 path for the plugin's
     bundle and, for its worker's world, for its data bundles. Both are one walk: no other bundle's manifest is read twice
     by one add (it was 1027 manifests from a path of 507 bundles, each read twice, tests/add_cost.py), and the next
-    add of the same plugin walks none"""
+    add of the same plugin walks none. Nor does the first add of another plugin (#173): it reads its own manifest"""
     if not os.path.exists(OPEN_COUNT):
         raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
     p = Plugins()
@@ -4157,9 +4509,68 @@ def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
             since = os.path.getsize(count)
             d.expect("add %s 1" % LV2_URI, "resp 1")
             check(manifests_read(since) == [], "the plugin's next add walks no path: %s" % manifests_read(since)[:3])
+            since = os.path.getsize(count)
+            d.send("add urn:test:other:7 2", CEILING)
+            read = set(manifests_read(since))
+            check(read == {os.path.join(p.lv2_dir, "other07.lv2", "manifest.ttl")},
+                  "another plugin's first add reads its own manifest and no other bundle's: %s" % sorted(read)[:3])
         finally:
             d.close()
     finally:
+        p.close()
+
+
+def added_settled(d, uri):
+    """what the daemon reads of a plugin's files after an add's reply, once it is quiet or asked, is read: the key of its
+    descriptor and of its description"""
+    d.send("descriptor_get %s" % uri)
+    d.send("description_get %s" % uri)
+
+
+@test
+def one_add_hashes_each_file_of_its_plugin_once():
+    """the place, the pin, the check before the worker and the descriptor of an add each ask for the digest of the plugin's
+    files, which hashed them up to four times: one add hashes each file once, an LV2 bundle's and a CLAP's, and the next
+    add of the plugin hashes them again, so a file replaced between two adds is refused"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    count = os.path.join(p.dir, "hashes.log")
+    scheme, _, hexd = fake_layout().partition(":")
+    names = ("manifest.ttl", "pinned.so", "pinned.ttl")
+    files = [(f, sha(os.path.join(p.bundle, f))) for f in names]
+    put_store(store, [{"format": "lv2", "uri": LV2_URI, "files": files, "layout": (scheme, hexd), "rating": "suitable"},
+                      store_pin(p, "suitable")])
+    d = p.daemon(conf={"lv2_worker": "omx-clap-host"},
+                 env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT, "OPEN_COUNT_LOG": count,
+                      "OPEN_COUNT_ROOT": os.path.realpath(p.dir), "OPEN_COUNT_HASHES": "1"})
+
+    def hashed(verb, answer):
+        """the files the daemon hashed while it answered the verb, by name; what the daemon reads after an add's reply, its
+        descriptor and its description, it has read before the next verb is measured"""
+        for uri in (LV2_URI, p.clap_uri):
+            added_settled(d, uri)
+        since = os.path.getsize(count) if os.path.exists(count) else 0
+        d.expect(verb, answer)
+        with open(count) as f:
+            f.seek(since)
+            lines = [l.split(" ", 1) for l in f.read().splitlines()]
+        return sorted(os.path.basename(path) for pid, path in lines if int(pid) == d.proc.pid)
+    clap = os.path.basename(p.clap)
+    try:
+        for n in (0, 1):
+            got = hashed("add %s %d" % (LV2_URI, n), "resp %d" % n)
+            check(got == sorted(names), "add %d of the LV2 plugin hashed %s" % (n, got))
+            got = hashed("add %s %d" % (p.clap_uri, 10 + n), "resp %d" % (10 + n))
+            check(got == [clap], "add %d of the CLAP hashed %s" % (n, got))
+        got = hashed("add %s 20 to 1 place=auto" % p.clap_uri, "resp 20 chain pinned,qualified-shared,cost-unknown")
+        check(got == [clap], "an add to a rack hashed %s" % got)
+        write(os.path.join(p.bundle, "pinned.ttl"), b"# another file\n")
+        got = hashed("add %s 2" % LV2_URI, resp("PIN_ABSENT"))
+        check(got == sorted(names), "the add after a file was replaced hashed %s" % got)
+    finally:
+        d.close()
         p.close()
 
 
@@ -4167,13 +4578,15 @@ def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
 def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_R_112():
     """R-112 with the store: a plugin with no verdict is bypassed and asks for its check; the record of its files that
     the check writes into the store while the daemon runs is read when the service says so (pin_reload, or the sync's
-    pin_changed notice) or at the next load (an add), with no restart, and the insert goes live. The idle tick reads no
-    store (the owner's ruling of 2026-12-03): with no notice and no load it stays bypassed"""
+    pin_changed notice) or at the next load (an add), with no restart, and the insert goes live; the add sees it too when
+    an estimate read the new store before it. The idle tick reads no store (the owner's ruling of 2026-12-03): with no
+    notice and no load it stays bypassed"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
     try:
-        for notice in ("pin_reload", "pin_changed", "add %s 1" % p.clap_uri):
+        add = "add %s 1" % p.clap_uri
+        for notice in (("pin_reload",), ("pin_changed",), (add,), ("estimate 48000 128 %s" % p.clap_uri, add)):
             if os.path.exists(store):
                 os.unlink(store)
             for name in spool_requests(p):
@@ -4185,12 +4598,154 @@ def a_store_record_written_while_the_daemon_runs_makes_the_bypassed_insert_live_
                 d.wait_event("qualify_requested %s" % p.clap_uri)
                 put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
                 time.sleep(1.0)
-                check(d.workers() == {}, "%s: no idle tick reads the store: %s" % (notice, d.workers()))
-                check(d.send(notice).startswith("resp "), "%s: answered" % notice)
+                check(d.workers() == {}, "%s: no idle tick reads the store: %s" % (notice[-1], d.workers()))
+                for verb in notice:
+                    check(d.send(verb).startswith("resp "), "%s: answered" % verb)
                 wait_for(lambda: d.send("worker_list") != "resp 0" and d.workers() != {}, "the worker of the qualified insert")
                 w = d.holder(0)[1]
-                check(w["place"] == "own" and w["state"] == "up", "%s: it is live, by the store's verdict: %s" % (notice, w))
-                check(spool_requests(p) == {}, "%s: its request is answered: %s" % (notice, spool_requests(p)))
+                check(w["place"] == "own" and w["state"] == "up", "%s: it is live, by the store's verdict: %s" % (notice[0], w))
+                check(spool_requests(p) == {}, "%s: its request is answered: %s" % (notice[0], spool_requests(p)))
+            finally:
+                d.close()
+    finally:
+        p.close()
+
+
+def spool_answer(p, answer):
+    """what the runner of the quick checks does at a check's end: its answer beside the request, renamed into place"""
+    spool = os.path.join(os.path.dirname(p.store), "qualify")
+    request, = [n for n in os.listdir(spool) if n.endswith(".request")]
+    path = os.path.join(spool, request[:-len(".request")] + ".verdict")
+    with open(path + ".part", "w") as f:
+        json.dump(answer, f)
+    os.rename(path + ".part", path)
+
+
+@test
+def a_held_insert_goes_live_when_its_check_ends_with_no_word_from_anyone_R_112():
+    """R-112: a plugin with no verdict is held and asks for its check. The runner writes the plugin's record into the store
+    and then its answer beside the request; that answer alone makes the insert live, with no verb and no further load. The
+    record alone does not: no tick reads the store (the owner's ruling of 2026-12-03). Request and answer are gone after"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        time.sleep(1.0)
+        check(d.workers() == {}, "the record alone wakes nobody: %s" % d.workers())
+        spool_answer(p, {"uri": p.clap_uri, "stored": True})
+        wait_for(lambda: d.workers() != {}, "the worker of the insert whose check has ended")
+        w = d.holder(0)[1]
+        check(w["place"] == "own" and w["state"] == "up", "it is live where its verdict places it: %s" % w)
+        check(spool_requests(p) == {}, "the request went with its answer: %s" % spool_requests(p))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_check_that_ends_without_a_verdict_leaves_the_insert_held_and_the_store_unread():
+    """an answer that says nothing was stored: the insert stays held, and the daemon opens the store no more for it, nor
+    hashes the plugin's files to look at their pin again, since the store is the file it was"""
+    for shim in (WAITID_COUNT, OPEN_COUNT):
+        if not os.path.exists(shim):
+            raise Fail("the shim %s is not built: make %s" % (shim, os.path.relpath(shim, ROOT)))
+    p = Plugins()
+    hashes = os.path.join(p.dir, "hashes.log")
+    counter = os.path.join(p.dir, "opens")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 24)
+    store = os.path.join(p.dir, "qualification.sqlite")
+    put_store(store, [])
+    d = p.daemon(conf={"pin_mode": "first-use"},
+                 env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": WAITID_COUNT + ":" + OPEN_COUNT,
+                      "WAITID_COUNT": counter, "OPEN_COUNT_LOG": hashes, "OPEN_COUNT_ROOT": os.path.realpath(p.dir),
+                      "OPEN_COUNT_HASHES": "1"})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        added_settled(d, p.clap_uri)
+        before, read = store_opens(counter), os.path.getsize(hashes) if os.path.exists(hashes) else 0
+        check(before >= 1, "positive control: the shim counted the opens of the start and the add: %d" % before)
+        check(read, "positive control: the shim wrote the files the add hashed")
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+        time.sleep(1.0)
+        check(d.workers() == {}, "it stays held: %s" % d.workers())
+        d.expect("instance_info 0", held_info("no-verdict"))
+        check(store_opens(counter) == before, "the store was opened again: %d, %d" % (before, store_opens(counter)))
+        check(os.path.getsize(hashes) == read, "the plugin was looked at again: %s" % open(hashes).read()[read:])
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_check_that_ends_while_a_write_waits_for_the_disk_is_looked_at_once_it_is_done():
+    """a check ends while the daemon writes (here the request of a second plugin's check, on a disk that is held): the pins
+    are not read under the write, and the insert goes live once the disk is done, with no word from anyone"""
+    p = Plugins()
+    other, other_uri = other_clap(p)
+    store = os.path.join(p.dir, "qualification.sqlite")
+    mark, env, held = slow_disk(p, 0, hold=True)
+    os.unlink(held)  # the disk is quick until the second plugin's request is to wait for it
+    d = p.daemon(conf={"pin_mode": "first-use"}, env=dict(env, PLUGIN_HOSTD_TEST_QUALIFICATION_STORE=store))
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        write(held, b"")
+        d.expect("add %s 1" % other_uri, "resp 1")
+        wait_for(lambda: in_flight(mark), "positive control: a write waits for the disk")
+        # the record comes after that add, which reads the store itself
+        put_store(store, [store_pin(p, "suitable", steps=[("isolated", "isolated")])])
+        spool_answer(p, {"uri": p.clap_uri, "stored": True})
+        time.sleep(1.0)
+        check(d.workers() == {} and in_flight(mark), "nothing is read while the write waits: %s" % d.workers())
+        os.unlink(held)
+        wait_for(lambda: d.workers() != {}, "the worker of the insert once the write is done")
+        check([w["inst"] for w in d.workers().values()] == [[0]], "the checked plugin alone: %s" % d.workers())
+    finally:
+        if os.path.exists(held):
+            os.unlink(held)
+        d.close()
+        p.close()
+
+
+@test
+def a_request_that_was_answered_before_this_run_is_asked_again():
+    """a plugin whose check ended in an earlier run and whose files have changed since (an upgrade): the request and the
+    answer of then lie in the spool, and the runner checks no request that has an answer. The add asks anew: the request
+    names the files of today, the old answer is gone, qualify_requested is said. A request that still waits for its
+    answer is left as it is, and nothing is said"""
+    p = Plugins()
+    conf = {"pin_mode": "first-use"}
+    try:
+        d = p.daemon(conf=conf)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            d.wait_event("qualify_requested %s" % p.clap_uri)
+        finally:
+            d.close()
+        spool = os.path.join(os.path.dirname(p.store), "qualify")
+        name, = spool_requests(p)
+        today = spool_requests(p)[name]
+        old = ["uri %s" % p.clap_uri, "file omx-fault.clap %s" % ("0" * 64)]
+        for answered in (True, False):
+            with open(os.path.join(spool, name), "w") as f:
+                f.write("\n".join(old) + "\n")
+            if answered:
+                spool_answer(p, {"uri": p.clap_uri, "stored": True})
+            d = p.daemon(conf=conf)
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                if answered:
+                    d.wait_event("qualify_requested %s" % p.clap_uri)
+                    check(spool_requests(p) == {name: today}, "asked anew, the old answer gone: %s" % spool_requests(p))
+                else:
+                    time.sleep(0.5)
+                    check(spool_requests(p) == {name: old}, "the request that waits stays: %s" % spool_requests(p))
+                    check(not [e for e in d.events if e.startswith("qualify_requested")], "nothing is said: %s" % d.events)
             finally:
                 d.close()
     finally:
@@ -4204,12 +4759,54 @@ def store_opens(counter):
 
 
 @test
-def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
+def the_pins_are_read_again_once_for_a_replaced_store_whichever_read_opened_it():
+    """one open store serves the pins and the figures, so an estimate can be the first to see a replaced one: the next add
+    still takes its pin from the new store (here a refusal), and reads the pins again once. An add with nothing changed
+    reads no file of the pins_dir"""
+    if not os.path.exists(OPEN_COUNT):
+        raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    count = os.path.join(p.dir, "opens.log")
+    try:
+        pins_d(p, {"10-other.pins": [pin_line(p, uri=other_clap(p)[1])]})
+        put_store(store, [store_pin(p, "suitable")])
+        d = p.daemon(conf={"pin_mode": "first-use"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "LD_PRELOAD": OPEN_COUNT, "OPEN_COUNT_LOG": count,
+                          "OPEN_COUNT_ROOT": p.pins_dir})
+
+        def reads(verb, answer):
+            """how often the daemon read the pins_dir's file while it answered the verb with these words first"""
+            since = os.path.getsize(count)
+            got = d.send(verb)
+            check((got + " ").startswith(answer + " "), "%s answered %s, not %s" % (verb, got, answer))
+            with open(count) as f:
+                f.seek(since)
+                return len([l for l in f.read().splitlines() if l.startswith("%d " % d.proc.pid) and l.endswith(".pins")])
+        try:
+            check(os.path.getsize(count) > 0, "the start read the pins_dir's file")
+            for n in (0, 1):
+                again = reads("add %s %d" % (p.clap_uri, n), "resp %d" % n)
+                check(again == 0, "an add with nothing changed read the pins %d times" % again)
+            put_store(store, [store_pin(p, "unsuitable")])
+            check(reads("estimate 48000 128 %s" % p.clap_uri, "resp 0") == 0, "an estimate reads no pin again")
+            for expected in (1, 0):
+                again = reads("add %s 2" % p.clap_uri, "resp -516")
+                check(again == expected, "the add read the pins %d times, not %d" % (again, expected))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_only_one_that_failed():
     """the owner's ruling of 2026-12-03: the pins and the store are read only when loading (the start, an add, a plan,
     pin_reload or the sync's notice), never by the idle tick. On the test console plugin-hostd 0.23.9 with no worker burned 75% of a
     core: every tick reopened the store (pins_changed read the handle pins_reload had closed as a store that now opens)
     and read it whole. Over two seconds of idle ticks the daemon opens neither a store that opens, after a reload, nor
-    one that fails to open; pin_reload opens it, once; and an add after the reload opens it no more than once"""
+    one that fails to open; pin_reload tries that one again, once, and opens no store whose file is the one it holds
+    open, and neither does an add after it"""
     if not os.path.exists(WAITID_COUNT):
         raise Fail("the count shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
     for case in ("a store that opens", "a store that fails to open"):
@@ -4230,7 +4827,7 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
             before = store_opens(counter)
             d.expect("pin_reload", "resp 0")
             reloaded = store_opens(counter) - before
-            check(1 <= reloaded <= 2, "%s: pin_reload opened it, once: %d opens" % (case, reloaded))
+            check(reloaded == (case != "a store that opens"), "%s: pin_reload opened it %d times" % (case, reloaded))
             before = store_opens(counter)
             time.sleep(2.0)
             idle = store_opens(counter) - before
@@ -4238,7 +4835,7 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
             if case == "a store that opens":
                 before = store_opens(counter)
                 d.expect("add %s 0" % p.clap_uri, "resp 0")
-                check(store_opens(counter) - before <= 1, "%s: an add opened it %d times" % (case, store_opens(counter) - before))
+                check(store_opens(counter) == before, "%s: an add opened it %d times" % (case, store_opens(counter) - before))
                 before = store_opens(counter)
                 time.sleep(1.0)
                 check(store_opens(counter) == before, "%s: idle after the add: %d opens" % (case, store_opens(counter) - before))
@@ -4252,10 +4849,10 @@ def an_idle_daemon_never_opens_the_store_again_and_a_reload_opens_it_once():
 @test
 def the_store_is_opened_once_for_every_read_and_again_only_when_its_file_changed():
     """#112: an open of the store checks its schema and every word it holds, 0.15 s on a Raspberry Pi 5 for the 30 MB one,
-    and each add, plan and estimate paid for one. One handle now serves every read of a cost: an estimate, an add, a plan
-    and a remove of a store that did not change open nothing. A store replaced while the daemon runs (a new file renamed
-    over it, as an update of its package does) still counts at once: the next estimate opens it, once, and answers with
-    the new figure. The pins hold a handle of their own (src/pins.c), which the next add opens again, once"""
+    and each add, plan and estimate paid for one. One open store now serves every read, the pins' too: an estimate, an add,
+    a plan and a remove of a store that did not change open nothing. A store replaced while the daemon runs (a new file
+    renamed over it, as an update of its package does) still counts at once: the next estimate opens it, once, and answers
+    with the new figure, and the add after it, which reads its pin there, opens nothing"""
     if not os.path.exists(WAITID_COUNT):
         raise Fail("the count shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
     p = Plugins()
@@ -4281,8 +4878,7 @@ def the_store_is_opened_once_for_every_read_and_again_only_when_its_file_changed
             answer = "resp 0 64 %s" % percent
             cell_for(d, "org.openmixer.fault.1", ns, measured=64)
             opens(estimate, answer, 1, "a replaced store")
-            opens("add %s 1" % one, "resp 1", 1, "the pins' own handle on a replaced store")
-            for verb, reply in ((estimate, answer), ("add %s 2" % two, "resp 2"), ("plan 1 1 2", "resp 0"), ("remove 2", "resp 0"),
+            for verb, reply in ((estimate, answer), ("add %s 1" % one, "resp 1"), ("add %s 2" % two, "resp 2"), ("plan 1 1 2", "resp 0"), ("remove 2", "resp 0"),
                                 ("add %s 2" % two, "resp 2"), ("remove 2", "resp 0"), ("remove 1", "resp 0"),
                                 (estimate, answer)):
                 opens(verb, reply, 0, "a store that did not change")
@@ -4399,8 +4995,11 @@ def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept(
             put_store(store, [], no_figures=[no_figures_of(p, reason)])
             d = p.daemon(env=env)
             try:
-                d.expect("add %s 0" % p.clap_uri, refused)
-                check(reason in d.log(), "stderr names the reason %s: %s" % (reason, d.log()))
+                why = "%s its pin carries verdict=refused: a check of its files ended with no figures (%s)" % (refused, reason)
+                d.expect("add %s 0" % p.clap_uri, why)
+                d.expect("add %s 0" % p.clap_uri, why)
+                said = [line for line in d.log().splitlines() if "ended with no figures (%s): refused" % reason in line]
+                check(len(said) == 1, "stderr names the reason %s once for the store it is from: %s" % (reason, d.log()))
             finally:
                 d.close()
         put_store(store, [], no_figures=[no_figures_of(p, "probe.timeout", digest="0" * 64)])
@@ -4419,6 +5018,50 @@ def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept(
         finally:
             d.close()
     finally:
+        p.close()
+
+
+@test
+def a_refused_add_says_what_refused_it():
+    """the reason after the code: a plugin the store rates unsuitable names the code that decided it, a changed file names
+    the file, and pin_accept under strict says where it is taken"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    try:
+        put_store(store, [store_pin(p, "unsuitable", reasons=[("conditional", "hosting.rt-safety.violations-in-run"),
+                                                              ("unsuitable", "hosting.stability.crashed")])])
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "%s its pin carries verdict=refused: rated unsuitable (hosting.stability.crashed)" %
+                     resp("PIN_REFUSED"))
+            d.expect(p.lv2_pin(), "resp 0")
+            write(os.path.join(p.bundle, "pinned.so"), b"another build")
+            said = d.send("add %s 1" % LV2_URI)
+            check(harness.answered(said, resp("PIN_BINARY_MISMATCH")) and "pinned.so" in said, "the file is named: %s" % said)
+            said = d.send("add urn:test:nowhere 1")
+            check(said.startswith("resp -") and "pinned.so" not in said, "a reason is of its own plugin: %s" % said)
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_plugin_whose_uri_starts_with_the_prefix_and_two_slashes_is_added_by_its_whole_uri():
+    """lv2://host/name is a plugin's own uri, not the format word before one: with its format said in front or not, the
+    pin and the worker get it whole"""
+    p = Plugins()
+    uri = "lv2://example.org/pinned"
+    write(os.path.join(p.bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+    d = p.daemon(conf={"pin_mode": "first-use"})
+    try:
+        for n, asked in enumerate((uri, "lv2:" + uri)):
+            d.expect("pin_accept %s" % asked if n else "add %s 0" % uri, "resp 0")
+            d.expect("add %s %d" % (asked, n + 1), "resp %d" % (n + 1))
+        check(set(v.split()[1] for v in p.verbs("add")) == {uri}, "the worker is given the whole uri: %s" % p.received())
+    finally:
+        d.close()
         p.close()
 
 
@@ -4460,7 +5103,7 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
                       {"10-a.pins": [pin_line(p, "refused"), pin_line(p, "isolated")]}):
             pins_d(p, files)
             r = add_answer(p, {})
-            check(r == refused, "a refusal wins whichever file or line comes last (%s): %r" % (sorted(files), r))
+            check(harness.answered(r, refused), "a refusal wins whichever file or line comes last (%s): %r" % (sorted(files), r))
         pins_d(p, {"10-a.pins": [pin_line(p, "refused"), pin_line(p, "isolated", uri=other_uri, clap=other)]})
         # the pin store and the qualification store both hold the same files as isolated
         os.makedirs(os.path.dirname(p.store), exist_ok=True)
@@ -4470,13 +5113,13 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
         d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": qual})
         try:
             r = d.send("add %s 0" % p.clap_uri)
-            check(r == refused, "the pin store and the qualification store do not override a pins.d refusal: %r" % r)
+            check(harness.answered(r, refused), "the pin store and the qualification store do not override a pins.d refusal: %r" % r)
             r = d.send("pin_set %s" % pin_line(p, "isolated"))
-            check(r == refused, "pin_set of a uri a pins.d pin refuses answers PIN_REFUSED: %r" % r)
+            check(harness.answered(r, refused), "pin_set of a uri a pins.d pin refuses answers PIN_REFUSED: %r" % r)
             d.expect("pin_clear %s" % p.clap_uri, "resp 0")
             d.expect("pin_clear all", "resp 0")
             r = d.send("add %s 0" % p.clap_uri)
-            check(r == refused, "after pin_set and pin_clear the refusal still holds: %r" % r)
+            check(harness.answered(r, refused), "after pin_set and pin_clear the refusal still holds: %r" % r)
             check(d.workers() == {} and p.received() == [], "no worker saw it: %s %s" % (d.workers(), p.received()))
             # positive control: the other plugin of the same file runs
             d.expect("add %s 1" % other_uri, "resp 1")
@@ -4487,7 +5130,7 @@ def a_pins_d_refusal_wins_over_any_other_pins_d_pin_and_over_the_host():
         d = p.daemon(conf={"pin_mode": "first-use"})
         try:
             r = d.send("add %s 0" % p.clap_uri)
-            check(r == refused, "the store does not override a pins.d refusal: %r" % r)
+            check(harness.answered(r, refused), "the store does not override a pins.d refusal: %r" % r)
             check("which the pin of the pin store does not override" in d.log(), "stderr names the store line")
             d.expect("add %s 1" % other_uri, "resp 1")
             check([l[1] for l in store_lines(p)] == [p.clap_uri], "the store line is kept: %s" % store_lines(p))
@@ -4990,6 +5633,273 @@ def a_plugin_changed_after_first_use_is_refused_with_an_event_until_accepted():
         p.close()
 
 
+def replacing_bundle(p, library=None, more="", files=None):
+    """A bundle that replaces the installed one of LV2_URI, as omx-complement-sync writes it: the plugin's library, its own Turtle
+    beside the installed one, and a higher version, so that every host takes it.
+
+    PRE: `files` maps the names `more` links to their bytes.
+    POST: its directory, first or not on lv2_path: the version decides.
+    """
+    assert all(isinstance(b, bytes) for b in (files or {}).values()), "PRE: the bytes of each file"
+    bundle = os.path.join(p.lv2_dir, "omx-complement-pinned.lv2")
+    os.makedirs(bundle, exist_ok=True)
+    for name in ("pinned.so", "pinned.ttl"):
+        shutil.copy(os.path.join(p.bundle, name), os.path.join(bundle, name))
+    if library is not None:
+        write(os.path.join(bundle, "pinned.so"), library)
+    write(os.path.join(bundle, "groups.ttl"), b"# the groups the installed bundle lacks\n")
+    write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % LV2_URI + "<%s> lv2:minorVersion 2 ; lv2:microVersion 1 ; "
+                                                 "rdfs:seeAlso <groups.ttl> .\n" % LV2_URI + more).encode())
+    for name, content in (files or {}).items():
+        write(os.path.join(bundle, name), content)
+    assert os.path.isfile(os.path.join(bundle, "manifest.ttl")), "POST: a bundle"
+    return bundle
+
+
+def pinned_files(p):
+    """The files the pin store's line of LV2_URI holds, each as <name>=<digest>. PRE: writes_landed. POST: at least one."""
+    lines = [l[2] for l in store_lines(p) if l[1] == LV2_URI]
+    assert len(lines) == 1, "POST: one line of the plugin: %s" % store_lines(p)
+    return lines[0].split(",")
+
+
+@test
+def a_learned_pin_follows_its_lv2_plugin_into_the_bundle_that_replaces_it_and_back():
+    """plugin-hostd#174: a tool gives a plugin the groups or the units its bundle lacks by writing a whole bundle that
+    replaces it: the same library, other Turtle, a higher version (omx-complement-sync, which the daemon itself runs). Its
+    learned pin was of the installed files, so from the next add the plugin was refused, -509, and again when the
+    replacing bundle was taken away. The pin follows what was pinned, the library; one byte of it changed is refused"""
+    for accepted in (True, False):
+        p = Plugins()
+        d = p.daemon(conf={"pin_mode": "first-use"})
+        try:
+            files = lambda bundle, *more: ["%s=%s" % (n, sha(os.path.join(bundle, n)))
+                                           for n in ("manifest.ttl", "pinned.so", "pinned.ttl") + more]
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            if accepted:
+                d.expect("pin_accept %s" % LV2_URI, "resp 0")
+            writes_landed(d)
+            installed = files(p.bundle)
+            check(pinned_files(p) == installed, "the pin is of the installed bundle: %s" % pinned_files(p))
+            d.expect("remove 0", "resp 0")
+            replaced = replacing_bundle(p)
+            mark = d.mark()
+            for step, want in (("replaced", files(replaced, "groups.ttl")),
+                               ("the replacing bundle removed", installed)):
+                if step != "replaced":
+                    shutil.rmtree(replaced)
+                d.expect("add %s 1" % LV2_URI, "resp 1")
+                writes_landed(d)
+                check(sorted(pinned_files(p)) == sorted(want), "%s: the pin is of the files there now: %s" % (step, pinned_files(p)))
+                check(("up" == d.holder(1)[1]["state"]) if accepted else d.workers() == {},
+                      "%s: it plays as before, alone, when the user accepted it, and is held for its check when not: %s"
+                      % (step, d.workers()))
+                d.expect("remove 1", "resp 0")
+            check(not [e for e in d.events[mark:] if e.startswith("pin_changed")], "no pin changed: %s" % d.events[mark:])
+            check(d.log().count("only the text beside it changed") == 2, "each following is said, once: %s" % d.log()[-600:])
+            replaced = replacing_bundle(p, library=b"lv2 binarX")
+            mark = d.mark()
+            d.expect("add %s 2" % LV2_URI, resp("PIN_BINARY_MISMATCH"))
+            d.wait_event("pin_changed %s files" % LV2_URI, since=mark)
+            writes_landed(d)
+            check(pinned_files(p) == installed, "a changed library moves no pin: %s" % pinned_files(p))
+        finally:
+            d.close()
+            p.close()
+
+
+def refused_in_the_replacing_bundle(what, said, more="", files=None, line=None, mode="first-use", pinned=lambda p, d: None,
+                                    change=lambda p, bundle: None):
+    """A plugin whose bundle, library and pin are as the caller says is refused once its bundle was replaced, and its pin
+    stays: `line` is the pin store's before the start, `pinned` pins it by hand, `change` has the last word on the new bundle.
+
+    PRE: `said` is what the daemon says of the refusal. POST: -509, the event and these words, and no pin moved.
+    """
+    p = Plugins()
+    try:
+        build_elf(p, os.path.join(p.bundle, "pinned.so"), "one/build")
+        if line:
+            os.makedirs(os.path.dirname(p.store), exist_ok=True)
+            write(p.store, line(p).encode())
+        d = p.daemon(conf={"pin_mode": mode})
+        try:
+            pinned(p, d)
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            d.expect("remove 0", "resp 0")
+            change(p, replacing_bundle(p, more=more, files=files))
+            mark = d.mark()
+            reply = d.send("add %s 1" % LV2_URI)
+            check(harness.answered(reply, resp("PIN_BINARY_MISMATCH")), "%s: the add is refused: %s\n%s" % (what, reply, d.log()[-600:]))
+            d.wait_event("pin_changed %s files" % LV2_URI, since=mark)
+            check(said in d.log() and "only the text beside it changed" not in d.log(), "%s: it says why: %s" % (what, d.log()[-600:]))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_learned_pin_follows_its_plugin_to_no_code_it_does_not_hold():
+    """plugin-hostd#174: what may change is text. A library that changed, or one more of them, whatever its name, a file of
+    no known kind and a file outside the search path are another plugin; a bundle that names no library is none"""
+    p = Plugins()
+    try:
+        other = os.path.join(p.dir, "other.elf")
+        build_elf(p, other, "one/build", define="43")
+        with open(other, "rb") as f:
+            code = f.read()
+    finally:
+        p.close()
+
+    def no_library(p, bundle):
+        shutil.rmtree(p.bundle)   # else the installed one, which names it, is the plugin's
+        manifest = os.path.join(bundle, "manifest.ttl")
+        with open(manifest) as f:
+            text = f.read()
+        check("lv2:binary <pinned.so> ;" in text, "the injection finds its place: %s" % text)
+        write(manifest, text.replace("lv2:binary <pinned.so> ;", "").encode())
+
+    names = "<%s> rdfs:seeAlso <%%s> .\n" % LV2_URI
+    unheld = "%s is code the pin does not hold"
+    refused_in_the_replacing_bundle("a library that changed", unheld % "pinned.so", files={"pinned.so": code})
+    refused_in_the_replacing_bundle("a library more", unheld % "more.so", names % "more.so", {"more.so": code})
+    refused_in_the_replacing_bundle("a library under a Turtle's name", unheld % "more.ttl", names % "more.ttl", {"more.ttl": code})
+    refused_in_the_replacing_bundle("a file of no known kind", unheld % "more.bin", names % "more.bin", {"more.bin": b"what is it\n"})
+    refused_in_the_replacing_bundle("a file outside the search path", "is outside the declared search path",
+                                    names % "../../outside.ttl", {"../../outside.ttl": b"# text\n"})
+    refused_in_the_replacing_bundle("no library named", "names no code", change=no_library)
+
+
+@test
+def a_pin_a_controller_set_does_not_follow_its_plugin():
+    """plugin-hostd#174: pin_set names the files a controller vouches for, so only the controller changes them"""
+    refused_in_the_replacing_bundle("a pin a controller set", "groups.ttl is named by the plugin and not held by the pin",
+                                    pinned=lambda p, d: d.expect(p.lv2_pin(), "resp 0"))
+
+
+@test
+def a_pin_with_a_verdict_does_not_follow_its_plugin():
+    """plugin-hostd#174: a verdict is of the files that were checked, their Turtle among them"""
+    refused_in_the_replacing_bundle("a pin with a verdict", "groups.ttl is named by the plugin and not held by the pin",
+                                    line=lambda p: p.lv2_pin() + " verdict=isolated\n")
+
+
+@test
+def no_learned_pin_follows_its_plugin_under_strict():
+    """plugin-hostd#174: strict takes no file for what it was told, so a pin learned before it was set stays where it was"""
+    refused_in_the_replacing_bundle("a pin learned before, now strict", "groups.ttl is named by the plugin and not held by the pin",
+                                    line=lambda p: p.lv2_pin() + "\n", mode="strict")
+
+
+@test
+def a_learned_pin_of_the_whole_file_follows_its_plugin_too():
+    """plugin-hostd#174: a pin learned before the schemes holds the digest of the whole library. The update that brings the
+    replacing bundles brings a daemon that reads such a pin: it follows, and holds the library's own digest from then on"""
+    p = Plugins()
+    library = os.path.join(p.bundle, "pinned.so")
+    try:
+        build_elf(p, library, "one/build")
+        check(pin_digest(library)[0] != sha(library), "the injection landed: two digests of one library")
+        os.makedirs(os.path.dirname(p.store), exist_ok=True)
+        write(p.store, (p.lv2_pin() + "\n").encode())
+        replacing_bundle(p)
+        d = p.daemon(conf={"pin_mode": "first-use"})
+        try:
+            d.expect("add %s 0" % LV2_URI, "resp 0")
+            writes_landed(d)
+            check("pinned.so=%s" % pin_digest(library)[0] in pinned_files(p), "the library's own digest: %s" % pinned_files(p))
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_plugin_that_plays_is_replayed_when_its_bundle_was_replaced_meanwhile():
+    """plugin-hostd#174: the daemon's own ask replaces the bundle of a plugin that plays; its worker dies later. The
+    replay checks the pin again: the same library is replayed, not refused, and the pin is of the files there now"""
+    p = Plugins()
+    d = p.daemon(conf={"pin_mode": "first-use"})
+    try:
+        d.expect("add %s 0" % LV2_URI, "resp 0")
+        d.expect("pin_accept %s" % LV2_URI, "resp 0")
+        wait_for(lambda: d.holder(0) is not None and d.holder(0)[1]["state"] == "up", "the accepted plugin plays")
+        replaced = replacing_bundle(p)
+        mark = d.mark()
+        os.kill(d.holder(0)[1]["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        check(not [e for e in d.events[mark:] if e.startswith(("pin_changed", "instance_replay_refused"))],
+              "nothing was refused: %s" % d.events[mark:])
+        writes_landed(d)
+        check("groups.ttl=%s" % sha(os.path.join(replaced, "groups.ttl")) in pinned_files(p),
+              "the pin is of the replacing bundle: %s" % pinned_files(p))
+    finally:
+        d.close()
+        p.close()
+
+
+def crashed_alone(p):
+    """a daemon that keeps a history, whose accepted LV2 plugin crashed once in a worker of its own and was removed"""
+    d = p.daemon(conf=history_conf(p, pin_mode="first-use", history_window_s=3600))
+    d.expect("add %s 0" % LV2_URI, "resp 0")
+    d.expect("pin_accept %s" % LV2_URI, "resp 0")
+    wait_for(lambda: d.holder(0) is not None and d.holder(0)[1]["state"] == "up", "the accepted plugin plays")
+    mark = d.mark()
+    os.kill(d.holder(0)[1]["pid"], signal.SIGKILL)
+    d.wait_event("instance_restored 0 ", since=mark)
+    h = history_of(d, LV2_URI)
+    check(isinstance(h, dict) and h["crashes_solo"] == "1" and h["crashed"] == "1", "its worker died with it alone: %s" % h)
+    d.expect("remove 0", "resp 0")
+    return d
+
+
+@test
+def a_crash_is_remembered_when_only_the_text_of_the_bundle_changed():
+    """The running history is kept per binary: in a bundle that replaces its own, with the same library, the plugin has crashed"""
+    p = Plugins()
+    d = crashed_alone(p)
+    try:
+        replacing_bundle(p)
+        d.expect("add %s 1" % LV2_URI, "resp 1")
+        h = history_of(d, LV2_URI)
+        check(isinstance(h, dict) and h["crashed"] == "1", "the same library, in the bundle that replaces its own: %s" % h)
+        check(h["digest"] == sha(os.path.join(p.bundle, "pinned.so")), "the record is of the library: %s" % h["digest"])
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_crash_is_not_held_against_another_library_under_the_same_text():
+    """The running history is kept per binary: an update that replaces the library and leaves the Turtle as it was starts a record
+    of its own"""
+    p = Plugins()
+    d = crashed_alone(p)
+    try:
+        with open(os.path.join(p.bundle, "pinned.so"), "ab") as f:
+            f.write(b"another")
+        d.expect("pin_accept %s" % LV2_URI, "resp 0")
+        check(history_of(d, LV2_URI) == "-", "another library did not crash: %s" % history_of(d, LV2_URI))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_pin_that_names_text_alone_has_no_history():
+    """A controller may pin a bundle by its Turtle alone, before any add: it names no binary, so there is no history to answer with"""
+    p = Plugins()
+    d = p.daemon(conf=history_conf(p, history_window_s=3600))
+    try:
+        d.expect(p.lv2_pin(files=["manifest.ttl"]), "resp 0")
+        check(history_of(d, LV2_URI) == "-", "no binary, no history: %s" % history_of(d, LV2_URI))
+        d.expect("add %s 0" % LV2_URI, "resp -509")
+        d.expect("ping", "resp 0")
+    finally:
+        d.close()
+        p.close()
+
+
 @test
 def a_layout_that_changed_after_first_use_is_refused_with_an_event():
     p = Plugins()
@@ -5090,7 +6000,7 @@ def a_missing_store_is_a_first_run_and_says_nothing():
     try:
         # the condition is the daemon's first-run answer: it waits for the worker to come up (ready_timeout_ms) and
         # learns the pin, so its bound is for a hang, not the prompt reply timeout (plugin-hostd#108)
-        d.expect("add %s 0" % p.clap_uri, "resp 0", timeout=CEILING)
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
         check("not a pin" not in d.log() and "can't" not in d.log() and "NOT" not in d.log(), "a first run is quiet: %s" % d.log())
         writes_landed(d)
         check([l[1] for l in store_lines(p)] == [p.clap_uri], "the pin is saved: %s" % store_lines(p))
@@ -5112,10 +6022,10 @@ def a_first_run_whose_worker_is_slow_to_come_up_is_answered_not_timed_out():
     late_ms = int(REPLY_TIMEOUT * 1000) + 2000   # past the controller's reply timeout, well within the hang bound
     d = p.daemon(conf={"pin_mode": "first-use"}, env={"FAKE_READY_AFTER_MS": str(late_ms)})
     try:
-        d.expect("add %s 0" % p.clap_uri, "resp 0", timeout=CEILING)
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
         check(d.workers() == {}, "R-112: with no verdict the add starts no worker: %s" % d.workers())
         t0 = time.monotonic()
-        d.expect("pin_accept %s" % p.clap_uri, "resp 0", timeout=CEILING)
+        d.expect("pin_accept %s" % p.clap_uri, "resp 0")
         took = time.monotonic() - t0
         check(took >= late_ms / 1000.0, "the answer waited for the worker's ready line (%.1f s, held %d ms): the delay landed" % (took, late_ms))
         writes_landed(d)
@@ -5789,13 +6699,83 @@ def an_add_the_chain_worker_refuses_to_run_in_the_chain_is_refused_and_left_out(
                 os.unlink(log)
 
 
-def rack_workers(d, rack):
-    """the members of each worker up that runs a rack's chain or one of its segments, sorted: chain:<rack> and
-    chain:<rack>.<k>, or a packed worker, pack:<k>, when auto placed them (the planner design v2.1 slice (b)); a worker
-    never runs two chains of one number, so each segment is in a worker of its own"""
-    return sorted(sorted(w["inst"]) for w in d.workers().values()
-                  if w["state"] == "up" and (w["place"] == "chain:%d" % rack or w["place"].startswith("chain:%d." % rack)
-                                             or w["place"].startswith("pack:")))
+# a bound for a chain that never comes to run as it should; the move itself is one or two workers started, well under 1 s
+RACK_SETTLES = 20
+
+
+def rack_members(d, rack):
+    """the members of a rack in its order, [(instance, placement)], as rack_get reads them back"""
+    words = d.ok("rack_get %d" % rack).split()[3]
+    return [] if words == "-" else [(int(m.split("/")[0]), m.split("/")[2]) for m in words.split(",")]
+
+
+def rack_runs(d, commands, rack):
+    """the members of each chain the workers run for a rack, in the order its last chain line gave them; commands is
+    [(pid, command)] of the fake workers, in order. A worker may run several chains of a rack, each under a number of its
+    own (chain <number> <instance> ...). As omx-clap-host does it: a line that names a member of another chain is
+    refused and changes nothing; a member that is removed leaves its chain; with the head a chain ends, and the others
+    run each alone until a line names them"""
+    runs = []
+    members = {m for m, _ in rack_members(d, rack)}
+    for w in d.workers().values():
+        chains = {}
+        for pid, command in commands:
+            words = command.split()
+            if int(pid) != w["pid"] or words[0] not in ("chain", "remove"):
+                continue
+            named = [int(m) for m in (words[2:] if words[0] == "chain" else words[1:2])]
+            if words[0] == "remove":
+                chains = {k: [m for m in run if m not in named] for k, run in chains.items() if run[0] not in named}
+            elif not any(m in run for m in named for k, run in chains.items() if k != words[1]):
+                chains[words[1]] = named
+        if w["state"] == "up":
+            runs += [[m for m in run if m in members and m in w["inst"]] for run in chains.values()]
+    return sorted(run for run in runs if run)
+
+
+def commands_in(log):
+    """[(pid, command)]: what the fake workers were sent, in order"""
+    if not os.path.exists(log):
+        return []
+    with open(log, encoding="utf-8") as f:
+        return [tuple(line.rstrip("\n").split(" ", 1)) for line in f if " " in line]
+
+
+def rack_numbers(d, rack, serial):
+    """the numbers a rack's chains carry in the names of the workers that run one chain only, chain:<rack>[.<number>], 0
+    for the first, in the order their members stand in the rack; a packed worker's name says none"""
+    named = [(min(serial.index(m) for m in w["inst"]), w["place"].split(":")[1]) for w in d.workers().values()
+             if w["inst"] and re.match(r"chain:%d(\.|$)" % rack, w["place"])]
+    return [int(name.partition(".")[2] or 0) for _, name in sorted(named)]
+
+
+def not_in_rack_order(d, commands, rack, siblings=()):
+    """what is wrong with the order a rack's chains run in, or None: every member placed chain runs in exactly one chain,
+    the members of each chain stand next to each other in the rack, in its order, and the chains are numbered in it. A
+    sibling takes no signal from the rack, so it stands between no two members"""
+    members = rack_members(d, rack)
+    serial = [m for m, _ in members if m not in siblings]
+    chained = [m for m, placed in members if placed == "chain" and m not in siblings]
+    runs = rack_runs(d, commands, rack)
+    if sorted(m for run in runs for m in run) != sorted(chained):
+        return "the chains %s do not hold the members placed chain %s, each once" % (runs, chained)
+    for run in runs:
+        at = serial.index(run[0])
+        if serial[at:at + len(run)] != run:
+            return "the chain %s is no run of the rack %s" % (run, serial)
+    numbers = rack_numbers(d, rack, serial)
+    if numbers != sorted(set(numbers)):
+        return "the chains %s carry the numbers %s" % (runs, numbers)
+    return None
+
+
+def wait_rack_runs(d, commands, rack, want, why):
+    """waits until the workers run the rack's chains as `want`, [[instance, ...], ...]; commands() reads the fakes' log"""
+    try:
+        wait_for(lambda: rack_runs(d, commands(), rack) == want or None, why, timeout=RACK_SETTLES)
+    except Fail:
+        raise Fail("%s: the rack %s should run as %s, and runs as %s" %
+                   (why, rack_members(d, rack), want, rack_runs(d, commands(), rack)))
 
 
 @test
@@ -5803,8 +6783,11 @@ def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
     """the worker's host says how many members a chain holds (--capabilities, chain_members=2 here; omx-clap-host says
     64): a member placed chain, by auto or by the person, whose rack's last chain is full opens the rack's next segment,
     chain:<rack>.<k>, and later members join the last one. None is refused (#390: the 65th to 96th strip of a 96-strip
-    rack answered -501 and did not run). A removed segment's members leave no segment behind; a member placed chain into
-    a rack that runs in segments is refused before anything moves. A host that says no number keeps one chain"""
+    rack answered -501 and did not run). A removed segment's members leave no segment behind; a member moved into the
+    chain after a full one opens a segment of its own. A host that says no number keeps one chain"""
+    def runs(want, why):
+        wait_rack_runs(d, lambda: commands_in(log), 4, want, why)
+
     log = harness.scratch_path("plugin-hostd-fake-log.")
     d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
     try:
@@ -5812,33 +6795,772 @@ def a_rack_longer_than_its_workers_chain_goes_on_in_a_next_segment():
             d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
         d.expect("add clap:fake#m4 4 to 4 place=chain", "resp 4 chain person-choice,pins-off,cost-unknown")
         d.expect("add clap:fake#m5 5 to 4", "resp 5 chain pins-off,cost-unknown")
-        wait_for(lambda: rack_workers(d, 4) == [[1, 2], [3, 4], [5]] or None,
-                 "rack 4 in three segments of at most 2: %s" % d.workers())
+        runs([[1, 2], [3, 4], [5]], "rack 4 in three segments of at most 2")
         d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain,4/chain/chain,5/auto/chain")
-        got = sent_to(log, d.holder(3)[1]["pid"])
-        check("chain 4 3 4" in got, "the segment's worker runs its members in order: %s" % got)
         # the middle segment emptied is forgotten, and the next member joins the last one, which has room
         d.expect("remove 3", "resp 0")
         d.expect("remove 4", "resp 0")
         d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
-        wait_for(lambda: rack_workers(d, 4) == [[1, 2], [5, 6]] or None,
-                 "6 joined the last segment: %s" % d.workers())
+        runs([[1, 2], [5, 6]], "6 joined the last segment")
         d.expect("add clap:fake#m7 7 to 4 place=own", "resp 7 own person-choice,pins-off,cost-unknown")
         d.wait_up(7)
-        d.expect("place 7 chain", resp("PLACEMENT_INVALID"))
-        check(d.holder(7)[1]["place"] == "own", "a refused place moves nothing: %s" % d.workers())
+        d.expect("place 7 chain", "resp 0 chain person-choice,pins-off,cost-unknown restart")
+        runs([[1, 2], [5, 6], [7]], "7 after the full segment, in one of its own")
     finally:
         d.close()
         if os.path.exists(log):
             os.unlink(log)
     # a host that says no number: the rack is one chain, as before
-    d = daemon()
+    d = daemon(env={"FAKE_LOG": log})
     try:
         for n in (1, 2, 3):
             d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
-        wait_for(lambda: rack_workers(d, 4) == [[1, 2, 3]] or None, "one chain: %s" % d.workers())
+        runs([[1, 2, 3]], "one chain")
     finally:
         d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+class PortsDaemon:
+    """a daemon whose rack 4 has members with ports of their own, on the client fuzz_rack, over fakes that log"""
+
+    def __init__(self, conf=None, env=None, prepare=True):
+        self.log = harness.scratch_path("plugin-hostd-fake-log.")
+        self.d = daemon(conf=conf, env=dict({"FAKE_LOG": self.log}, **(env or {})))
+        if prepare:
+            self.d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+
+    def sent(self, pid):
+        """what the worker pid was sent, in order"""
+        return [c for q, c in commands_in(self.log) if int(q) == pid]
+
+    def number(self, pid, client):
+        """the number the worker pid was told the JACK client by (chain_ports), or None"""
+        told = [c.split()[1] for c in self.sent(pid) if c.startswith("chain_ports ") and c.endswith(" member " + client)]
+        return told[-1] if told else None
+
+    def before_add(self, pid, inst):
+        """the two lines the worker was sent before the last add of an instance"""
+        sent = self.sent(pid)
+        at = [n for n, c in enumerate(sent) if re.match(r"add \S+ %d( |$)" % inst, c)]
+        check(at, "instance %d was added to %d: %s" % (inst, pid, sent))
+        return sent[max(at[-1] - 2, 0):at[-1]]
+
+    def close(self):
+        self.d.close()
+        if os.path.exists(self.log):
+            os.unlink(self.log)
+
+
+@test
+def member_ports_a_rack_names_its_client_before_each_add_and_gets_no_order():
+    """rack_set <rack> ports=member client=<name>: the worker is told the chain's client and the instance's place in the
+    chain before every add of a member, the first too, and never an order (the links are the order); an ordinary rack
+    beside it is told its order and no client, as ever"""
+    p = PortsDaemon()
+    d = p.d
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4 m%d" % (n, n, n), "resp %d chain pins-off,cost-unknown" % n)
+        _, w = d.wait_up(1)
+        check(sorted(w["inst"]) == [1, 2, 3], "one worker for the rack: %s" % d.workers())
+        for n in (1, 2, 3):
+            number = p.number(w["pid"], "fuzz_rack")
+            check(p.before_add(w["pid"], n) == ["chain_ports %s member fuzz_rack" % number, "chain_expect %d %s" % (n, number)],
+                  "the client and the place before the add of %d: %s" % (n, p.sent(w["pid"])))
+        d.expect("add clap:fake#m8 8 to 9", "resp 8 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m9 9 to 9", "resp 9 chain pins-off,cost-unknown")
+        _, o = d.wait_up(9)
+        check(p.sent(o["pid"]).count("chain 9 8 9") == 1, "the ordinary rack is told its order: %s" % p.sent(o["pid"]))
+        everything = [c for _, c in commands_in(p.log)]
+        check(not any(c.startswith("chain 4") or c.startswith("chain_ports 9") for c in everything),
+              "no order for rack 4, no client for rack 9: %s" % everything)
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/auto/chain")
+        # the middle one goes, and nothing else is touched
+        mark = len(p.sent(w["pid"]))
+        d.expect("remove 2", "resp 0")
+        check([c for c in p.sent(w["pid"])[mark:] if not c.startswith("chain 9 ")] == ["remove 2"], "one remove, nothing else: %s" % p.sent(w["pid"])[mark:])
+    finally:
+        p.close()
+
+
+@test
+def member_ports_what_no_rack_can_have_is_refused_and_changes_nothing():
+    """-902 for a name no JACK client can have or that has no room for a segment's, another rack's or an instance's, for
+    a rack that has members or an ordinary chain, and for a segment of a rack without ports=member; the same name again
+    changes nothing; the chain verbs keep out of such a rack"""
+    p = PortsDaemon(prepare=False)
+    d = p.d
+    try:
+        for bad in ("rack_set 4 ports=member", "rack_set 4 ports=member client=", "rack_set 4 ports=chain client=a",
+                    "rack_set 4 ports=member client=a:b", "rack_set x ports=member client=a", "rack_set 4 ports=member name=a",
+                    "rack_set 4 ports=member client=" + "a" * 60, "rack_set -1 ports=member client=a",
+                    "rack_set 10000 ports=member client=a", "rack_set 4 ports=member client=a b"):
+            d.expect(bad, "resp -902")
+        d.expect("rack_set 4 ports=member client=" + "a" * 59, "resp 0")
+        d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+        d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+        # two racks never give one name: not the same, not a segment's of the other
+        for bad in ("fuzz_rack", "fuzz_rack_1", "fuzz_rack_12"):
+            d.expect("rack_set 5 ports=member client=" + bad, "resp -902")
+        d.expect("rack_set 5 ports=member client=fuzz_rack_a", "resp 0")
+        d.expect("add clap:fake#m1 1 to 4 one", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 two", "resp 2 chain pins-off,cost-unknown")
+        d.expect("rack_set 4 ports=member client=other", "resp -902")
+        d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+        d.expect("rack_set 6 ports=member client=one", "resp -902")
+        # an ordinary rack: no segment is named, and none becomes one with ports while it has members
+        d.expect("add clap:fake#m3 3 to 7", "resp 3 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m4 4 to 7.0", "resp -902")
+        d.expect("place 3 auto to 7.1", "resp -902")
+        d.expect("rack_set 7 ports=member client=seven", "resp -902")
+        d.expect("place 3 auto to 7", "resp 0 chain pins-off,cost-unknown unchanged")
+        for bad in ("add clap:fake#m4 4 to 4.x", "add clap:fake#m4 4 to 4.", "add clap:fake#m4 4 to 4.1000",
+                    "add clap:fake#m4 4 to 4.-1", "place 1 auto to 7", "place 1 auto to 4.1000", "place 1 auto to",
+                    "place 1 auto at 4", "place 3 auto to 4.1", "chain_clear 4", "chain 4 1"):
+            d.expect(bad, "resp -902")
+        d.expect("add clap:fake#m4 4 chain:4", "resp -501")
+        d.expect("chain 8 1 2", "resp -520")
+        d.expect("plan 8 1 2", "resp -520")
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain")
+        # members of it that run own now are in no chain, and still its members: no other chain gets them
+        for n in (1, 2):
+            d.expect("place %d own" % n, "resp 0 own person-choice,pins-off,cost-unknown restart")
+        d.expect("chain 8 1 2", "resp -520")
+        d.expect("plan 8 1 2", "resp -520")
+        d.expect("rack_get 4", "resp 0 auto 1/own/own,2/own/own")
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_rack_whose_last_member_went_is_an_ordinary_rack_again():
+    """ports=member holds until the last member is removed: the rack is then ordinary, told its order and no client, also in
+    a worker that knew it before, which never hears its number for both; rack_set before the next first member makes it
+    one with ports again, under any client"""
+    p = PortsDaemon()
+    d = p.d
+    try:
+        # the rack beside it keeps the worker running while rack 4 is empty
+        d.expect("add clap:fake#m8 8 to 9 m8", "resp 8 chain pins-off,cost-unknown")
+        for n in (1, 2):
+            d.expect("add clap:fake#m%d %d to 4 m%d" % (n, n, n), "resp %d chain pins-off,cost-unknown" % n)
+        _, w = d.wait_up(1)
+        check(sorted(w["inst"]) == [1, 2, 8], "one worker for both racks: %s" % d.workers())
+        ports = p.number(w["pid"], "fuzz_rack")
+        d.expect("remove 1", "resp 0")
+        d.expect("rack_set 4 ports=member client=other", "resp -902")
+        d.expect("remove 2", "resp 0")
+        mark = len(p.sent(w["pid"]))
+        d.expect("add clap:fake#m1 1 to 4 m1", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 m2", "resp 2 chain pins-off,cost-unknown")
+        check(sorted(d.holder(1)[1]["inst"]) == [1, 2, 8], "the worker of before: %s" % d.workers())
+        told = p.sent(w["pid"])[mark:]
+        check("chain 4 1 2" in told and not any(c.startswith("chain_ports") for c in told), "an ordinary rack: %s" % told)
+        check(ports != "4" and not any(ports in c.split() for c in told), "a number of its own for each: %s" % told)
+        d.expect("add clap:fake#m3 3 to 4.1 m3", "resp -902")
+        d.expect("remove 1", "resp 0")
+        d.expect("remove 2", "resp 0")
+        # the rack_set of before the first member stands, whatever is added elsewhere meanwhile
+        d.expect("rack_set 4 ports=member client=other", "resp 0")
+        d.expect("add clap:fake#m9 9 to 9 m9", "resp 9 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m3 3 to 4 m3", "resp 3 chain pins-off,cost-unknown")
+        pid = d.wait_up(3)[1]["pid"]
+        number = p.number(pid, "other")
+        check(p.before_add(pid, 3) == ["chain_ports %s member other" % number, "chain_expect 3 %s" % number],
+              "with ports again: %s" % p.sent(pid))
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_plugin_whose_name_could_be_a_racks_client_is_refused():
+    """a port names one plugin: -902 for an add whose client, named or the default effect_<instance>, is a rack's client or
+    one of its segments', in that rack or out of it, and nothing is started; a link to a member goes to that member"""
+    p = PortsDaemon(prepare=False)
+    d = p.d
+    try:
+        d.expect("rack_set 1 ports=member client=effect", "resp 0")
+        for bad in ("add clap:fake#m3 3 to 1", "add clap:fake#m3 3", "add clap:fake#m3 3 to 1 effect", "add clap:fake#m3 3 to 2 effect_7"):
+            d.expect(bad, "resp -902")
+        check(not d.workers(), "nothing was started: %s" % d.workers())
+        d.expect("rack_get 1", "resp 0 auto -")
+        d.expect("add clap:fake#m3 3 to 1 m3", "resp 3 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m5 5 to 1.3 effect_5a", "resp 5 chain pins-off,cost-unknown")
+        d.expect("connect system:capture_1 effect_3:effect_5a:in", "resp 0")
+        _, w = d.wait_up(5)
+        check(p.sent(w["pid"])[-1] == "connect system:capture_1 effect_3:effect_5a:in", "to 5 in segment 3: %s" % p.sent(w["pid"]))
+        # the rack is ordinary again when it is empty, and the names are free
+        d.expect("remove 3", "resp 0")
+        d.expect("remove 5", "resp 0")
+        d.expect("add clap:fake#m3 3", "resp 3")
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_refused_place_keeps_the_segment_of_before():
+    """place <instance> chain to <rack>.<k> that the worker refuses: the plugin runs on in a worker of its own, its request
+    and its segment are the ones of before, so a later place that names none puts it back there"""
+    refuse = harness.scratch_path("plugin-hostd-refuse.")
+    write(refuse, b"")
+    p = PortsDaemon(env={"FAKE_REFUSE_PORT_MEMBER": refuse})
+    d = p.d
+    try:
+        d.expect("add clap:fake#m1 1 to 4 m1", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 m2", "resp 2 chain pins-off,cost-unknown")
+        write(refuse, b"2\n")
+        d.expect("place 2 chain to 4.5", "resp -902")
+        check(d.wait_up(2)[1]["inst"] == [2], "2 runs on, alone: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/own 2/chain-refused:-902")
+        write(refuse, b"")
+        d.expect("place 2 auto", "resp 0 chain pins-off,cost-unknown restart")
+        pid = d.holder(2)[1]["pid"]
+        check(p.before_add(pid, 2)[0].endswith(" member fuzz_rack"), "in the segment of before: %s" % p.sent(pid))
+        # one that is taken is kept, through a worker of its own and back
+        d.expect("place 2 own to 4.5", "resp 0 own person-choice,pins-off,cost-unknown restart")
+        d.expect("place 2 auto", "resp 0 chain pins-off,cost-unknown restart")
+        pid = d.holder(2)[1]["pid"]
+        check(p.before_add(pid, 2)[0].endswith(" member fuzz_rack_5"), "in the segment named since: %s" % p.sent(pid))
+    finally:
+        p.close()
+        os.unlink(refuse)
+
+
+@test
+def a_link_of_a_plugin_whose_name_has_a_space_is_made_again():
+    """the ledger writes a port as the line did, in quotes when it has a space: after a restart, and when a member of a rack
+    with ports=member moves, the worker is sent the same two ports; a disconnect takes the link out of the ledger"""
+    p = PortsDaemon()
+    d = p.d
+    try:
+        d.expect('add clap:fake#m1 1 to 4 "my amp"', "resp 1 chain pins-off,cost-unknown")
+        d.expect('add clap:fake#m2 2 "old amp"', "resp 2")
+        d.expect('connect "my amp:out 1" system:playback_1', "resp 0")
+        d.expect('connect "old amp:out" "my amp:in"', "resp 0")
+        d.expect('connect "old amp:out" system:playback_2', "resp 0")
+        d.expect('disconnect "old amp:out" system:playback_2', "resp 0")
+
+        def links(inst):
+            pid = d.wait_up(inst)[1]["pid"]
+            return sorted(c for c in p.sent(pid) if c.startswith("connect"))
+
+        d.expect("place 1 own", "resp 0 own person-choice,pins-off,cost-unknown restart")
+        want = ['connect "my amp:out 1" system:playback_1', 'connect "old amp:out" "my amp:in"']
+        wait_for(lambda: links(1) == want or None, "the links of 1 under its own client: %s" % links(1))
+        mark = d.mark()
+        os.kill(d.wait_up(2)[1]["pid"], signal.SIGKILL)
+        d.wait_event("worker_died", since=mark)
+        wait_for(lambda: links(2) == want[1:] or None, "the link of 2 after a restart, and not the one taken out: %s" % links(2))
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_segment_named_runs_in_its_own_client_in_the_racks_worker():
+    """add <uri> <instance> to <rack>.<k>: a segment is a client <name>_<k> of the rack's worker, whatever order its
+    members came in; place moves a member to one and back, tells the worker the one remove and the one add, and leaves
+    every other member as it is"""
+    p = PortsDaemon()
+    d = p.d
+    try:
+        d.expect("add clap:fake#m1 1 to 4.2 m1", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 m2", "resp 2 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m3 3 to 4.0 m3", "resp 3 chain pins-off,cost-unknown")
+        _, w = d.wait_up(1)
+        check(sorted(w["inst"]) == [1, 2, 3], "one worker for both segments: %s" % d.workers())
+        ports, expect = p.before_add(w["pid"], 1)
+        number = ports.split()[1]
+        check(ports == "chain_ports %s member fuzz_rack_2" % number and int(number) >= 10000 and
+              expect == "chain_expect 1 " + number, "segment 2 in a client of its own: %s" % p.sent(w["pid"]))
+        first = p.number(w["pid"], "fuzz_rack")
+        check(first != number and p.before_add(w["pid"], 3) == ["chain_ports %s member fuzz_rack" % first, "chain_expect 3 " + first],
+              "segment 0: %s" % p.sent(w["pid"]))
+        # to the other segment
+        mark = len(p.sent(w["pid"]))
+        d.expect("place 3 auto to 4.2", "resp 0 chain pins-off,cost-unknown restart")
+        told = p.sent(w["pid"])[mark:]
+        check(p.before_add(w["pid"], 3) == [ports, "chain_expect 3 " + number], "3 in segment 2: %s" % told)
+        check([c for c in told if c.startswith(("remove", "add"))] == ["remove 3", "add clap:fake#m3 3 m3"],
+              "only 3 was moved: %s" % told)
+        check(d.holder(3)[1]["pid"] == w["pid"], "in the same worker: %s" % d.workers())
+        # the same again, and with no segment said, is where it is
+        d.expect("place 3 auto to 4.2", "resp 0 chain pins-off,cost-unknown unchanged")
+        d.expect("place 3 auto", "resp 0 chain pins-off,cost-unknown unchanged")
+        # to a worker of its own and back: to the segment it was last put in
+        d.expect("place 3 own", "resp 0 own person-choice,pins-off,cost-unknown restart")
+        check(d.wait_up(3)[1]["inst"] == [3], "3 in a worker of its own: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain,3/own/own")
+        d.expect("place 3 auto", "resp 0 chain pins-off,cost-unknown restart")
+        check(p.before_add(w["pid"], 3) == [ports, "chain_expect 3 " + number], "3 in segment 2 again: %s" % p.sent(w["pid"]))
+        # a segment emptied is opened again under its number: the worker keeps the name it was told for one
+        d.expect("place 1 auto to 4", "resp 0 chain pins-off,cost-unknown restart")
+        d.expect("remove 3", "resp 0")
+        d.expect("add clap:fake#m5 5 to 4.2 m5", "resp 5 chain pins-off,cost-unknown")
+        check(p.before_add(w["pid"], 5) == [ports, "chain_expect 5 " + number], "the same number: %s" % p.sent(w["pid"]))
+        # a segment nobody was in yet, opened by a move
+        d.expect("place 2 auto to 4.3", "resp 0 chain pins-off,cost-unknown restart")
+        check(d.holder(2)[1]["pid"] == w["pid"], "in the rack's worker too: %s" % d.workers())
+        check(len([x for x in d.workers().values() if x["state"] == "up"]) == 1, "one worker still: %s" % d.workers())
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_link_follows_its_member_wherever_it_runs():
+    """a controller may name a member's port as the graph does or by the member's own client; the worker is told the name
+    of now, and when the member runs elsewhere the same link is made there under the name it has then"""
+    p = PortsDaemon()
+    d = p.d
+    try:
+        d.expect("add clap:fake#m1 1 to 4 m1", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 m2", "resp 2 chain pins-off,cost-unknown")
+        _, w = d.wait_up(1)
+        d.expect("connect system:capture_1 m1:in", "resp 0")
+        d.expect("connect fuzz_rack:m1:out fuzz_rack:m2:in", "resp 0")
+        d.expect("connect m2:out system:playback_1", "resp 0")
+        made = ["connect system:capture_1 fuzz_rack:m1:in", "connect fuzz_rack:m1:out fuzz_rack:m2:in",
+                "connect fuzz_rack:m2:out system:playback_1"]
+        check([c for c in p.sent(w["pid"]) if c.startswith("connect")] == made, "as the graph names them: %s" % p.sent(w["pid"]))
+        # apart: its links under its own client, and the other end under the chain's
+        d.expect("place 2 own", "resp 0 own person-choice,pins-off,cost-unknown restart")
+        _, o = d.wait_up(2)
+        wait_for(lambda: sorted(c for c in p.sent(o["pid"]) if c.startswith("connect")) ==
+                 ["connect fuzz_rack:m1:out m2:in", "connect m2:out system:playback_1"] or None, "the links of 2 in its own worker")
+        # into another segment
+        d.expect("place 2 auto to 4.1", "resp 0 chain pins-off,cost-unknown restart")
+        wait_for(lambda: sorted(c for c in p.sent(w["pid"]) if c.startswith("connect"))[-2:] ==
+                 ["connect fuzz_rack_1:m2:out system:playback_1", "connect system:capture_1 fuzz_rack:m1:in"] or None,
+                 "the links of 2 in segment 1")
+        check("connect fuzz_rack:m1:out fuzz_rack_1:m2:in" in p.sent(w["pid"]), "from 1 to 2: %s" % p.sent(w["pid"]))
+        # a disconnect by the name of before, by its own client, takes the link of now out, and it does not come back
+        d.expect("disconnect m1:out m2:in", "resp 0")
+        check(p.sent(w["pid"])[-1] == "disconnect fuzz_rack:m1:out fuzz_rack_1:m2:in", "the link of now: %s" % p.sent(w["pid"]))
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("worker_died", since=mark)
+        _, n = d.wait_up(2)
+        wait_for(lambda: sorted(c for c in p.sent(n["pid"]) if c.startswith("connect")) ==
+                 ["connect fuzz_rack_1:m2:out system:playback_1", "connect system:capture_1 fuzz_rack:m1:in"] or None,
+                 "after a restart both links that stand, and not the one taken out")
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_plugin_that_crashes_runs_apart_and_the_others_keep_their_ports():
+    """the worker of the rack dies on a member's parameter: the rack comes back in one worker, every member named before
+    its add, the culprit in a worker of its own with its own client; rack_get says own of it, so that its controller
+    names the next segment for the ones behind it; a person's place chain of it is refused and auto keeps it own"""
+    p = PortsDaemon(conf={"checkpoint_ms": 300})
+    d = p.d
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4 m%d" % (n, n, n), "resp %d chain pins-off,cost-unknown" % n)
+        d.expect("param_set 1 gain 3", "resp 0")
+        d.expect("connect m1:out m2:in", "resp 0")
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        d.wait_event("instance_quarantined 2 ", since=mark)
+        _, w = d.wait_up(1)
+        _, o = d.wait_up(2)
+        wait_for(lambda: sorted(d.holder(1)[1]["inst"]) == [1, 3] or None, "the others in one worker")
+        check(o["inst"] == [2], "the culprit apart: %s" % d.workers())
+        for n in (1, 3):
+            number = p.number(w["pid"], "fuzz_rack")
+            check(p.before_add(w["pid"], n) == ["chain_ports %s member fuzz_rack" % number, "chain_expect %d %s" % (n, number)],
+                  "%d with its ports: %s" % (n, p.sent(w["pid"])))
+        check(not any(c.startswith("chain") for c in p.sent(o["pid"])), "2 on its own client: %s" % p.sent(o["pid"]))
+        wait_for(lambda: "connect fuzz_rack:m1:out m2:in" in p.sent(o["pid"]) + p.sent(w["pid"]) or None, "the link to where 2 is")
+        check(d.ok("param_get 1 gain").split()[2].startswith("3"), "1 keeps its state")
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/chain")
+        d.expect("place 3 auto to 4.1", "resp 0 chain pins-off,cost-unknown restart")
+        d.expect("place 2 chain", "resp -501")
+        reply = d.send("place 2 auto")
+        check(reply.startswith("resp 0 own ") and reply.endswith(" unchanged"), "2 stays own: " + reply)
+        check(d.holder(2)[1]["pid"] == o["pid"], "in the same process: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/chain 2/chain-refused:-501")
+    finally:
+        p.close()
+
+
+@test
+def member_ports_a_host_that_cannot_name_the_ports_runs_each_plugin_own_and_says_why():
+    """a host older than the verb: no plugin is refused and none is lost, each runs in a worker of its own with the
+    reason chain-refused, and no worker is left behind with nobody in it; the same for one member the host refuses"""
+    p = PortsDaemon(env={"FAKE_NO_CHAIN_PORTS": "1"})
+    d = p.d
+    try:
+        for n in (1, 2):
+            d.expect("add clap:fake#m%d %d to 4 m%d" % (n, n, n), "resp %d own pins-off,cost-unknown,chain-refused:-902" % n)
+            check(d.wait_up(n)[1]["inst"] == [n], "%d alone: %s" % (n, d.workers()))
+        check(len(d.workers()) == 2, "no worker with nobody in it: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/own,2/auto/own 1/chain-refused:-902,2/chain-refused:-902")
+    finally:
+        p.close()
+    refuse = harness.scratch_path("plugin-hostd-refuse.")
+    write(refuse, b"2\n")
+    p = PortsDaemon(env={"FAKE_REFUSE_PORT_MEMBER": refuse})
+    d = p.d
+    try:
+        d.expect("add clap:fake#m1 1 to 4 m1", "resp 1 chain pins-off,cost-unknown")
+        d.expect("add clap:fake#m2 2 to 4 m2", "resp 2 own pins-off,cost-unknown,chain-refused:-902")
+        d.expect("add clap:fake#m3 3 to 4 m3", "resp 3 chain pins-off,cost-unknown")
+        check(sorted(d.holder(1)[1]["inst"]) == [1, 3], "the rack goes on without it: %s" % d.workers())
+        d.expect("place 2 chain", "resp -902")
+        reply = d.send("place 2 auto")
+        check(reply.startswith("resp 0 own ") and "chain-refused:-902" in reply, "auto runs it own and says why: " + reply)
+        check(d.wait_up(2)[1]["inst"] == [2], "2 runs: %s" % d.workers())
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/chain 2/chain-refused:-902")
+        # own because a person says so is no refusal any more
+        d.send("place 2 own")
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/own/own,3/auto/chain")
+    finally:
+        p.close()
+        os.unlink(refuse)
+    # a plugin on mod-host's row: its worker holds no client of several, so each runs own from the start and by a move
+    d, programs, log = lv2_run(lv2_worker="mod-host")
+    try:
+        d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+        for ask in ("add urn:test:a 0 to 4 a", "place 0 auto to 4.1"):
+            reply = d.send(ask)
+            check(reply.startswith("resp 0 own ") and "chain-refused:-902" in reply, "own, and says why: %s: %s" % (ask, reply))
+            d.expect("rack_get 4", "resp 0 auto 0/auto/own 0/chain-refused:-902")
+        _, w = d.wait_up(0)
+        sent = [c for q, c in commands_in(log) if c.startswith("chain")]
+        check(programs.of(w["pid"])[0] == "mod-host" and not sent, "mod-host is asked for no chain: %s" % sent)
+        with open(programs.notes) as f:
+            starts = f.read().splitlines()
+        check(len(starts) == 1, "and no worker was started to find that out: %s" % starts)
+    finally:
+        d.close()
+        programs.close()
+
+
+@test
+def member_ports_a_member_its_worker_refuses_after_a_restart_goes_on_own_with_its_state():
+    """a replay the worker refuses as a member (a plugin updated since is wider): the plugin is not lost, it goes on in a
+    worker of its own with the state it had and its links under its own client"""
+    refuse = harness.scratch_path("plugin-hostd-refuse.")
+    p = PortsDaemon(conf={"checkpoint_ms": 300}, env={"FAKE_REFUSE_PORT_MEMBER": refuse})
+    d = p.d
+    try:
+        for n in (1, 2):
+            d.expect("add clap:fake#m%d %d to 4 m%d" % (n, n, n), "resp %d chain pins-off,cost-unknown" % n)
+        d.expect("param_set 2 gain 7", "resp 0")
+        d.expect("connect m1:out m2:in", "resp 0")
+        write(refuse, b"2\n")
+        mark = d.mark()
+        pid = d.holder(1)[1]["pid"]
+        os.kill(pid, signal.SIGKILL)
+        d.wait_event("worker_died", since=mark)
+        wait_for(lambda: (d.holder(2) or (0, {"inst": []}))[1]["inst"] == [2] or None, "2 in a worker of its own")
+        _, o = d.wait_up(2)
+        check(d.wait_up(1)[1]["inst"] == [1], "1 is back in the rack's worker: %s" % d.workers())
+        check(d.ok("param_get 2 gain").split()[2].startswith("7"), "2 has its state")
+        wait_for(lambda: "connect fuzz_rack:m1:out m2:in" in p.sent(o["pid"]) or None, "its link under its own client")
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/own 2/chain-refused:-902")
+        # the plugin put right: the segment takes it again, and the reason is gone
+        write(refuse, b"")
+        d.expect("place 2 auto", "resp 0 chain pins-off,cost-unknown restart")
+        d.expect("rack_get 4", "resp 0 auto 1/auto/chain,2/auto/chain")
+    finally:
+        p.close()
+        if os.path.exists(refuse):
+            os.unlink(refuse)
+
+
+@test
+def member_ports_an_instrument_goes_in_the_segment_named_and_counts_in_the_figure():
+    """in a rack with ports=member an instrument is a member like any other: its links say what hears it, and it runs in
+    the one client; in an ordinary rack it runs beside the chain (reason sibling), as ever"""
+    p, d = place_daemon()
+    try:
+        instrument_descriptor(d, p, 1)
+        d.expect("rack_set 4 ports=member client=fuzz_rack", "resp 0")
+        got = placed(d.send("add %s 1 to 4" % clap_n(p, 1)))
+        check(got[1] == "chain" and "sibling" not in got[2], "in its segment: %s" % (got,))
+        got = placed(d.send("add %s 2 to 5" % clap_n(p, 1)))
+        check(got[1] != "chain" and "sibling" in got[2], "beside an ordinary rack: %s" % (got,))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def the_chains_of_one_rack_share_a_packed_worker_each_under_a_number_of_its_own():
+    """a rack in several chains costs no worker more than a rack in one: auto puts them into one packed worker, each a
+    client of its own there. The worker knows a chain by its number alone, so each has its own, and one that is gone gives
+    its number to no other: under one number the worker would run the last chain's members and leave the others silent
+    (#164). A worker that died gets them back as they were"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
+
+    def runs(want, why):
+        wait_rack_runs(d, lambda: commands_in(log), 4, want, why)
+        wrong = not_in_rack_order(d, commands_in(log), 4)
+        check(wrong is None, "%s: %s" % (why, wrong))
+        w = d.holder(1)[1]
+        check(w["place"].startswith("pack:") and sorted(w["inst"]) == sorted(m for run in want for m in run),
+              "%s: all in one packed worker: %s" % (why, d.workers()))
+        return w["pid"]
+
+    def numbers(pid):
+        """{the number the worker knows a chain by: the members the last line of that number named}"""
+        return {int(c.split()[1]): [int(m) for m in c.split()[2:]] for c in sent_to(log, pid) if c.startswith("chain ")}
+
+    try:
+        for n in (1, 2, 3, 4, 5):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        pid = runs([[1, 2], [3, 4], [5]], "three chains")
+        said = numbers(pid)
+        check(said.pop(4, None) == [1, 2] and sorted(said.values()) == [[3, 4], [5]] and min(said) >= 10000,
+              "the first by the rack's number, the others by numbers no rack has: %s" % numbers(pid))
+        d.expect("remove 5", "resp 0")
+        d.expect("add clap:fake#m6 6 to 4", "resp 6 chain pins-off,cost-unknown")
+        check(runs([[1, 2], [3, 4], [6]], "the last chain gone, a new one") == pid, "the same worker: %s" % d.workers())
+        new = [n for n, members in numbers(pid).items() if members == [6]]
+        check(len(new) == 1 and new[0] not in said, "6 goes by a number no chain had: %s, before it %s" % (new, said))
+        check(d.ok("plan_get 4").split()[2] == "1,2;3,4;6", "plan_get names each: %s" % d.send("plan_get 4"))
+        mark = d.mark()
+        os.kill(pid, signal.SIGKILL)
+        d.wait_event("worker_died ", since=mark)
+        again = runs([[1, 2], [3, 4], [6]], "after the worker died")
+        check(again != pid and len(numbers(again)) == 3, "three chains told to the new worker: %s" % numbers(again))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def a_member_after_one_that_runs_apart_opens_the_racks_next_chain():
+    """a rack is one line of effects: a member that runs outside its chain, isolated by its verdict or
+    put own by a person, cuts the line there, so the members after it are a chain of their own. In one chain
+    with the members before it they would be heard before the member that stands between them (#164). A sibling takes no
+    signal from the rack and cuts nothing"""
+    p, d = place_daemon()
+    record_for(d, "org.openmixer.fault.5", 1000)  # light, so that five in one rack stay under the deadline
+    try:
+        said = {}
+        for n in (1, 2, 4, 5):
+            i, where, why = placed(d.send("add %s %d to 5" % (clap_n(p, n), n)))
+            said[n] = where
+        check(said == {1: "chain", 2: "own", 4: "chain", 5: "chain"}, "2 isolated: %s" % said)
+        wait_rack_runs(d, p.received, 5, [[1], [4, 5]], "1 before 2, then 4 and 5")
+        check(d.ok("chain_get 5").split()[3] == "1", "the rack's chain is its first: %s" % d.send("chain_get 5"))
+        # the same by a person's own, and a sibling between two members
+        instrument_descriptor(d, p, 4)
+        for i, n, how in ((11, 1, ""), (12, 5, " place=own"), (13, 5, ""), (14, 4, ""), (15, 5, "")):
+            placed(d.send("add %s %d to 6%s" % (clap_n(p, n), i, how)))
+        check(rack_members(d, 6) == [(11, "chain"), (12, "own"), (13, "chain"), (14, "pool:rack6"), (15, "chain")],
+              "the rack: %s" % rack_members(d, 6))
+        wait_rack_runs(d, p.received, 6, [[11], [13, 15]], "12 cuts the rack, the instrument 14 does not")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_member_moved_out_of_a_racks_chain_cuts_it_and_moved_back_joins_it():
+    """place <instance> own of a member in the middle of a rack's chain: the members after it go on in a chain of their
+    own, for it is heard between them (#164). Moved back it joins the chain before it, or after it, and where it was all
+    that stood between two chains they are one again. Each worker runs its members in the rack's order"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+
+    def runs(want, why):
+        wait_rack_runs(d, lambda: commands_in(log), 4, want, why)
+        wrong = not_in_rack_order(d, commands_in(log), 4)
+        check(wrong is None, "%s: %s" % (why, wrong))
+
+    try:
+        for n in (1, 2, 3, 4):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        runs([[1, 2, 3, 4]], "four in one chain")
+        d.expect("param_set 3 gain 0.7000", "resp 0")
+        for inst, mode, want, why in ((2, "own", [[1], [3, 4]], "2 out of the middle"),
+                                      (3, "own", [[1], [4]], "3 out of the head of the second"),
+                                      (3, "chain", [[1], [3, 4]], "3 back at the head of the chain after it"),
+                                      (2, "chain", [[1, 2, 3, 4]], "2 back, all that stood between the two"),
+                                      (1, "own", [[2, 3, 4]], "the head out"),
+                                      (4, "own", [[2, 3]], "the end out"),
+                                      (1, "chain", [[1, 2, 3]], "the head back"),
+                                      (4, "chain", [[1, 2, 3, 4]], "the end back")):
+            d.expect("place %d %s" % (inst, mode), "resp 0 %s person-choice,pins-off,cost-unknown restart" % mode)
+            runs(want, why)
+        d.expect("param_get 3 gain", "resp 0 0.7000")
+        check(d.ok("chain_get 4").split()[3] == "1,2,3,4", "chain_get names the order: %s" % d.send("chain_get 4"))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def two_chains_of_a_rack_in_one_worker_become_one_there_when_the_member_between_them_comes_back():
+    """auto puts the chains of a rack into one packed worker. place <instance> chain of the member that stood between two
+    of them makes them one chain in that worker: the members of the second leave their chain there first, for the worker
+    refuses a line that names a member of another chain (#164), and come back with their values and connections"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+
+    def one(want, clients, why):
+        """the rack's chains, and the instances of the packed worker in its order; those of its other chains keep theirs"""
+        wait_rack_runs(d, lambda: commands_in(log), 4, want, why)
+        wrong = not_in_rack_order(d, commands_in(log), 4)
+        check(wrong is None, "%s: %s" % (why, wrong))
+        w = d.holder(3)[1]
+        check(w["place"].startswith("pack:") and w["inst"] == clients, "%s: the packed worker: %s" % (why, d.workers()))
+        return w["pid"]
+
+    def moved(inst, mode, want, clients, why):
+        d.expect("place %d %s" % (inst, mode), "resp 0 %s person-choice,pins-off,cost-unknown restart" % mode)
+        check(one(want, clients, why) == pid, "%s: the same worker: %s" % (why, d.workers()))
+        for n in (3, 4, 6):
+            d.expect("param_get %d gain" % n, "resp 0 0.%d000" % n)
+
+    try:
+        for n, how in ((1, ""), (2, " place=own"), (3, ""), (4, ""), (5, " place=own"), (6, "")):
+            check(d.send("add clap:fake#m%d %d to 4%s" % (n, n, how)).startswith("resp %d " % n), "%d added" % n)
+        for n in (3, 4, 6):
+            d.expect("param_set %d gain 0.%d000" % (n, n), "resp 0")
+        d.expect("connect effect_4:out_1 system:playback_1", "resp 0")
+        pid = one([[1], [3, 4], [6]], [1, 3, 4, 6], "2 and 5 run apart")
+        moved(2, "chain", [[1, 2, 3, 4], [6]], [1, 2, 3, 6, 4], "2 back, the second chain behind the first")
+        said = sent_to(log, pid)
+        added = max(k for k, c in enumerate(said) if c.split()[:3:2] == ["add", "4"])
+        check("connect effect_4:out_1 system:playback_1" in said[added:], "4's connection made again: %s" % said[added:])
+        # the head last: it is the chain's one client, and without it 4 would be given one of its own on the way
+        check(said.index("remove 4") < said.index("remove 3"), "4 out of the chain, then its head 3: %s" % said)
+        moved(1, "own", [[2, 3, 4], [6]], [2, 3, 6, 4], "the head out")
+        moved(5, "chain", [[2, 3, 4, 5, 6]], [2, 3, 4, 5, 6], "5 back, the second chain amid the first")
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def two_chains_become_one_when_the_worker_holds_the_later_one_before_the_first():
+    """a member that left the packed worker and came back is its last one, so the rack's first chain can stand behind its
+    second among the worker's instances. They become one in the rack's order all the same (#164)"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+    try:
+        for n, how in ((1, ""), (2, ""), (3, " place=own"), (4, "")):
+            check(d.send("add clap:fake#m%d %d to 4%s" % (n, n, how)).startswith("resp %d " % n), "%d added" % n)
+        d.expect("param_set 4 gain 0.4000", "resp 0")
+        pid = d.holder(4)[1]["pid"]
+        for inst, mode, want, clients in ((1, "own", [[2], [4]], [2, 4]), (1, "chain", [[1, 2], [4]], [1, 4, 2]),
+                                          (1, "own", [[2], [4]], [4, 2]), (3, "chain", [[2, 3, 4]], [2, 3, 4])):
+            why = "place %d %s" % (inst, mode)
+            d.expect(why, "resp 0 %s person-choice,pins-off,cost-unknown restart" % mode)
+            wait_rack_runs(d, lambda: commands_in(log), 4, want, why)
+            w = d.holder(4)[1]
+            check(w["inst"] == clients and w["pid"] == pid, "%s: the packed worker: %s" % (why, d.workers()))
+        wrong = not_in_rack_order(d, commands_in(log), 4)
+        check(wrong is None, "3 back: %s" % wrong)
+        d.expect("param_get 4 gain", "resp 0 0.4000")
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def a_worker_that_dies_while_two_of_its_chains_become_one_runs_the_rack_in_its_order_after_it():
+    """the second chain's members leave it in the worker before they join the first (#164). The worker dies as it saves
+    their state: the daemon still answers the verb, no member is lost, and the rack runs in its order with the values set
+    before"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    flag = harness.scratch_path("plugin-hostd-save-crash.")
+    # no verb is a suspect here: one set just before the death would keep its instance out of the rack
+    d = daemon(conf={"suspect_window_ms": 0}, env={"FAKE_LOG": log, "FAKE_SAVE_CRASH_FILE": flag})
+    try:
+        for n, how in ((1, ""), (2, " place=own"), (3, ""), (4, "")):
+            check(d.send("add clap:fake#m%d %d to 4%s" % (n, n, how)).startswith("resp %d " % n), "%d added" % n)
+        d.expect("param_set 4 gain 0.4000", "resp 0")
+        wait_rack_runs(d, lambda: commands_in(log), 4, [[1], [3, 4]], "2 runs apart")
+        pid = d.holder(3)[1]["pid"]
+        check(d.holder(1)[1]["pid"] == pid, "one packed worker holds both chains: %s" % d.workers())
+        with open(flag, "w", encoding="utf-8") as f:
+            f.write("3")
+        mark = d.mark()
+        d.expect("place 2 chain", "resp 0 chain person-choice,pins-off,cost-unknown restart")
+        os.unlink(flag)
+        d.wait_event("worker_died ", since=mark)
+        wait_rack_runs(d, lambda: commands_in(log), 4, [[1, 2, 3, 4]], "after the death")
+        check(d.holder(3)[1]["pid"] != pid, "another process: %s" % d.workers())
+        d.expect("param_get 4 gain", "resp 0 0.4000")
+    finally:
+        d.close()
+        for f in (log, flag):
+            if os.path.exists(f):
+                os.unlink(f)
+
+
+@test
+def a_member_moved_out_of_a_racks_later_chain_leaves_the_first_one_running():
+    """a rack in two chains, for its worker holds two members of one (FAKE_CHAIN_MEMBERS): place <instance> own of the
+    member in the second ends that chain, and the first runs on untouched in its worker"""
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "2"})
+    try:
+        for n in (1, 2, 3):
+            d.expect("add clap:fake#m%d %d to 4" % (n, n), "resp %d chain pins-off,cost-unknown" % n)
+        wait_rack_runs(d, lambda: commands_in(log), 4, [[1, 2], [3]], "two chains")
+        first = d.holder(1)[1]["pid"]
+        d.expect("place 3 own", "resp 0 own person-choice,pins-off,cost-unknown restart")
+        d.wait_up(3)
+        check(rack_members(d, 4) == [(1, "chain"), (2, "chain"), (3, "own")], "the rack: %s" % rack_members(d, 4))
+        check(d.holder(1)[1]["pid"] == first and d.holder(2)[1]["pid"] == first, "the first chain ran on: %s" % d.workers())
+        wait_rack_runs(d, lambda: commands_in(log), 4, [[1, 2]], "and it is the rack's only one")
+        check(d.ok("chain_get 4").split()[3] == "1,2", "chain_get reads it back: %s" % d.send("chain_get 4"))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def every_chain_of_a_rack_is_a_run_of_its_members_whatever_was_added_moved_or_removed():
+    """twenty racks built by chance from fixed seeds, a chain at most three or eight members long: after every add, place
+    and
+    remove each worker runs members that stand next to each other in the rack, in its order, and every member placed
+    chain runs in exactly one chain (#164). The members auto places are the packed worker's, several chains of the rack in
+    it"""
+    for seed in range(20):
+        dice = random.Random(seed)
+        log = harness.scratch_path("plugin-hostd-fake-log.")
+        d = daemon(env={"FAKE_LOG": log, "FAKE_CHAIN_MEMBERS": "38"[seed % 2]})
+        done = []
+        try:
+            free = list(range(1, 60))
+            for step in range(24):
+                there = [m for m, _ in rack_members(d, 7)]
+                what = "add" if len(there) < 3 else dice.choice(("add", "add", "place", "place", "remove"))
+                if what == "add":
+                    line = "add clap:fake#m%d %d to 7%s" % (free[0], free[0],
+                                                            dice.choice(("", "", " place=chain", " place=own")))
+                    free.pop(0)
+                elif what == "place":
+                    line = "place %d %s" % (dice.choice(there), dice.choice(("chain", "own")))
+                else:
+                    line = "remove %d" % dice.choice(there)
+                done.append(line)
+                answer = d.send(line)
+                check(int(answer.split()[1]) >= 0, "seed %d: %s answered %r after %s" % (seed, line, answer, done))
+                try:
+                    wait_for(lambda: not_in_rack_order(d, commands_in(log), 7) is None or None, "the order",
+                             timeout=RACK_SETTLES)
+                except Fail:
+                    raise Fail("seed %d, after %s: %s" % (seed, done, not_in_rack_order(d, commands_in(log), 7)))
+        finally:
+            d.close()
+            if os.path.exists(log):
+                os.unlink(log)
 
 
 @test
@@ -6476,17 +8198,17 @@ def placed(reply):
     return int(parts[1]), parts[2], parts[3].split(",")
 
 
-def place_daemon():
-    """five pinned plugins of one file under first-use: 1, 4 and 5 in-process, 3 in-process and dear (60 % of a core at
-    48 kHz, over group_cost_max 50), 2 isolated; 6 never given a verdict. 1 costs 24 %"""
+def place_daemon(more=None, env=None):
+    """five pinned plugins of one file under first-use: 1, 4 and 5 in-process, 3 in-process and dear (62.4 % of a core at
+    48 kHz, over the deadline alone), 2 isolated; 6 never given a verdict. 1 costs 24 %. A median is half its cost
+    (record_for)"""
     p = Plugins()
-    d = p.daemon(conf={"pin_mode": "first-use", "group_cost_max": 50, "group_rate": 48000,
-                       "group_quantum": 128})
+    d = p.daemon(conf={"pin_mode": "first-use", "group_rate": 48000, "group_quantum": 128, **(more or {})}, env=env)
     for n in (1, 3, 4, 5):
         d.expect(pin_n(p, n, "in-process"), "resp 0")
     d.expect(pin_n(p, 2, "isolated"), "resp 0")
     record_for(d, "org.openmixer.fault.1", 5000)
-    record_for(d, "org.openmixer.fault.3", 12500)
+    record_for(d, "org.openmixer.fault.3", 13000)
     return p, d
 
 
@@ -6503,8 +8225,8 @@ def runs_in(d, inst, place):
 @test
 def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
     """add <uri> <instance> to <rack>, no place=: auto. An in-process plugin joins the rack's chain and says why, its
-    measured cost too; an isolated one runs own, pinned and needing isolation; one whose measured cost is over
-    group_cost_max runs own and says so; one with no rack runs in its binary's shared worker (shared-binary, #400)"""
+    measured cost too; an isolated one runs own, pinned and needing isolation; one with no rack runs in its binary's
+    shared worker (shared-binary, #400)"""
     p, d = place_daemon()
     try:
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
@@ -6515,11 +8237,9 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
         i, where, why = placed(d.send("add %s 2 to 5" % clap_n(p, 2)))
         check(where == "own" and why[:2] == ["pinned", "needs-isolation"], "2: %s %s" % (where, why))
         check(place_of(d, 2) == "own", "2 runs own: %s" % d.workers())
-        i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
-        check(where == "own" and "cost-over" in why and "measured-cost:0.600" in why, "3: %s %s" % (where, why))
         i, where, why = placed(d.send("add %s 4 place=auto" % clap_n(p, 4)))
         check(where.startswith("pool:bin") and "shared-binary" in why and "cost-unknown" in why, "4: %s %s" % (where, why))
-        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/own,3/auto/own")
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/own")
     finally:
         d.close()
         p.close()
@@ -6529,12 +8249,12 @@ def an_auto_add_answers_its_placement_and_reason_from_the_qualification_store():
 def auto_with_no_rack_runs_the_instances_of_one_binary_in_one_worker():
     """#400: place=auto with no rack, as Zynthian adds an engine per MIDI channel. The in-process plugins of one .clap
     file, two plugin ids of it among them, run in one worker, the pool bin<key> of that file, and say shared-binary; a
-    plugin whose verdict needs isolation, one with no verdict and one whose cost is over group_cost_max stay own, and so
-    does a person's own"""
+    plugin whose verdict needs isolation and one with no verdict stay own, and so does a person's own. A dear one shares
+    like any other: its cost never leaves it alone (#163)"""
     p, d = place_daemon()
     try:
         pools = set()
-        for inst, n in ((21, 1), (22, 4), (23, 5), (24, 1), (25, 4)):
+        for inst, n in ((21, 1), (22, 4), (23, 5), (24, 1), (25, 4), (27, 3)):
             i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
             check(where.startswith("pool:bin") and "shared-binary" in why and "no-rack" not in why,
                   "%d shares its binary's worker: %s %s" % (inst, where, why))
@@ -6542,14 +8262,14 @@ def auto_with_no_rack_runs_the_instances_of_one_binary_in_one_worker():
         check(len(pools) == 1, "one pool for one file: %s" % pools)
         place = pools.pop()
         w = runs_in(d, 21, place)
-        check(sorted(w["inst"]) == [21, 22, 23, 24, 25], "one worker holds the five instances: %s" % d.workers())
+        check(sorted(w["inst"]) == [21, 22, 23, 24, 25, 27], "one worker holds the six instances: %s" % d.workers())
         check(len(d.workers()) == 1, "and no other worker runs: %s" % d.workers())
-        for inst, n, word in ((26, 2, "needs-isolation"), (27, 3, "cost-over"), (28, 6, "not-qualified-shared")):
+        for inst, n, word in ((26, 2, "needs-isolation"), (28, 6, "not-qualified-shared")):
             i, where, why = placed(d.send("add %s %d place=auto" % (clap_n(p, n), inst)))
             check(where == "own" and word in why and "shared-binary" not in why, "%d stays alone: %s %s" % (inst, where, why))
         i, where, why = placed(d.send("add %s 29 place=own" % clap_n(p, 1)))
         check(where == "own" and why[0] == "person-choice", "a person's own stands: %s %s" % (where, why))
-        check(sorted(d.holder(21)[1]["inst"]) == [21, 22, 23, 24, 25], "the shared worker took none of them: %s" % d.workers())
+        check(sorted(d.holder(21)[1]["inst"]) == [21, 22, 23, 24, 25, 27], "the shared worker took none of them: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6580,16 +8300,131 @@ def auto_with_no_rack_keys_the_shared_worker_by_the_file_and_pool_max_opens_its_
 
 
 @test
-def a_performance_conflict_keeps_the_persons_choice_and_notes_the_cost():
-    """the person names chain for a plugin auto would run own for its cost: it runs in the chain, and the reply says it
-    was the person's choice and what the plugin costs"""
+def an_auto_add_over_the_deadline_is_refused_by_name_and_nothing_starts():
+    """docs/planner.md 7(e): an auto add whose rack would take more than the deadline (60 % of the period) is refused,
+    resp -547 <rack> <percent> <deadline>, never placed own to make it fit: no worker starts, no instance is made, and a
+    member that fits is taken after it"""
+    p, d = place_daemon()
+    try:
+        d.expect("add %s 3 to 5" % clap_n(p, 3), resp("DEADLINE_OVER") + " 5 63 60")
+        check(d.workers() == {}, "a refused add starts nothing: %s" % d.workers())
+        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        d.wait_up(1)
+        before = d.workers()
+        # the medians 0.120 and 0.312 added, and the peaks 0.120 and 0.312 by the root of their squares: 0.766
+        d.expect("add %s 3 to 5" % clap_n(p, 3), resp("DEADLINE_OVER") + " 5 77 60")
+        check(d.workers() == before, "nothing moved and nothing started: %s" % d.workers())
+        d.expect("instance_info 3", "resp -3")
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain")
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
+        check(where == "chain" and "cost-unknown" in why, "one that fits is taken: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_chain_a_person_names_over_the_deadline_is_placed_and_told():
+    """the person names chain for a plugin auto would refuse for the deadline: it runs in the chain, and the reply says
+    it was the person's choice, what the rack takes of the period with it and what the plugin costs"""
     p, d = place_daemon()
     try:
         d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
         i, where, why = placed(d.send("add %s 3 to 5 place=chain" % clap_n(p, 3)))
-        check(where == "chain" and why[0] == "person-choice" and "cost-over" in why and "measured-cost:0.600" in why,
+        check(where == "chain" and why[0] == "person-choice" and "deadline-over:77" in why and "measured-cost:0.624" in why,
               "3: %s %s" % (where, why))
         check(place_of(d, 3) == place_of(d, 1) and sorted(d.holder(3)[1]["inst"]) == [1, 3], "3 joined the chain: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_chain_a_person_names_for_a_plugin_that_crashed_is_placed_and_told():
+    """a plugin with a crash in its history here: auto runs it own, and a chain a person names stands; both say history"""
+    p, d = estimate_daemon(history={4: "crashes_solo=1 last_crash=%d" % time.time()})
+    try:
+        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.192")
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
+        check(where == "own" and "history" in why, "auto keeps it alone: %s %s" % (where, why))
+        d.expect("remove 4", "resp 0")
+        i, where, why = placed(d.send("add %s 4 to 5 place=chain" % clap_n(p, 4)))
+        check(where == "chain" and why[0] == "person-choice" and "history" in why, "the person's chain stands: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_siblings_cost_never_enters_the_chains_figure():
+    """a source takes no signal of its rack, so it waits for no member of it: one over the deadline alone is pooled, not
+    refused, and a member in series added after it is judged without it"""
+    p, d = place_daemon()
+    try:
+        instrument_descriptor(d, p, 3)
+        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
+        i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
+        check(where == "pool:rack5" and "sibling" in why and "measured-cost:0.624" in why, "3 is pooled: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 1)))
+        check(where == "chain", "4, in series, is judged without 3: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def the_figure_of_a_rack_counts_every_segment_and_a_member_that_runs_own():
+    """the segments of a rack, and a member of it that runs own, wait for each other in the same period: a full chain
+    never starts the figure again. Chains of 2 members; each 0.2448 of a core, median 0.1224"""
+    p, d = place_daemon(env={"FAKE_CHAIN_MEMBERS": "2"})
+    try:
+        record_for(d, "org.openmixer.fault.1", 5100)
+        for i in (1, 2, 3):
+            _, where, why = placed(d.send("add %s %d to 5" % (clap_n(p, 1), i)))
+            check(where == "chain", "%d: %s %s" % (i, where, why))
+        check(d.holder(3)[1]["place"] != "" and 3 not in d.holder(1)[1]["inst"], "3 is in the rack's next segment: %s" % d.workers())
+        d.expect("add %s 4 to 5" % clap_n(p, 1), resp("DEADLINE_OVER") + " 5 74 60")
+        # a member a person placed own stands in series too
+        i, where, why = placed(d.send("add %s 6 to 6 place=own" % clap_n(p, 3)))
+        check(where == "own", "6: %s %s" % (where, why))
+        d.expect("add %s 7 to 6" % clap_n(p, 1), resp("DEADLINE_OVER") + " 6 77 60")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_member_placed_again_is_counted_once_in_its_racks_figure():
+    """place <instance> auto of a member of the rack's chain: the rack holds it already, so its cost is not added again
+    (three of 0.240 take 0.568; a fourth would pass the deadline)"""
+    p, d = place_daemon()
+    try:
+        for i in (1, 2, 3):
+            _, where, why = placed(d.send("add %s %d to 5" % (clap_n(p, 1), i)))
+            check(where == "chain", "%d: %s %s" % (i, where, why))
+        r = d.send("place 3 auto")
+        check(r.startswith("resp 0 chain "), "3 stays where it is: %s" % r)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def two_chains_whose_figures_pass_the_deadline_together_never_share_a_worker():
+    """a packed worker runs its chains one after another in one thread: the figures of its members and the new chain's
+    head, added, stay within the deadline; past it the chain starts another packed worker, and a cheap one joins"""
+    p, d = place_daemon()
+    try:
+        record_for(d, "org.openmixer.fault.1", 8400)       # 0.403 each: 0.807 together
+        record_for(d, "org.openmixer.fault.4", 100)
+        for rack, n in ((1, 1), (2, 1), (3, 4)):
+            _, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, n), rack, rack)))
+            check(where == "chain", "rack %d: %s %s" % (rack, where, why))
+            d.wait_up(rack)
+        w = {rack: d.holder(rack)[1] for rack in (1, 2, 3)}
+        check(all(x["place"].startswith("pack:") for x in w.values()), "every rack in a packed worker: %s" % d.workers())
+        check(w[1]["pid"] != w[2]["pid"], "the two dear chains run in two workers: %s" % d.workers())
+        check(w[3]["pid"] in (w[1]["pid"], w[2]["pid"]), "the cheap one shares: %s" % d.workers())
     finally:
         d.close()
         p.close()
@@ -6713,19 +8548,18 @@ def instrument_descriptor(d, p, n, audio_in=False, instrument=True):
 def an_auto_add_puts_a_sibling_in_the_racks_pool_never_in_its_chain():
     """the grouping planner, A (owner ruling 2026-12-08, Q1): a plugin whose descriptor says it takes no output of the
     member before it (an instrument) joins its rack's pool under auto, one client beside the chain, and says sibling;
-    its cost is never added to the chain's, so a sibling the chain's sum would have spilled own is pooled. A serial
-    member still joins the chain; a person's chain stands"""
+    it is no part of the chain. A serial member still joins the chain; a person's chain stands"""
     p, d = place_daemon()
     try:
-        # 4 and 5 are instruments; 4 costs 0.300 of a core, which the chain's 0.240 would take over group_cost_max 0.5
+        # 4 and 5 are instruments; 4 costs 0.300 of a core
         instrument_descriptor(d, p, 4)
         instrument_descriptor(d, p, 5)
         record_for(d, "org.openmixer.fault.4", 6250)
         i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
         check(where == "chain" and "sibling" not in why, "1, serial, joins the chain: %s %s" % (where, why))
         i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
-        check(where == "pool:rack5" and "sibling" in why and "cost-over" not in why and "measured-cost:0.300" in why,
-              "4, an instrument, runs in the rack's pool and is never summed into the chain: %s %s" % (where, why))
+        check(where == "pool:rack5" and "sibling" in why and "measured-cost:0.300" in why,
+              "4, an instrument, runs in the rack's pool: %s %s" % (where, why))
         i, where, why = placed(d.send("add %s 5 to 5" % clap_n(p, 5)))
         check(where == "pool:rack5" and "sibling" in why, "5 too: %s %s" % (where, why))
         w4, w5 = runs_in(d, 4, "pool:rack5"), runs_in(d, 5, "pool:rack5")
@@ -6749,7 +8583,7 @@ def auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling():
     p, d = place_daemon()
     try:
         for rack in range(1, 10):
-            i, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+            i, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, 4), rack, rack)))
             check(where == "chain", "rack %d: %s %s" % (rack, where, why))
         for rack in range(1, 10):
             d.wait_up(rack)
@@ -6759,7 +8593,7 @@ def auto_chains_of_several_racks_share_a_packed_worker_up_to_the_ceiling():
         first = next(w for w in packs.values() if len(w["inst"]) == 8)
         check(sorted(first["inst"]) == list(range(1, 9)), "racks 1-8 in the first: %s" % d.workers())
         # a second member of rack 2 joins rack 2's chain, in the same worker, and its chain line names 2 and 12 only
-        placed(d.send("add %s 12 to 2" % clap_n(p, 4)))
+        placed(d.send("add %s 12 to 2" % clap_n(p, 5)))
         d.wait_up(12)
         check(d.holder(12)[1]["pid"] == first["pid"], "12 joins rack 2's chain in its packed worker: %s" % d.workers())
         chain_lines = [c for pid, c in p.received() if pid == str(first["pid"]) and c.startswith("chain ")]
@@ -6823,7 +8657,7 @@ def an_unattributed_crash_of_a_packed_worker_starts_the_pack_again_as_a_pack():
     p, d = place_daemon()
     try:
         for rack in (1, 2, 3):
-            placed(d.send("add %s %d to %d" % (clap_n(p, 1), rack, rack)))
+            placed(d.send("add %s %d to %d" % (clap_n(p, 4), rack, rack)))
         for rack in (1, 2, 3):
             d.wait_up(rack)
         k, w = d.holder(1)
@@ -6886,7 +8720,9 @@ def plan_get_lists_the_racks_auto_placed_and_answers_the_plan_of_one():
 
 
 def pack_of_two_racks(p, d):
-    """racks 1 (instances 1 and 2) and 2 (instances 3 and 4) auto placed in one packed worker: (its key, its record)"""
+    """racks 1 (instances 1 and 2) and 2 (instances 3 and 4) auto placed in one packed worker: (its key, its record).
+    Plugin 1 is made cheap, so the four together stay under the deadline"""
+    record_for(d, "org.openmixer.fault.1", 2500)
     for rack, inst, n in ((1, 1, 1), (1, 2, 4), (2, 3, 1), (2, 4, 4)):
         placed(d.send("add %s %d to %d" % (clap_n(p, n), inst, rack)))
         d.wait_up(inst)
@@ -7043,12 +8879,205 @@ def place_moves_a_running_plugin_and_says_the_restart():
         p.close()
 
 
+# ---------------------------------------------------------------- isolated for real-time faults only (#171)
+
+def own_chain_daemon():
+    """a daemon under first-use whose store holds plugins 1 to 5 of one CLAP file: 2 with a verdict that is isolated for
+    real-time faults only, 5 with that verdict too and marked isolated by the history of this host class (it crashed where
+    it was qualified), the others suitable. A reader
+    that does not answer which verdicts are for real-time faults only (pqdb_own_chain_of is optional) judges nothing here"""
+    reader = os.environ.get("PQDB_TEST_SONAME")
+    if reader and not hasattr(ctypes.CDLL(reader), "pqdb_own_chain_of"):
+        raise harness.Skip("the reader %s has no pqdb_own_chain_of" % reader)
+    p = Plugins()
+    scheme, _, hexd = fake_layout().partition(":")
+    records = []
+    for n in range(1, 6):
+        r = {"format": "clap", "uri": "org.openmixer.fault.%d" % n, "files": [("omx-fault.clap", sha(p.clap))],
+             "layout": (scheme, hexd), "rating": "suitable"}
+        r.update(qual_fixture.own_chain_verdict() if n in (2, 5) else {})
+        r.update({"history": [(HISTORY_CLASS, [("omx-clap-host", 1, "isolated")])]} if n == 5 else {})
+        records.append(r)
+    store = os.path.join(p.dir, "qualification.sqlite")
+    put_store(store, records)
+    d = p.daemon(conf={"pin_mode": "first-use", "host_class": HISTORY_CLASS},
+                 env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+    return p, d
+
+
+def in_chain(d, p, n, inst, rack):
+    """adds plugin n to the rack, which must place it in its chain, and waits for its worker; that worker"""
+    _, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, n), inst, rack)))
+    check(where == "chain" and "needs-isolation" not in why, "plugin %d joins the chain of rack %d: %s %s" % (n, rack, where, why))
+    return d.wait_up(inst)[1]
+
+
+@test
+def a_plugin_with_real_time_faults_only_runs_in_the_worker_of_its_chain_and_no_other_chain_joins_it():
+    """docs/planner.md, 2.2 rule 2b: its verdict says isolated, and it asked for memory, waited or locked inside its audio
+    call and nothing else. It shares the worker of the members before and after it; that worker takes no other rack's
+    chain from then on, while two racks without such a member still share one"""
+    p, d = own_chain_daemon()
+    try:
+        in_chain(d, p, 1, 1, 5)
+        in_chain(d, p, 2, 2, 5)
+        w5 = in_chain(d, p, 4, 4, 5)
+        check(sorted(w5["inst"]) == [1, 2, 4], "one worker holds the chain: %s" % d.workers())
+        w6 = in_chain(d, p, 1, 11, 6)
+        w7 = in_chain(d, p, 4, 14, 7)
+        check(w6["pid"] != w5["pid"] and d.holder(2)[1]["inst"] == [1, 2, 4], "rack 6 runs beside it, not in it: %s" % d.workers())
+        check(w7["pid"] == w6["pid"], "racks 6 and 7, with no such member, share a worker: %s" % d.workers())
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/chain,4/auto/chain")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_chain_that_starts_with_a_plugin_of_real_time_faults_only_has_a_worker_of_its_own():
+    """the head of a rack's chain is not put in the worker of another rack's, and the worker it starts is no packed one: the
+    next rack's chain goes to the worker that was there"""
+    p, d = own_chain_daemon()
+    try:
+        w6 = in_chain(d, p, 1, 11, 6)
+        w5 = in_chain(d, p, 2, 2, 5)
+        check(w5["pid"] != w6["pid"] and w5["inst"] == [2] and w5["place"] == "chain:5", "a worker of its own: %s" % d.workers())
+        w5 = in_chain(d, p, 1, 1, 5)
+        check(w5["inst"] == [2, 1], "the next member joins it: %s" % d.workers())
+        w7 = in_chain(d, p, 4, 14, 7)
+        check(w7["pid"] == w6["pid"] and d.holder(2)[1]["inst"] == [2, 1], "rack 7 joins rack 6's worker: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_plugin_with_real_time_faults_only_behind_a_chain_that_shares_its_worker_opens_the_next_one():
+    """a running member is not moved by an add: where the rack's chain runs beside another rack's, such a plugin starts the
+    rack's next chain in a worker of its own, the members after it join it there, and the shared worker keeps both chains.
+    A controller that names the shared chain itself is refused"""
+    p, d = own_chain_daemon()
+    try:
+        in_chain(d, p, 1, 1, 5)
+        shared = in_chain(d, p, 1, 11, 6)
+        check(sorted(shared["inst"]) == [1, 11], "racks 5 and 6 share a worker: %s" % d.workers())
+        d.expect("add %s 3 chain:5" % clap_n(p, 2), resp("PLACEMENT_INVALID"))
+        w = in_chain(d, p, 2, 2, 5)
+        check(w["pid"] != shared["pid"] and w["inst"] == [2], "2 opens the rack's next chain: %s" % d.workers())
+        w = in_chain(d, p, 4, 4, 5)
+        check(w["inst"] == [2, 4], "and 4 joins it: %s" % d.workers())
+        check(d.holder(1)[1]["pid"] == shared["pid"] and sorted(d.holder(1)[1]["inst"]) == [1, 11],
+              "the shared worker runs on as it was: %s" % d.workers())
+        d.expect("rack_get 5", "resp 0 auto 1/auto/chain,2/auto/chain,4/auto/chain")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_plugin_with_real_time_faults_only_that_crashed_runs_alone_and_the_others_share_again():
+    """docs/planner.md, 2.2 rule 2a: a plugin that crashed runs alone, always. The chain's worker dies with the plugin named:
+    it comes back in a worker of its own, the other members together in one, in their order; and the next one of it, in
+    another rack, is placed own"""
+    p, d = own_chain_daemon()
+    try:
+        in_chain(d, p, 1, 1, 5)
+        in_chain(d, p, 2, 2, 5)
+        in_chain(d, p, 4, 4, 5)
+        for i in (1, 2, 4):
+            d.expect("param_set %d gain 0.%d000" % (i, i), "resp 0")
+        k, w = d.holder(2)
+        check(w["inst"] == [1, 2, 4], "the chain in one worker: %s" % d.workers())
+        mark = d.mark()
+        d.expect("param_set 2 crash 1", "resp 0")
+        died = d.wait_event("worker_died %s " % k, since=mark)
+        check(died.endswith(" 1,2,4"), "the chain's worker died with all three: " + died)
+        d.wait_event("instance_quarantined 2 %s" % k, since=mark)
+        alone = runs_in(d, 2, "own")
+        others = d.wait_up(1)[1]
+        check(alone["inst"] == [2], "the one that crashed runs alone: %s" % d.workers())
+        check(others["inst"] == [1, 4] and d.wait_up(4)[1]["pid"] == others["pid"], "the others share again: %s" % d.workers())
+        gains(d, (1, 2, 4))
+        _, where, why = placed(d.send("add %s 12 to 6" % clap_n(p, 2)))
+        check(where == "own" and "needs-isolation" in why, "the next one of it is placed own: %s %s" % (where, why))
+        check(d.wait_up(12)[1]["inst"] == [12], "and runs alone: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_plugin_isolated_for_more_than_real_time_faults_runs_alone():
+    """a pin a person gives as isolated keeps a plugin alone, whatever the store says of it, and so does a crash the store's
+    history holds beside the real-time faults"""
+    p, d = own_chain_daemon()
+    try:
+        in_chain(d, p, 1, 1, 5)
+        d.expect(pin_n(p, 2, "isolated"), "resp 0")
+        d.expect(pin_n(p, 3, "isolated"), "resp 0")
+        for n in (2, 3, 5):
+            _, where, why = placed(d.send("add %s %d to 5" % (clap_n(p, n), n)))
+            check(where == "own" and why[:2] == ["pinned", "needs-isolation"], "%d: %s %s" % (n, where, why))
+            check(d.wait_up(n)[1]["inst"] == [n], "%d runs alone: %s" % (n, d.workers()))
+            d.expect("add %s 9 to 5 place=chain" % clap_n(p, n), resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+        check(d.holder(1)[1]["inst"] == [1], "the chain runs on without them: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_plugin_with_real_time_faults_only_shares_no_pool():
+    """its own chain is the one worker it shares: with no rack, in a pool a person names and as an instrument beside its
+    rack's chain, it needs isolation"""
+    p, d = own_chain_daemon()
+    try:
+        _, where, why = placed(d.send("add %s 1 place=auto" % clap_n(p, 1)))
+        check(where.startswith("pool:bin"), "a plugin that shares, with no rack, runs in its binary's pool: %s %s" % (where, why))
+        _, where, why = placed(d.send("add %s 2 place=auto" % clap_n(p, 2)))
+        check(where == "own" and "needs-isolation" in why, "one with real-time faults, own: %s %s" % (where, why))
+        d.expect("add %s 3 place=pool:fx" % clap_n(p, 2), resp("PLACEMENT_REFUSED") + " pool:fx own needs-isolation")
+        instrument_descriptor(d, p, 2)
+        in_chain(d, p, 1, 11, 5)
+        _, where, why = placed(d.send("add %s 12 to 5" % clap_n(p, 2)))
+        check(where == "own" and "needs-isolation" in why, "a sibling of the rack's chain, own: %s %s" % (where, why))
+        for i in (2, 12):
+            check(d.wait_up(i)[1]["inst"] == [i], "%d runs alone: %s" % (i, d.workers()))
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_chain_a_person_puts_together_with_real_time_faults_leaves_the_worker_it_shared():
+    """place <instance> chain, for such a plugin that runs own beside a chain in a shared worker: the chain is gathered with
+    it in a worker of its own, and the other rack's chain runs on where it is"""
+    p, d = own_chain_daemon()
+    try:
+        in_chain(d, p, 1, 1, 5)
+        shared = in_chain(d, p, 4, 14, 6)
+        check(sorted(shared["inst"]) == [1, 14], "racks 5 and 6 share a worker: %s" % d.workers())
+        _, where, why = placed(d.send("add %s 2 to 5 place=own" % clap_n(p, 2)))
+        check(where == "own", "a person's own: %s %s" % (where, why))
+        d.expect("param_set 1 gain 0.1000", "resp 0")
+        r = d.send("place 2 chain").split()
+        check(r[:3] == ["resp", "0", "chain"], "place 2 chain: %s" % r)
+        w = wait_for(lambda: next((w for w in d.workers().values() if w["inst"] == [1, 2] and w["state"] == "up"), None),
+                     "1 and 2 in one worker: %s" % d.workers())
+        check(d.holder(14)[1]["pid"] == shared["pid"] != w["pid"] and d.holder(14)[1]["inst"] == [14],
+              "rack 6 runs on in the worker it was in: %s" % d.workers())
+        d.expect("param_get 1 gain", "resp 0 0.1000")
+    finally:
+        d.close()
+        p.close()
+
+
 # ---------------------------------------------------------------- pinned LV2 plugins in a shared worker (#421)
 
-def lv2_rack(p, n, rating="suitable", decoys=2, more=()):
+def lv2_rack(p, n, rating="suitable", decoys=2, more=(), says=None):
     """n LV2 bundles fx<k>.lv2 of their own (urn:test:fx:<k>, a binary each), and decoy bundles on the same path no add
-    names; a store record of each plugin with the rating given, and the records `more` beside them; the uris, and the
-    store's path"""
+    names; a store record of each plugin with the rating given and the keys `says` holds, and the records `more` beside
+    them; the uris, and the store's path"""
     store = os.path.join(p.dir, "qualification.sqlite")
     scheme, _, hexd = fake_layout().partition(":")
     uris, records = [], []
@@ -7063,6 +9092,7 @@ def lv2_rack(p, n, rating="suitable", decoys=2, more=()):
             uris.append(uri)
             files = [(f, sha(os.path.join(bundle, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")]
             records.append({"format": "lv2", "uri": uri, "files": files, "layout": (scheme, hexd), "rating": rating})
+            records[-1].update(says or {})
     put_store(store, records + list(more))
     return uris, store
 
@@ -7079,6 +9109,34 @@ def world_of(d, inst):
 def maps_binary_of(pid, bundle):
     with open("/proc/%d/maps" % pid) as f:
         return any(line.rstrip().endswith(os.path.join(bundle, "pinned.so")) for line in f)
+
+
+@test
+def an_lv2_plugin_the_store_isolates_is_in_no_chain_whichever_verb_asks():
+    """plugin-hostd#176: the chain verb refuses a member whose verdict is isolated, as it refuses a CLAP one and as add
+    place=chain does; with a verdict that lets them share, the plugins of the same bundles form the chain, and with no
+    verdict too, for the pin of an LV2 plugin holds in the chain's world"""
+    alone = {"measured": 0, "steps": [("isolated", "isolated")]}
+    for verdict, says, forms in (("isolated", alone, False), ("in-process", {}, True), ("no", {"measured": 0}, True)):
+        p = Plugins()
+        try:
+            uris, store = lv2_rack(p, 3, says=says)
+            d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                         env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+            try:
+                for k, uri in enumerate(uris, 1):
+                    d.expect("add %s %d" % (uri, k), "resp %d" % k)
+                before = d.workers()
+                d.expect("chain 9 1 2 3", "resp 0" if forms else resp("PLACEMENT_INVALID"))
+                if forms:
+                    check(sorted(d.holder(1)[1]["inst"]) == [1, 2, 3], "%s: one worker holds the chain: %s" % (verdict, d.workers()))
+                else:
+                    check(d.workers() == before, "%s: a refused chain moves nothing: %s" % (verdict, d.workers()))
+                    d.expect("add %s 11 to 7 place=chain" % uris[0], resp("PLACEMENT_REFUSED") + " chain own needs-isolation")
+            finally:
+                d.close()
+        finally:
+            p.close()
 
 
 @test
@@ -7396,10 +9454,10 @@ def a_plan_over_members_that_are_down_forms_its_segments_and_logs_nothing():
 
 @test
 def a_plan_over_a_running_chain_and_a_member_that_is_down_moves_only_the_one_that_is_down():
-    """1 and 2 run as segment 1.0 (formed while they were down); 3 runs alone and 4 is down. plan 1 1 2 3 4 under
-    group_max 2 cuts [1 2] [3 4]: segment 1.0 did not change and keeps its worker; [3 4] holds 3, which runs, so it is not
+    """1 and 2 run as segment 1.0 (formed while they were down); 3 runs alone and 4 is down. plan 1 1 2 3 4 with
+    chains of 2 members cuts [1 2] [3 4]: segment 1.0 did not change and keeps its worker; [3 4] holds 3, which runs, so it is not
     formed and 3 stays where it runs; 4, not running, is placed alone; the log names what was not moved"""
-    d = daemon(conf=dict(DOWN_CONF, group_max=2))
+    d = daemon(conf=DOWN_CONF, env={"FAKE_CHAIN_MEMBERS": "2"})
     try:
         for i in (1, 2, 3, 4):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -7632,28 +9690,31 @@ def a_segment_whose_worker_is_killed_from_outside_is_split_into_own_workers_and_
 
 
 @test
-def the_cost_a_qualification_record_holds_decides_the_segments_and_a_missing_one_is_assumed():
-    """a record's p95 nanoseconds per sample at group_rate and group_quantum is a fraction of a core: 5000 ns at 48 kHz is
-    24 %, and the segment adds them up against group_cost_max"""
-    p, d = plan_run(conf={"group_cost_max": 50, "group_rate": 48000, "group_quantum": 128, "group_max": 3})
+def the_cost_a_qualification_record_holds_decides_who_is_told_the_deadline_and_a_missing_one_is_assumed():
+    """a record's nanoseconds per sample at the planner's rate and quantum are a fraction of a core: 5000 ns at 48 kHz is
+    24 %. Cost cuts no chain (#163): the member that takes the chain past the deadline says deadline-over, and the ones
+    after it; one with no record counts the median of the known medians"""
+    p, d = plan_run(conf={"group_rate": 48000, "group_quantum": 128})
     try:
-        for n in (1, 2, 4, 5):
+        for n in (1, 2, 3, 4, 5):
             d.expect(pin_n(p, n, "in-process"), "resp 0")
-        d.expect(pin_n(p, 3, "in-process"), "resp 0")
-        record_for(d, "org.openmixer.fault.1", 5000)
-        record_for(d, "org.openmixer.fault.2", 5000)
-        record_for(d, "org.openmixer.fault.3", 5000)
-        record_for(d, "org.openmixer.fault.4", 12500)        # 60 %: over the limit alone
-        record_for(d, "org.openmixer.fault.5", 5000, rate=96000)   # another rate: not this plan's figure
-        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3;4;5")
-        expect_plan(d, "plan_get 1", "resp 0 1,2;3;4;5 3:group-cost,4:cost-over,5:no-neighbour")
+        # medians 0.120, peaks 0.120: three of them take 0.568
+        for n in (1, 2, 3):
+            record_for(d, "org.openmixer.fault.%d" % n, 5000)
+        record_for(d, "org.openmixer.fault.4", 12500)        # 60 %
+        record_for(d, "org.openmixer.fault.5", 100, rate=96000)   # another rate: not this plan's figure
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2,3,4,5")
+        expect_plan(d, "plan_get 1", "resp 0 1,2,3,4,5 4:deadline-over,5:deadline-over")
         # a record of the plugin at a lower cost, in another version, is not preferred: the larger figure stands
-        record_for(d, "org.openmixer.fault.2", 1000, name="org.openmixer.fault.2@0.9-fedcba987654.default.qualification.json")
-        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3;4;5")
-        # the plugin's figure lowered, in the record that held it: 24 + 24 + 0.5 % fits 50
-        record_for(d, "org.openmixer.fault.3", 100, name="org.openmixer.fault.3@1.0-0123456789ab.default.qualification.json")
-        expect_plan(d, "plan 1 1 2 3", "resp 0 1,2,3")
-        expect_plan(d, "plan_get 1", "resp 0 1,2,3 -")
+        record_for(d, "org.openmixer.fault.4", 100, name="org.openmixer.fault.4@0.9-fedcba987654.default.qualification.json")
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2,3,4,5")
+        expect_plan(d, "plan_get 1", "resp 0 1,2,3,4,5 4:deadline-over,5:deadline-over")
+        # the plugin's figure lowered, in the record that held it: 0.570 fits; 5 counts 0.120 and does not
+        record_for(d, "org.openmixer.fault.4", 100)
+        expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2,3,4,5")
+        expect_plan(d, "plan_get 1", "resp 0 1,2,3,4,5 5:deadline-over")
+        expect_plan(d, "plan 1 1 2 3 4", "resp 0 1,2,3,4")
+        expect_plan(d, "plan_get 1", "resp 0 1,2,3,4 -")
     finally:
         d.close()
         p.close()
@@ -7984,21 +10045,21 @@ def a_crash_is_said_before_xruns_and_the_pin_is_said_before_both():
 
 @test
 def the_solo_cost_the_history_holds_is_the_cost_when_it_is_larger_than_the_qualified_one():
-    # 48 kHz: 5000 ns/sample is 24 %, 12500 ns is 60 %
-    hist = {2: "windows_solo=40 cpu_p95_solo=55.00", 4: "windows_solo=40 cpu_p95_solo=10.00"}
-    conf = {"group_cost_max": 50, "group_rate": 48000, "group_quantum": 128}
-    recs = [("org.openmixer.fault.2", 5000, {}), ("org.openmixer.fault.4", 12500, {})]
-    seg, got = plan_after_history(hist, conf=conf, records=recs)
-    # 2 costs 55 % (history over 24 %): over the limit alone; 4 costs 60 % (the record over 10 %): over it too
-    check(seg == "resp 0 1;2;3;4;5", seg)
-    check(got == "resp 0 1;2;3;4;5 1:no-neighbour,2:cost-over,3:no-neighbour,4:cost-over,5:no-neighbour", got)
-    # a plugin with no record: the larger of nothing and 55 percent is 55 percent, which the segment adds up
-    seg, got = plan_after_history({2: "windows_solo=40 cpu_p95_solo=55.00"}, conf={"group_cost_max": 60})
-    check(seg == "resp 0 1,2;3,4,5", "1 (unknown) and 2 (55 percent) fit 60; 3 would add the median of them again: %s" % seg)
-    check(got == "resp 0 1,2;3,4,5 1:cost-assumed,3:group-cost,4:cost-assumed,5:cost-assumed", got)
-    # a plugin that never ran alone has no solo cost, whatever cpu_p95_solo says
-    seg, got = plan_after_history({2: "windows_solo=0 windows_grouped=40 cpu_p95_solo=55.00"}, conf={"group_cost_max": 60})
+    # 48 kHz: 5000 ns/sample is 24 % (its median 12 %), 12500 ns is 60 % (its median 30 %); a member of no cost counts
+    # the median of the known medians
+    seg, got = plan_after_history({2: "windows_solo=40 cpu_p95_solo=55.00"}, records=[("org.openmixer.fault.2", 5000, {})])
     check(seg == "resp 0 1,2,3,4,5", seg)
+    # 1 and 2 take 0.12 + 0.12 and a peak of 0.43 by the history; by the record alone they and 3 would fit
+    check(got == "resp 0 1,2,3,4,5 1:cost-assumed,2:deadline-over,3:deadline-over,4:deadline-over,5:deadline-over", got)
+    # the record's 60 % over the history's 10 %: by the history alone nobody would pass it
+    seg, got = plan_after_history({4: "windows_solo=40 cpu_p95_solo=10.00"}, records=[("org.openmixer.fault.4", 12500, {})])
+    check(got == "resp 0 1,2,3,4,5 1:cost-assumed,2:cost-assumed,3:cost-assumed,4:deadline-over,5:deadline-over", got)
+    # a plugin with no record: the larger of nothing and 25 percent is 25 percent, whole, and 1 counts as much
+    seg, got = plan_after_history({2: "windows_solo=40 cpu_p95_solo=25.00"})
+    check(got == "resp 0 1,2,3,4,5 1:cost-assumed,3:deadline-over,4:deadline-over,5:deadline-over", got)
+    # a plugin that never ran alone has no solo cost, whatever cpu_p95_solo says
+    seg, got = plan_after_history({2: "windows_solo=0 windows_grouped=40 cpu_p95_solo=55.00"})
+    check(got == "resp 0 1,2,3,4,5 1:cost-assumed,2:cost-assumed,3:cost-assumed,4:cost-assumed,5:cost-assumed", got)
 
 
 @test
@@ -8033,11 +10094,11 @@ def a_history_that_cannot_be_read_or_is_off_plans_as_without_one_and_says_so():
         p.close()
 
 
-def plan_of_five(conf=None):
+def plan_of_five(conf=None, env=None):
     """a fake-host daemon with the members 1 to 5 planned"""
     c = {}
     c.update(conf or {})
-    d = daemon(conf=c)
+    d = daemon(conf=c, env=env)
     for i in range(1, 6):
         d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
     return d
@@ -8054,7 +10115,7 @@ def a_member_that_is_quarantined_leaves_its_plan_alone_and_the_segments_that_did
     replan moves no member that runs, so the segment it would dissolve runs on as it ran, and the daemon logs the replan
     against what runs; the segment that did not change never restarts, and once the quarantine is cleared the plan is the
     first one again"""
-    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    d = plan_of_five(DOWN_CONF, env={"FAKE_CHAIN_MEMBERS": "2"})
     try:
         down(d, (1, 2, 3, 4, 5))
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
@@ -8139,7 +10200,7 @@ def a_group_split_by_a_death_with_no_culprit_is_planned_again_after_history_regr
 
 @test
 def another_death_of_a_member_puts_the_regroup_off_by_another_history_regroup_s():
-    d = daemon(conf=dict(DOWN_SHORT, history_regroup_s=3, group_max=2))
+    d = daemon(conf=dict(DOWN_SHORT, history_regroup_s=3), env={"FAKE_CHAIN_MEMBERS": "2"})
     try:
         for i in (1, 2, 3):
             d.expect("add clap:fake#m%d %d" % (i, i), "resp %d" % i)
@@ -8230,11 +10291,11 @@ def a_plan_over_a_split_group_whose_members_are_down_gathers_it_again_in_the_seg
 
 @test
 def a_member_a_new_plan_leaves_out_goes_from_the_worker_of_its_old_segment_to_one_of_its_own():
-    """1 2 | 3 4 | 5 under group_max 2. 5 is removed (a member gone: the daemon's own replan leaves the plan as it was), then 4
+    """1 2 | 3 4 | 5 with chains of 2 members. 5 is removed (a member gone: the daemon's own replan leaves the plan as it was), then 4
     crashes its segment's worker: 4 is the culprit, quarantined in a worker of its own, and 3 waits out the backoff in the
     worker of segment 1.1, not running. A plan over 1 2 alone keeps segment 1.0 in its worker and dissolves 1.1: 3, which
     it leaves out, leaves that worker for one of its own"""
-    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    d = plan_of_five(DOWN_CONF, env={"FAKE_CHAIN_MEMBERS": "2"})
     try:
         down(d, (1, 2, 3, 4, 5))
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
@@ -8259,10 +10320,10 @@ def a_member_a_new_plan_leaves_out_goes_from_the_worker_of_its_old_segment_to_on
 
 @test
 def a_plan_made_again_for_a_quarantine_keeps_a_segment_that_did_not_change_in_its_worker_under_its_new_place():
-    """1 2 | 3 4 | 5 under group_max 2: 2 crashes segment 1.0's worker and is quarantined, so the plan made again cuts 1 and
+    """1 2 | 3 4 | 5 with chains of 2 members: 2 crashes segment 1.0's worker and is quarantined, so the plan made again cuts 1 and
     2 apart and [3 4], which did not change, is its third segment now. The daemon keeps that segment in the worker that
     runs it, restarts nothing, and the worker takes the name of its new place, chain:1.2"""
-    d = plan_of_five(dict(DOWN_CONF, group_max=2))
+    d = plan_of_five(DOWN_CONF, env={"FAKE_CHAIN_MEMBERS": "2"})
     try:
         down(d, (1, 2, 3, 4, 5))
         expect_plan(d, "plan 1 1 2 3 4 5", "resp 0 1,2;3,4;5")
@@ -8539,6 +10600,20 @@ def planner_gates_cover_every_scenario_of_the_pi_bench_set():
 
 # ---------------------------------------------------------------- descriptors
 
+def child_names(pid):
+    """the names of the processes the process started and has not collected"""
+    names = []
+    for entry in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            with open("/proc/%s/stat" % entry) as f:
+                name, rest = f.read().split("(", 1)[1].rsplit(")", 1)
+        except OSError:
+            continue
+        if int(rest.split()[1]) == pid:
+            names.append(name)
+    return names
+
+
 def Scan():
     """tests/scan_fixture.py's files and scanner, in front of the daemon under test"""
     return scan_fixture.Scan(daemon)
@@ -8768,6 +10843,198 @@ def an_add_writes_the_descriptor_by_id_version_and_hash_and_descriptor_get_answe
         s.close()
 
 
+def scan_words(path):
+    """what the descriptor names as its scanner"""
+    with open(path) as f:
+        return json.load(f).get("scan")
+
+
+def scans_of_an_add(s, d, n):
+    """what an add of the CLAP plugin has scanned, and an add of the LV2 plugin after it, whose descriptor is taken away
+    before: its scan names the scanner that is installed now. Both `_get` verbs start the scan an add still waits for"""
+    before = len(s.scans())
+    d.expect("add %s %d" % (s.clap_uri, n), "resp %d" % n)
+    wait_for(lambda: resp("DESCRIPTOR_PENDING") not in (d.send("descriptor_get %s" % s.clap_uri), d.send("panel_get %s" % s.clap_uri)),
+             "the end of the add's scans")
+    ran = s.scans()[before:]
+    if os.path.exists(s.lv2_name()):
+        os.unlink(s.lv2_name())
+    d.expect("add lv2:%s %d" % (LV2_COMPRESSOR, n + 1), "resp %d" % (n + 1))
+    wait_for(lambda: answered(d, "lv2:" + LV2_COMPRESSOR, s.lv2_name()), "the descriptor of the add after it")
+    return ran
+
+
+@test
+def a_descriptor_another_scanner_wrote_is_absent_and_the_next_add_scans_it_again():
+    """a fault of the scanner ends with the scanner's repair: the descriptors the faulty one wrote do not outlive it. A
+    descriptor of the installed scanner is written once, over every start of the daemon; one that names no scanner is an
+    older one's; one no scan wrote is its owner's, whatever scanner is installed"""
+    s = Scan()
+    d = None
+
+    def start(version, env=None):
+        if d:
+            d.close()
+        s.scanned_by(version)
+        return s.daemon(env=env)
+
+    try:
+        d = start("0.44.0")
+        check(scans_of_an_add(s, d, 0) == [s.clap_uri], "a plugin with no descriptor is scanned: %s" % s.scans())
+        name = s.clap_name()
+        wait_for(lambda: panel_answered(d, s.clap_uri, panel_name(name)), "its descriptor and its panel")
+        check(scan_words(name) == {"scanner": "omx-clap-scan", "version": "0.44.0"}, "it names its scanner: %s" % scan_words(name))
+        d = start("0.44.0")
+        check(answered(d, s.clap_uri, name) and panel_answered(d, s.clap_uri, panel_name(name)),
+              "the same scanner's descriptor and panel are answered as they are")
+        check(scans_of_an_add(s, d, 0) == [], "and not scanned again: %s" % s.scans())
+        # another scanner: absent, and scanned at the add. The panel of the first scan goes before the second's descriptor is
+        # there, so a panel stage that fails leaves none, never the old one
+        d = start("0.45.0", {"PANEL_EXIT": "1"})
+        d.expect("descriptor_get %s" % s.clap_uri, resp("DESCRIPTOR_ABSENT"))
+        d.expect("panel_get %s" % s.clap_uri, resp("DESCRIPTOR_ABSENT"))
+        check(scans_of_an_add(s, d, 0) == [s.clap_uri], "scanned once by the installed scanner: %s" % s.scans())
+        check(answered(d, s.clap_uri, name) and scan_words(name) == {"scanner": "omx-clap-scan", "version": "0.45.0"},
+              "its descriptor is answered: %s" % scan_words(name))
+        check(not os.path.exists(panel_name(name)), "no panel of the scan before is left under it")
+        # none named: an older scanner's
+        with open(name) as f:
+            doc = json.load(f)
+        del doc["scan"]
+        write(name, json.dumps(doc).encode())
+        d = start("0.45.0")
+        d.expect("descriptor_get %s" % s.clap_uri, resp("DESCRIPTOR_ABSENT"))
+        check(scans_of_an_add(s, d, 0) == [s.clap_uri], "one that names no scanner is scanned: %s" % s.scans())
+        # an author's
+        write(name, json.dumps(dict(doc, origin="authored")).encode())
+        d = start("0.46.0")
+        check(answered(d, s.clap_uri, name), "an authored descriptor is answered under any scanner")
+        check(scans_of_an_add(s, d, 0) == [], "and never scanned over: %s" % s.scans())
+    finally:
+        if d:
+            d.close()
+        s.close()
+
+
+@test
+def a_descriptor_its_owner_puts_in_place_while_the_scan_runs_stays():
+    """the add starts the scan because the plugin has no descriptor; its owner copies one in before the scan ends. The
+    owner's stays, and its panel with it; one that came without a panel gets the scan's"""
+    for panel in (b'{"plugin": {"format": "clap", "id": "%s"}, "panel": null, "meters": []}' % CLAP_ID.encode(), None):
+        s = Scan()
+        s.scanned_by("0.45.0")
+        hold = os.path.join(s.dir, "go")
+        d = s.daemon(env={"SCAN_HOLD": hold})
+        try:
+            d.expect("add %s 0" % s.clap_uri, "resp 0")
+            wait_for(lambda: s.scans(), "the scan starts")
+            name = s.clap_name()
+            check(not os.path.exists(name), "nothing is in place while it runs")
+            mine = json.dumps({"origin": "authored", "plugin": {"format": "clap", "id": CLAP_ID}, "scopes": []}).encode()
+            if panel:
+                os.makedirs(os.path.dirname(panel_name(name)), exist_ok=True)
+                write(panel_name(name), panel)
+            write(name, mine)
+            write(hold, b"")
+            wait_for(lambda: not [f for f in os.listdir(os.path.dirname(name)) if f.endswith(".tmp")], "the scan's file is gone")
+            wait_for(lambda: panel_answered(d, s.clap_uri, panel_name(name)), "a panel is answered")
+            check(answered(d, s.clap_uri, name), "the owner's descriptor is answered: %s" % d.send("descriptor_get %s" % s.clap_uri))
+            with open(name, "rb") as f:
+                check(f.read() == mine, "byte for byte as its owner wrote it")
+            if panel:
+                with open(panel_name(name), "rb") as f:
+                    check(f.read() == panel, "and so is its panel")
+            check(len(s.scans(".panel")) == (0 if panel else 1),
+                  "a panel is scanned where the owner's has none: %s" % s.scans(".panel"))
+            check(len(s.scans()) == 1, "one scan: %s" % s.scans())
+        finally:
+            d.close()
+            s.close()
+
+
+@test
+def a_scanner_updated_while_the_daemon_runs_is_known_from_the_next_scan_on():
+    """a package update does not restart the daemon: the scanner a new descriptor names is the installed one, so what the
+    one before wrote is scanned again, once; and a scanner that names itself no more leaves every descriptor as it is"""
+    s = Scan()
+    s.scanned_by("0.44.0")
+    d = s.daemon()
+    try:
+        check(scans_of_an_add(s, d, 0) == [s.clap_uri], "the first scanner's descriptor: %s" % s.scans())
+        s.scanned_by("0.45.0")
+        check(answered(d, s.clap_uri, s.clap_name()), "no scan has told of the update yet")
+        check(scans_of_an_add(s, d, 2) == [], "nor at an add of its own: %s" % s.scans())
+        d.expect("descriptor_get %s" % s.clap_uri, resp("DESCRIPTOR_ABSENT"))
+        check(scans_of_an_add(s, d, 4) == [s.clap_uri], "the LV2 scan told of it: %s" % s.scans())
+        check(answered(d, s.clap_uri, s.clap_name()) and scan_words(s.clap_name())["version"] == "0.45.0",
+              "the second scanner's descriptor: %s" % scan_words(s.clap_name()))
+        # one that says nothing: its descriptor stands, and so does every other
+        os.unlink(s.log + ".scanner")
+        check(scans_of_an_add(s, d, 6) == [], "%s" % s.scans())
+        check(scan_words(s.lv2_name()) is None and answered(d, s.clap_uri, s.clap_name()),
+              "a descriptor that names no scanner, and one that names another, are both answered")
+        check(scans_of_an_add(s, d, 8) == [], "and not scanned again: %s" % s.scans())
+    finally:
+        d.close()
+        s.close()
+
+
+@test
+def a_scanner_that_does_not_say_which_it_is_holds_no_add_and_leaves_the_descriptors_as_they_are():
+    """the question about the scanner has a limit and is asked once: until its answer or its limit the adds are answered and
+    their scans wait; a question no one answers leaves nothing behind"""
+    s = Scan()
+    s.scanned_by("0.44.0")
+    hold = os.path.join(s.dir, "go")
+    d = s.daemon(env={"SCANNER_HOLD": hold})
+    try:
+        d.expect("add %s 0" % s.clap_uri, "resp 0")
+        d.settle(d.mark())
+        since = time.monotonic()
+        d.expect("add %s 1" % s.clap_uri, "resp 1")
+        harness.check_timing(time.monotonic() - since < 1.5, "an add beside the question waits for nothing: %.1f s"
+                             % (time.monotonic() - since))
+        early, over = s.scans(), "names no scanner" in d.log()
+        write(hold, b"")
+        wait_for(lambda: answered(d, s.clap_uri, s.clap_name()), "the scan follows the answer")
+        d.close()
+        os.unlink(hold)
+        s.scanned_by("0.45.0")
+        d = s.daemon(env={"SCANNER_HOLD": hold})
+        d.expect("add %s 0" % s.clap_uri, "resp 0")
+        check(answered(d, s.clap_uri, s.clap_name()), "past the limit the descriptor is answered as it is")
+        check(scans_of_an_add(s, d, 1) == [], "nothing is scanned again: %s" % s.scans())
+        check(d.log().count("names no scanner") == 1, "said once: %s" % d.log()[-300:])
+        wait_for(lambda: "scanner" not in child_names(d.proc.pid), "the question's process is gone")
+        if over:
+            raise harness.Skip("the machine was too slow to look before the limit")
+        check(early == [], "no scan starts before the scanner is known: %s" % early)
+    finally:
+        d.close()
+        s.close()
+
+
+@test
+def a_sibling_stays_one_while_its_descriptor_is_another_scanners():
+    """whether a member takes the rack's sound is read from the descriptor in place, whichever scanner wrote it: the plan of a
+    rack does not change while an update's scans run"""
+    s = Scan()
+    s.scanned_by("0.45.0")
+    p, d = place_daemon({"probe": s.scanner}, {"SCAN_LOG": s.log})
+    try:
+        path = instrument_descriptor(d, p, 4)
+        i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
+        check(where == "chain", "1: %s %s" % (where, why))
+        d.expect("descriptor_get %s" % clap_n(p, 4), resp("DESCRIPTOR_ABSENT"))
+        check(scan_words(path) is None, "it names no scanner")
+        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
+        check(where == "pool:rack5" and "sibling" in why, "4, an instrument by it: %s %s" % (where, why))
+    finally:
+        d.close()
+        p.close()
+        s.close()
+
+
 @test
 def a_scan_that_runs_answers_pending_and_one_that_fails_answers_its_code_while_the_add_stands():
     s = Scan()
@@ -8897,12 +11164,13 @@ def start_refused(conf, env=None):
         for k, v in settings.items():
             if v is not None:
                 f.write("%s %s\n" % (k, v))
-    e = dict(os.environ)
+    e = harness.private_server(dict(os.environ))
     e.update(env or {})
-    cmd, fb = harness.port_pair()
+    e = {k: v for k, v in e.items() if v is not None}
     try:
-        p = subprocess.run([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", path], capture_output=True, text=True,
-                           timeout=10, env=e)
+        with harness.port_pair() as (cmd, fb):
+            p = subprocess.run([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", path], capture_output=True, text=True,
+                               timeout=10, env=e)
         return p.returncode, p.stdout + p.stderr
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -9419,7 +11687,7 @@ def xruns_in_a_window_dropped_because_the_members_changed_are_nobodys():
 
 
 @test
-def an_lv2_plugins_record_is_under_the_first_file_its_pin_holds():
+def an_lv2_plugins_record_is_under_its_library_with_or_without_the_prefix():
     p = Plugins()
     # history_clear answers once its file is on disk: a slow disk holds the answer past a window of the running plugin
     _, env = slow_disk(p, 1500)
@@ -9428,7 +11696,7 @@ def an_lv2_plugins_record_is_under_the_first_file_its_pin_holds():
         d.expect(p.lv2_pin(), "resp 0")
         d.expect("add lv2:%s 0 own" % LV2_URI, "resp 0")
         h = wait_for(lambda: (lambda r: r if isinstance(r, dict) else None)(history_of(d, "lv2:" + LV2_URI)), "a window")
-        check(h["digest"] == sha(os.path.join(p.bundle, "manifest.ttl")), "the first file of the pin, manifest.ttl: %s" % h["digest"])
+        check(h["digest"] == sha(os.path.join(p.bundle, "pinned.so")), "the library, between two Turtle files in the pin: %s" % h["digest"])
         check(history_of(d, LV2_URI)["digest"] == h["digest"], "with or without the lv2: prefix")
         # a plugin still running records its next window while the clear waits for the disk: it is removed first
         d.expect("remove 0", "resp 0")
@@ -9445,7 +11713,8 @@ if os.environ.get("PLUGIN_HOSTD_WORLD_REFUSE"):
     def a_refused_plan_shorter_than_the_one_before_it_keeps_every_segment():
         programs = Programs()
         p = Plugins()
-        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", group_max=2, **DOWN_CONF))
+        d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host", pin_mode="first-use", **DOWN_CONF),
+                     env={"FAKE_CHAIN_MEMBERS": "2"})
         try:
             for n in (1, 2, 3, 4):
                 d.expect(pin_n(p, n, "in-process"), "resp 0")
@@ -9640,6 +11909,46 @@ def a_verb_that_promises_its_file_answers_once_the_file_is_on_disk():
         check(history_lines(path) == [], "the reply came with the file already rewritten: %s" % history_lines(path))
         check(took >= 1.0, "the reply waited for the write (%.2f s)" % took)
     finally:
+        d.close()
+        p.close()
+
+
+@test
+def an_answer_that_waits_for_the_disk_goes_out_when_its_write_has_landed():
+    """the reload waits for the learned pin's write, and is answered when that has landed: the daemon's next tick, a minute
+    away here, is not waited for. While it waits the daemon looks at the write alone and makes no tick more (a tick asks
+    once for every child, which the shim counts)"""
+    if not os.path.exists(WAITID_COUNT):
+        raise Fail("the waitid shim %s is not built: make tests/waitid-count.so" % WAITID_COUNT)
+    p = Plugins()
+    mark, env, held = slow_disk(p, 0, hold=True)
+    counter = os.path.join(p.dir, "waitid.count")
+    with open(counter, "wb") as f:
+        f.write(b"\0" * 24)
+    env = {**env, "LD_PRELOAD": env["LD_PRELOAD"] + ":" + WAITID_COUNT, "WAITID_COUNT": counter}
+
+    def ticks():
+        with open(counter, "rb") as f:
+            return struct.unpack("@2l", f.read(16))[1]
+    d = p.daemon(conf={"pin_mode": "first-use", "idle_ms": 60000}, env=env)
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        wait_for(lambda: in_flight(mark), "positive control: the pin's write is in flight")
+        before = ticks()
+        check(before > 0, "positive control: a tick asks for every child")
+        d.sock.sendall(b"pin_reload\0")
+        d.sock.settimeout(0.5)
+        try:
+            check(False, "the reload was answered while the write waited for the disk: %r" % d.sock.recv(64))
+        except TimeoutError:
+            made = ticks() - before
+            check(made <= 2, "half a second of waiting made no tick but the command's own: %d" % made)
+            os.unlink(held)
+        d.sock.settimeout(REPLY_TIMEOUT)
+        check(d.sock.recv(64) == b"resp 0\0", "the reload is answered with no tick and no other command")
+    finally:
+        if os.path.exists(held):
+            os.unlink(held)
         d.close()
         p.close()
 

@@ -50,6 +50,7 @@
 #include "pins.h"
 #include "proc.h"
 #include "supervisor.h"
+#include "uri_prefix.h"
 
 #define MANIFEST     "manifest.ttl"
 #define MANIFEST_MAX (4 * 1024 * 1024)
@@ -57,7 +58,6 @@
 #define RDFS_SEEALSO "http://www.w3.org/2000/01/rdf-schema#seeAlso"
 #define LV2_MINOR_VERSION "http://lv2plug.in/ns/lv2core#minorVersion"
 #define LV2_MICRO_VERSION "http://lv2plug.in/ns/lv2core#microVersion"
-#define LV2_PREFIX   "lv2:"
 #define LV2_BYPASS_SYMBOL ":bypass"
 
 /* ---------------------------------------------------------------- the manifest's files of a plugin */
@@ -95,18 +95,26 @@ static void scan_start(scan_t *s, const char *text, size_t size)
     s->end = text + size;
 }
 
+/** past what lies between two tokens: white space, comments, and a '>' that closes no IRI. No token starts with that one,
+ * so a scanner that stops at it never moves again, and the daemon's one control loop with it
+ *
+ * PRE: s->p is not past s->end.
+ * POST: s->p is at the text's end or at a character a token starts with.
+ */
 static void skip_space(scan_t *s)
 {
+    OMXC_PRE(s->p <= s->end);
     while (s->p < s->end)
     {
         if (*s->p == '#')
             while (s->p < s->end && *s->p != '\n')
                 s->p++;
-        else if (*s->p == ' ' || *s->p == '\t' || *s->p == '\n' || *s->p == '\r')
+        else if (*s->p == ' ' || *s->p == '\t' || *s->p == '\n' || *s->p == '\r' || *s->p == '>')
             s->p++;
         else
-            return;
+            break;
     }
+    OMXC_POST(s->p == s->end || !strchr(" \t\r\n#>", *s->p) || *s->p == '\0');
 }
 
 /* past the literal at s->p; *body and *len are its text between the quotes, escapes not undone */
@@ -151,19 +159,22 @@ static void copy_text(token_t *t, const char *from, size_t n)
     t->text[n] = '\0';
 }
 
+/** the next token of the text
+ *
+ * PRE: s->p is not past s->end.
+ * POST: t is T_END, or the scanner has moved on: a loop over the tokens ends with the text.
+ */
 static void next(scan_t *s, token_t *t)
 {
     const char *start;
 
+    OMXC_PRE(s->p <= s->end);
     skip_space(s);
+    start = s->p;
     t->text[0] = '\0';
     if (s->p >= s->end)
-    {
         t->kind = T_END;
-        return;
-    }
-    start = s->p;
-    if (*s->p == '<')
+    else if (*s->p == '<')
     {
         while (s->p < s->end && *s->p != '>')
             s->p++;
@@ -171,9 +182,8 @@ static void next(scan_t *s, token_t *t)
         if (s->p < s->end)
             s->p++;
         t->kind = T_IRI;
-        return;
     }
-    if (*s->p == '"' || *s->p == '\'')
+    else if (*s->p == '"' || *s->p == '\'')
     {
         const char *body;
         size_t len, used = 0;
@@ -194,23 +204,25 @@ static void next(scan_t *s, token_t *t)
         }
         t->text[used] = '\0';
         t->kind = T_LITERAL;
-        return;
     }
-    if (strchr(".;,[]()", *s->p))
+    else if (strchr(".;,[]()", *s->p))
     {
         copy_text(t, s->p++, 1);
         t->kind = T_PUNCT;
-        return;
     }
-    while (s->p < s->end && !strchr(" \t\r\n<>\"';,[]()#", *s->p))
-        s->p++;
-    /* a prefixed name never ends with '.': that one ends the statement */
-    if (s->p > start + 1 && s->p[-1] == '.')
-        s->p--;
-    copy_text(t, start, s->p - start);
-    t->kind = *start == '@' ? T_DIRECTIVE : T_NAME;
-    if (!strcasecmp(t->text, "PREFIX") || !strcasecmp(t->text, "BASE"))
-        t->kind = T_DIRECTIVE;
+    else
+    {
+        while (s->p < s->end && !strchr(" \t\r\n<>\"';,[]()#", *s->p))
+            s->p++;
+        /* a prefixed name never ends with '.': that one ends the statement */
+        if (s->p > start + 1 && s->p[-1] == '.')
+            s->p--;
+        copy_text(t, start, s->p - start);
+        t->kind = *start == '@' ? T_DIRECTIVE : T_NAME;
+        if (!strcasecmp(t->text, "PREFIX") || !strcasecmp(t->text, "BASE"))
+            t->kind = T_DIRECTIVE;
+    }
+    OMXC_POST(t->kind == T_END ? s->p == s->end : s->p > start);
 }
 
 /* a prefixed name or "a" as a full IRI */
@@ -561,10 +573,15 @@ static void bundle_version(const char *bundle, const char *uri, long *minor, lon
     free(manifest);
 }
 
-/* the uri as the manifest names the plugin: without a prefix */
+/** The uri as the manifest names the plugin: without a prefix. PRE: uri is not NULL. POST: a pointer into uri. */
 static const char *bare(const char *uri)
 {
-    return strncmp(uri, LV2_PREFIX, strlen(LV2_PREFIX)) ? uri : uri + strlen(LV2_PREFIX);
+    const char *rest;
+
+    OMXC_PRE(uri != NULL);
+    rest = uri_after_prefix(uri, LV2_PREFIX);
+    OMXC_POST(rest == NULL || rest > uri);
+    return rest ? rest : uri;
 }
 
 int lv2_bundle_dir(const char *uri, const char *search, char *dir, size_t size)
@@ -635,6 +652,19 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
     names_free(&names);
     free(manifest);
     return rc;
+}
+
+/** whether a name of lv2_pin_collect is a Turtle file's. PRE: name is not NULL. POST: 1 for a name that ends in .ttl, else 0. */
+int lv2_pin_text(const char *name)
+{
+    size_t len;
+    int text;
+
+    OMXC_PRE(name != NULL);
+    len = strlen(name);
+    text = len > strlen(".ttl") && !strcmp(name + len - strlen(".ttl"), ".ttl");
+    OMXC_POST(!text || strrchr(name, '.') != NULL);
+    return text;
 }
 
 /** the one lv2:binary the manifest of the plugin's bundle names for it, or, when the manifest names none, the one the
@@ -763,6 +793,7 @@ char *lv2_narrow_world(const conf_t *conf, const char *dir, const char *const *u
 typedef struct TRIPLE_T {
     char *s, *p, *o;
     int literal;
+    int at;                     /* its place in the text: of two objects of one property the first written is read */
 } triple_t;
 
 typedef struct GRAPH_T {
@@ -771,10 +802,16 @@ typedef struct GRAPH_T {
     int short_of_memory;        /* a statement was dropped because memory ran out */
 } graph_t;
 
+/** one statement more
+ *
+ * PRE: s, p and o are not NULL.
+ * POST: none: past TRIPLES_MAX the statement is left out, and with no memory for it g->short_of_memory is set.
+ */
 static void graph_add(graph_t *g, const char *s, const char *p, const char *o, int literal)
 {
     triple_t *grown;
 
+    OMXC_PRE(s != NULL && p != NULL && o != NULL);
     if (g->n >= TRIPLES_MAX)
         return;
     if (g->n == g->cap)
@@ -800,6 +837,7 @@ static void graph_add(graph_t *g, const char *s, const char *p, const char *o, i
         return;
     }
     g->t[g->n].literal = literal;
+    g->t[g->n].at = g->n;
     g->n++;
 }
 
@@ -893,13 +931,22 @@ static void parse_pol(scan_t *s, graph_t *g, const char *subject, int depth)
     }
 }
 
+/** the statements of one Turtle text, added to g
+ *
+ * PRE: text is not NULL.
+ * POST: none: g->short_of_memory is set when memory ran out.
+ */
 static void graph_parse(graph_t *g, const char *text, size_t size)
 {
     scan_t *s = calloc(1, sizeof(scan_t));
     token_t t;
 
+    OMXC_PRE(text != NULL);
     if (s == NULL)
+    {
+        g->short_of_memory = 1;
         return;
+    }
     scan_start(s, text, size);
     for (next(s, &t); t.kind != T_END; next(s, &t))
     {
@@ -924,24 +971,88 @@ static void graph_parse(graph_t *g, const char *text, size_t size)
     free(s);
 }
 
+/** qsort's order: the statements about one subject together, as they were written
+ *
+ * PRE: a and b are two statements of one graph.
+ * POST: never 0, no two have one place in the text.
+ */
+static int by_subject(const void *a, const void *b)
+{
+    const triple_t *x = a, *y = b;
+    int d;
+
+    OMXC_PRE(x == y || x->at != y->at);
+    d = strcmp(x->s, y->s);
+    if (d == 0)
+        d = x->at > y->at ? 1 : -1;
+    OMXC_POST(d != 0);
+    return d;
+}
+
+/** where the statements about s begin in a description that has been read (description_read)
+ *
+ * PRE: s is not NULL.
+ * POST: 0 .. g->n; the statement there is about another subject, or there is none, when nothing is said about s.
+ */
+static int first_about(const graph_t *g, const char *s)
+{
+    int low = 0, high = g->n;
+
+    OMXC_PRE(s != NULL);
+    while (low < high)
+    {
+        const int middle = low + (high - low) / 2;
+
+        if (strcmp(g->t[middle].s, s) < 0)
+            low = middle + 1;
+        else
+            high = middle;
+    }
+    OMXC_POST(low >= 0 && low <= g->n);
+    return low;
+}
+
+/** whether there is a statement n and it is about s
+ *
+ * PRE: n is not negative; s is not NULL.
+ * POST: none.
+ */
+static int is_about(const graph_t *g, int n, const char *s)
+{
+    OMXC_PRE(n >= 0 && s != NULL);
+    return n < g->n && !strcmp(g->t[n].s, s);
+}
+
+/** the object of the first statement of s with the property p
+ *
+ * PRE: s and p are not NULL.
+ * POST: none: the text is the graph's; NULL when there is no such statement.
+ */
 static const char *first_object(const graph_t *g, const char *s, const char *p)
 {
     int n;
 
-    for (n = 0; n < g->n; n++)
-        if (!strcmp(g->t[n].s, s) && !strcmp(g->t[n].p, p))
+    OMXC_PRE(s != NULL && p != NULL);
+    for (n = first_about(g, s); is_about(g, n, s); n++)
+        if (!strcmp(g->t[n].p, p))
             return g->t[n].o;
     return NULL;
 }
 
+/** whether the statement s p o is there
+ *
+ * PRE: s, p and o are not NULL.
+ * POST: 0 or 1.
+ */
 static int has_object(const graph_t *g, const char *s, const char *p, const char *o)
 {
-    int n;
+    int n, found = 0;
 
-    for (n = 0; n < g->n; n++)
-        if (!strcmp(g->t[n].s, s) && !strcmp(g->t[n].p, p) && !strcmp(g->t[n].o, o))
-            return 1;
-    return 0;
+    OMXC_PRE(s != NULL && p != NULL && o != NULL);
+    for (n = first_about(g, s); !found && is_about(g, n, s); n++)
+        found = !strcmp(g->t[n].p, p) && !strcmp(g->t[n].o, o);
+    OMXC_POST(found == 0 || found == 1);
+    return found;
 }
 
 static int has_property(const graph_t *g, const char *port, const char *iri)
@@ -961,10 +1072,9 @@ static int number(const char *text, double *out)
 }
 
 typedef struct PORT_T {
-    char *symbol;
-    char *name;
-    char *group;                /* the group's node, NULL for a port in none; a store group's symbol (descriptions_groups) */
-    char *title;                /* the store group's name, NULL for a declared group: its title is the graph's */
+    const char *symbol;         /* this and the group's node are the graph's texts */
+    const char *group;          /* the group's node, NULL for a port in none; a store group's symbol (descriptions_groups) */
+    const char *title;          /* the store group's name, NULL for a declared group: its title is the graph's */
     const char *unit;           /* the unit's word; NULL when the port names a unit with no word */
     int unit_named;             /* the port names a unit */
     long index;
@@ -974,12 +1084,6 @@ typedef struct PORT_T {
     int ranged;                 /* minimum and maximum are both given */
     double min, max, def;
 } port_t;
-
-typedef struct PORTS_T {
-    graph_t g;
-    port_t *port;
-    int n;
-} ports_t;
 
 /* units: the words param_info answers are the standard unit ids plugin-db publishes in its domain lv2 (#215, M5; the
  * unit-id rows of the domain omx-clap/lv2 read the same): a units.lv2 unit, units:<term>, is the word of
@@ -1043,22 +1147,6 @@ static const char *unit_word(const char *iri)
     return NULL;
 }
 
-static void ports_free(ports_t *ports)
-{
-    int n;
-
-    for (n = 0; n < ports->n; n++)
-    {
-        free(ports->port[n].symbol);
-        free(ports->port[n].name);
-        free(ports->port[n].group);
-        free(ports->port[n].title);
-    }
-    free(ports->port);
-    graph_free(&ports->g);
-    free(ports);
-}
-
 static int by_index(const void *a, const void *b)
 {
     long x = ((const port_t *)a)->index, y = ((const port_t *)b)->index;
@@ -1080,24 +1168,21 @@ static int symbol_valid(const char *symbol)
     return 1;
 }
 
-/* 0, or -1 with nothing held when memory runs out */
-static int port_read(const graph_t *g, const char *node, port_t *p)
+/** what the graph says of the port `node`
+ *
+ * PRE: g, node and p are not NULL, and the port has a symbol.
+ * POST: p has its symbol; its texts are the graph's.
+ */
+static void port_read(const graph_t *g, const char *node, port_t *p)
 {
-    const char *symbol = first_object(g, node, NS_CORE "symbol"), *name = first_object(g, node, NS_CORE "name");
-    const char *group = first_object(g, node, NS_PG "group"), *unit = first_object(g, node, NS_UNITS "unit");
+    const char *unit;
     double lo, hi, def, index = 0;
 
+    OMXC_PRE(g != NULL && node != NULL && p != NULL);
     memset(p, 0, sizeof(*p));
-    p->symbol = strdup(symbol);
-    p->name = strdup(name ? name : symbol);
-    p->group = group ? strdup(group) : NULL;
-    if (!p->symbol || !p->name || (group && !p->group))
-    {
-        free(p->symbol);
-        free(p->name);
-        free(p->group);
-        return -1;
-    }
+    p->symbol = first_object(g, node, NS_CORE "symbol");
+    p->group = first_object(g, node, NS_PG "group");
+    unit = first_object(g, node, NS_UNITS "unit");
     if (number(first_object(g, node, NS_CORE "index"), &index))
         p->index = (long)index;
     p->input = has_object(g, node, RDF_TYPE, NS_CORE "InputPort");
@@ -1121,162 +1206,289 @@ static int port_read(const graph_t *g, const char *node, port_t *p)
         p->max = 1;
     }
     p->def = number(first_object(g, node, NS_CORE "default"), &def) ? def : p->min;
-    return 0;
+    OMXC_POST(p->symbol != NULL);
 }
 
-/* the statements of a bundle's plugin, its manifest's and those of the Turtle files it names, into g: 0; -1 when the
- * plugin's bundle cannot be found or its manifest read; -2 when memory ran out while they were read (g is then empty) */
-static int bundle_graph(const char *uri, const char *search, graph_t *g)
+/* a file the description was read from, by its name in the bundle, and what it was then; all 0 for one that was not there */
+typedef struct READ_FILE_T {
+    char *name;
+    struct stat was;
+} read_file_t;
+
+/** the ports of one answer */
+typedef struct PORTS_T {
+    const graph_t *g;           /* the graph of their texts, good until another description is read */
+    int n;
+    port_t port[];
+} ports_t;
+
+/** The description read last. A controller asks all it wants of one plugin in a row: its pages, each page, each control.
+ * Every one of those answers needs the whole bundle, 800 kB of Turtle for a 32-band equaliser, and the daemon's one loop
+ * reads it: once, not once for each answer.
+ *
+ * @invariant `whole-or-none`: a bundle is named only with the description's files, the manifest first, all they say of it
+ * in g, and its control ports.
+ */
+typedef struct DESCRIPTION_T {
+    char *bundle, *uri;
+    read_file_t *file;
+    int nfiles;
+    graph_t g;
+    port_t *port;               /* the control ports, by index, with the groups the bundle declares */
+    int nports;
+} description_t;
+
+static description_t g_description;
+
+/** nothing kept any more
+ *
+ * PRE: none.
+ * POST: d names no bundle and holds no memory.
+ */
+static void description_drop(description_t *d)
+{
+    int n;
+
+    for (n = 0; n < d->nfiles; n++)
+        free(d->file[n].name);
+    free(d->file);
+    free(d->bundle);
+    free(d->uri);
+    free(d->port);
+    graph_free(&d->g);
+    memset(d, 0, sizeof(*d));
+    OMXC_INVARIANT(d->bundle != NULL ? d->nfiles > 0 : d->g.n == 0);
+    OMXC_POST(d->bundle == NULL && d->file == NULL);
+}
+
+/** whether d is the plugin's description in that bundle, and each file it was read from is still the one it was
+ *
+ * PRE: d, bundle and uri are not NULL.
+ * POST: 0 or 1.
+ */
+static int description_holds(const description_t *d, const char *bundle, const char *uri)
+{
+    int n, holds;
+
+    OMXC_PRE(d != NULL && bundle != NULL && uri != NULL);
+    OMXC_INVARIANT(d->bundle != NULL ? d->nfiles > 0 : d->g.n == 0);
+    holds = d->bundle != NULL && !strcmp(d->bundle, bundle) && !strcmp(d->uri, uri);
+    for (n = 0; holds && n < d->nfiles; n++)
+    {
+        const struct stat now = proc_file_now(bundle, d->file[n].name);
+
+        holds = proc_same_file(&now, &d->file[n].was);
+    }
+    OMXC_POST(holds == 0 || holds == 1);
+    return holds;
+}
+
+/** the statements of the file `name` into d->g, and the file into the list of those read. What it is, is asked before it is
+ * read: one replaced in between is another than the list says, and is read again at the next question
+ *
+ * PRE: d names its bundle; text and size are not NULL.
+ * POST: read_text()'s answer, with *text to be freed by the caller; -2 when memory ran out.
+ */
+static int description_file(description_t *d, const char *name, char **text, size_t *size)
+{
+    read_file_t *grown;
+    int rc = -2;
+
+    OMXC_PRE(d->bundle != NULL && text != NULL && size != NULL);
+    *text = NULL;
+    grown = realloc(d->file, (d->nfiles + 1) * sizeof(*grown));
+    if (grown != NULL)
+    {
+        d->file = grown;
+        grown[d->nfiles].name = strdup(name);
+        grown[d->nfiles].was = proc_file_now(d->bundle, name);
+        if (grown[d->nfiles].name != NULL)
+        {
+            d->nfiles++;
+            rc = read_text(d->bundle, name, text, size);
+        }
+    }
+    if (rc == 0)
+        graph_parse(&d->g, *text, *size);
+    if (d->g.short_of_memory)
+        rc = -2;
+    OMXC_INVARIANT(d->nfiles > 0 || rc != 0);
+    OMXC_POST(rc == 0 || rc == -1 || rc == -2);
+    return rc;
+}
+
+/** the control ports of the statements in d->g, into d->port
+ *
+ * PRE: d names its plugin and has no ports yet; the statements are by subject.
+ * POST: 0, or -2 when memory ran out.
+ */
+static int description_ports(description_t *d)
+{
+    const graph_t *g = &d->g;
+    int k, about, rc = 0;
+
+    OMXC_PRE(d->uri != NULL && d->port == NULL && d->nports == 0);
+    for (about = 0, k = first_about(g, d->uri); is_about(g, k, d->uri); k++)
+        about++;
+    if (about > 0 && (d->port = calloc(about, sizeof(*d->port))) == NULL)
+        rc = -2;
+    for (k = first_about(g, d->uri); rc == 0 && is_about(g, k, d->uri); k++)
+    {
+        const triple_t *t = &g->t[k];
+
+        if (strcmp(t->p, NS_CORE "port") || t->literal)
+            continue;
+        if (!symbol_valid(first_object(g, t->o, NS_CORE "symbol")) || !has_object(g, t->o, RDF_TYPE, NS_CORE "ControlPort"))
+            continue;
+        port_read(g, t->o, &d->port[d->nports++]);
+    }
+    if (d->nports > 1)
+        qsort(d->port, d->nports, sizeof(*d->port), by_index);
+    OMXC_INVARIANT(d->nports <= about);
+    OMXC_POST(rc == 0 || (rc == -2 && d->nports == 0));
+    return rc;
+}
+
+/** the statements of a plugin's bundle into d: its manifest's and those of the Turtle files that names. A name is an IRI,
+ * decoded where the file is opened: my%20amp.ttl is the file "my amp.ttl"
+ *
+ * PRE: d holds nothing; bundle and uri are not NULL.
+ * POST: 0; -1 when the manifest cannot be read; -2 when memory ran out. With no 0 d holds nothing.
+ */
+static int description_read(description_t *d, const char *bundle, const char *uri)
 {
     names_t names = { NULL, 0 };
-    char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version), *manifest = NULL;
+    char *text = NULL;
     size_t size = 0;
-    int n, rc = 0, short_of_memory = 0;
+    int n, rc = -2;
 
-    if (!bundle || (rc = read_manifest(bundle, &manifest, &size)) != 0)
+    OMXC_PRE(d->bundle == NULL && d->g.n == 0 && bundle != NULL && uri != NULL);
+    d->bundle = strdup(bundle);
+    d->uri = strdup(uri);
+    if (d->bundle != NULL && d->uri != NULL)
+        rc = description_file(d, MANIFEST, &text, &size);
+    if (rc == 0 && manifest_files(text, size, bundle, uri, &names, 0) < 0)
+        rc = -2;
+    free(text);
+    for (n = 0; rc == 0 && n < names.n; n++)
     {
-        free(bundle);
-        return bundle && rc == -2 ? -2 : -1;
-    }
-    graph_parse(g, manifest, size);
-    short_of_memory = manifest_files(manifest, size, bundle, bare(uri), &names, 0) < 0;
-    free(manifest);
-    for (n = 0; n < names.n; n++)
-    {
-        char *bytes = NULL;
-        size_t got = 0;
-        int read;
+        char decoded[PATH_MAX];
 
-        if (!bundle_ttl(names.name[n]))
+        if (!bundle_ttl(names.name[n]) || phd_pin_path_decode(names.name[n], decoded, sizeof(decoded)))
             continue;
-        read = read_text(bundle, names.name[n], &bytes, &got);
-        if (read == -2)
-        {
-            short_of_memory = 1;
-            break;
-        }
-        if (read == 0)
-            graph_parse(g, bytes, got);
-        free(bytes);
+        /* a linked file that is not there, or is no Turtle to read, leaves the others' statements */
+        if (description_file(d, decoded, &text, &size) == -2)
+            rc = -2;
+        free(text);
     }
     names_free(&names);
-    free(bundle);
-    if (short_of_memory || g->short_of_memory)
-    {
-        graph_free(g);
-        return -2;
-    }
-    return 0;
+    if (rc == 0 && d->g.n > 1)
+        qsort(d->g.t, d->g.n, sizeof(*d->g.t), by_subject);
+    if (rc == 0)
+        rc = description_ports(d);
+    if (rc != 0)
+        description_drop(d);
+    OMXC_INVARIANT(d->bundle != NULL ? d->nfiles > 0 : d->g.n == 0);
+    OMXC_POST(rc == 0 ? d->bundle != NULL : d->bundle == NULL);
+    return rc;
 }
 
-/* the control ports of a bundle's plugin, by index: NULL when the plugin's files cannot be found or read, or when they
- * name no control port; NULL with *short_of_memory set when memory ran out while they were read */
-static ports_t *ports_load(const char *uri, const char *search, int *short_of_memory)
+/** what the instance's bundle says of its plugin: the description kept while it holds, else read again
+ *
+ * PRE: short_of_memory is not NULL.
+ * POST: good until the next call; NULL when the plugin's bundle cannot be found or its manifest read, and with
+ * *short_of_memory set when memory ran out.
+ */
+static const description_t *description_of_instance(int id, int *short_of_memory)
 {
-    ports_t *ports = calloc(1, sizeof(*ports));
-    int k, ok = 0, rc;
+    const char *uri = sup_instance_uri(id), *search = sup_instance_search(id);
+    char *bundle = NULL;
+    int rc = -1;
 
+    OMXC_PRE(short_of_memory != NULL);
+    if (uri != NULL && search != NULL)
+        bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version);
+    if (bundle != NULL && description_holds(&g_description, bundle, bare(uri)))
+        rc = 0;
+    else if (bundle != NULL)
+    {
+        description_drop(&g_description);
+        rc = description_read(&g_description, bundle, bare(uri));
+    }
+    free(bundle);
+    *short_of_memory = rc == -2;
+    OMXC_POST(rc != 0 || g_description.bundle != NULL);
+    return rc == 0 ? &g_description : NULL;
+}
+
+/** the groups of the plugin's store entry in place of its declared ones (omx-panel docs/descriptions-store.md, section 7):
+ * every port leaves its pg:group, and a port a store group names joins that group, titled by its name
+ *
+ * PRE: ports and groups are not NULL.
+ * POST: none: the texts are the store's, good for this answer.
+ */
+static void store_groups(ports_t *ports, const desc_groups_t *groups)
+{
+    size_t g, m;
+    int n;
+
+    OMXC_PRE(ports != NULL && groups != NULL);
+    for (n = 0; n < ports->n; n++)
+        ports->port[n].group = NULL;
+    for (g = 0; g < groups->n; g++)
+        for (m = 0; m < groups->group[g].nports; m++)
+            for (n = 0; n < ports->n; n++)
+                if (!ports->port[n].group && !strcmp(ports->port[n].symbol, groups->group[g].ports[m]))
+                {
+                    ports->port[n].group = groups->group[g].symbol;
+                    ports->port[n].title = groups->group[g].name;
+                }
+}
+
+/** the ports of the instance's bundle, the store's groups in place of its own
+ *
+ * PRE: short_of_memory is not NULL.
+ * POST: to be freed by the caller; NULL when they cannot be read, with *short_of_memory set when memory ran out.
+ */
+static ports_t *ports_of_instance(int id, int *short_of_memory)
+{
+    const description_t *d;
+    const desc_groups_t *groups;
+    ports_t *ports;
+
+    OMXC_PRE(short_of_memory != NULL);
+    d = description_of_instance(id, short_of_memory);
+    if (d == NULL || d->nports == 0)
+        return NULL;
+    ports = malloc(sizeof(*ports) + d->nports * sizeof(*ports->port));
     if (ports == NULL)
     {
         *short_of_memory = 1;
         return NULL;
     }
-    if ((rc = bundle_graph(uri, search, &ports->g)) != 0)
-    {
-        *short_of_memory = rc == -2;
-        free(ports);
-        return NULL;
-    }
-    for (k = 0; k < ports->g.n; k++)
-    {
-        const triple_t *t = &ports->g.t[k];
-        port_t *grown;
-
-        if (strcmp(t->s, bare(uri)) || strcmp(t->p, NS_CORE "port") || t->literal)
-            continue;
-        if (!symbol_valid(first_object(&ports->g, t->o, NS_CORE "symbol")) || !has_object(&ports->g, t->o, RDF_TYPE, NS_CORE "ControlPort"))
-            continue;
-        grown = realloc(ports->port, (ports->n + 1) * sizeof(*grown));
-        if (grown != NULL)
-            ports->port = grown;
-        /* port_read fails only for want of memory */
-        if (grown == NULL || port_read(&ports->g, t->o, &ports->port[ports->n]) != 0)
-        {
-            *short_of_memory = 1;
-            ports_free(ports);
-            return NULL;
-        }
-        ports->n++;
-        ok = 1;
-    }
-    if (!ok)
-    {
-        ports_free(ports);
-        return NULL;
-    }
-    qsort(ports->port, ports->n, sizeof(*ports->port), by_index);
+    ports->g = &d->g;
+    ports->n = d->nports;
+    memcpy(ports->port, d->port, d->nports * sizeof(*ports->port));
+    groups = descriptions_groups(sup_instance_uri(id));
+    if (groups != NULL)
+        store_groups(ports, groups);
+    OMXC_POST(ports->n > 0 && !*short_of_memory);
     return ports;
 }
 
-/* the groups of the plugin's store entry in place of its declared ones (omx-panel docs/descriptions-store.md, section
- * 7): every port leaves its pg:group, and a port a store group names joins that group, titled by its name. 0, or -1 when
- * memory ran out, with the ports as they were read */
-static int store_groups(ports_t *ports, const desc_groups_t *groups)
-{
-    char **group = calloc((size_t)ports->n, sizeof(*group)), **title = calloc((size_t)ports->n, sizeof(*title));
-    size_t g, m;
-    int n, ok = group && title;
-
-    for (g = 0; ok && g < groups->n; g++)
-        for (m = 0; ok && m < groups->group[g].nports; m++)
-            for (n = 0; ok && n < ports->n; n++)
-                if (!group[n] && !strcmp(ports->port[n].symbol, groups->group[g].ports[m]))
-                    ok = (group[n] = strdup(groups->group[g].symbol)) && (title[n] = strdup(groups->group[g].name));
-    for (n = 0; n < ports->n; n++)
-    {
-        if (ok)
-        {
-            free(ports->port[n].group);
-            ports->port[n].group = group[n];
-            ports->port[n].title = title[n];
-        }
-        else if (group && title)
-        {
-            free(group[n]);
-            free(title[n]);
-        }
-    }
-    free(group);
-    free(title);
-    return ok ? 0 : -1;
-}
-
-/* the ports of the instance's bundle, the store's groups in place of its own: NULL when they cannot be read, with
- * *short_of_memory set when memory ran out */
-static ports_t *ports_of_instance(int id, int *short_of_memory)
-{
-    const char *uri = sup_instance_uri(id), *search = sup_instance_search(id);
-    const desc_groups_t *groups;
-    ports_t *ports;
-
-    *short_of_memory = 0;
-    ports = uri && search ? ports_load(uri, search, short_of_memory) : NULL;
-    if (ports && (groups = descriptions_groups(uri)) != NULL && store_groups(ports, groups) != 0)
-    {
-        ports_free(ports);
-        *short_of_memory = 1;
-        return NULL;
-    }
-    return ports;
-}
-
-static const port_t *port_named(const ports_t *ports, const char *symbol)
+/** the description's control port of that symbol
+ *
+ * PRE: d and symbol are not NULL.
+ * POST: none: NULL when it has none.
+ */
+static const port_t *port_named(const description_t *d, const char *symbol)
 {
     int n;
 
-    for (n = 0; n < ports->n; n++)
-        if (!strcmp(ports->port[n].symbol, symbol))
-            return &ports->port[n];
+    OMXC_PRE(d != NULL && symbol != NULL);
+    for (n = 0; n < d->nports; n++)
+        if (!strcmp(d->port[n].symbol, symbol))
+            return &d->port[n];
     return NULL;
 }
 
@@ -1322,7 +1534,7 @@ static void quoted(char *out, size_t size, const char *text)
  */
 char *lv2_param_info(int id, const char *symbol)
 {
-    ports_t *ports;
+    const description_t *d;
     const port_t *p;
     char line[PATH_MAX], *reply, unit[WORD_QUOTED_SIZE];
     const char *scale;
@@ -1331,12 +1543,12 @@ char *lv2_param_info(int id, const char *symbol)
     OMXC_PRE(symbol != NULL);
     if (!strcmp(symbol, LV2_BYPASS_SYMBOL))
         return sup_resp(ERR_HOST_INVALID_PARAM_SYMBOL);
-    ports = ports_of_instance(id, &short_of_memory);
+    d = description_of_instance(id, &short_of_memory);
     if (short_of_memory)
         return sup_resp(ERR_MEMORY_ALLOCATION);
-    if (ports != NULL)
+    if (d != NULL && d->nports > 0)
     {
-        p = port_named(ports, symbol);
+        p = port_named(d, symbol);
         if (p == NULL)
             reply = sup_resp(ERR_HOST_INVALID_PARAM_SYMBOL);
         else if (!p->ranged || (p->unit_named && !p->unit))
@@ -1352,7 +1564,6 @@ char *lv2_param_info(int id, const char *symbol)
                          !strcmp(scale, "stepped"), p->symbol) < 0)
                 reply = sup_resp(ERR_MEMORY_ALLOCATION);
         }
-        ports_free(ports);
         OMXC_POST(reply_or_null(reply));
         return reply;
     }
@@ -1426,8 +1637,12 @@ static page_t *pages_of(const ports_t *ports, int *count)
     return page;
 }
 
-/* remote_pages of an LV2 instance: the pages its bundle's groups make; 0 for a bundle that cannot be read;
- * ERR_MEMORY_ALLOCATION when memory ran out while it was read */
+/** remote_pages of an LV2 instance: the pages its bundle's groups make; 0 for a bundle that cannot be read;
+ * ERR_MEMORY_ALLOCATION when memory ran out while it was read
+ *
+ * PRE: none.
+ * POST: a reply line, or NULL when memory ran out.
+ */
 char *lv2_remote_pages(int id)
 {
     int short_of_memory, count = 0;
@@ -1439,9 +1654,10 @@ char *lv2_remote_pages(int id)
         return sup_resp(short_of_memory ? ERR_MEMORY_ALLOCATION : 0);
     page = pages_of(ports, &count);
     free(page);
-    ports_free(ports);
+    free(ports);
     if (count < 0 || asprintf(&reply, "resp %d", count) < 0)
         return sup_resp(ERR_MEMORY_ALLOCATION);
+    OMXC_POST(reply_or_null(reply));
     return reply;
 }
 
@@ -1465,16 +1681,16 @@ char *lv2_remote_page_get(int id, int index)
     if (page == NULL || index < 0 || index >= count)
     {
         free(page);
-        ports_free(ports);
+        free(ports);
         return sup_resp(count < 0 ? ERR_MEMORY_ALLOCATION : ERR_INVALID_OPERATION);
     }
     title = page[index].slot[0] >= 0 ? ports->port[page[index].slot[0]].title : NULL;
     if (page[index].group && !title)
-        title = first_object(&ports->g, page[index].group, NS_CORE "name");
+        title = first_object(ports->g, page[index].group, NS_CORE "name");
     if (page[index].group && !title)
-        title = first_object(&ports->g, page[index].group, NS_RDFS "label");
+        title = first_object(ports->g, page[index].group, NS_RDFS "label");
     if (page[index].group && !title)
-        title = first_object(&ports->g, page[index].group, NS_CORE "symbol");
+        title = first_object(ports->g, page[index].group, NS_CORE "symbol");
     if (!title)
         title = page[index].group ? page[index].group : "Controls";
     if (page[index].chunk)
@@ -1490,7 +1706,7 @@ char *lv2_remote_page_get(int id, int index)
     if (asprintf(&reply, "resp 0 %d \"\" %s %s", index, name, slots) < 0)
         reply = sup_resp(ERR_MEMORY_ALLOCATION);
     free(page);
-    ports_free(ports);
+    free(ports);
     OMXC_POST(reply_or_null(reply));
     return reply;
 }
@@ -1519,17 +1735,21 @@ typedef struct PROPERTY_T {
 } property_t;
 
 typedef struct PROPERTIES_T {
-    graph_t g;
+    const graph_t *g;           /* the graph of their texts, good until another description is read */
     property_t *p;
     int n;
 } properties_t;
 
+/** @brief the properties of one answer let go; the description they were read from stays
+ * PRE: props is not NULL.
+ * POST: none.
+ */
 static void properties_free(properties_t *props)
 {
+    OMXC_PRE(props != NULL);
     for (int n = 0; n < props->n; n++)
         free(props->p[n].symbol);
     free(props->p);
-    graph_free(&props->g);
     free(props);
 }
 
@@ -1561,32 +1781,35 @@ static int by_uri(const void *a, const void *b)
     return strcmp(((const property_t *)a)->uri, ((const property_t *)b)->uri);
 }
 
-/* the properties of the instance's bundle; NULL when its files cannot be found or read, or memory runs out */
+/** the properties of the instance's bundle
+ *
+ * PRE: none.
+ * POST: none: in the order of their URIs; NULL when the bundle's files cannot be found or read, or memory runs out.
+ */
 static properties_t *properties_of_instance(int id)
 {
-    const char *uri = sup_instance_uri(id), *search = sup_instance_search(id), *plugin;
+    int short_of_memory;
+    const description_t *d = description_of_instance(id, &short_of_memory);
+    const char *plugin;
+    const graph_t *g;
     properties_t *props;
 
-    if (!uri || !search || !(props = calloc(1, sizeof(*props))))
+    if (!d || !(props = calloc(1, sizeof(*props))))
         return NULL;
-    if (bundle_graph(uri, search, &props->g) != 0)
+    props->g = g = &d->g;
+    plugin = d->uri;
+    for (int k = first_about(g, plugin); is_about(g, k, plugin); k++)
     {
-        free(props);
-        return NULL;
-    }
-    plugin = bare(uri);
-    for (int k = 0; k < props->g.n; k++)
-    {
-        const triple_t *t = &props->g.t[k];
+        const triple_t *t = &g->t[k];
         const char *symbol, *name;
         property_t *grown;
         int path, seen = 0;
 
-        if (t->literal || strcmp(t->s, plugin) || strcmp(t->p, LV2_PATCH__writable) ||
-            !has_object(&props->g, t->o, RDF_TYPE, LV2_PARAMETER))
+        if (t->literal || strcmp(t->p, LV2_PATCH__writable) ||
+            !has_object(g, t->o, RDF_TYPE, LV2_PARAMETER))
             continue;
-        path = has_object(&props->g, t->o, NS_RDFS "range", LV2_ATOM__Path);
-        if (!path && !has_object(&props->g, t->o, NS_RDFS "range", LV2_ATOM__String))
+        path = has_object(g, t->o, NS_RDFS "range", LV2_ATOM__Path);
+        if (!path && !has_object(g, t->o, NS_RDFS "range", LV2_ATOM__String))
             continue;
         for (int n = 0; n < props->n && !seen; n++)
             seen = !strcmp(props->p[n].uri, t->o);
@@ -1599,13 +1822,13 @@ static properties_t *properties_of_instance(int id)
             return NULL;
         }
         props->p = grown;
-        symbol = first_object(&props->g, t->o, LV2_CORE__symbol);
-        name = first_object(&props->g, t->o, NS_RDFS "label");
+        symbol = first_object(g, t->o, LV2_CORE__symbol);
+        name = first_object(g, t->o, NS_RDFS "label");
         grown[props->n].uri = t->o;
         grown[props->n].name = name ? name : t->o;
         grown[props->n].symbol = symbol ? strdup(symbol) : symbol_of_uri(t->o);
         grown[props->n].path = path;
-        grown[props->n].readable = has_object(&props->g, plugin, LV2_PATCH__readable, t->o);
+        grown[props->n].readable = has_object(g, plugin, LV2_PATCH__readable, t->o);
         if (!grown[props->n].symbol)
         {
             properties_free(props);

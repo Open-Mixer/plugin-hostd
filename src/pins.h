@@ -25,6 +25,7 @@
 #ifndef PINS_H
 #define PINS_H
 
+#include <sys/stat.h>
 #include <sys/types.h>
 
 #include <plugin-db/constants.h>
@@ -45,9 +46,14 @@
 /** @brief reads the pins at start
  *
  * First the *.pins files of dir in byte order of their names, of two pins of one uri a refusal winning, else the
- * later; then the pin store. The qualification store is opened too, and read per plugin (pins_resolve). A bad line of the store is kept verbatim by every
- * save, announced on stderr, and its uri is not learned again; a store that cannot be read blocks learning and
- * saving; a bad line or an unreadable file of dir is announced and skipped, and a missing dir holds no pins.
+ * later; then the pin store. The qualification store is opened too, and read per plugin (pins_resolve). A bad line of the
+ * pin store is kept verbatim by every save, announced on stderr, and its uri is not learned again; a pin store that cannot
+ * be read blocks learning and saving; a bad line or an unreadable file of dir is announced and skipped, and a missing dir
+ * holds no pins.
+ *
+ * PRE: store and dir are not NULL.
+ * POST: the pins are those of the two places; the qualification store is open, or could not be opened, and no pin is read
+ *       from it yet.
  *
  * @param store the pin store; "" is the XDG default.
  * @param dir the package pins' directory; "" is none.
@@ -57,23 +63,23 @@ int pins_init(const char *store, const char *dir);
 
 /** @brief pin_reload: the pins read again from the places pins_init read, put in at once
  *
- * A controller's pin_set pins are kept.
+ * A controller's pin_set pins are kept. The qualification store is opened again only when its file changed (qualcost_store).
  *
  * PRE: none (before pins_init the tables it replaces are empty).
  * POST: the pins, the package pins and the held list are those read now; a controller's pin_set pins are kept; the
- *       store handle pins_changed asks is the store as it is now, held open.
+ *       store's pins are to be looked up in the store as it is now, and pins_changed says 0 until something changes again.
  */
 void pins_reload(void);
 /** @brief whether the qualification store or a pins_dir file is not the one the pins were last read from
  *
- * The store by pqdb_changed (a layer that is another file than the one opened, or a store that could not be opened and
- * now can), the files by inode, size or mtime. The handle pins_init and pins_reload leave open is what is asked: an
- * unchanged store opens nothing. A store that could not be opened is tried again by each call, so it is called when a
- * plugin loads, never per tick.
+ * The store by the one the daemon keeps open (qualcost_store: a layer that is another file than the one opened, or a store
+ * that could not be opened and now can), also when a plan or an estimate saw the change first and opened it again
+ * (qualcost_generation); the files by inode, size or mtime. An unchanged store opens nothing. A store that could not be
+ * opened is tried again by each call, so it is called when a plugin loads, never per tick.
  *
  * @return 1 when one changed, 0 otherwise.
  * PRE: none.
- * POST: 1 when the store or a pins_dir file changed, else 0; no pin is read, at most the store handle is opened.
+ * POST: 1 when the store or a pins_dir file changed, else 0; no pin is read, at most the store is opened.
  */
 int pins_changed(void);
 
@@ -107,6 +113,9 @@ int pins_words(char **word, int n, const char **verdict, const char **pool);
 
 /** @brief pin_set: the host's pin of a uri, replacing an earlier one
  *
+ * PRE: uri and files are not NULL.
+ * POST: SUCCESS and the uri has this pin, else no pin was changed.
+ *
  * @param uri the plugin.
  * @param files the files and their digests, \<path\>=\<sha256\>[,...].
  * @param layout the layout pin, \<scheme\>:\<sha256\>.
@@ -130,12 +139,15 @@ int pins_clear(const char *uri);
  * @return 1 when it has one, 0 otherwise.
  */
 int pins_known(const char *uri);
-/** @brief the SHA-256 of the first file the pin of a uri holds, as the pin holds it: the binary the running history is
- * kept under
+/** @brief the SHA-256 of the binary the running history of a uri is kept under, as its pin holds it: its first file that is
+ * code, passing over the text the format knows by its name (pin_text)
+ *
+ * PRE: uri and hex are not NULL.
+ * POST: 0 and hex is a digest the pin of the uri holds, or -1 and hex is untouched.
  *
  * @param uri the plugin.
  * @param[out] hex the digest in hex, NUL-terminated.
- * @return 0; -1 when the uri has no pin.
+ * @return 0; -1 when the uri has no pin, or its pin holds text alone.
  */
 int pins_digest(const char *uri, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1]);
 /** @brief whether a uri's pin carries the verdict in-process, qualified to run in a shared worker
@@ -144,6 +156,19 @@ int pins_digest(const char *uri, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1])
  * @return 1 when it does, 0 otherwise or with no pin.
  */
 int pins_in_process(const char *uri);
+/** @brief whether a uri's pin is isolated for real-time faults only, so the plugin may run in the worker of its own chain
+ * (docs/planner.md, 2.2 rule 2b)
+ *
+ * Only a pin of the qualification store says it (qualcost_pin). A pin somebody wrote, by pin_set or in a file, says
+ * isolated and means alone.
+ *
+ * PRE: uri is not NULL.
+ * POST: 1 only when the pin that holds for uri is the store's and its verdict is isolated.
+ *
+ * @param uri the plugin.
+ * @return 1 when it is, 0 otherwise or with no pin.
+ */
+int pins_own_chain(const char *uri);
 /**
  * @brief Whether the operator chose to load the plugin (pin_accept, first-use only).
  *
@@ -210,6 +235,8 @@ const char *pins_verdict(const char *uri);
  * @return SUCCESS; OMX_REPLY_HOST_PIN_ABSENT_RESP when a file lies outside declared, or declared is NULL (nothing is
  *         recorded, the uri stays unpinned); OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP when they cannot be
  *         collected (nothing is recorded).
+ * PRE: format and uri are not NULL.
+ * POST: SUCCESS and the uri has a pin of the files as they are now, else no pin was changed.
  */
 int pins_learn(const format_t *format, const char *uri, const char *search, const char *declared);
 
@@ -225,6 +252,8 @@ int pins_learn(const format_t *format, const char *uri, const char *search, cons
  * @return SUCCESS, or what pins_learn answers when the files cannot be collected; OMX_REPLY_HOST_PIN_ABSENT_RESP when
  *         there is no pin to replace; OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP for a refused pin while pins_accepting
  *         is off; ERR_MEMORY_ALLOCATION when the choice cannot be kept.
+ * PRE: format and uri are not NULL.
+ * POST: SUCCESS and the uri has a pin of the files as they are now, else no pin was changed.
  */
 int pins_accept(const format_t *format, const char *uri, const char *search);
 
@@ -239,7 +268,9 @@ int pins_set_layout(const char *uri, const char *layout);
 /** @brief the pin and the binary of an add, before any worker sees it
  *
  * The uri's pin must hold every file the format says the host loads for it (format->pin_collect, searched in search);
- * then every file the pin names is hashed over one open descriptor.
+ * then every file the pin names is hashed over one open descriptor. A pin the daemon learned, with no verdict, is learned
+ * again when only files the format calls text changed (format->pin_text) and pins_accepting is on: every other file has a
+ * digest the pin held (plugin-hostd#174, docs/guide.md, Pins).
  *
  * @param format the plugin's format.
  * @param uri the plugin.
@@ -248,6 +279,9 @@ int pins_set_layout(const char *uri, const char *layout);
  *             the pin's layout is unknown.
  * @return SUCCESS; OMX_REPLY_HOST_PIN_ABSENT_RESP; OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP;
  *         OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP for the pinned files under a verdict of refused.
+ * PRE: format, uri and layout are not NULL.
+ * POST: SUCCESS and every file the uri's pin holds was hashed and is the pinned one, with *layout set; else a refusal, and
+ *       *layout is as it was.
  */
 int pins_check(const format_t *format, const char *uri, const char *search, const char **layout);
 
@@ -265,7 +299,51 @@ int pins_check(const format_t *format, const char *uri, const char *search, cons
  */
 int pins_loaded(const char *uri, pid_t worker, const char *binary);
 
-/** @brief a refusal of a pin, with the reason on stderr
+/** @brief from here to pins_release a file is hashed once (pins_fd_digest): the span in which one add is answered
+ *
+ * PRE: no hold is on.
+ * POST: a digest taken from here on is kept, beside the device, inode, size and change time of its file.
+ */
+void pins_hold(void);
+
+/** @brief ends a pins_hold; the digests are not kept from one add to the next
+ *
+ * PRE: a hold is on.
+ * POST: none is, and no digest is kept.
+ */
+void pins_release(void);
+
+/** @brief the digest of a file (plugin-db's phd_pin_fd_digest), taken once while a pins_hold is on
+ *
+ * One kept in the hold is given back only while the descriptor's file is the one it was taken of, unchanged: its device,
+ * inode, size and change time, the rule pins_loaded holds a worker's file to. With no hold it is taken every time.
+ *
+ * @param fd the file, open for reading.
+ * @param st its fstat.
+ * @param hex takes the digest.
+ * @return 0, or -1 when the file cannot be read.
+ * PRE: fd is open for reading, st is its fstat, taken before this call; hex is not NULL.
+ * POST: 0 and hex the digest; -1 when the file cannot be read.
+ */
+int pins_fd_digest(int fd, const struct stat *st, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1]);
+
+/** @brief why a pin was refused, for the answer that carries the code
+ *
+ * The words of the last refusal, when it was of this plugin and with this code; the line stderr has.
+ *
+ * PRE: uri is not NULL.
+ * POST: one line, or "" when the last refusal was another.
+ *
+ * @param uri the plugin.
+ * @param code the refusal's code.
+ * @return the reason, valid until the next refusal; never NULL.
+ */
+const char *pins_why(const char *uri, int code);
+
+/** @brief a refusal of a pin, with the reason on stderr and for pins_why
+ *
+ * PRE: uri, path and why are not NULL.
+ * POST: the code, and pins_why gives "path why" for it.
  *
  * @param uri the plugin.
  * @param path the file refused.
@@ -282,7 +360,11 @@ int pin_refuse(const char *uri, const char *path, const char *why);
  */
 void pins_accepting(int on);
 
-/** @brief frees every pin and what pins_init read */
+/** @brief frees every pin and what pins_init read
+ *
+ * PRE: none.
+ * POST: no pin is kept. The qualification store stays open: it is not the pins' alone (qualcost_finish).
+ */
 void pins_finish(void);
 
 #endif

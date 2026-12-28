@@ -57,6 +57,8 @@ step() {
 
 runtime=$(mktemp -d /tmp/omx-clap-host-e2e.XXXXXX)
 export XDG_RUNTIME_DIR=$runtime PIPEWIRE_RUNTIME_DIR=$runtime PULSE_RUNTIME_PATH=$runtime/pulse
+# the daemon's sound server is this script's own (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=$runtime
 unset DBUS_SESSION_BUS_ADDRESS FAKE_LAYOUT_DEFAULT
 pids=()
 # pid 1 of the namespace: every process in it dies with this script, the trap only makes it orderly
@@ -101,6 +103,7 @@ probe $runtime/no-probe
 EOF
 
 PROTOCOL_TIMEOUT=10
+# a refusal of the daemon says why after its code (plugin-hostd 0.29), and the reason is compared with it
 expect() {
     local reply
     reply=$(send "$1")
@@ -124,12 +127,12 @@ exec 3<>"/dev/tcp/127.0.0.1/$port"
 exec 4<>"/dev/tcp/127.0.0.1/$fbport"
 
 # unpinned: the daemon refuses and no worker sees it
-expect "add $uri 0" "resp $OMX_REPLY_HOST_PIN_ABSENT_RESP"
+expect "add $uri 0" "resp $OMX_REPLY_HOST_PIN_ABSENT_RESP no pin"
 [ "$(logged init)" -eq 0 ]; step $? "no plugin code ran for the unpinned add"
 
 # a wrong digest of the binary: the daemon refuses before any worker
 expect "$OMX_VERB_PIN_SET $uri fake.clap=$(printf '%064d' 0) $pin" "resp 0"
-expect "add $uri 0" "resp $OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP"
+expect "add $uri 0" "resp $OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP fake.clap differs from its pin"
 [ "$(logged init)" -eq 0 ]; step $? "no plugin code ran for the swapped binary"
 
 # the true pin: the worker checks the layout and the plugin loads, is activated and processes
@@ -151,7 +154,7 @@ step $? "and never activated nor processed: the counts are instance 0's ($(logge
 ! in_graph 1; step $? "effect_1 is not in the graph"
 
 expect "$OMX_VERB_PIN_CLEAR $uri" "resp 0"
-expect "add $uri 1" "resp $OMX_REPLY_HOST_PIN_ABSENT_RESP"
+expect "add $uri 1" "resp $OMX_REPLY_HOST_PIN_ABSENT_RESP no pin"
 expect "remove 0" "resp 0"
 expect "quit" "resp 0"
 

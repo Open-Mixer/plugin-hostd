@@ -96,7 +96,7 @@ void writer_finish(void);
 int writer_put(const char *path, char *bytes, size_t len, int flags, writer_done_fn done, void *arg, const char *what);
 
 /**
- * @brief Hands over a file to be synced and renamed into place; final is kept if it is there.
+ * @brief Hands over a file to be synced and renamed into place, over a file that has the name.
  *
  * The same refusal and the same end as writer_put.
  *

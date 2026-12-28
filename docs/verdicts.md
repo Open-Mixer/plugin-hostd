@@ -23,8 +23,8 @@ A daemon run as root reads the system layer, otherwise the user's. On an `add` i
 looks for a record of exactly those files. A record of other bytes (an upgraded plugin, a rebuilt one) is not its
 record: the plugin is treated as never qualified until it is measured again.
 
-The store is read again while the daemon runs, with no restart: before the next `add` or plan, or at once on the
-command `pin_reload`. The daemon does not watch the store between them.
+The store is read again while the daemon runs, with no restart: when a check the daemon asked for has ended, before the
+next `add` or plan, or at once on the command `pin_reload`. The daemon does not watch the store between them.
 
 What each verdict does
 ----------------------
@@ -33,16 +33,16 @@ What each verdict does
 | --- | --- | --- |
 | `in-process` | the plugin may share a worker with others | `add` answers `resp 0`; the plugin plays |
 | `isolated` | the plugin runs alone, in a worker of its own | `add` answers `resp 0`; `worker_list` shows a worker for it alone |
-| `refused` | no worker loads it | `add` answers `resp -516`; the insert passes audio through untouched |
+| `isolated`, for real-time faults only | the plugin runs in the worker of its own chain, which no other chain joins; after a crash, alone | `add` answers `resp 0`; `worker_list` shows it with the plugins of its chain |
+| `refused` | no worker loads it | `add` answers `resp -516 <reason>`; the insert passes audio through untouched |
 | nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends |
 
 A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
 `qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
 on the cores the audio does not use, at idle priority, and writes the result into the store. The package
 `plugin-qualification` starts the runner as a user service, `plugin-qualify-spool.service`. For a daemon that runs as
-root, enable `plugin-qualify-spool-system.service`. The insert goes live, in the worker its verdict places it in, when
-the daemon next reads the store (an `add`, a plan or `pin_reload`), or stays bypassed if the check refused it. Your
-`pin_accept` makes it live without a check.
+root, enable `plugin-qualify-spool-system.service`. The insert goes live, in the worker its verdict places it in, as
+soon as the check has ended, or stays bypassed if the check refused it. Your `pin_accept` makes it live without a check.
 
 When the check crashed, ran out of memory or timed out
 -------------------------------------------------------
@@ -57,10 +57,16 @@ the reason, one of:
 | `probe.memory-limit` | the probe reached its memory limit |
 | `probe.timeout` | the check ran past its budget |
 
-The `add` of those files answers `-516`, as for any refused plugin, and the daemon's log names the reason:
+The `add` of those files answers `-516`, as for any refused plugin, and the answer names the reason:
 
 ```
-plugin-hostd: org.example.plugin: the qualification store holds a check of its files that ended with no figures (probe.crashed): refused
+resp -516 its pin carries verdict=refused: a check of its files ended with no figures (probe.crashed)
+```
+
+A plugin whose check ended with figures and failed names the code that decided it:
+
+```
+resp -516 its pin carries verdict=refused: rated unsuitable (hosting.stability.crashed)
 ```
 
 The refusal covers those exact files, and no other bytes of the plugin. A later run of plugin-qualify that takes real
@@ -77,7 +83,8 @@ When the plugin crashed: the record that lets you verify it
 ----------------------------------------------------------
 
 A plugin that crashed its check is `refused` (unsuitable), never "unknown": a crash is a defect found, whatever step
-it happened in (plugin-qualify's overview, "A crash is a verdict"). Its record says where and
+it happened in (plugin-qualify's overview, "A crash is a verdict"). One later run alone that went well does not change it: the
+rating of the record stands over its run alone. Its record says where and
 how, so that you, or the plugin's authors, can see it happen again:
 
 | field | what it says |
@@ -129,8 +136,9 @@ plugin-hostd: <uri>: its pin carries verdict=refused; the user chose to load it,
 ```
 
 Your choice is kept in `pins.accepted` beside the pin store (`$XDG_STATE_HOME/plugin-hostd/`), survives a restart and
-a new refusal written into the store, and covers the files you accepted: if the plugin's files change, its `add`
-answers `-509` until you accept it again. `pin_clear <uri>` takes the choice back.
+a new refusal written into the store, and covers the files you accepted: if the plugin's library changes, its `add`
+answers `-509` until you accept it again. A new description beside the same library (an LV2 bundle's Turtle, which
+`omx-complement-sync` may replace) needs no new choice. `pin_clear <uri>` takes the choice back.
 
 `pin_accept` is also how you run a plugin that has no verdict yet, without waiting for its check. Under
 `pin_mode strict` it is refused (`-902`): strict runs only what qualified.

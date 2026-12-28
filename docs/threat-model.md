@@ -15,8 +15,17 @@ and MIDI never pass through it, every worker is a JACK client (`README.md`, `doc
 - Sockets: IPv4 TCP, both ports bound to `bind_address`, default `127.0.0.1` (`src/main.c`, `src/relay.c`,
   `src/conf.c`). One controller is served at a time. Workers listen on ephemeral ports on `127.0.0.1` (`proc_spawn` in
   `src/proc.c`).
-- User: whatever user starts it. This tree ships no systemd unit and creates no service user (`packaging/`,
-  `debian/`); a run as root is possible and changes the default directories to `/var/lib/omx/...`.
+- Who is served: on a loopback `bind_address` the daemon's own user, root and the users of `client_users`, none by
+  default. `socket_accept` of plugin-hostd-protocol asks the kernel (`sock_diag`) which user made the other end's socket
+  and closes any other connection before a byte is read, and one the kernel does not tell of; the journal says so once
+  per user. omx-clap-host accepts by the same function. mod-host has an accept of its own that asks nobody: its port is
+  open to every local user from its start until the daemon has connected, some milliseconds, and takes one controller.
+  On an address that is not loopback nobody is refused.
+- User: whatever user starts it. The packages install two systemd units (`packaging/systemd/`) and create no service
+  user. The daemon of a session's PipeWire runs as the session's user. The daemon of the machine's JACK service runs as
+  root, as that service does by default, with its directories under `/var/lib/omx/...`: it serves root and the users of
+  `client_users`, and each of those can have it load plugin code as root. Where the JACK service has a `User=`, give
+  the daemon's the same (`man plugin-hostd`, SERVICES).
 - Threads: the command loop, the relay thread (`src/relay.c`) and the writer thread (`src/writer.c`). The daemon sets
   no real-time priority; it only sets CPU affinity (`src/supervisor.c`, `src/proc.c`). A worker's audio thread gets
   its priority from the JACK client library.
@@ -24,13 +33,17 @@ and MIDI never pass through it, every worker is a JACK client (`README.md`, `doc
   the daemon's user with its environment, with `PR_SET_PDEATHSIG`. Before the exec (`proc_confine` in `src/proc.c`)
   each worker, the descriptor scan (`plugin-hostd-probe describe|panel`, a child of its own, `src/descriptors.c`), and
   each program of the descriptions store's ask (`plugin-qualify-sync --plugin`, `omx-panel describe --store`, the LV2
-  generators with `--only`: children of their own at nice 19, `SCHED_IDLE` and the idle I/O class, `src/descriptions.c`),
+  generators with `--only`: children of their own at nice 19, `SCHED_IDLE` and the idle I/O class, `src/descriptions.c`;
+  the plugin measured there keeps that scheduler, a daemon of root's too: the probe takes a real-time priority only with
+  `--quiet-machine`),
   gets `PR_SET_NO_NEW_PRIVS`, a stdin of `/dev/null`, closes every descriptor past 0, 1 and 2 (so no plugin holds
   the command socket, a controller's, another worker's or the daemon's own stdin), and a seccomp filter that answers `EPERM` to `ptrace`,
   `process_vm_readv`/`writev`, `mount`, `umount2`, `pivot_root`, `kexec_*`, module loading, `reboot`, `swapon`/`swapoff`,
   `acct`, `open_by_handle_at`, `bpf`, `userfaultfd`, `iopl`/`ioperm`, and to any system call of another architecture.
   None of it touches scheduling, memory locking or the audio path. There is no namespace, cgroup or rlimit around a
-  worker. Only `plugin-hostd-probe run` bounds its measured child (rlimits, memory cgroup, no new
+  worker. A program of the ask is held by the daemon instead: one runs at a time, the kernel takes it first when memory
+  runs out (`oom_score_adj` 1000), and past its limit of time or memory it is killed with every process it started
+  (`src/proctree.c`; its memory is looked at once a second, so it may pass the limit for that long). Only `plugin-hostd-probe run` bounds its measured child (rlimits, memory cgroup, no new
   privileges, capabilities dropped; `src/probe.c`, `src/probe_cgroup.c`, `docs/guide.md`).
 
 Inputs
@@ -38,7 +51,7 @@ Inputs
 
 | Input | Who can write it | Trusted? |
 | --- | --- | --- |
-| Commands on the command port (`add`, `pin_set`, `pin_accept`, `pin_clear`, `worker_env`, `preset_load/save`, ...) | any process that can reach the port: local users by default, any host once `bind_address` is widened | untrusted, not authenticated |
+| Commands on the command port (`add`, `pin_set`, `pin_accept`, `pin_clear`, `worker_env`, `preset_load/save`, ...) | the processes of the served users by default, any host once `bind_address` is widened | untrusted, authenticated by their user alone |
 | Worker feedback lines (relayed to the controller) | the worker, which runs plugin code | untrusted |
 | Plugin binaries (`.clap`, LV2 `.so`) | plugin author, packager, any user who can write the path named in `add` | untrusted code; run in a worker, never in the daemon |
 | LV2 `manifest.ttl` and the files it names | plugin author / packager | untrusted; read by the daemon to collect pinned files |
@@ -86,7 +99,9 @@ What the code assumes and enforces
   (`hash_file`; plugin-db's digest: elf-load/1, the loaded segments, of an ELF file, file/1 of every other). What the
   elf-load/1 digest leaves out (section headers, sections that are not loaded, the build id) is never mapped, so the
   code a worker runs is all hashed; a pin of before (file/1 of an ELF file) holds only for the very file it was taken of. Missing pin: `-508`; changed, missing or unheld file: `-509`; `verdict=refused`: `-516` unless the
-  user's `pin_accept`. Pin paths are relative, without `..` or empty components, and percent-escaped (`path_valid`,
+  user's `pin_accept`. While one `add` is answered a file is hashed once: a digest asked for again is the one taken in that
+  `add` only when the descriptor's device, inode, size and change time are those it was taken of (`pins_fd_digest`), the
+  rule below; no digest is kept from one `add` to the next. Pin paths are relative, without `..` or empty components, and percent-escaped (`path_valid`,
   `full_path`). A `pin_set` line that does not fit `line_max` is refused. The device, inode, size and change time of each
   hashed descriptor are kept; once the worker answers the `add` (and each replayed `add`), every pinned path must still
   be that file, unchanged, and the worker's `/proc/<pid>/maps` must map the plugin's binary as that very inode
@@ -98,11 +113,19 @@ What the code assumes and enforces
   stays unpinned and its `add` answers `-508` before any worker sees it. Whoever can write into a declared directory
   still gets a first-use pin for what they put there, a link out of it included: the pin holds the digest of the file
   the link resolves to, the log names both paths, and a later change of that file is refused (`-509`).
+- A learned pin that follows its plugin (`record` with the pin it had): a plugin of which only Turtle changed gets a new
+  first-use pin without a question, under the same rule of the search path. What was code is judged by its bytes: every ELF
+  file, by any name, and every file that is not named `.ttl` must have a digest the old pin holds, and the new pin is made of
+  the digests that were compared. So whoever can write into a declared directory can change what a pinned LV2 plugin says
+  of itself (its ports' names, ranges and groups, which of the pinned libraries it loads), never the code that runs. A pin
+  with a verdict, a `pin_set` pin and every pin under `strict` holds the Turtle too.
 - LV2 manifests (`src/lv2.c`): read only when a regular file of at most 4 MiB (`MANIFEST_MAX`); a name that climbs out
   of the bundle or is absolute is never matched by a pin; a manifest using `@base` is refused with `-509`.
 - Pinned LV2 plugins get a worker of their own whose LV2 world is narrowed to the plugin's bundle (`src/lv2.c`,
   `src/supervisor.c`); this limits what the worker loads, not what the plugin can do.
-- Settings: values longer than their field are refused; `bind_address` must parse as IPv4 (`src/conf.c`). `descriptor_dir` is created mode 0700 and an unwritable one stops the daemon (`-528`). Descriptor temp files are created
+- Settings: values longer than their field are refused; `bind_address` must parse as IPv4 (`src/conf.c`), and a
+  name in `client_users` that is no user of the machine stops the daemon (`src/main.c`).
+  `descriptor_dir` is created mode 0700 and an unwritable one stops the daemon (`-528`). Descriptor temp files are created
   `O_EXCL` mode 0600 (`src/descriptors.c`); the history file is mode 0600.
 - Windows: `show_external_ui` is refused with `-902` when the daemon has neither `WAYLAND_DISPLAY` nor `DISPLAY`.
 
@@ -117,7 +140,8 @@ Not enforced:
   without checking the result or the owner, and writes worker and scan logs with `O_TRUNC` and no `O_NOFOLLOW`
   (`proc_spawn` in `src/proc.c`, `src/supervisor.c`, `src/descriptors.c`).
 - The probe's stdout is read into memory without a size cap before parsing (`src/descriptors.c`).
-- Worker ports on `127.0.0.1` accept any local process; only the daemon is meant to connect.
+- mod-host's port accepts any local process until the daemon has connected; omx-clap-host's serves only the daemon's user
+  and root (Who is served, above).
 - One controller is served at a time and none is timed out: a client that stays connected, silent or without its feedback
   connection, keeps every other one waiting. The answers on the command port are sent whole before the next command is read,
   so a client that sends commands and reads no answer stops the daemon's own work too until it reads or closes.

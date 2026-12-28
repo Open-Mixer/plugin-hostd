@@ -23,4 +23,13 @@
  */
 void descriptions_use_opener(int (*opener)(omx_panel_store **out, omx_panel_store_error *err));
 
+/**
+ * @brief What a program of the ask may take, for the test builds, which wait for no half hour (src/main.c,
+ *        OMX_QUALIFICATION_TEST_STORE). The packaged daemon never calls it: its limits are src/descriptions.c's.
+ *
+ * @param ms the time one program may run, 0 for the daemon's own
+ * @param kb the resident memory it and its children may hold, 0 for the daemon's own
+ */
+void descriptions_use_limits(long long ms, long long kb);
+
 #endif

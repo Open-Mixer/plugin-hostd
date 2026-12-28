@@ -122,7 +122,7 @@ jobs:
       - name: Install the build tools
         run: |
           bounded-install dnf install -y --setopt=install_weak_deps=False git dnf5-plugins gcc make python3 pkgconf-pkg-config openssl-devel cjson-devel clap-devel lv2-devel \
-            pipewire-jack-audio-connection-kit-devel pipewire pipewire-utils jack-tools iproute util-linux procps-ng diffutils python3-jsonschema \
+            pipewire-jack-audio-connection-kit-devel pipewire pipewire-utils jack-tools iproute systemd util-linux procps-ng diffutils python3-jsonschema \
             nodejs26 nodejs26-bin nodejs26-npm
 
       - uses: actions/checkout@v4
@@ -402,10 +402,22 @@ jobs:
           awk 'END { exit !(NR == 1 && $1 == 0 && $2 == 0 && $3 == 4294967295) }' /proc/self/uid_map \
             || { echo "this container is in a user namespace (rootless): its CAP_SYS_NICE is not honoured, the capability route cannot be measured here"; cat /proc/self/uid_map; exit 1; }
           for t in with_the_grant_the_measurement_runs_fifo_at_the_highest_priority \
+                   with_nothing_said_a_measurement_stays_below_the_audio_threads_whatever_the_runner_may_do \
                    a_describe_child_keeps_the_memory_lock_and_rt_time_the_runner_was_started_with; do
             ONLY=$t make test-probe 2>&1 | tee "probe-$t.log"
             grep -qx "ok   $t" "probe-$t.log" || { echo "the probe arm $t did not run"; exit 1; }
           done
+
+      # a daemon of root holds the capability its ask's measurement must not use while audio plays (#162)
+      - name: Test that the measurement a load starts stays below the audio threads
+        env:
+          PROBE_REQUIRE_REALTIME: "1"
+        run: |
+          case " $OMX_TESTS " in *" all "*|*" test-description "*) ;; *) echo "NOT SELECTED: test-description"; exit 0 ;; esac
+          set -euo pipefail
+          t=the_measurement_a_load_starts_runs_below_the_audio_threads_though_the_daemon_may_take_real_time
+          ONLY=$t make test-description 2>&1 | tee description.log
+          grep -qx "ok   $t" description.log || { echo "the arm $t did not run"; exit 1; }
 
   jack2:
     name: build and test over JACK2's jackd (${{ matrix.cell.suite }}, ${{ matrix.cell.arch }})
@@ -555,22 +567,35 @@ jobs:
       - name: Check the file lists
         run: |
           set -euo pipefail
+          # deps.txt's floor is the lowest a package may require: the build raises each typed floor to the version its
+          # build root installed (build-rpm's floors.sh), so the package requires that floor or a newer one
+          at_least() {
+            local want got
+            want=$(awk -v p="$1" '$1 == p {print $3}' packaging/deps.txt)
+            got=$(awk -v p="$1" '$1 == p && $2 == ">=" {print $3}' requires.txt)
+            if [ -z "$want" ] || [ -z "$got" ] || ! printf '%s\n' "$want" "$got" | sort -V -C; then
+              echo "$rpm requires $1 >= ${got:-(no version)}, and packaging/deps.txt has ${want:-no floor}"
+              return 1
+            fi
+          }
           for rpm in rpms/plugin-hostd-[0-9]*.${{ matrix.arch }}.rpm; do
             rpm -qlp "$rpm"
             rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v -e '^d' -e '/\.build-id/' | cut -d' ' -f2 | sort > files.txt
             printf '%s\n' /usr/bin/plugin-hostd /usr/bin/plugin-hostd-probe /usr/share/man/man1/plugin-hostd.1.gz \
               /usr/share/man/man1/plugin-hostd-probe.1.gz /usr/libexec/plugin-hostd/probe-lock.so /usr/share/plugin-hostd/probe-protocol.json \
-              /usr/share/doc/plugin-hostd/README.md /usr/share/licenses/plugin-hostd/COPYING | sort > expected.txt
+              /usr/share/doc/plugin-hostd/README.md /usr/share/licenses/plugin-hostd/COPYING \
+              /usr/lib/systemd/system/plugin-hostd.service /usr/lib/systemd/user/plugin-hostd.service \
+              /usr/lib/systemd/system-preset/80-plugin-hostd.preset /usr/lib/systemd/user-preset/80-plugin-hostd.preset | sort > expected.txt
             diff -u expected.txt files.txt
             rpm -qp --requires "$rpm" | tee requires.txt
             grep -q 'libplugin-hostd-protocol.so.0' requires.txt
-            # the packages the daemon does not start beside an older one of (src/floors.c), at deps.txt's floors
+            # the packages the daemon does not start beside an older one of (src/floors.c), at deps.txt's floors or newer
             for p in omx-clap-contract plugin-hostd-protocol omx-panel-db; do
-              grep -qx "$p >= $(awk -v p="$p" '$1 == p {print $3}' packaging/deps.txt)" requires.txt
+              at_least "$p"
             done
             grep -qx "plugin-hostd-contract = $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" requires.txt
-            # the qualification domain the daemon and the probe read: plugin-qualification-contract's, at deps.txt's floor
-            grep -qx "plugin-qualification-contract >= $(awk '$1 == "plugin-qualification-contract" {print $3}' packaging/deps.txt)" requires.txt
+            # the qualification domain the daemon and the probe read: plugin-qualification-contract's, at deps.txt's floor or newer
+            at_least plugin-qualification-contract
             rpm -qp --recommends "$rpm" | tee recommends.txt
             grep -q '^(\?omx-clap-host' recommends.txt
             # mod-host runs LV2 only when lv2_worker names it, and is the benchmark's H3: suggested, never recommended
@@ -578,20 +603,6 @@ jobs:
             rpm -qp --suggests "$rpm" | tee suggests.txt
             grep -qx mod-host suggests.txt
           done
-          # plugin-hostd-jalv: the program and its page. lilv's Python module is its own need, never the daemon's
-          for rpm in rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm; do
-            rpm -qlp "$rpm"
-            rpm -qp --qf '[%{FILEMODES:perms} %{FILENAMES}\n]' "$rpm" | grep -v '^d' | cut -d' ' -f2 | sort > files.txt
-            printf '%s\n' /usr/bin/plugin-hostd-jalv /usr/share/man/man1/plugin-hostd-jalv.1.gz \
-              /usr/share/doc/plugin-hostd-jalv/README.md /usr/share/licenses/plugin-hostd-jalv/COPYING | sort > expected.txt
-            diff -u expected.txt files.txt
-            rpm -qp --requires "$rpm" | tee requires.txt
-            grep -qx "plugin-hostd = $(rpm -qp --qf '%{VERSION}-%{RELEASE}' "$rpm")" requires.txt
-            for p in omx-clap-host python3 python3-lilv lilv-devel; do
-              grep -qE "^$p( >= [0-9][^ ]*)?\$" requires.txt
-            done
-          done
-          ls rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm
           if rpm -qp --requires --recommends rpms/plugin-hostd-[0-9]*.${{ matrix.arch }}.rpm | grep lilv; then echo "plugin-hostd needs lilv"; exit 1; fi
           # the development package: the vocabulary of data/, its pkg-config file, the schema of the probe output
           # (a preset file's schema is omx-clap-contract's domain omx-clap/preset); the protocol's headers and JSON are
@@ -652,9 +663,9 @@ jobs:
           ls rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm
           ls rpms/plugin-hostd-*.src.rpm
 
-      # the worker the smoke test runs the installed daemon against, and the plugin it gives plugin-hostd-jalv
+      # the worker the smoke test runs the installed daemon against
       - name: Build the fake worker
-        run: make tests/fake-host tests/slow-fsync.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so
+        run: make tests/fake-host tests/slow-fsync.so
 
       # every line of rpms is a glob (the action reads no comments): -devel is there because -tests Requires it of the
       # same build (the store tests read <plugin-hostd/pqdb.h>'s schema version)
@@ -669,7 +680,6 @@ jobs:
             rpms/plugin-hostd-contract-[0-9]*.noarch.rpm
             rpms/plugin-hostd-devel-[0-9]*.noarch.rpm
             rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm
-            rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm
           # the smoke test's protocol client is plugin-hostd-protocol's (issue 45), from the channel
           packages: python3 python3-plugin-hostd-client
 
@@ -699,18 +709,6 @@ jobs:
           for t in ready_line_and_empty_table an_add_that_kills_its_worker_answers_its_code_and_is_named_by_an_event own_crash_respawns_only_that_instance_and_replays_it an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts; do
             chroot /tmp/clean-root env ONLY=$t PLUGIN_HOSTD=/usr/bin/plugin-hostd PROBE=/usr/bin/plugin-hostd-probe FAKE_HOST=/smoke/tests/fake-host \
               PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 /smoke/tests/daemon_test.py | tee smoke.out
-            grep -q "^ok   $t\$" smoke.out
-          done
-
-      # tests/jalv_front_test.py runs whole in the test job; here the installed program starts the installed daemon, reads
-      # the plugin with the lilv its package brought, takes a value, loads a preset and ends as its plugin does
-      - name: The installed plugin-hostd-jalv against the fake worker
-        run: |
-          set -euo pipefail
-          for t in numbering set_by_index_and_symbol load_a_preset a_plugin_that_dies_by_sigsegv; do
-            chroot /tmp/clean-root env ONLY=$t JALV_FRONT=/usr/bin/plugin-hostd-jalv PLUGIN_HOSTD=/usr/bin/plugin-hostd \
-              FAKE_HOST=/smoke/tests/fake-host PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json \
-              python3 /smoke/tests/jalv_front_test.py | tee smoke.out
             grep -q "^ok   $t\$" smoke.out
           done
 
@@ -791,7 +789,7 @@ jobs:
       - name: Build the smoke test fixtures
         run: |
           set -euo pipefail
-          make tests/fake-host tests/slow-fsync.so tests/plugin-hostd-fixture.lv2/plugin-hostd-fixture.so
+          make tests/fake-host tests/slow-fsync.so
           mkdir -p smoke
           cp -r tests smoke/tests
 
@@ -850,7 +848,7 @@ jobs:
         run: |
           set -euo pipefail
           bounded-install apt-get update -qq
-          bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb ./debs/plugin-hostd-jalv_*.deb python3 \
+          bounded-install apt-get install -y --no-install-recommends ./debs/plugin-hostd_*.deb ./debs/plugin-hostd-contract_*.deb ./debs/plugin-hostd-dev_*.deb ./debs/plugin-hostd-tests_*.deb python3 \
             python3-plugin-hostd-client
           dpkg -L plugin-hostd-dev | tee dev.txt
           grep -qx /usr/include/plugin-hostd/vocabulary.h dev.txt
@@ -883,13 +881,6 @@ jobs:
           grep -qx /usr/libexec/plugin-hostd/tests/fake-host tests.txt
           grep -qx /usr/libexec/plugin-hostd/tests/lib/protocol.sh tests.txt
           ! grep -q plugin_hostd_client tests.txt
-          # plugin-hostd-jalv is a package of its own: what it needs of Python is not the daemon's
-          test "$(dpkg-deb -f debs/plugin-hostd-jalv_*.deb Architecture)" = all
-          dpkg -L plugin-hostd-jalv | tee jalv.txt
-          grep -qx /usr/bin/plugin-hostd-jalv jalv.txt
-          grep -qx /usr/share/man/man1/plugin-hostd-jalv.1.gz jalv.txt
-          ! dpkg -L plugin-hostd | grep plugin-hostd-jalv
-          dpkg-deb -f debs/plugin-hostd-jalv_*.deb Depends | grep 'plugin-hostd (= .*omx-clap-host.*python3-lilv.*liblilv-dev'
           if dpkg-deb -f debs/plugin-hostd_*.deb Depends Recommends | grep -w python3-lilv; then echo "plugin-hostd needs lilv"; exit 1; fi
           dpkg -s libplugin-hostd-protocol0 | grep '^Status: install ok installed'
           dpkg-deb -f debs/plugin-hostd_*.deb Depends | tee depends.txt
@@ -926,16 +917,6 @@ jobs:
           for t in ready_line_and_empty_table an_add_that_kills_its_worker_answers_its_code_and_is_named_by_an_event own_crash_respawns_only_that_instance_and_replays_it an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts; do
             ONLY=$t PLUGIN_HOSTD=/usr/bin/plugin-hostd PROBE=/usr/bin/plugin-hostd-probe FAKE_HOST=$PWD/smoke/tests/fake-host \
               PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 smoke/tests/daemon_test.py | tee smoke.out
-            grep -q "^ok   $t\$" smoke.out
-          done
-
-      # the program again, on this distribution's lilv: the clean root's steps of the rpm job
-      - name: The installed plugin-hostd-jalv against the fake worker
-        run: |
-          set -euo pipefail
-          for t in numbering set_by_index_and_symbol load_a_preset a_plugin_that_dies_by_sigsegv; do
-            ONLY=$t JALV_FRONT=/usr/bin/plugin-hostd-jalv PLUGIN_HOSTD=/usr/bin/plugin-hostd FAKE_HOST=$PWD/smoke/tests/fake-host \
-              PLUGIN_HOSTD_PROTOCOL=/usr/share/plugin-hostd-protocol/plugin-hostd.json python3 smoke/tests/jalv_front_test.py | tee smoke.out
             grep -q "^ok   $t\$" smoke.out
           done
 

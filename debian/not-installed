@@ -1,0 +1,2 @@
+# Debian enables a unit as it installs it (deb-systemd-helper), with no preset
+usr/lib/systemd/*-preset/80-plugin-hostd.preset

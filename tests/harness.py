@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # The daemon under test and a controller for it: a command socket, a feedback socket read on a thread, and
 # helpers that wait for what the daemon does instead of sleeping and hoping.
-import json, os, random, re, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
+import contextlib, ctypes, json, os, re, resource, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 
 # the protocol's Python client, python3-plugin-hostd-client (plugin-hostd-protocol issue 45); PLUGIN_HOSTD_CLIENT_DIR a
 # plugin-hostd-protocol checkout's clients/python
@@ -29,9 +29,47 @@ def scratch_path(prefix):
     return os.path.join(d, "f")
 
 
+def private_server(env, name=None):
+    """env, the environment a daemon is to be started with, naming a sound server of that daemon's own: one daemon
+    claims each server (src/claim.h), so two tests that ran at once, or a test beside the daemon of whoever runs it, would
+    refuse each other. The one place a test's daemon gets its server from: the test build does not start without the name
+    it leaves (PLUGIN_HOSTD_TEST_SERVER). An environment that names one already keeps it: tests/jack_e2e.sh starts a real
+    server and names that. `name`: the server's, for two daemons that are to meet.
+
+    No server runs under the name, for JACK or for PipeWire; the claims made on it are removed when the test ends."""
+    import atexit
+    if name is None and env.get("PLUGIN_HOSTD_TEST_SERVER"):
+        return env
+    name = name or "plugin-hostd-test-%d-%s" % (os.getpid(), os.urandom(6).hex())
+    for k in ("JACK_PROMISCUOUS_SERVER", "PIPEWIRE_RUNTIME_DIR"):
+        env.pop(k, None)
+    env.update(PLUGIN_HOSTD_TEST_SERVER=name, JACK_DEFAULT_SERVER=name, PIPEWIRE_REMOTE="/nonexistent/" + name)
+
+    def forget():
+        for f in ("plugin-hostd.%d.jack:%s" % (os.getuid(), name), "plugin-hostd.pipewire:%2Fnonexistent%2F" + name):
+            try:
+                os.unlink(os.path.join("/dev/shm", f))
+            except OSError:
+                pass
+    atexit.register(forget)
+    return env
+
+
 def resp(name):
     """the reply for a declared error, by its name: resp(\"GAVE_UP\") is "resp -505" while the header says so"""
     return "resp %d" % CODE[name]
+
+
+# the refusals that say why after the code: a pin's (pins_why) and the LV2 adapter's
+REASONED = [resp(n) for n in ("PIN_BINARY_MISMATCH", "PIN_ABSENT", "PIN_REFUSED", "LV2_ADAPTER_REFUSED")]
+
+
+def answered(reply, want):
+    """whether the reply is the one wanted: word for word, and a refusal of REASONED wanted by its code alone is that code
+    with a reason after it, never the bare code"""
+    if want in REASONED:
+        return reply.startswith(want + " ") and reply[len(want):].strip() != ""
+    return reply == want
 
 
 def held_info(state):
@@ -90,44 +128,36 @@ def check_timing(cond, what):
         raise TimingMiss(what)
 
 
+def hold_port():
+    """a free port of the loopback in the socket that holds it, bound and not listening. While it is held the kernel gives
+    the port to nobody who asks for any port, a bind of port 0 or a connect; a program told its number binds it with
+    SO_REUSEADDR and listens on it, as the daemon and the workers do, and holds it itself from then on"""
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    s.bind(("127.0.0.1", 0))
+    return s
+
+
+@contextlib.contextmanager
 def port_pair():
-    # PLUGIN_HOSTD_TEST_PORT_BASE (tests/sabotage_pool.py): arms that run side by side each draw from a range of their own
-    base = os.environ.get("PLUGIN_HOSTD_TEST_PORT_BASE")
-    if base:
-        span = int(os.environ["PLUGIN_HOSTD_TEST_PORT_SPAN"])
-        ports = []
-        for port in random.sample(range(int(base), int(base) + span), span):
-            s = socket.socket()
-            try:
-                s.bind(("127.0.0.1", port))
-            except OSError:
-                continue
-            finally:
-                s.close()
-            ports.append(port)
-            if len(ports) == 2:
-                return ports
-        raise Fail("no two free ports in %s..%d" % (base, int(base) + span))
-    socks = []
-    ports = []
-    for _ in range(2):
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        socks.append(s)
-        ports.append(s.getsockname()[1])
-    for s in socks:
-        s.close()
-    return ports
+    """two ports that stay ours until the block ends: what listens on them is started inside it, and listens before it ends"""
+    with hold_port() as a, hold_port() as b:
+        yield a.getsockname()[1], b.getsockname()[1]
 
 
 def alive(pid):
+    """Whether the process runs: a zombie has ended, and so has one its parent reaps at this moment, which /proc shows as
+    dead (X) for an instant while a signal to it is ESRCH already.
+    PRE: pid is a process id.
+    POST: True or False, and nothing was sent to it."""
+    assert pid > 0
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
         return False
     try:
         with open("/proc/%d/stat" % pid) as f:
-            return f.read().rsplit(")", 1)[1].split()[0] != "Z"
+            return f.read().rsplit(")", 1)[1].split()[0] not in "ZX"
     except (FileNotFoundError, ProcessLookupError):
         # a process that goes while its stat is read answers ESRCH to the read
         return False
@@ -138,8 +168,10 @@ def alive(pid):
 CEILING = 60.0
 # The controller's reply timeout: a prompt answer. A reply that waits on work the daemon bounds itself — a first-run
 # add waits for a worker to come up (ready_timeout_ms) and learns its pin — is waited for up to CEILING, a bound for a
-# hang, by the test that asks for it (plugin-hostd#108: on a host at load 40-53 a first-run answer came after this).
+# hang (plugin-hostd#108: on a host at load 40-53 a first-run answer came after this; on an emulated one too).
 REPLY_TIMEOUT = 10.0
+# The commands whose reply waits for a worker to come up: `add`, and `pin_accept`, which makes the add it accepts.
+WORKER_COMMANDS = ("add", "pin_accept")
 
 
 def wait_for(cond, what, timeout=CEILING, step=0.02, timing=False):
@@ -154,10 +186,26 @@ def wait_for(cond, what, timeout=CEILING, step=0.02, timing=False):
     raise (TimingMiss if timing else Fail)("timed out waiting for " + what)
 
 
+def server_ends(port):
+    """The daemon's ends of the established connections to one of its ports on 127.0.0.1 (/proc/net/tcp).
+    PRE: port is a TCP port number.
+    POST: {the peer's port: (the bytes that wait unread, the inode, 0 while no accept has taken the connection)}."""
+    assert 0 < port < 65536
+    with open("/proc/net/tcp") as f:
+        next(f)
+        rows = [line.split() for line in f]
+    ends = {int(r[2].split(":")[1], 16): (int(r[4].split(":")[1], 16), int(r[9]))
+            for r in rows if int(r[1].split(":")[1], 16) == port and r[3] == "01"}
+    assert all(unread >= 0 for unread, _ in ends.values())
+    return ends
+
+
 class Daemon:
-    def __init__(self, exe, worker, clap_worker=None, conf=None, env=None, feedback=True, cpus=None, args=None, rlimits=None):
+    def __init__(self, exe, worker, clap_worker=None, conf=None, env=None, feedback=True, cpus=None, args=None, rlimits=None,
+                 pass_fds=()):
         """cpus: the daemon starts with this affinity, as under taskset; args: more options on its command line;
-        rlimits: {resource: (soft, hard)} the daemon starts under, as under prlimit"""
+        rlimits: {resource: (soft, hard)} the daemon starts under, as under prlimit; pass_fds: descriptors it inherits from
+        what starts it, which are not close-on-exec"""
         self.exe = exe
         DAEMONS.append(self)
         self.tmp = tempfile.mkdtemp(prefix="plugin-hostd-test.")
@@ -189,35 +237,35 @@ class Daemon:
         e = dict(os.environ)
         # the test build of the daemon reads the qualification store from this file (src/main.c, OMX_QUALIFICATION_TEST_STORE)
         e["PLUGIN_HOSTD_TEST_QUALIFICATION_STORE"] = os.path.join(self.tmp, "qualification.sqlite")
+        private_server(e)
         # a name given None is not in the daemon's environment at all
         for k, v in (env or {}).items():
             if v is None:
                 e.pop(k, None)
             else:
                 e[k] = v
-        # the ports are free when port_pair picks them, not when the daemon binds: one that exits before it is ready
-        # lost that race, and is started again on fresh ones
-        extra = list(args or [])
+        test = os.getpid()
+        prctl = ctypes.CDLL(None).prctl
         def pin():
+            """in the daemon's process, before it runs: it ends with the test that started it, so a test killed at its
+            limit (tests/sabotage.py) leaves no daemon behind"""
+            prctl(1, signal.SIGKILL)   # PR_SET_PDEATHSIG
+            if os.getppid() != test:
+                os._exit(1)
             if cpus:
                 os.sched_setaffinity(0, cpus)
             for r, limit in (rlimits or {}).items():
                 resource.setrlimit(r, limit)
-        for attempt in range(3):
-            self.cmd_port, self.fb_port = port_pair()
-            args = [exe, "-n", "-p", str(self.cmd_port), "-c", self.conf]
+        with port_pair() as (self.cmd_port, self.fb_port):
+            line = [exe, "-n", "-p", str(self.cmd_port), "-c", self.conf]
             if feedback:
-                args += ["-f", str(self.fb_port)]
-            args += extra
+                line += ["-f", str(self.fb_port)]
             self.out = open(os.path.join(self.tmp, "daemon.out"), "w+")
-            self.proc = subprocess.Popen(args, stdout=self.out, stderr=subprocess.STDOUT, env=e, preexec_fn=pin)
+            self.proc = subprocess.Popen(line + list(args or []), stdout=self.out, stderr=subprocess.STDOUT, env=e, preexec_fn=pin,
+                                         pass_fds=pass_fds)
             wait_for(lambda: READY_LINE in self.log().splitlines() or self.proc.poll() is not None, "the readiness line")
-            if READY_LINE in self.log().splitlines():
-                break
-            last = self.log()
-            self.out.close()
-        else:
-            raise Fail("the daemon exited before it was ready, three times: " + last)
+        if READY_LINE not in self.log().splitlines():
+            raise Fail("the daemon exited before it was ready: " + self.log())
         self.events = []
         self.lock = threading.Lock()
         self.sock = socket.create_connection(("127.0.0.1", self.cmd_port), timeout=10)
@@ -260,9 +308,11 @@ class Daemon:
                     self.events.append(line.decode())
 
     def send(self, msg, timeout=None):
-        """the reply; `timeout` is the bound to wait for it, REPLY_TIMEOUT (a prompt answer) when None. A reply that
-        waits on work the daemon bounds itself — a first-run add waits for its worker to come up — names CEILING, a
-        bound for a hang, so a slow host is told apart from a daemon that never answers (plugin-hostd#108)"""
+        """the reply; `timeout` is the bound to wait for it. When None: CEILING, a bound for a hang, for the
+        WORKER_COMMANDS, so a slow host is told apart from a daemon that never answers (plugin-hostd#108), and
+        REPLY_TIMEOUT (a prompt answer) for every other. How soon an add answers is a check_timing of its test."""
+        if timeout is None and msg.split(" ", 1)[0] in WORKER_COMMANDS:
+            timeout = CEILING
         try:
             return self.client.send(msg, timeout)
         except ConnectionError:
@@ -270,13 +320,13 @@ class Daemon:
 
     def ok(self, msg, expect=None, timeout=None):
         r = self.send(msg, timeout)
-        check(r == (expect if expect is not None else r) and r.startswith("resp") and
+        check((expect is None or answered(r, expect)) and r.startswith("resp") and
               (expect is not None or not r.startswith("resp -")), "%s -> %r (wanted %r)" % (msg, r, expect or "resp >= 0"))
         return r
 
     def expect(self, msg, expect, timeout=None):
         r = self.send(msg, timeout)
-        check(r == expect, "%s -> %r, wanted %r" % (msg, r, expect))
+        check(answered(r, expect), "%s -> %r, wanted %r" % (msg, r, expect))
 
     def until_ok(self, msg, timeout=30.0):
         """a jack port is announced to the other clients a moment after it is registered: ask again"""
@@ -369,6 +419,10 @@ class Daemon:
 
 def run_tests(tests):
     only = os.environ.get("ONLY")
+    if only and only not in [name for name, _ in tests]:
+        # a name cut short ran nothing and read as green
+        print("plugin-hostd tests FAILED: no test of this file is named by ONLY=%s" % only)
+        return 1
     failed = 0
     warned = []
     skipped = []

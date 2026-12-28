@@ -119,6 +119,13 @@ def command_corpus(out):
                     ("add-to-not-a-number", "to x"), ("add-to-bare", "to"), ("add-to-rack-ask", "to 1 ask"),
                     ("add-place-pool-client-no-ask", "place=pool:p fuzz_client no-ask")):
         seeds[name] = message("add urn:fuzz:plugin 0 " + p)
+    # a segment of a rack whose members have ports of their own, in an add and in a place, and the rack_set that gives them
+    seeds["add-to-segment"] = message("add urn:fuzz:plugin 0 to 1.2 place=chain fuzz_client")
+    seeds["add-to-segment-not-a-number"] = message("add urn:fuzz:plugin 0 to 1.x")
+    seeds["place-to-segment"] = message("place 1 auto to 1.2")
+    seeds["place-to-another-word"] = message("place 1 auto at 1")
+    seeds["rack-set-ports"] = message("rack_set 1 ports=member client=fuzz_rack")
+    seeds["rack-set-ports-of-another-kind"] = message("rack_set 1 ports=chain client=fuzz_rack")
     # rack_set with a mode that has no placement= key is refused with no call
     seeds["plugin-hostd-rack_set-bare-mode"] = message("rack_set 1 own")
     seeds["remove-all"] = message("remove -1")

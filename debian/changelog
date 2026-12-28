@@ -1,3 +1,56 @@
+plugin-hostd (0.29.0) unstable; urgency=medium
+
+  * The packages bring systemd units. The daemon starts with the sound server,
+    in the session beside PipeWire and in the machine beside its JACK service,
+    from the server's next start on. With no port named it takes the first
+    free pair from 5555 and 5556.
+  * The ports serve only the daemon's own user and root. client_users in the
+    configuration names more.
+  * A refused add says why. A plugin rated unsuitable is refused, also when a
+    run of it alone went well.
+  * A plugin whose uri begins with lv2:// is found by its whole uri.
+  * plugin-hostd-jalv: a port that LV2 marks notOnGUI is numbered after the
+    others; a preset sets and keeps it, and hidden prints it. omx-clap-host
+    0.45.2 refuses a set of it by name.
+  * Asks for plugin-hostd-protocol 0.29.0 or newer.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Mon, 28 Dec 2026 02:30:00 +0100
+
+plugin-hostd (0.28.1) unstable; urgency=medium
+
+  * The daemon is that of 0.28.0. Its tests now pass where the arm64 packages
+    are built under emulation, whose kernel serves no ptrace; there one
+    check, of what a worker may not call, is skipped by name.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 27 Dec 2026 22:45:00 +0100
+
+plugin-hostd (0.28.0) unstable; urgency=medium
+
+  * One daemon for each sound server: a second one names the first one's
+    process and port and ends with status 75. plugin-hostd-jalv is no longer
+    installed or packaged, for it started a daemon of its own.
+  * A rack can be one JACK client whose members have ports of their own
+    (rack_set ports=member): the links are its order, and a link follows its
+    member to another worker and back.
+  * Plugins load quicker: the qualification store stays open, an add hashes
+    each file of its plugin once, and an answer goes out when its write has
+    landed.
+  * Cost never cuts a chain: an add that would take a rack over its deadline
+    is refused by name (-547). group_max and group_cost_max are retired, and
+    a settings file that names them is refused.
+  * A rack is heard in its order when a member runs in a worker of its own.
+  * A plugin isolated for real-time faults only runs in the worker of its
+    own chain, and a learned pin follows its LV2 plugin when only the text
+    beside its code changed.
+  * A slow state, preset or window no longer costs a plugin its worker, and
+    a mistyped name in a plugin's description no longer stops the daemon.
+  * Plugins with no stored description are qualified and described one at a
+    time, however many are added at once, and one that takes too long or too
+    much memory is stopped with every process it started.
+  * Asks for plugin-hostd-protocol 0.28.0 or newer.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Sun, 27 Dec 2026 19:30:00 +0100
+
 plugin-hostd (0.27.1) unstable; urgency=medium
 
   * A slow, gone or half connected controller no longer stops the daemon: it

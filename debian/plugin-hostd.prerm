@@ -1,0 +1,9 @@
+#!/bin/sh
+set -e
+# a removal stops the daemon of the machine and of each session; an upgrade leaves it running (debian/rules). debhelper
+# writes neither stop when it is told not to start the unit
+if [ "$1" = remove ] && [ -d /run/systemd/system ]; then
+	deb-systemd-invoke stop plugin-hostd.service >/dev/null 2>&1 || true
+	deb-systemd-invoke --user stop plugin-hostd.service >/dev/null 2>&1 || true
+fi
+#DEBHELPER#

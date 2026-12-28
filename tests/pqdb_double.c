@@ -6,8 +6,8 @@
  */
 
 /*
- * A test double of the qualification store's reader: the functions of <plugin-hostd/pqdb.h> the daemon calls (the nine
- * src/pqdb_load.c resolves), over a fixture that states the answers, built as tests/libpqdb-double.so and loaded by the
+ * A test double of the qualification store's reader: the functions of <plugin-hostd/pqdb.h> the daemon calls (those
+ * src/pqdb_load.c resolves, the optional one too), over a fixture that states the answers, built as tests/libpqdb-double.so and loaded by the
  * test builds of the daemon in place of libplugin-qualification-db (the Makefile's PQDB_TEST_SONAME). Owner ruling
  * 2026-12-17 (plugin-hostd#26): plugin-hostd owns the interface and its tests read a double of it, so neither its build
  * nor its %check names a package of plugin-qualification-db (the release cycle plugin-hostd <-> plugin-qualification-db).
@@ -18,7 +18,7 @@
  *   {"double": "plugin-hostd/pqdb-double/1", "user_version": N, "word_unknown": false,
  *    "results": [{the fields of pqdb_result by name, "record": <index into records>}, ...],   in the reader's key order
  *    "records": [{"files": [[path, sha256], ...], "unpinnable": 0,
- *                 "verdicts": {"<host>": {"rating": w, "measured": 1, "reasons": [[rating, code], ...]}},
+ *                 "verdicts": {"<host>": {"rating": w, "measured": 1, "reasons": [[rating, code], ...], "own_chain": 0}},
  *                 "steps": {"isolated": w, "pool": w}, "history": [[class, [[host, adjusted or null], ...]], ...]}, ...],
  *    "no_figures": [{"format", "uri", "host", "reason", "files": [[path, sha256], ...]}, ...]}
  * What the double answers is what the header says the reader answers, rule for rule: an absent base is an empty one
@@ -27,7 +27,10 @@
  * file; pqdb_pin_of follows the header's rule (the host's verdict, the isolated step, the history block, the pool step),
  * with the isolated step as the reader reads it since plugin-qualification-db#131 (it never stands over in-process).
  * A `conditional` verdict is refused by name (qualification-db.double-unsupported): its groupable codes are the
- * qualification domain's, which this double does not read, and an answer it cannot give is never guessed.
+ * qualification domain's, which this double does not read, and an answer it cannot give is never guessed. One whose
+ * fixture says "own_chain": 1 is the exception, for the fixture gives the answer: isolated, for real-time faults only
+ * (pqdb_own_chain_of), while no step refuses the plugin and the record has no history block of the class: a block of
+ * the fixture is one of a plugin that crashed (tests/qual_fixture.py).
  *
  * The file is opened with open(2), so the test shims that count the store's opens (tests/waitid_count.c) see it as
  * they saw the reader's SQLite. NOT the reader: a test of the reader against the daemon belongs to
@@ -354,11 +357,36 @@ EXPORT int pqdb_files(const pqdb *db, const pqdb_result *r, int (*each)(const ch
     return 0;
 }
 
+/* the verdict of the host in the latest history block of the class (any class for NULL) that holds one, or NULL */
+static const cJSON *history_of(const cJSON *rec, const char *host, const char *history_class)
+{
+    const cJSON *block, *hv, *found = NULL;
+
+    cJSON_ArrayForEach(block, cJSON_GetObjectItemCaseSensitive(rec, "history"))
+    {
+        if (history_class && strcmp(cJSON_GetArrayItem(block, 0)->valuestring, history_class))
+            continue;
+        cJSON_ArrayForEach(hv, cJSON_GetArrayItem(block, 1))
+            if (!strcmp(cJSON_GetArrayItem(hv, 0)->valuestring, host))
+                found = hv;
+    }
+    return found;
+}
+
+/* whether the fixture says that the host's verdict, measured and conditional, is for real-time faults only */
+static int says_own_chain(const cJSON *rec, const char *host)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(rec, "verdicts"), host);
+    const char *rating = str(v, "rating");
+
+    return v && num(v, "measured", 1) && rating && !strcmp(rating, "conditional") && num(v, "own_chain", 0);
+}
+
 /* the pin rule of the header (pqdb_pin_of), over the record's stated rows */
 EXPORT int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class, pqdb_pin *out)
 {
     const cJSON *rec = record_of(db, r);
-    const cJSON *v, *steps, *block, *found = NULL;
+    const cJSON *v, *steps, *found;
     const char *word = NULL, *rating, *step;
 
     out->verdict = out->pool = NULL;
@@ -374,6 +402,8 @@ EXPORT int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, c
             word = "in-process";
         else if (!strcmp(rating, "unsuitable"))
             word = "refused";
+        else if (says_own_chain(rec, host))
+            word = "isolated";
         else if (!strcmp(rating, "conditional"))
             return S_UNSUPPORTED; /* the groupable codes are the qualification domain's: not guessed here */
     }
@@ -387,17 +417,7 @@ EXPORT int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, c
         word = word && !strcmp(word, "in-process") ? word : "isolated";
     else if (step)
         word = NULL;
-    /* the latest block of the class (any class for NULL) that holds a verdict of the host */
-    cJSON_ArrayForEach(block, cJSON_GetObjectItemCaseSensitive(rec, "history"))
-    {
-        const cJSON *hv;
-
-        if (history_class && strcmp(cJSON_GetArrayItem(block, 0)->valuestring, history_class))
-            continue;
-        cJSON_ArrayForEach(hv, cJSON_GetArrayItem(block, 1))
-            if (!strcmp(cJSON_GetArrayItem(hv, 0)->valuestring, host))
-                found = hv;
-    }
+    found = history_of(rec, host, history_class);
     if (found)
     {
         const cJSON *adj = cJSON_GetArrayItem(found, 1);
@@ -412,6 +432,35 @@ EXPORT int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, c
     if (step && (!word || strcmp(word, "refused")))
         out->pool = !strcmp(step, "cores") ? "cores" : !strcmp(step, "off") ? "off" : NULL;
     out->verdict = word;
+    return 0;
+}
+
+/* the header's rule of the optional question: the pin above is isolated, and the fixture says for what */
+EXPORT int pqdb_own_chain_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class)
+{
+    pqdb_pin pin;
+    int status = pqdb_pin_of(db, r, host, history_class, &pin);
+
+    if (status)
+        return status == 1 ? 0 : status;
+    return pin.verdict && !strcmp(pin.verdict, "isolated") && says_own_chain(record_of(db, r), host) &&
+           !history_of(record_of(db, r), host, history_class);
+}
+
+/* the fixture's verdict row: its rating, and the code of its first reason of that rating, which decided it */
+EXPORT int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_verdict *out)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(record_of(db, r), "verdicts"), host);
+    const cJSON *why;
+
+    memset(out, 0, sizeof(*out));
+    if (!v)
+        return 1;
+    out->rating = str(v, "rating");
+    cJSON_ArrayForEach(why, cJSON_GetObjectItemCaseSensitive(v, "reasons"))
+        if (!out->deciding && out->rating && !strcmp(cJSON_GetArrayItem(why, 0)->valuestring, out->rating))
+            out->deciding = cJSON_GetArrayItem(why, 1)->valuestring;
+    out->measured = (int)num(v, "measured", 1);
     return 0;
 }
 

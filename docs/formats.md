@@ -224,6 +224,24 @@ The first line is `# omx-clap-scan --fields 1`, the format's version; a dump wit
 the dump cannot be made. Without `--fields-from` it runs `omx-clap-scan --fields` under the probe runner's limits, in a
 child of its own (`run`'s isolation); with it, it reads a recorded dump, which is what its own tests do.
 
+`plugin-hostd-probe describe [--child <program>] --scanner` prints which scanner is installed, as one JSON object of two
+words (`{"scanner": "omx-clap-scan", "version": "0.45.0"}`), exit 0; 3 when the scanner does not say.
+
+### Which scanner made a descriptor
+
+A descriptor holds what one scanner read. When the scanner is repaired, what the one before wrote is wrong until it is
+written again, so a descriptor names its scanner: `scan`, the `scanner` and `version` that `omx-clap-scan --json` states,
+asked with an empty directory (omx-contract's `docs/descriptors.md`). They are read from the program that made the dump,
+never typed here. A dump read from a file (`--fields-from`) names none, and neither does a scan by a scanner that states
+none.
+
+The daemon asks the probe for the installed scanner once, at its start, and takes it from every new descriptor after that,
+so a package updated under a running daemon is known from the next scan on. A descriptor with `origin` `scanned` whose `scan`
+is another one, or that has none, counts as absent: `descriptor_get` answers `-529`, and the plugin's next `add` scans it,
+once. A descriptor no scan wrote (`authored`, `built`) is its owner's and stays, also one put in place while the plugin's scan
+runs: that scan's descriptor is dropped, and its panel is scanned only where the owner's has none. No add waits for any of
+this. When the scanner does not say which it is within 3 s, the daemon says so in its log and takes the descriptors as they are.
+
 What the tables leave to `describe`:
 
 - each scope is one entry: a CLAP `param:` scope a control, a CLAP port scope a port, an LV2 `port:` scope a control

@@ -15,7 +15,13 @@ CLAP_ID = "org.freemixer.plugin-qualify.fixture.controls"
 LV2_COMPRESSOR = "urn:example:compressor"
 SCANNER = """#!/bin/sh
 # a stand-in for the probe: the real describe, over the recorded dump of the target's format, and the real panel over
-# the recorded scan of the CLAP fixture; the panel stage logs to $SCAN_LOG.panel
+# the recorded scan of the CLAP fixture; the panel stage logs to $SCAN_LOG.panel. Which scanner it is stands in
+# $SCAN_LOG.scanner, the object describe --scanner prints; without that file it does not say, and neither does its
+# descriptor
+if [ "$1 $2" = "describe --scanner" ]; then
+  if [ -n "$SCANNER_HOLD" ]; then while [ ! -e "$SCANNER_HOLD" ]; do sleep 0.02; done; fi
+  exec cat "$SCAN_LOG.scanner"
+fi
 if [ "$1" = panel ]; then
   echo "$2" >> "$SCAN_LOG.panel"
   if [ -n "$PANEL_EXIT" ]; then exit "$PANEL_EXIT"; fi
@@ -25,9 +31,11 @@ echo "$2" >> "$SCAN_LOG"
 if [ -n "$SCAN_HOLD" ]; then while [ ! -e "$SCAN_HOLD" ]; do sleep 0.02; done; fi
 if [ -n "$SCAN_EXIT" ]; then exit "$SCAN_EXIT"; fi
 case "$2" in
-  clap:*) exec %(probe)s describe --table %(clap)s --fields-from %(fields)s/clap-controls.tsv "$2" ;;
-  *) exec %(probe)s describe --table %(lv2)s --fields-from %(fields)s/lv2-compressor.tsv "$2" ;;
+  clap:*) set -- --table %(clap)s --fields-from %(fields)s/clap-controls.tsv "$2" ;;
+  *) set -- --table %(lv2)s --fields-from %(fields)s/lv2-compressor.tsv "$2" ;;
 esac
+[ -e "$SCAN_LOG.scanner" ] || exec %(probe)s describe "$@"
+%(probe)s describe "$@" | sed 's/^  "origin": "scanned",$/&\\n  "scan": '"$(cat "$SCAN_LOG.scanner")"',/'
 """
 MANIFEST = """@prefix lv2: <http://lv2plug.in/ns/lv2core#> .
 @prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
@@ -96,6 +104,10 @@ class Scan:
         e = {"SCAN_LOG": self.log}
         e.update(env or {})
         return self.make_daemon(conf=c, env=e)
+
+    def scanned_by(self, version):
+        """the scanner is omx-clap-scan of that version from here on"""
+        write(self.log + ".scanner", b'{"scanner": "omx-clap-scan", "version": "%s"}' % version.encode())
 
     def scans(self, stage=""):
         if not os.path.exists(self.log + stage):

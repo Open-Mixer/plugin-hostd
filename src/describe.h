@@ -31,6 +31,17 @@
 void describe_scopes(const scan_words *words);
 
 /**
+ * @brief Name the scanner that makes the dump.
+ *
+ * A descriptor describe_dump writes from here on carries it as `scan` (omx-contract docs/descriptors.md), by which a reader
+ * tells what the installed scanner wrote from what another one did.
+ *
+ * @param scan the JSON object of its two words, scanner and version, alive until the next call; NULL for a dump whose
+ *             scanner is not known, whose descriptor carries none
+ */
+void describe_scanner(const char *scan);
+
+/**
  * @brief Set where the format owners' domains are read from: the mappings a unit-id or designation-meaning row reads
  * (docs/formats.md, Lookup values the owners publish).
  *

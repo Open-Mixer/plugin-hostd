@@ -23,6 +23,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -63,6 +64,8 @@ typedef struct PIN_T {
     char *layout;
     char verdict[16];           /* one of PHD_PIN_VERDICTS, or empty */
     char pool[8];               /* one of PHD_PIN_POOLS, or empty */
+    char reason[160];           /* why the store refuses it (qualcost_pin_t) */
+    int own_chain;              /* the store's isolated verdict is for real-time faults only (qualcost_pin_t) */
     int learned;                /* the daemon recorded it: the store keeps it */
     int from_set;               /* a controller's pin_set: a reload keeps it */
 } pin_t;
@@ -77,11 +80,11 @@ static pin_t *g_pkg;
 static int g_npkg;
 
 /* The store's pins: what the qualification store's records of a plugin's files give it (pins_resolve), read only, never
- * written, forgotten when the store changes (docs/pins-from-the-store.md). The handle is kept so
- * a change is noticed by pqdb_changed at every tick, with no restart */
+ * written, forgotten when the store changes (docs/pins-from-the-store.md). The store is the one the whole daemon keeps
+ * open (qualcost_store); g_qual_generation is which one these pins are from */
 static pin_t *g_qual;
 static int g_nqual;
-static pqdb *g_qdb;
+static unsigned long g_qual_generation;
 
 /* The key of a pin, whichever way a controller wrote the uri: the uri as the worker is given it, and a clap: uri by its
  * path decoded (the key rule of plugin-hostd-protocol's doc/protocol.md, Pins), so "clap:/c/Surge XT.clap#id", quoted, and
@@ -98,6 +101,47 @@ static const char *key_of(const char *uri, char *key, size_t size)
 }
 /* the key of a uri in a buffer of the enclosing block's own: two keys in one expression never share one */
 #define bare(uri) key_of((uri), (char[PIN_KEY_MAX]){0}, PIN_KEY_MAX)
+
+/* The last refusal of a pin: its key, its code and its words, for the answer to the controller (pins_why) */
+#define WHY_MAX 512
+typedef struct { char key[PIN_KEY_MAX]; int code; char words[WHY_MAX]; } why_t;
+static why_t g_why;
+
+static int refuse(int code, const char *uri, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
+
+/** The one way a pin is refused: the reason on stderr, and kept for the answer to the controller (pins_why), so that no
+ * code leaves without its words. PRE: code is a refusal, uri and fmt are not NULL. POST: code; pins_why(uri, code) is the
+ * reason on one line. */
+static int refuse(int code, const char *uri, const char *fmt, ...)
+{
+    va_list words;
+    char *c;
+
+    OMXC_PRE(code < 0 && uri != NULL && fmt != NULL);
+    va_start(words, fmt);
+    vsnprintf(g_why.words, sizeof(g_why.words), fmt, words);
+    va_end(words);
+    /* a file's name may hold a line end, and a reply is one line */
+    for (c = g_why.words; *c; c++)
+        if (iscntrl((unsigned char)*c))
+            *c = ' ';
+    snprintf(g_why.key, sizeof(g_why.key), "%s", bare(uri));
+    g_why.code = code;
+    fprintf(stderr, "plugin-hostd: %s: %s\n", uri, g_why.words);
+    OMXC_POST(g_why.code == code && !strcmp(g_why.key, bare(uri)));
+    return code;
+}
+
+const char *pins_why(const char *uri, int code)
+{
+    const char *why;
+
+    OMXC_PRE(uri != NULL);
+    why = code < 0 && g_why.code == code && !strcmp(g_why.key, bare(uri)) ? g_why.words : "";
+    OMXC_POST(!*why || g_why.code == code);
+    return why;
+}
+
 
 static void pin_free(pin_t *p)
 {
@@ -216,6 +260,18 @@ static int held(const pin_t *p, const char *path)
         if (!strcmp(p->path[n], path))
             return n;
     return -1;
+}
+
+/** Whether the pin holds a file of this digest, whatever its name. PRE: p and hex are not NULL. POST: 1 when it does, else 0. */
+static int held_digest(const pin_t *p, const char *hex)
+{
+    int n = 0;
+
+    OMXC_PRE(p != NULL && hex != NULL);
+    while (n < p->nfiles && strcmp(p->digest[n], hex))
+        n++;
+    OMXC_POST(n == p->nfiles || !strcmp(p->digest[n], hex));
+    return n < p->nfiles;
 }
 
 /* a pin from its words; the pin is not in the table yet. `unknown_ok` lets the layout be PHD_PIN_LAYOUT_UNKNOWN */
@@ -795,7 +851,7 @@ static void load(void)
 
 /* ---------------------------------------------------------------- the store's pins */
 
-static int digest_of(const char *root, const char *path, char hex[PHD_SHA256_HEX_LEN + 1]);
+static int digest_of(const char *root, const char *path, char hex[PHD_SHA256_HEX_LEN + 1], char whole[PHD_SHA256_HEX_LEN + 1]);
 
 static void qual_drop(const char *uri)
 {
@@ -808,15 +864,24 @@ static void qual_drop(const char *uri)
     }
 }
 
-/* the store's pins forgotten and its handle closed: the next lookup opens it as it is now */
-static void qual_reset(void)
+/** The store's pins forgotten, the store itself left as it is. PRE: none. POST: none is kept. */
+static void qual_forget(void)
 {
     while (g_nqual)
         pin_free(&g_qual[--g_nqual]);
     free(g_qual);
     g_qual = NULL;
-    qualcost_close(g_qdb);
-    g_qdb = NULL;
+    OMXC_POST(g_nqual == 0);
+}
+
+/** The store's pins forgotten, to be read at each plugin's next lookup from the store as its file is now.
+ * PRE: none. POST: none is kept, and g_qual_generation is the store kept open now: pins_changed says 0 until its file changes. */
+static void qual_reset(void)
+{
+    qual_forget();
+    qualcost_store();
+    g_qual_generation = qualcost_generation();
+    OMXC_POST(g_nqual == 0 && g_qual_generation == qualcost_generation());
 }
 
 int pins_resolve(const format_t *format, const char *uri, const char *search)
@@ -828,21 +893,21 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
     qualcost_pin_t got;
     size_t cap = 1;
     pin_t pin, *grown;
+    pqdb *store;
     int n, k, found = 0;
 
     OMXC_PRE(format != NULL && uri != NULL);
     key = bare(uri);
     qual_drop(key);
-    if (!g_qdb)
-        g_qdb = qualcost_open();
-    if (!g_qdb || format->pin_collect(uri, search, root, sizeof(root), &files) != SUCCESS || files.n <= 0)
+    store = qualcost_store();
+    if (!store || format->pin_collect(uri, search, root, sizeof(root), &files) != SUCCESS || files.n <= 0)
         goto out;
     hex = calloc((size_t)files.n, sizeof(*hex));
     if (!hex)
         goto out;
     for (n = 0; n < files.n; n++)
     {
-        if (digest_of(root, files.name[n], hex[n]) != 0)
+        if (digest_of(root, files.name[n], hex[n], NULL) != 0)
             goto out;
         cap += strlen(files.name[n]) + PHD_SHA256_HEX_LEN + 2;
     }
@@ -880,7 +945,7 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
         id = worker_uri;
         store_format = "lv2";
     }
-    if (!qualcost_pin(g_qdb, store_format, id, !strcmp(store_format, "clap") && files.n == 1 ? files.name[0] : NULL,
+    if (!qualcost_pin(store, store_format, id, !strcmp(store_format, "clap") && files.n == 1 ? files.name[0] : NULL,
                       files.n, sorted, (const char (*)[65])sorted_hex, &got))
         goto out;
     words = calloc(1, cap);
@@ -902,6 +967,8 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
         goto out;
     }
     g_qual = grown;
+    pin.own_chain = got.own_chain;
+    snprintf(pin.reason, sizeof(pin.reason), "%s", got.reason);
     g_qual[g_nqual++] = pin;
     found = 1;
 out:
@@ -910,19 +977,21 @@ out:
     free(sorted);
     free(sorted_hex);
     free(words);
+    OMXC_POST(found == (find_in(g_qual, g_nqual, bare(uri)) != NULL));
     return found;
 }
 
 int pins_init(const char *store, const char *dir)
 {
+    OMXC_PRE(store != NULL && dir != NULL);
     held_free();
     pkg_free();
     snprintf(g_cfg_store, sizeof(g_cfg_store), "%s", store);
     snprintf(g_cfg_dir, sizeof(g_cfg_dir), "%s", dir);
     g_signature = signature();
     qual_reset();
-    g_qdb = qualcost_open();
     load();
+    OMXC_POST(g_nqual == 0);
     return 0;
 }
 
@@ -940,11 +1009,7 @@ void pins_reload(void)
     char **old_held = g_held;
     int old_nheld = g_nheld;
 
-    /* the store's pins are read again at the next lookup, from the store as it is now */
     qual_reset();
-    /* the store as it is now, held open: pins_changed asks this handle, and a closed one would read as a store that
-     * could not be opened and now can, a reload at every ask (the idle-tick storm of 0.23.9) */
-    g_qdb = qualcost_open();
     g_signature = signature();
     g_pins = g_pkg = NULL;
     g_npins = g_npkg = 0;
@@ -965,30 +1030,39 @@ void pins_reload(void)
     while (old_nheld)
         free(old_held[--old_nheld]);
     free(old_held);
+    OMXC_POST(g_nqual == 0);
 }
 
 int pins_changed(void)
 {
-    /* the store: another file than the one the handle opened, or a store that could not be opened and now can; asked when
-     * a plugin loads, never on the idle tick, so a store that fails to open is tried again at the next load only */
-    if (g_qdb ? pqdb_changed(g_qdb) : (g_qdb = qualcost_open()) != NULL)
+    int changed;
+
+    /* the store: another file than the one the pins are from, whoever of the daemon saw it first and opened it again, or a
+     * store that could not be opened and now can; asked when a plugin loads, never on the idle tick, so a store that fails
+     * to open is tried again at the next load only */
+    qualcost_store();
+    if (qualcost_generation() != g_qual_generation)
         return 1;
-    return *g_cfg_dir && signature() != g_signature;
+    changed = *g_cfg_dir && signature() != g_signature;
+    OMXC_POST(changed == 0 || changed == 1);
+    return changed;
 }
 
 int pins_set(const char *uri, const char *files, const char *layout, const char *verdict, const char *pool)
 {
     pin_t pin;
-    int rc = pin_build(&pin, uri, files, layout, verdict, pool, 0);
+    int rc;
 
+    OMXC_PRE(uri != NULL && files != NULL);
+    rc = pin_build(&pin, uri, files, layout, verdict, pool, 0);
     if (rc != SUCCESS)
         return rc;
     if (pkg_refusal(pin.uri))
     {
-        fprintf(stderr, "plugin-hostd: %s: its pins.d pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
-                        ", which pin_set does not override\n", pin.uri);
+        rc = refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP, uri, "its pins.d pin carries " PHD_PIN_VERDICT_KEY
+                    PHD_PIN_VERDICT_REFUSED ", which pin_set does not override");
         pin_free(&pin);
-        return OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP;
+        return rc;
     }
     pin.from_set = 1;
     if (pin_put(&pin) != 0)
@@ -996,6 +1070,7 @@ int pins_set(const char *uri, const char *files, const char *layout, const char 
         pin_free(&pin);
         return ERR_MEMORY_ALLOCATION;
     }
+    OMXC_POST(pins_known(uri));
     return SUCCESS;
 }
 
@@ -1014,11 +1089,21 @@ int pins_known(const char *uri)
 
 int pins_digest(const char *uri, char hex[PHD_SHA256_HEX_LEN + 1])
 {
-    const pin_t *p = find(bare(uri));
+    const format_t *format;
+    const pin_t *p;
+    int n = 0;
 
+    OMXC_PRE(uri != NULL && hex != NULL);
+    p = find(bare(uri));
     if (!p || p->nfiles < 1)
         return -1;
-    memcpy(hex, p->digest[0], PHD_SHA256_HEX_LEN + 1);
+    format = format_at(format_of_uri(uri, NULL));
+    while (format && format->pin_text && n < p->nfiles && format->pin_text(p->path[n]))
+        n++;
+    if (n == p->nfiles)
+        return -1;
+    memcpy(hex, p->digest[n], PHD_SHA256_HEX_LEN + 1);
+    OMXC_POST(phd_pin_hex_valid(hex));
     return 0;
 }
 
@@ -1027,6 +1112,18 @@ int pins_in_process(const char *uri)
     const pin_t *p = find(bare(uri));
 
     return p && !strcmp(p->verdict, PHD_PIN_VERDICT_IN_PROCESS);
+}
+
+int pins_own_chain(const char *uri)
+{
+    const pin_t *p;
+    int own;
+
+    OMXC_PRE(uri != NULL);
+    p = find(bare(uri));
+    own = p && p->own_chain;
+    OMXC_POST(!own || !strcmp(p->verdict, PHD_PIN_VERDICT_ISOLATED));
+    return own;
 }
 
 int pins_pool_cores(const char *uri)
@@ -1087,15 +1184,20 @@ void pins_finish(void)
     own_free();
     pkg_free();
     accepted_free();
-    qual_reset();
+    qual_forget();
+    OMXC_POST(g_npins == 0 && g_npkg == 0 && g_nqual == 0);
 }
 
 /* ---------------------------------------------------------------- the check */
 
 int pin_refuse(const char *uri, const char *path, const char *why)
 {
-    fprintf(stderr, "plugin-hostd: %s: %s %s\n", uri, path, why);
-    return OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP;
+    int code;
+
+    OMXC_PRE(uri != NULL && path != NULL && why != NULL);
+    code = refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP, uri, "%s %s", path, why);
+    OMXC_POST(*pins_why(uri, code));
+    return code;
 }
 
 /* root/path as a file name: a pin names its files percent-encoded, whatever its path holds of whitespace */
@@ -1129,6 +1231,15 @@ typedef struct
     off_t size;
 } seen_t;
 
+/** Whether a file is the one seen and unchanged: its device, inode, size and change time.
+ * PRE: s and st are not NULL. POST: none: the answer is the comparison. */
+static int seen_still(const seen_t *s, const struct stat *st)
+{
+    OMXC_PRE(s != NULL && st != NULL);
+    return st->st_dev == s->dev && st->st_ino == s->ino && st->st_size == s->size &&
+           st->st_ctim.tv_sec == s->ctime.tv_sec && st->st_ctim.tv_nsec == s->ctime.tv_nsec;
+}
+
 static seen_t *g_seen;
 static int g_nseen, g_seen_cap;
 static char *g_seen_uri;
@@ -1149,8 +1260,21 @@ static void seen_free(void)
     g_seen_cap = 0;
 }
 
+/** The file of a descriptor as it is now, no path in it. PRE: s and st are not NULL. POST: seen_still(s, st). */
+static void seen_take(seen_t *s, const struct stat *st)
+{
+    OMXC_PRE(s != NULL && st != NULL);
+    s->dev = st->st_dev;
+    s->ino = st->st_ino;
+    s->ctime = st->st_ctim;
+    s->size = st->st_size;
+    OMXC_POST(seen_still(s, st));
+}
+
+/** A file hashed by this pins_check, kept for pins_loaded. PRE: path and st are not NULL. POST: 0 and it is kept, or -1. */
 static int seen_add(const char *path, const struct stat *st)
 {
+    OMXC_PRE(path != NULL && st != NULL);
     if (g_nseen == g_seen_cap)
     {
         int cap = g_seen_cap ? g_seen_cap * 2 : 8;
@@ -1163,11 +1287,70 @@ static int seen_add(const char *path, const struct stat *st)
     }
     if (!(g_seen[g_nseen].path = strdup(path)))
         return -1;
-    g_seen[g_nseen].dev = st->st_dev;
-    g_seen[g_nseen].ino = st->st_ino;
-    g_seen[g_nseen].ctime = st->st_ctim;
-    g_seen[g_nseen].size = st->st_size;
+    seen_take(&g_seen[g_nseen], st);
     g_nseen++;
+    OMXC_POST(g_nseen <= g_seen_cap);
+    return 0;
+}
+
+/* ---------------------------------------------------------------- a file hashed once while one add is answered */
+
+/* an add asks for the digest of its plugin's files up to four times: for its place, for its pin, for the check before the
+ * worker sees it, and for its descriptor. While the add is answered (pins_hold) each digest is kept beside the file it was
+ * taken of, by the rule pins_loaded holds a worker's file to */
+typedef struct
+{
+    seen_t file;
+    char hex[PHD_SHA256_HEX_LEN + 1];
+} hashed_t;
+
+static hashed_t *g_hashed;
+static int g_nhashed, g_hold;
+
+/* PRE: no hold is on. POST: a digest taken from here on is kept until pins_release. */
+void pins_hold(void)
+{
+    OMXC_PRE(!g_hold && g_nhashed == 0);
+    g_hold = 1;
+    OMXC_POST(g_hold);
+}
+
+/* PRE: a hold is on. POST: none is, and no digest is kept. */
+void pins_release(void)
+{
+    OMXC_PRE(g_hold);
+    g_hold = 0;
+    free(g_hashed);
+    g_hashed = NULL;
+    g_nhashed = 0;
+    OMXC_POST(!g_hold && g_nhashed == 0);
+}
+
+/* PRE: fd is open, st is its fstat taken before this call, hex holds a digest. POST: 0 and hex the digest of the file, one
+ * kept in this hold only while the file is the very one it was taken of; else -1. */
+int pins_fd_digest(int fd, const struct stat *st, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1])
+{
+    hashed_t *more;
+    int n;
+
+    OMXC_PRE(fd >= 0 && st != NULL && hex != NULL);
+    for (n = 0; n < g_nhashed; n++)
+        if (seen_still(&g_hashed[n].file, st))
+        {
+            memcpy(hex, g_hashed[n].hex, sizeof(g_hashed[n].hex));
+            return 0;
+        }
+    if (phd_pin_fd_digest(fd, hex) != 0)
+        return -1;
+    /* no memory to keep it: it is hashed again */
+    if (g_hold && (more = realloc(g_hashed, (size_t)(g_nhashed + 1) * sizeof(*more))) != NULL)
+    {
+        g_hashed = more;
+        more[g_nhashed].file.path = NULL;
+        seen_take(&more[g_nhashed].file, st);
+        memcpy(more[g_nhashed++].hex, hex, sizeof(more->hex));
+    }
+    OMXC_POST(strlen(hex) == PHD_SHA256_HEX_LEN && (g_hold || !g_nhashed));
     return 0;
 }
 
@@ -1199,20 +1382,22 @@ static int mapped(pid_t pid, const seen_t *s)
     return found;
 }
 
+/** PRE: uri is not NULL. POST: SUCCESS with every file the last pins_check hashed still that file, and `binary`, when named,
+ * the one the worker maps; else a pin's refusal. */
 int pins_loaded(const char *uri, pid_t worker, const char *binary)
 {
     const seen_t *code = NULL;
     struct stat st;
     int n;
 
+    OMXC_PRE(uri != NULL);
     if (!g_seen_uri || strcmp(g_seen_uri, uri))
         return pin_refuse(uri, binary ? binary : "", "was loaded without a check of its pin");
     for (n = 0; n < g_nseen; n++)
     {
         const seen_t *s = &g_seen[n];
 
-        if (stat(s->path, &st) != 0 || st.st_dev != s->dev || st.st_ino != s->ino || st.st_size != s->size ||
-            st.st_ctim.tv_sec != s->ctime.tv_sec || st.st_ctim.tv_nsec != s->ctime.tv_nsec)
+        if (stat(s->path, &st) != 0 || !seen_still(s, &st))
             return pin_refuse(uri, s->path, "changed between its hash and the worker's load");
     }
     /* the file the plugin's code is loaded from, by its name (never by what is at the path now): a directory bundle's is
@@ -1233,19 +1418,23 @@ int pins_loaded(const char *uri, pid_t worker, const char *binary)
         if (!mapped(worker, code))
             return pin_refuse(uri, code->path, "is not the file the worker loaded");
     }
+    OMXC_POST(!binary || code != NULL);
     return SUCCESS;
 }
 
-/* the file of a pin hashed over one open descriptor, its identity kept for pins_loaded. A digest recorded before the
+/** the file of a pin hashed over one open descriptor, its identity kept for pins_loaded. A digest recorded before the
  * schemes (plugin-db's README, The digest of a file) is the file/1 digest of the whole file, an ELF file's too: when it is
  * that of this very file, the pin holds, and `*migrated` is set with the file's own digest in `want`, which a learned pin
- * (the store's) then keeps; a pin file or a package's pins file is never written, and its digest holds for this file */
+ * (the store's) then keeps; a pin file or a package's pins file is never written, and its digest holds for this file
+ * PRE: root, path, want, uri and migrated are not NULL.
+ * POST: SUCCESS with `want` the file's own digest or one of before it holds for, else a refusal. */
 static int hash_file(const char *root, const char *path, char want[PHD_SHA256_HEX_LEN + 1], const char *uri, int *migrated)
 {
     char full[PATH_MAX * 2], hex[PHD_SHA256_HEX_LEN + 1], whole[PHD_SHA256_HEX_LEN + 1];
     struct stat st;
     int fd, rc = SUCCESS;
 
+    OMXC_PRE(root != NULL && path != NULL && want != NULL && uri != NULL && migrated != NULL);
     if (full_path(root, path, full, sizeof(full)) != 0)
         return pin_refuse(uri, path, "is not a file name");
     fd = open(full, O_RDONLY | O_CLOEXEC);
@@ -1253,7 +1442,7 @@ static int hash_file(const char *root, const char *path, char want[PHD_SHA256_HE
         return pin_refuse(uri, path, "is missing");
     if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
         rc = pin_refuse(uri, path, "is not a file");
-    else if (phd_pin_fd_digest(fd, hex) != 0)
+    else if (pins_fd_digest(fd, &st, hex) != 0)
         rc = pin_refuse(uri, path, "differs from its pin");
     else if (strcmp(hex, want))
     {
@@ -1271,25 +1460,38 @@ static int hash_file(const char *root, const char *path, char want[PHD_SHA256_HE
     if (rc == SUCCESS && seen_add(full, &st) != 0)
         rc = ERR_MEMORY_ALLOCATION;
     close(fd);
+    OMXC_POST(rc != SUCCESS || !strcmp(hex, want));
     return rc;
 }
 
 /* ---------------------------------------------------------------- first use */
 
-static int digest_of(const char *root, const char *path, char hex[PHD_SHA256_HEX_LEN + 1])
+/** The digest of a plugin's file, and, when `whole` is given, the digest of the whole file of an ELF file, which a pin recorded
+ * before the schemes holds (hash_file); "" for a file that is no ELF.
+ * PRE: root, path and hex are not NULL.
+ * POST: 0 and hex the digest, or -1 for what is no regular file that can be read. */
+static int digest_of(const char *root, const char *path, char hex[PHD_SHA256_HEX_LEN + 1], char whole[PHD_SHA256_HEX_LEN + 1])
 {
     char full[PATH_MAX * 2];
     struct stat st;
     int fd, rc = -1;
 
+    OMXC_PRE(root != NULL && path != NULL && hex != NULL);
     if (full_path(root, path, full, sizeof(full)) != 0)
         return -1;
     fd = open(full, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
         return -1;
     if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode))
-        rc = phd_pin_fd_digest(fd, hex);
+        rc = pins_fd_digest(fd, &st, hex);
+    if (rc == 0 && whole)
+    {
+        *whole = '\0';
+        if (phd_pin_fd_is_elf(fd) == 1)
+            rc = phd_pin_fd_digest_file(fd, whole);
+    }
     close(fd);
+    OMXC_POST(rc != 0 || strlen(hex) == PHD_SHA256_HEX_LEN);
     return rc;
 }
 
@@ -1387,23 +1589,25 @@ static void say_resolved(const char *uri, const char *full)
                 uri, listed, real);
 }
 
-/* the pin of a uri from the files on disk now, layout unknown, learned; with `declared`, only files inside it */
-static int record(const format_t *format, const char *uri, const char *search, const char *declared, int first_use)
+/** The pin of a uri from the files on disk now, layout unknown, learned; with first_use, only files inside `declared`. With
+ * `from`, the pin that does not hold these files any more, only when it still holds their code: every file but the text the format
+ * knows (pin_text), an ELF file by any name, has a digest `from` holds, judged on the very bytes the new pin is made of.
+ * PRE: format and uri are not NULL; `from` is NULL or a pin of this uri of a format with a pin_text.
+ * POST: SUCCESS and the uri's learned pin holds these files (`from` may be gone); else a refusal, and no pin was changed. */
+static int record(const format_t *format, const char *uri, const char *search, const char *declared, int first_use, const pin_t *from)
 {
-    char root[PATH_MAX], hex[PHD_SHA256_HEX_LEN + 1], *words;
+    char root[PATH_MAX], hex[PHD_SHA256_HEX_LEN + 1], whole[PHD_SHA256_HEX_LEN + 1] = "", *words;
     names_t files = { NULL, 0 };
     size_t cap = 1;
-    int n, rc = format->pin_collect(uri, search, root, sizeof(root), &files);
+    int n, code = 0, rc;
     pin_t pin;
 
+    OMXC_PRE(format != NULL && uri != NULL && (!from || format->pin_text != NULL));
     memset(&pin, 0, sizeof(pin));
-
+    rc = format->pin_collect(uri, search, root, sizeof(root), &files);
     if (rc == SUCCESS && (g_store_unreadable || uri_held(uri)))
-    {
-        fprintf(stderr, "plugin-hostd: %s: %s; not learned\n", uri, g_store_unreadable
-                ? "the pin store could not be read" : "its line in the pin store is corrupt");
-        rc = OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP;
-    }
+        rc = refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP, uri, "%s; not learned", g_store_unreadable
+                    ? "the pin store could not be read" : "its line in the pin store is corrupt");
     if (rc != SUCCESS)
     {
         names_free(&files);
@@ -1415,11 +1619,8 @@ static int record(const format_t *format, const char *uri, const char *search, c
         char full[PATH_MAX * 2];
 
         if (!declared || full_path(root, files.name[n], full, sizeof(full)) != 0 || !inside_declared(full, declared))
-        {
-            fprintf(stderr, "plugin-hostd: %s: %s/%s is outside the declared search path (%s); not learned\n", uri, root,
-                    files.name[n], declared ? declared : "none");
-            rc = OMX_REPLY_HOST_PIN_ABSENT_RESP;
-        }
+            rc = refuse(OMX_REPLY_HOST_PIN_ABSENT_RESP, uri, "%s/%s is outside the declared search path (%s); not learned", root,
+                        files.name[n], declared ? declared : "none");
         else
             say_resolved(uri, full);
     }
@@ -1438,12 +1639,20 @@ static int record(const format_t *format, const char *uri, const char *search, c
     }
     for (n = 0; n < files.n && rc == SUCCESS; n++)
     {
-        if (digest_of(root, files.name[n], hex) != 0)
+        const int read = digest_of(root, files.name[n], hex, from ? whole : NULL) == 0;
+        const int is_code = read && from && (!format->pin_text(files.name[n]) || *whole);
+
+        if (!read)
             rc = pin_refuse(uri, files.name[n], "is missing or not a file");
+        else if (is_code && !held_digest(from, hex) && !(*whole && held_digest(from, whole)))
+            rc = pin_refuse(uri, files.name[n], "is code the pin does not hold");
         else
             sprintf(words + strlen(words), "%s%s" PHD_PIN_DIGEST_SEPARATOR "%s", n ? PHD_PIN_FILE_SEPARATOR : "",
                     files.name[n], hex);
+        code += is_code;
     }
+    if (rc == SUCCESS && from && !code)
+        rc = pin_refuse(uri, root, "names no code");
     if (rc == SUCCESS && pin_build(&pin, uri, words, PHD_PIN_LAYOUT_UNKNOWN, NULL, NULL, 1) != SUCCESS)
         rc = pin_refuse(uri, root, "can't be pinned");
     /* the line must fit what pin_set takes, with room for the layout and the verdict that are added later */
@@ -1463,21 +1672,29 @@ static int record(const format_t *format, const char *uri, const char *search, c
         return ERR_MEMORY_ALLOCATION;
     }
     store_save();
+    OMXC_POST(find_in(g_pins, g_npins, bare(uri)) != NULL && find_in(g_pins, g_npins, bare(uri))->learned);
     return SUCCESS;
 }
 
 int pins_learn(const format_t *format, const char *uri, const char *search, const char *declared)
 {
-    return record(format, uri, search, declared, 1);
+    int rc;
+
+    OMXC_PRE(format != NULL && uri != NULL);
+    rc = record(format, uri, search, declared, 1, NULL);
+    OMXC_POST(rc != SUCCESS || pins_known(uri));
+    return rc;
 }
 
 int pins_accept(const format_t *format, const char *uri, const char *search)
 {
-    const pin_t *p = find(bare(uri));
+    const pin_t *p;
     int rc, chosen, was_refused;
 
+    OMXC_PRE(format != NULL && uri != NULL);
+    p = find(bare(uri));
     if (!p)
-        return OMX_REPLY_HOST_PIN_ABSENT_RESP;
+        return refuse(OMX_REPLY_HOST_PIN_ABSENT_RESP, uri, "no pin to accept");
     /* its qualification refused it: the user's choice, kept, and the files as they are now its pin with no verdict, so
      * it runs in a worker of its own like any plugin not qualified for a shared one */
     was_refused = pkg_refused(bare(uri)) != NULL || refused(p);
@@ -1485,8 +1702,10 @@ int pins_accept(const format_t *format, const char *uri, const char *search)
      * one or the operator accepts it, and the choice is the daemon's alone to write, a verdict never overwrites it */
     chosen = was_refused || g_accepting;
     if (chosen && (!g_accepting || accepted_add(bare(uri)) != 0))
-        return g_accepting ? ERR_MEMORY_ALLOCATION : OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP;
-    rc = record(format, uri, search, NULL, 0);
+        return g_accepting ? ERR_MEMORY_ALLOCATION : refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP, uri, "its pin carries "
+                                                            PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
+                                                            ", accepted under pin_mode " PHD_PIN_MODE_FIRST_USE " only");
+    rc = record(format, uri, search, NULL, 0, NULL);
     if (chosen && rc != SUCCESS)
         accepted_drop(bare(uri));
     if (chosen)
@@ -1496,6 +1715,7 @@ int pins_accept(const format_t *format, const char *uri, const char *search)
             fprintf(stderr, "plugin-hostd: %s: its pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
                             "; the user chose to load it, alone in a worker of its own\n", uri);
     }
+    OMXC_POST(rc != SUCCESS || pins_known(uri));
     return rc;
 }
 
@@ -1517,25 +1737,17 @@ int pins_set_layout(const char *uri, const char *layout)
     return SUCCESS;
 }
 
-int pins_check(const format_t *format, const char *uri, const char *search, const char **layout)
+/** What the format says the host loads for the plugin, each file held by the pin, then every file the pin holds hashed.
+ * PRE: format, uri and p are not NULL; p is the uri's pin.
+ * POST: SUCCESS and the files are the pinned ones, else a refusal; pins_loaded reads what was hashed. */
+static int files_check(const format_t *format, const char *uri, const char *search, pin_t *p)
 {
-    pin_t *p;
-
-    /* the store's record of the files as they are now, before any other pin is looked at */
-    pins_resolve(format, uri, search);
-    p = find(bare(uri));
     char root[PATH_MAX];
     names_t files = { NULL, 0 };
     int n, rc, migrated = 0;
 
-    if (!p || (strcmp(p->layout, PHD_PIN_LAYOUT_UNKNOWN) && strcmp(p->scheme, PHD_PIN_LAYOUT_SCHEME)))
-    {
-        fprintf(stderr, "plugin-hostd: %s: %s\n", uri, p ? "its layout pin is in a scheme this version does not know"
-                                                          : "no pin");
-        return OMX_REPLY_HOST_PIN_ABSENT_RESP;
-    }
+    OMXC_PRE(format != NULL && uri != NULL && p != NULL);
     seen_reset(uri);
-    /* what the format says the host loads for the plugin, each held by the pin, then every file the pin holds hashed */
     rc = format->pin_collect(uri, search, root, sizeof(root), &files);
     for (n = 0; n < files.n && rc == SUCCESS; n++)
         if (held(p, files.name[n]) < 0)
@@ -1547,14 +1759,58 @@ int pins_check(const format_t *format, const char *uri, const char *search, cons
      * migration, never a new measurement) */
     if (rc == SUCCESS && migrated && p->learned)
         store_save();
+    OMXC_POST(rc != SUCCESS || g_nseen == p->nfiles);
+    return rc;
+}
+
+/** Whether a pin may follow its plugin to other files (plugin-hostd#174): one the daemon learned itself, under first-use,
+ * with no verdict, which would be of the files it was given for, and of a format that tells text from code.
+ * PRE: format and p are not NULL. POST: 1 when it may, which record() asks of the pin it follows from, else 0. */
+static int follows(const format_t *format, const pin_t *p)
+{
+    int may;
+
+    OMXC_PRE(format != NULL && p != NULL);
+    may = g_accepting && p->learned && !*p->verdict && format->pin_text != NULL;
+    OMXC_POST(!may || !refused(p));
+    return may;
+}
+
+int pins_check(const format_t *format, const char *uri, const char *search, const char **layout)
+{
+    pin_t *p;
+    int rc;
+
+    OMXC_PRE(format != NULL && uri != NULL && layout != NULL);
+    /* the store's record of the files as they are now, before any other pin is looked at */
+    pins_resolve(format, uri, search);
+    p = find(bare(uri));
+    if (!p || (strcmp(p->layout, PHD_PIN_LAYOUT_UNKNOWN) && strcmp(p->scheme, PHD_PIN_LAYOUT_SCHEME)))
+        return refuse(OMX_REPLY_HOST_PIN_ABSENT_RESP, uri, "%s", p ? "its layout pin is in a scheme this version does not know"
+                                                                   : "no pin");
+    rc = files_check(format, uri, search, p);
+    if (rc == OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP && follows(format, p))
+    {
+        const why_t mismatch = g_why;
+
+        if (record(format, uri, search, search, 1, p) == SUCCESS)
+        {
+            fprintf(stderr, "plugin-hostd: %s: its code is the pinned one, only the text beside it changed: the pin is of "
+                            "the files there now\n", uri);
+            p = find(bare(uri));
+            rc = files_check(format, uri, search, p);
+        }
+        else
+            /* the answer is the mismatch, not what kept the files there now from being learned */
+            g_why = mismatch;
+    }
     /* the verdict is about these very files: only once they are the pinned ones does a refused one refuse the add */
     if (rc == SUCCESS && !strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))
-    {
-        fprintf(stderr, "plugin-hostd: %s: its pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED "\n", uri);
-        rc = OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP;
-    }
+        rc = refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP, uri, "its pin carries " PHD_PIN_VERDICT_KEY
+                    PHD_PIN_VERDICT_REFUSED "%s%s", *p->reason ? ": " : "", p->reason);
     if (rc == SUCCESS)
         *layout = strcmp(p->layout, PHD_PIN_LAYOUT_UNKNOWN) ? p->layout : NULL;
+    OMXC_POST(rc != SUCCESS || pins_known(uri));
     return rc;
 }
 

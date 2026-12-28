@@ -15,21 +15,29 @@ its scheduling policy and its I/O priority class, and the stand-in omx-panel put
 - the ask, for a plugin no layer holds: plugin-qualify-sync --plugin, then omx-panel describe --plugin ... --store, then
   the three generators with that plugin's --only, each once, at the lowest priority, for that plugin only; none for a
   known key, none with add ... no-ask, none when plugin-qualify-sync is absent; description_changed <uri> when it ends;
+- one ask runs at a time and the others wait in the order of their adds; one that waits is dropped with its plugin; a
+  program that dies, or takes too long or too much memory, ends its ask with the reason in the log, and its children;
+- the measurement that ask leads to runs below the audio threads, in no real-time class, whatever the daemon's user may
+  do: plugin-hostd-probe takes a priority only from a caller that says the machine is quiet (#162);
 - the setting ask_unknown (plugin-hostd#246, declared by plugin-hostd-protocol#157): auto, the default, asks when
   plugin-qualify-sync is on the path and quietly does nothing when it is absent; 1 asks as the add word ask does, so with
   plugin-qualify-sync absent it logs the reason once; 0 asks nothing. The add's last word overrides it either way.
 """
-import glob, os, shutil, stat, sys, tempfile, time
+import glob, json, os, resource, shutil, stat, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 from desc_store_fixture import Store, have_command
-from harness import Daemon, check, resp, run_tests, wait_for
+from harness import Daemon, Skip, check, resp, run_tests, wait_for
 from scan_fixture import sha, write
 from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
 EXE = os.path.abspath(os.environ.get("PLUGIN_HOSTD", "./tests/plugin-hostd-test"))
 FAKE = os.path.abspath(os.environ.get("FAKE_HOST", "tests/fake-host"))
+PROBE = os.path.abspath(os.environ.get("PROBE", "./plugin-hostd-probe"))
+PROBE_LOCK = os.path.abspath(os.environ.get("PROBE_LOCK", "./plugin-hostd-probe-lock.so"))
+PROBE_CHILD = os.path.abspath("tests/probe-child")
+STRESS_CLAP = os.path.abspath("tests/stress.clap")
 TESTS = []
 
 UNGROUPED = "urn:openmixer:test:ungrouped"
@@ -64,6 +72,7 @@ STORE_PAGES = ['resp 0 0 "" "Band 1" gain1 freq1 - - - - - -', 'resp 0 1 "" "Ban
 # the probe the add's scan runs: a descriptor and a panel of its own, so no installed table is read
 SCANNER = """#!/bin/sh
 if [ "$1" = panel ]; then printf '{"plugin":{"id":"x","version":"1"},"panel":{}}'; exit 0; fi
+if [ "$2" = --scanner ]; then exit 3; fi
 echo "$2" >> "$SCAN_LOG"
 printf '{"plugin":{"id":"%s","version":"1"},"controls":[]}' "$2"
 """
@@ -100,6 +109,15 @@ s.put(sha, fmt, uri, s.source(fmt, path), groups=eval(os.environ.get("DESC_GROUP
 EOF
 fi
 """
+# the stand-in plugin-qualify-sync measures as the real one does under --under-load, when MEASURE_DIR names where: through
+# the real probe, which says nothing of the machine; the child writes the scheduler it runs in to $PROBE_CHILD_LIMITS
+MEASURE = """
+if [ -n "$MEASURE_DIR" ]; then
+  "$PROBE" run --child "$PROBE_CHILD" --lock-preload "$PROBE_LOCK" --rates 48000 --quantum 256 --wall-s 20 \\
+    --log "$MEASURE_DIR/child.log" --out "$MEASURE_DIR/probe.json" "$STRESS_CLAP" org.plugin-hostd.test.stress 2> "$MEASURE_DIR/probe.log"
+fi
+"""
+EXTRA = {"omx-panel": DESCRIBE, "plugin-qualify-sync": MEASURE}
 PROGRAMS = ("plugin-qualify-sync", "omx-panel", "omx-complement-sync", "omx-modgui-sync", "omx-lv2ui-sync")
 
 
@@ -130,7 +148,7 @@ class World:
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
         for name in programs:
-            self.exe(os.path.join("bin", name), STANDIN % {"name": name, "extra": DESCRIBE if name == "omx-panel" else ""})
+            self.exe(os.path.join("bin", name), STANDIN % {"name": name, "extra": EXTRA.get(name, "")})
         # the system programs a daemon may run, WITHOUT the ask's own: a host that has plugin-qualify-sync or omx-panel in
         # /usr/bin (the refreshed image does) must not answer for a world that stands them in, or leaves them out
         self.sysbin = os.path.join(self.dir, "sysbin")
@@ -150,7 +168,13 @@ class World:
         os.chmod(path, os.stat(path).st_mode | stat.S_IXUSR)
         return path
 
-    def daemon(self, conf=None, env=None):
+    def daemon(self, conf=None, env=None, rlimits=None):
+        """The daemon under test in this world, with its stand-ins on PATH.
+
+        PRE: `rlimits` is what Daemon takes: {resource: (soft, hard)}.
+        POST: none: a daemon that answers; the caller closes it.
+        """
+        assert all(len(v) == 2 for v in (rlimits or {}).values()), "PRE: a soft and a hard limit"
         c = {"probe": self.scanner, "lv2_path": self.lv2_dir, "descriptor_dir": self.descriptors, "clap_path": os.path.dirname(self.clap)}
         c.update(conf or {})
         e = {"PATH": self.bin + ":" + self.sysbin, "ASK_LOG": self.ask_log, "SCAN_LOG": self.scan_log,
@@ -158,7 +182,7 @@ class World:
              "DESC_FIXTURE_DIR": os.path.dirname(os.path.abspath(__file__))}
         e.update(self.store.daemon_env())
         e.update(env or {})
-        return Daemon(EXE, FAKE, conf=c, env=e)
+        return Daemon(EXE, FAKE, conf=c, env=e, rlimits=rlimits)
 
     def asked(self):
         if not os.path.exists(self.ask_log):
@@ -374,6 +398,89 @@ def an_unknown_plugin_is_asked_for_once_at_the_lowest_priority_and_description_c
         w.close()
 
 
+# what omx-complement-sync does with a bundle that lacks groups or units: a bundle beside it that replaces it, of the same
+# library, its own Turtle and a higher version
+COMPLEMENT = """
+new="$COMPLEMENT_DIR/omx-complement-ungrouped.lv2"
+mkdir -p "$new" && cp "$DESC_BUNDLE"/ungrouped.so "$DESC_BUNDLE"/ungrouped.ttl "$new" &&
+{ cat "$DESC_BUNDLE/manifest.ttl"; echo "<%s> lv2:microVersion 7 ." ; } > "$new/manifest.ttl"
+""" % UNGROUPED
+
+
+@test
+def a_plugin_plays_on_after_the_daemons_own_ask_replaced_its_bundle():
+    """plugin-hostd#174: the first add of a plugin asks omx-complement-sync for what its bundle lacks, and that program
+    writes a bundle that replaces it. The daemon learned the plugin's pin just before, of the installed files: it refused
+    the next add with -509, for good, by its own doing"""
+    w = World()
+    w.exe(os.path.join("bin", "omx-complement-sync"), STANDIN % {"name": "omx-complement-sync", "extra": COMPLEMENT})
+    replaced = os.path.join(w.lv2_dir, "omx-complement-ungrouped.lv2", "manifest.ttl")
+    try:
+        d = w.daemon(conf={"require_pins": 1, "pin_mode": "first-use", "pin_store": os.path.join(w.dir, "state", "pins")},
+                     env={"COMPLEMENT_DIR": w.lv2_dir})
+        try:
+            d.expect("add %s 0" % w.lv2_uri, "resp 0")
+            d.expect("pin_accept %s" % w.lv2_uri, "resp 0")
+            wait_for(lambda: runs(w, "omx-lv2ui-sync"), "the ask ends")
+            check(os.path.exists(replaced), "the ask replaced the bundle: %s" % w.asked())
+            d.expect("add %s 1" % w.lv2_uri, "resp 1")
+            check(d.holder(1)[1]["state"] == "up", "it plays: %s" % d.workers())
+            check(not [e for e in d.events if e.startswith("pin_changed")], "no pin changed: %s" % d.events)
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+def real_time_grant():
+    """The limits a daemon starts under to hold a real-time grant: none where this user may take a priority already (root
+    with CAP_SYS_NICE honoured, a login session of the audio group), else an RLIMIT_RTPRIO, as LimitRTPRIO= gives a service.
+
+    PRE: none.
+    POST: under them the kernel was seen to give a process SCHED_FIFO; a Skip where it gives none (a failure under
+    PROBE_REQUIRE_REALTIME, as in probe_test.py).
+    """
+    said = ""
+    for limits in ({}, {resource.RLIMIT_RTPRIO: (10, 10)}):
+        under = ["prlimit", "--rtprio=%d:%d" % limits[resource.RLIMIT_RTPRIO], "--"] if limits else []
+        p = subprocess.run([*under, "chrt", "-f", "1", "true"], capture_output=True, text=True)
+        if p.returncode == 0:
+            assert not limits or limits[resource.RLIMIT_RTPRIO][1] >= 1, "POST: a priority from 1 up"
+            return limits
+        said = p.stderr.strip()
+    why = "no real-time grant to start the daemon with here: %s" % said
+    if os.environ.get("PROBE_REQUIRE_REALTIME") == "1":
+        raise AssertionError("PROBE_REQUIRE_REALTIME is set and " + why)
+    raise Skip(why)
+
+
+@test
+def the_measurement_a_load_starts_runs_below_the_audio_threads_though_the_daemon_may_take_real_time():
+    """plugin-hostd#162: the daemon starts the ask at SCHED_IDLE; the probe of the measurement took SCHED_FIFO at the
+    highest priority its rights reach, above JACK and every plugin that plays, on every box where the daemon is root"""
+    w = World()
+    seen = os.path.join(w.dir, "child.json")
+    document = os.path.join(w.dir, "probe.json")
+    try:
+        d = w.daemon(env={"MEASURE_DIR": w.dir, "PROBE": PROBE, "PROBE_CHILD": PROBE_CHILD, "PROBE_LOCK": PROBE_LOCK,
+                          "STRESS_CLAP": STRESS_CLAP, "PROBE_CHILD_LIMITS": seen}, rlimits=real_time_grant())
+        try:
+            d.expect("add %s 0" % w.lv2_uri, "resp 0")
+            wait_for(lambda: os.path.exists(document), "the measurement ends with its document", 30)
+        finally:
+            d.close()
+        with open(seen) as f:
+            child = json.load(f)
+        with open(document) as f:
+            realtime = json.load(f)["run"]["realtime"]
+        check(child["policy"] == "idle" and child["priority"] == 0 and child["rtprio"] == 0,
+              "the measured child runs at SCHED_IDLE as the ask does, and may take no priority: %s" % child)
+        check(realtime["class"] == "none" and realtime["observed"] == {"policy": "idle", "priority": 0},
+              "the document says so: %s" % realtime)
+    finally:
+        w.close()
+
+
 @test
 def a_clap_plugin_is_asked_for_with_the_descriptor_its_scan_wrote_and_no_generator():
     """the generators are LV2's (a MOD GUI, a complement and a desktop UI are LV2 bundles): a CLAP plugin has none"""
@@ -474,6 +581,184 @@ def with_omx_panel_absent_the_describe_step_is_skipped_and_nothing_changes():
             time.sleep(0.3)
             check([l.split(" ", 1)[0] for l in w.asked()] == ["plugin-qualify-sync"], "only qualify ran: %s" % w.asked())
             check(not [e for e in d.events if e.startswith("description_changed")], "no entry, no event: %s" % d.events)
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+# ---------------------------------------------------------------- how many asks run, and what one may take
+
+# a program of the ask that says how many of them run as it does: a directory each while it runs, their number a line
+OVERLAP = """
+mkdir "$ASK_RUNNING/$$"; ls "$ASK_RUNNING" | wc -l >> "$ASK_RUNNING.counts"; sleep 0.02; rmdir "$ASK_RUNNING/$$"
+"""
+# a program that ignores SIGTERM and waits for a child of its own that does too, whose pid it writes: neither ends by itself
+STUCK = """
+case "$*" in *%s*)
+  trap '' TERM
+  sleep 600 & echo $! > "$ASK_LEFT"
+  wait; wait; sleep 600;;
+esac
+"""
+# a program whose child says its pid, then holds 300 MB
+HUNGRY = """
+case "$*" in *%s*)
+  python3 -c 'import os, sys, time
+open(os.environ["ASK_LEFT"], "w").write("%%d" %% os.getpid())
+held = bytearray(os.urandom(1)) * (300 << 20)
+time.sleep(600)'; sleep 600;;
+esac
+"""
+DYING = """
+case "$*" in *%s*) echo $$ > "$ASK_LEFT"; kill -SEGV $$;; esac
+"""
+
+
+def more_plugins(w, n):
+    """n LV2 bundles more in the world, each with a uri and a binary of its own: their uris, as an add names them"""
+    uris = []
+    for k in range(n):
+        uri = "%s:%02d." % (UNGROUPED, k)
+        bundle = os.path.join(w.lv2_dir, "more%02d.lv2" % k)
+        os.makedirs(bundle)
+        write(os.path.join(bundle, "manifest.ttl"), (MANIFEST % uri).encode())
+        write(os.path.join(bundle, "ungrouped.ttl"), (PORTS % uri).encode())
+        write(os.path.join(bundle, "ungrouped.so"), b"an lv2 build %d" % k)
+        uris.append("lv2:" + uri)
+    return uris
+
+
+def qualified(w):
+    """the plugins plugin-qualify-sync was started for, in order, as an add names them"""
+    return ["lv2:" + l.split()[2] for l in runs(w, "plugin-qualify-sync")]
+
+
+def gone(pid):
+    """Whether the process has ended (one that nobody has reaped has).
+    PRE: pid is a process id.
+    POST: True or False."""
+    assert pid > 0
+    ended = not harness.alive(pid)
+    assert ended in (True, False)
+    return ended
+
+
+@test
+def many_unknown_plugins_added_at_once_are_asked_for_one_at_a_time_and_each_once():
+    """a snapshot of 21 plugins no layer holds started 21 asks at once, and a 4 GB box had no memory left for its shell"""
+    w = World()
+    hold, running = os.path.join(w.dir, "go"), os.path.join(w.dir, "running")
+    os.makedirs(running)
+    for name in PROGRAMS:
+        w.exe(os.path.join("bin", name), STANDIN % {"name": name, "extra": OVERLAP})
+    try:
+        uris = more_plugins(w, 21)
+        d = w.daemon(env={"ASK_HOLD": hold, "ASK_RUNNING": running})
+        try:
+            for n, uri in enumerate(uris):
+                d.expect("add %s %d" % (uri, n), "resp %d" % n)
+            wait_for(lambda: len(scanned(w)) == 21, "every plugin is scanned")
+            wait_for(lambda: qualified(w), "the first ask runs")
+            time.sleep(1)
+            check(len(qualified(w)) == 1, "one ask runs, the others wait: %s" % qualified(w))
+            check(all(d.send("description_get %s" % uri) == resp("DESCRIPTOR_PENDING") for uri in uris), "one that waits is pending")
+            d.expect("add %s 30" % uris[0], "resp 30")      # its ask runs
+            d.expect("add %s 31" % uris[20], "resp 31")     # its ask waits
+            write(hold, b"")
+            wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 21, "every plugin is asked for", 60)
+            wait_for(lambda: d.send("description_get %s" % uris[20]) == resp("DESCRIPTOR_ABSENT"), "the last ask ends")
+            check(sorted(qualified(w)) == uris, "each once: %s" % qualified(w))
+            with open(running + ".counts") as f:
+                check(set(f.read().split()) == {"1"}, "no two programs of the asks ran at once")
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def an_ask_that_waits_is_dropped_with_its_plugin_and_a_later_add_asks_again():
+    w = World()
+    hold = os.path.join(w.dir, "go")
+    try:
+        first, removed, back = more_plugins(w, 3)
+        d = w.daemon(env={"ASK_HOLD": hold})
+        try:
+            d.expect("add %s 0" % first, "resp 0")
+            wait_for(lambda: qualified(w) == [first], "the first ask runs")
+            for n, uri in ((1, removed), (2, back)):
+                d.expect("add %s %d" % (uri, n), "resp %d" % n)
+                d.expect("description_get %s" % uri, resp("DESCRIPTOR_PENDING"))
+                d.expect("remove %d" % n, "resp 0")
+                d.expect("description_get %s" % uri, resp("DESCRIPTOR_ABSENT"))
+            d.expect("add %s 2" % back, "resp 2")
+            write(hold, b"")
+            wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 2, "the asks end")
+            time.sleep(0.3)
+            check(qualified(w) == [first, back], "none for the plugin that is gone: %s" % qualified(w))
+            d.expect("add %s 1" % removed, "resp 1")
+            wait_for(lambda: qualified(w) == [first, back, removed], "added again it is asked for")
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def a_program_of_the_ask_that_dies_or_takes_too_long_or_too_much_memory_ends_its_ask_and_the_next_one_runs():
+    """its children end with it, the log names the reason, and the plugin plays on with its declared pages"""
+    for extra, limits, reason in (
+            (DYING, {}, "plugin-qualify-sync was killed by signal 11"),
+            # the ask runs at the lowest priority: on a busy host its child needs seconds to say its pid
+            (STUCK, {"PLUGIN_HOSTD_TEST_ASK_MS": "8000"}, "plugin-qualify-sync was stopped: it ran longer than 8 s"),
+            (HUNGRY, {"PLUGIN_HOSTD_TEST_ASK_KB": str(200 << 10)}, "plugin-qualify-sync was stopped: it and its children held ")):
+        w = World()
+        try:
+            bad, good = more_plugins(w, 2)
+            left = os.path.join(w.dir, "left")
+            w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": extra % bad[4:]})
+            d = w.daemon(env=dict(limits, ASK_LEFT=left))
+            try:
+                d.expect("add %s 0" % bad, "resp 0")
+                wait_for(lambda: qualified(w) == [bad], "the first ask runs")
+                d.expect("add %s 1" % good, "resp 1")
+                wait_for(lambda: "%s: the ask ended: %s" % (bad, reason) in d.log(), "the log names the reason: %s" % reason, 40)
+                with open(left) as f:
+                    pid = int(f.read())
+                wait_for(lambda: gone(pid), "%s: no process of it is left" % reason)
+                d.expect("description_get %s" % bad, resp("DESCRIPTOR_ABSENT"))
+                check(d.holder(0)[1]["state"] == "up" and pages(d, 0) == DECLARED_PAGES, "the plugin plays on: %s" % d.workers())
+                wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 1, "the next plugin's ask runs to its end", 20)
+                check(qualified(w) == [bad, good], "the ask that ended is not run again: %s" % qualified(w))
+            finally:
+                d.close()
+        finally:
+            w.close()
+
+
+@test
+def the_daemons_end_ends_the_ask_that_runs_with_its_children_and_starts_none_that_waits():
+    """the program and its child ignore SIGTERM: the daemon waited for them for ever"""
+    w = World()
+    try:
+        uris = more_plugins(w, 3)
+        left = os.path.join(w.dir, "left")
+        w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": STUCK % ""})
+        d = w.daemon(env={"ASK_LEFT": left})
+        try:
+            for n, uri in enumerate(uris):
+                d.expect("add %s %d" % (uri, n), "resp %d" % n)
+            wait_for(lambda: os.path.exists(left) and os.path.getsize(left), "the first ask runs")
+            began = time.monotonic()
+            d.send("quit")
+            d.proc.wait(20)
+            check(time.monotonic() - began < 10, "the daemon ends: %.1f s" % (time.monotonic() - began))
+            with open(left) as f:
+                pid = int(f.read())
+            # the daemon has sent the kill when it ends; the child, no child of its own, ends a moment later
+            wait_for(lambda: gone(pid), "the program's child ends with the daemon")
+            check(len(qualified(w)) == 1, "no ask that waited was started: %s" % qualified(w))
         finally:
             d.close()
     finally:

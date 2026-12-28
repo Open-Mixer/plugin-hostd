@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <ftw.h>
 #include <limits.h>
+#include <math.h>
 #include <sched.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -61,6 +62,9 @@
 #define ATTRIBUTED  (-2)    /* on_death: the culprit is already dealt with, only schedule */
 #define POOL_NAMES  32
 #define CONNECT_RETRY_MS PHD_CONNECT_RETRY_MS
+/** The room for a connect or disconnect line, its NUL included: two port names, which JACK keeps under 400 bytes, twice as
+ * long in quotes at the most. */
+#define LINK_LINE_SIZE 2080
 #define PIN_REFUSED (-3)    /* replay_pin: the pin refused the add, the worker is alive */
 
 typedef struct META_T {
@@ -138,6 +142,75 @@ static int g_plan_top;
 static chain_t **g_rsegs;
 static int g_nrsegs, g_caprsegs;
 
+/* the segments a rack with ports=member has at most, <rack>.0 to <rack>.999: a client's name has room for "_999" */
+#define RACK_SEGMENTS 1000
+/* the numbers those segments' workers know them by, from here on: rack * RACK_SEGMENTS + segment, segment 0 too, the same
+ * however often a segment is emptied and opened again. The worker keeps what it was told of a number until it ends, so none
+ * of them is ever an ordinary chain's: the rack may be one later, in the same worker */
+#define RACK_WIRE_MEMBER_PORTS (INT_MAX / 2)
+
+/** @brief One plugin of a rack (docs/groupings.md): what its add or place asked for. */
+typedef struct RACK_MEMBER_T {
+    int id;                 /**< the instance */
+    int seg;                /**< in a rack with ports=member, the segment it was last put in by name, 0 for none named */
+    int refused;            /**< in a rack with ports=member, the code that keeps it out of a segment while it runs own, or 0 */
+    char request[48];       /**< the mode its add or place asked for: auto, own, chain, pool or pool:\<name\> */
+} rack_member_t;
+
+/**
+ * @brief A rack: its members and what rack_set said of it.
+ *
+ * @invariant `room`: 0 \<= n \<= cap, and m holds cap members.
+ */
+typedef struct RACK_T {
+    rack_member_t *m;       /**< the members, in signal order */
+    int n,                  /**< the entries in m */
+        cap;                /**< the room allocated for m, in entries */
+    char deflt[48];         /**< the rack's placement=, auto until rack_set names another */
+    /** ports=member: the JACK client of its segment 0, \<client\>_\<k\> of segment k; empty for a rack whose chain has the
+     * outer ports of the chain alone */
+    char client[RACK_CLIENT_SIZE];
+} rack_t;
+
+static rack_t *g_rack[MAX_INSTANCE];
+static int g_rack_of[MAX_INSTANCE];     /* the rack of an instance plus one, 0 for none */
+/* 1 while the replay of some member of a rack with ports=member was refused as a member: the tick gives it a worker */
+static int g_unfit_due;
+
+/**
+ * @brief Whether two JACK clients' names, a rack's at least one of them, could be one: they are the same, or one is the other
+ * with _<digits> after it, the name of a segment.
+ *
+ * PRE: a and b are not NULL.
+ * POST: 0 or 1.
+ */
+static int clients_meet(const char *a, const char *b)
+{
+    size_t na = (OMXC_PRE(a != NULL && b != NULL), strlen(a)), nb = strlen(b), n = na < nb ? na : nb;
+    const char *rest = na < nb ? b + n : a + n;
+    int meet = !strncmp(a, b, n) && (!*rest || (*rest == '_' && rest[1] && rest[1 + strspn(rest + 1, "0123456789")] == '\0'));
+
+    OMXC_POST(!meet || !strncmp(a, b, n));
+    return meet;
+}
+
+/**
+ * @brief Whether a plugin's JACK client would have the name of a rack's with ports=member or of one of its segments, so that a
+ * port could be either's.
+ *
+ * PRE: client is not NULL.
+ * POST: 0 or 1. Nothing is changed.
+ */
+static int client_taken(const char *client)
+{
+    int k, taken = (OMXC_PRE(client != NULL), 0);
+
+    for (k = 0; k < MAX_INSTANCE && !taken; k++)
+        taken = g_rack[k] && g_rack[k]->client[0] && clients_meet(client, g_rack[k]->client);
+    OMXC_POST(!taken || client[0]);
+    return taken;
+}
+
 /* a chain's or a plan's slot set or cleared, and the top of its table kept: the slots at and past the top are empty */
 static void chain_slot(int id, chain_t *c)
 {
@@ -157,8 +230,56 @@ static void plan_slot(int id, plan_t *p)
         g_plan_top--;
 }
 
+/**
+ * @brief The entry of an instance in its rack.
+ *
+ * PRE: none; a number out of range is no member.
+ * POST: the entry, whose id is the instance, until the rack changes; or NULL for an instance in no rack.
+ */
+static rack_member_t *rack_member(int id)
+{
+    rack_t *r = id >= 0 && id < MAX_INSTANCE && g_rack_of[id] ? g_rack[g_rack_of[id] - 1] : NULL;
+    int k;
+
+    for (k = 0; r && k < r->n; k++)
+        if (r->m[k].id == id)
+            break;
+    OMXC_POST(!r || k == r->n || r->m[k].id == id);
+    return r && k < r->n ? &r->m[k] : NULL;
+}
+
+/**
+ * @brief The rack with ports=member of a number.
+ *
+ * PRE: none; a number out of range is no rack.
+ * POST: the rack, its client named, or NULL for one with no such ports. Nothing is changed.
+ */
+static rack_t *rack_ports(int rack)
+{
+    rack_t *r = rack >= 0 && rack < MAX_INSTANCE && g_rack[rack] && g_rack[rack]->client[0] ? g_rack[rack] : NULL;
+
+    OMXC_POST(!r || r == g_rack[rack]);
+    return r;
+}
+
+/**
+ * @brief Whether an instance is a member of a rack with ports=member, whichever worker runs it.
+ *
+ * PRE: 0 <= id < MAX_INSTANCE.
+ * POST: 0 or 1. Nothing is changed.
+ */
+static int in_rack_ports(int id)
+{
+    int in = (OMXC_PRE(id >= 0 && id < MAX_INSTANCE), g_rack_of[id] && rack_ports(g_rack_of[id] - 1));
+
+    OMXC_POST(!in || g_rack_of[id] > 0);
+    return in;
+}
+
 static int chain_form(chain_t *c);
 static void rack_forget(int id);
+static void rack_order(int rack);
+static int rack_segment_listed(const chain_t *c);
 static void chain_refused(chain_t *c);
 static int plan_worker_refused(plan_t *p);
 static void plans_replan_for(int id);
@@ -240,6 +361,18 @@ char *sup_resp(int code)
     char buffer[32];
 
     snprintf(buffer, sizeof(buffer), "resp %d", code);
+    return strdup(buffer);
+}
+
+char *sup_resp_why(int code, const char *why)
+{
+    char buffer[PHD_LINE_MAX];
+
+    OMXC_PRE(code < 0 && why != NULL);
+    if (!*why)
+        return sup_resp(code);
+    snprintf(buffer, sizeof(buffer), "resp %d %s", code, why);
+    OMXC_POST(sup_reply_code(buffer) == code);
     return strdup(buffer);
 }
 
@@ -1219,13 +1352,22 @@ static int chain_wants_pool(const chain_t *c)
     return granted;
 }
 
+/**
+ * @brief The worker's process, started and connected to: its world is the plugin's own search path where it has one (narrow_world)
+ * and the controller's host settings are replayed to it.
+ *
+ * PRE: w is not NULL, has no process and waits for none to leave.
+ * POST: 0 with the worker up and both its sockets connected; or a reply code and no process left running.
+ */
 static int worker_start(worker_t *w, const char *uri)
 {
     char logfile[PATH_MAX];
     char *world;
     int rc, attempt;
+    worker_ports_t ports;
     worker_env_t env = g_env[w->fmt];
 
+    OMXC_PRE(w != NULL && w->pid <= 0 && w->leaving_pid <= 0);
     if (!proc_have_binary(bin_of(w->fmt)))
         return OMX_REPLY_PLUGIN_HOSTD_NO_BACKEND_RESP;
     snprintf(logfile, sizeof(logfile), "%s/w%d.log", g_root, w->k);
@@ -1244,15 +1386,16 @@ static int worker_start(worker_t *w, const char *uri)
     for (attempt = 0;; attempt++)
     {
         rc = proc_spawn(&g_conf, bin_of(w->fmt), format_at(w->fmt)->world_env, world ? world : search_of(w->fmt),
-                        &env, logfile, &w->pid, &w->port, &w->fb_port);
+                        &env, logfile, &w->pid, &ports);
         if (rc != 0)
         {
             free(world);
             w->pid = 0;
             return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
         }
-        w->fd = proc_connect(&g_conf, w->pid, w->port, w->fb_port, logfile, &w->fb_fd);
-        /* a worker that was gone before it listened lost the race for its ports: ask for fresh ones, a bounded few times */
+        w->fd = proc_connect(&g_conf, w->pid, &ports, logfile, &w->fb_fd);
+        /* a worker that was gone before it listened may have met a program told the very number of one of its ports, which
+         * the daemon's hold does not stop: ask for fresh ones, a bounded few times */
         if (w->fd != PROC_EXITED || attempt + 1 >= SPAWN_ATTEMPTS)
             break;
         w->pid = 0;
@@ -1288,6 +1431,8 @@ static int worker_start(worker_t *w, const char *uri)
     }
     w->state = W_UP;
     g_up_seq++;
+    OMXC_INVARIANT(w->pid <= 0 || w->leaving_pid <= 0);
+    OMXC_POST(w->pid > 0 && w->fd >= 0 && w->fb_fd >= 0);
     return SUCCESS;
 }
 
@@ -1421,8 +1566,8 @@ static void chain_stall_check(chain_t *c, int64_t now)
 
 /* ---------------------------------------------------------------- the running history */
 
-/* The history is kept by plugin binary: the first file its pin holds. A plugin with no pin (require_pins off, or never
- * pinned) has none, and nothing is kept of it. src/history.c does nothing when the history is off or unavailable. */
+/* The history is kept by plugin binary: the first code its pin holds (pins_digest). A plugin with no pin (require_pins off,
+ * or never pinned) has none, and nothing is kept of it. src/history.c does nothing when the history is off or unavailable. */
 static long long utc_now(void)
 {
     return (long long)time(NULL);
@@ -1853,27 +1998,19 @@ static const char *pin_expect_line(int id, const char *layout)
 }
 
 /**
- * @brief How long a worker may take to answer an add: add_timeout_ms, never less than rpc_timeout_ms.
+ * @brief A line the daemon sends a worker of its own, and the code the worker answers; a refusal is written to the log.
  *
- * An add instantiates the plugin, which no other command does: Guitarix GxDetune takes 16.4 s on a Pi 5 and LSP
- * Multi-Sampler x48 10.7 s, and at the 5 s every other command waits they were stopped and refused (plugin-hostd#392).
- *
- * @return the limit in ms
- * @post the result is >= g_conf.rpc_timeout_ms and >= g_conf.add_timeout_ms
+ * PRE: w is not NULL and runs, connected; line and code are not NULL.
+ * POST: the result is RPC_OK, RPC_DIED or RPC_WAS_DEAD; *code is the worker's code, 0 when it gave none. A death is the
+ *       caller's to handle.
  */
-static int add_limit_ms(void)
-{
-    const int limit = g_conf.add_timeout_ms > g_conf.rpc_timeout_ms ? g_conf.add_timeout_ms : g_conf.rpc_timeout_ms;
-
-    return limit;
-}
-
-/* a replayed line and its code, waiting `limit_ms` for the answer */
-static int replay_line_code_within(worker_t *w, const char *line, int limit_ms, int *code)
+static int replay_line_code(worker_t *w, const char *line, int *code)
 {
     char *reply = NULL;
-    int rc = proc_rpc_within(w->pid, w->fd, line, limit_ms, &reply);
+    int rc;
 
+    OMXC_PRE(w != NULL && line != NULL && code != NULL);
+    rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
     *code = 0;
     if (rc == RPC_OK)
     {
@@ -1882,12 +2019,8 @@ static int replay_line_code_within(worker_t *w, const char *line, int limit_ms, 
             fprintf(stderr, "plugin-hostd: w%d refused '%s': %s\n", w->k, line, reply);
         free(reply);
     }
+    OMXC_POST(rc == RPC_OK || *code == 0);
     return rc;
-}
-
-static int replay_line_code(worker_t *w, const char *line, int *code)
-{
-    return replay_line_code_within(w, line, g_conf.rpc_timeout_ms, code);
 }
 
 static int replay_line(worker_t *w, const char *line)
@@ -1990,23 +2123,60 @@ static int replay_pin(worker_t *w, instance_t *i)
     return RPC_OK;
 }
 
-/* "chain <chain> <instance> ...": the members of the chain c its worker holds and replayed, in order; 0 when it holds none */
+/**
+ * @brief "chain <chain> <instance> ...": the members of the chain c its worker holds and replayed, in order. The chain goes
+ * by the number the worker knows it by (chain_t.wire).
+ *
+ * PRE: w, c and line are not NULL; size holds at least the verb and the number.
+ * POST: how many members the line names, 0 when the worker holds none.
+ */
 static int chain_line(const worker_t *w, const struct CHAIN_T *c, char *line, size_t size)
 {
-    size_t used = snprintf(line, size, OMX_VERB_CHAIN " %d", c->id);
+    size_t used;
     int n, count = 0;
 
+    OMXC_PRE(w != NULL && c != NULL && line != NULL && size > 24);
+    OMXC_INVARIANT(c->wire == c->id || c->wire >= MAX_INSTANCE);
+    used = snprintf(line, size, OMX_VERB_CHAIN " %d", c->wire);
     for (n = 0; n < w->ninst && used + 12 < size; n++)
         if (!w->inst[n]->unreplayed && w->inst[n]->chain == c)
         {
             used += snprintf(line + used, size - used, " %d", w->inst[n]->id);
             count++;
         }
+    OMXC_POST(count >= 0 && count <= w->ninst);
     return count;
 }
 
 /**
- * @brief An instance's add as a replay gives it: its pin checked again, its add, its track_info.
+ * @brief The two lines before the add of a member of a chain with a client of its own (ports=member): the chain's client,
+ * said again each time since it costs one line and a worker that holds it already changes nothing, then the instance's
+ * place in that chain.
+ *
+ * PRE: w runs, connected; c has a client.
+ * POST: the result is RPC_OK, or the worker's death for the caller to handle; *code is the worker's first refusal, 0 or
+ *       more when it took both.
+ */
+static int member_expect(worker_t *w, const struct CHAIN_T *c, int id, int *code)
+{
+    char line[RACK_CLIENT_SIZE + 64];
+    int rc;
+
+    OMXC_PRE(w != NULL && c != NULL && c->client[0] && code != NULL);
+    snprintf(line, sizeof(line), OMX_VERB_CHAIN_PORTS_FMT, c->wire, PHD_RACK_PORTS_MEMBER, c->client);
+    rc = replay_line_code(w, line, code);
+    if (rc == RPC_OK && *code >= 0)
+    {
+        snprintf(line, sizeof(line), OMX_VERB_CHAIN_EXPECT " %d %d", id, c->wire);
+        rc = replay_line_code(w, line, code);
+    }
+    OMXC_POST(rc == RPC_OK || *code == 0);
+    return rc;
+}
+
+/**
+ * @brief An instance's add as a replay gives it: its pin checked again, its add, its track_info. Before the add of a member
+ * whose chain has a client of its own, the worker is told of both (member_expect).
  *
  * PRE: i is one of w's instances.
  * POST: 1 when the worker holds it; 0 when its pin or the worker refused it; -1 when the worker died on it, its death
@@ -2015,7 +2185,7 @@ static int chain_line(const worker_t *w, const struct CHAIN_T *c, char *line, si
 static int replay_add(worker_t *w, instance_t *i)
 {
     char add[32];
-    int code;
+    int code, member = i->chain && i->chain->client[0] && worker_runs(w, i->chain);
 
     OMXC_PRE(w != NULL && i != NULL && i->w == w);
     snprintf(add, sizeof(add), "%.*s", verb_len(EFFECT_ADD), EFFECT_ADD);
@@ -2029,7 +2199,23 @@ static int replay_add(worker_t *w, instance_t *i)
         on_death(w, i->id);
         return -1;
     }
-    if (replay_line_code_within(w, i->add_line, add_limit_ms(), &code) != RPC_OK)
+    i->unfit = 0;
+    if (member)
+    {
+        if (member_expect(w, i->chain, i->id, &code) != RPC_OK)
+        {
+            on_death(w, i->id);
+            return -1;
+        }
+        if (code < 0)
+        {
+            replay_refused(w, i, OMX_VERB_CHAIN_PORTS, code);
+            i->unfit = code;
+            g_unfit_due = 1;
+            return 0;
+        }
+    }
+    if (replay_line_code(w, i->add_line, &code) != RPC_OK)
     {
         on_death(w, i->id);
         return -1;
@@ -2037,6 +2223,12 @@ static int replay_add(worker_t *w, instance_t *i)
     if (code < 0)
     {
         replay_refused(w, i, add, code);
+        /* the worker holds it as a member no more: it goes on in a worker of its own, by the tick or by its place */
+        if (member && code == ERR_INVALID_OPERATION)
+        {
+            i->unfit = code;
+            g_unfit_due = 1;
+        }
         return 0;
     }
     /* what the respawned worker loaded must be what replay_pin hashed; one that loaded anything else ran it, and goes */
@@ -2095,43 +2287,169 @@ static int replay_tail(worker_t *w, instance_t *i)
     return 0;
 }
 
-/* an instance's connections, last: one the worker cannot make yet is asked again by the tick; -1 when it died */
+/**
+ * @brief The instance whose own JACK client the port is on, by the client before the port's colon.
+ *
+ * PRE: port is not NULL.
+ * POST: that instance, or NULL for none. Nothing is changed.
+ */
+static instance_t *by_client(const char *port);
+
+/**
+ * @brief The instance a port belongs to, by the client before the port's colon, and the port as the ledger keeps it: a
+ * member of a chain with a client of its own has its ports there, <client>:<member>:<port>, and the ledger keeps
+ * <member>:<port>, which stays its name wherever it runs. The chains' clients are asked first, and no instance has the name
+ * of one (client_taken).
+ *
+ * PRE: port and own are not NULL.
+ * POST: the instance with *own a part of port, or NULL with *own port itself. Nothing is changed.
+ */
+static instance_t *port_owner(const char *port, const char **own)
+{
+    instance_t *owner = (OMXC_PRE(port != NULL && own != NULL), NULL);
+    int id;
+
+    *own = port;
+    for (id = 0; id < MAX_INSTANCE && !owner; id++)
+    {
+        const char *client = g_inst[id] && g_inst[id]->chain ? g_inst[id]->chain->client : "";
+        size_t n = strlen(client), m;
+
+        if (!n || strncmp(port, client, n) || port[n] != ':')
+            continue;
+        m = strlen(g_inst[id]->client);
+        if (strncmp(port + n + 1, g_inst[id]->client, m) || port[n + 1 + m] != ':')
+            continue;
+        owner = g_inst[id];
+        *own = port + n + 1;
+    }
+    if (!owner)
+        owner = by_client(port);
+    OMXC_POST(owner || *own == port);
+    return owner;
+}
+
+/**
+ * @brief A port as the graph names it now: a member's under its chain's client while the chain's worker runs it, under its
+ * own client while another does; every other port as it was given.
+ *
+ * PRE: port and out are not NULL; size > 0.
+ * POST: out holds the name, cut at size. Nothing else is changed.
+ */
+static void port_now(const char *port, char *out, size_t size)
+{
+    const char *own;
+    const instance_t *i = (OMXC_PRE(port != NULL && out != NULL && size > 0), port_owner(port, &own));
+
+    if (i && i->chain && i->chain->client[0] && i->w && worker_runs(i->w, i->chain))
+        snprintf(out, size, "%s:%s", i->chain->client, own);
+    else
+        snprintf(out, size, "%s", own);
+    OMXC_POST(strlen(out) < size);
+}
+
+/**
+ * @brief A connect or disconnect line of two ports, each written as the protocol reads it: in quotes when its name has a
+ * space.
+ *
+ * PRE: verb, port_a, port_b and out are not NULL; size > 0.
+ * POST: 0 with the whole line in out, or -1 when it has no room there, out empty.
+ */
+static int link_line(const char *verb, const char *port_a, const char *port_b, char *out, size_t size)
+{
+    char a[LINK_LINE_SIZE], b[LINK_LINE_SIZE];
+    int n = -1;
+
+    OMXC_PRE(verb != NULL && port_a != NULL && port_b != NULL && out != NULL && size > 0);
+    if (words_write(port_a, a, sizeof(a)) < sizeof(a) && words_write(port_b, b, sizeof(b)) < sizeof(b))
+        n = verb_is(verb, EFFECT_CONNECT) ? snprintf(out, size, EFFECT_CONNECT, a, b) : snprintf(out, size, EFFECT_DISCONNECT, a, b);
+    if (n < 0 || (size_t)n >= size)
+    {
+        out[0] = '\0';
+        n = -1;
+    }
+    OMXC_POST(n < 0 || strlen(out) == (size_t)n);
+    return n < 0 ? -1 : 0;
+}
+
+/**
+ * @brief A line of the ledger's connections as it is to be sent now, its two ports named by port_now. A name of now that
+ * has no room in the line leaves it as it is, and the worker answers it.
+ *
+ * PRE: line is one link_line wrote, of LINK_LINE_SIZE at most; out is not NULL; size >= LINK_LINE_SIZE.
+ * POST: out holds the line whole.
+ */
+static void conn_now(const char *line, char *out, size_t size)
+{
+    char copy[LINK_LINE_SIZE], a[LINK_LINE_SIZE], b[LINK_LINE_SIZE], *tok[3];
+
+    OMXC_PRE(line != NULL && strlen(line) < LINK_LINE_SIZE && out != NULL && size >= LINK_LINE_SIZE);
+    snprintf(copy, sizeof(copy), "%s", line);
+    out[0] = '\0';
+    if (words_read(copy, tok, 3) == 3)
+    {
+        port_now(tok[1], a, sizeof(a));
+        port_now(tok[2], b, sizeof(b));
+        (void)link_line(tok[0], a, b, out, size);
+    }
+    if (!out[0])
+        snprintf(out, size, "%s", line);
+    OMXC_POST(out[0] && strlen(out) < size);
+}
+
+/**
+ * @brief An instance's connections, last: one the worker cannot make yet is asked again by the tick.
+ *
+ * PRE: w holds i and runs, connected.
+ * POST: 0; or -1 when the worker died on it, its death handled.
+ */
 static int replay_conns(worker_t *w, instance_t *i)
 {
+    char line[LINK_LINE_SIZE];
     int m, code;
 
+    OMXC_PRE(w != NULL && i != NULL && i->w == w);
     for (m = 0; m < i->nconns; m++)
     {
-        if (replay_line_code(w, i->conns[m], &code) != RPC_OK)
+        conn_now(i->conns[m], line, sizeof(line));
+        if (replay_line_code(w, line, &code) != RPC_OK)
         {
             on_death(w, i->id);
             return -1;
         }
         if (code < 0)
-            pend_add(w, i->conns[m]);
+            pend_add(w, line);
     }
+    OMXC_POST(i->w == w);
     return 0;
 }
 
-/* the order of each chain, to a worker that runs one in one client: the members it holds, one line per chain. A refusal
- * is kept on its chain, which ends as soon as nothing is being replayed. RPC_OK, or the worker's death for the caller to
- * handle */
+/**
+ * @brief The order of each chain, to a worker that runs one in one client: the members it holds, one line per chain. A chain
+ * with a client of its own (ports=member) is given none, the links between its members are its order. A refusal is kept on
+ * its chain, which ends as soon as nothing is being replayed.
+ *
+ * PRE: w is not NULL and runs, connected.
+ * POST: RPC_OK, or the worker's death for the caller to handle.
+ */
 static int chain_order_send(worker_t *w)
 {
     char line[PATH_MAX + 16];
     int rc, code, k;
 
+    OMXC_PRE(w != NULL);
     if (!format_at(w->fmt)->native_chain)
         return RPC_OK;
     for (k = 0; k < w->nchains; k++)
     {
-        if (!chain_line(w, w->chains[k], line, sizeof(line)))
+        if (w->chains[k]->client[0] || !chain_line(w, w->chains[k], line, sizeof(line)))
             continue;
         rc = replay_line_code(w, line, &code);
         if (rc != RPC_OK)
             return rc;
         if (code < 0)
             w->chains[k]->refused = code;
+        OMXC_POST(code < 0 || !w->chains[k]->client[0]);
     }
     return RPC_OK;
 }
@@ -2239,6 +2557,33 @@ static void respawn(worker_t *w)
 }
 
 static void to_own(instance_t *i);
+/**
+ * @brief The instance leaves its chain, which goes on without it, and ends when it was the last.
+ *
+ * PRE: i is an instance of the table.
+ * POST: i is in no chain; one that was in none is as it was. No worker is told.
+ */
+static void chain_leave(instance_t *i);
+
+/**
+ * @brief A member its chain's worker refused at a replay goes on in a worker of its own, out of the chain: with ports of
+ * its own the chain needs it for no order, and no plugin is lost. Its links are made again there.
+ *
+ * PRE: i is an instance of the table with unfit set.
+ * POST: i is in no chain and unfit is 0; it runs in a worker of its own, or stays where it is when memory ran out.
+ */
+static void unfit_own(instance_t *i)
+{
+    OMXC_PRE(i != NULL && i->unfit != 0);
+    fprintf(stderr, "plugin-hostd: the chain's worker refused instance %d as a member (resp %d); it runs own\n", i->id, i->unfit);
+    if (rack_member(i->id))
+        rack_member(i->id)->refused = i->unfit;
+    i->unfit = 0;
+    chain_leave(i);
+    to_own(i);
+    OMXC_INVARIANT(i->ntail <= i->captail && i->nconns <= i->capconns && i->nprops <= i->capprops);
+    OMXC_POST(!i->chain && !i->unfit);
+}
 
 /* the instances whose worker said abi_clobber (PHD_EVENT_ABI_CLOBBER): each is quarantined, so the history and the plans
  * keep it alone from now on, and one that shares its worker or is in a chain moves to a worker of its own with its state
@@ -2362,6 +2707,14 @@ void sup_tick(void)
             checkpoint(w);
     }
     abi_isolate();
+    if (g_unfit_due)
+    {
+        g_unfit_due = 0;
+        for (n = 0; n < MAX_INSTANCE; n++)
+            if (g_inst[n] && g_inst[n]->unfit)
+                unfit_own(g_inst[n]);
+        OMXC_POST(!g_unfit_due);
+    }
     /* a worker gone, an instance added to a pool or removed: the reserved cores lent or taken back within a tick */
     (void)policy_cpus();
     for (n = 0; n < g_nworkers; n++)
@@ -2490,16 +2843,16 @@ int sup_worker_count(void)
 
 static instance_t *by_client(const char *port)
 {
-    const char *colon = strchr(port, ':');
+    const char *colon = (OMXC_PRE(port != NULL), strchr(port, ':'));
     size_t n = colon ? (size_t)(colon - port) : 0;
+    instance_t *found = NULL;
     int id;
 
-    if (!n)
-        return NULL;
-    for (id = 0; id < MAX_INSTANCE; id++)
+    for (id = 0; n && id < MAX_INSTANCE && !found; id++)
         if (g_inst[id] && strlen(g_inst[id]->client) == n && !strncmp(g_inst[id]->client, port, n))
-            return g_inst[id];
-    return NULL;
+            found = g_inst[id];
+    OMXC_POST(!found || !strncmp(found->client, port, n));
+    return found;
 }
 
 static worker_t *pool_worker(int fmt, const char *name, int *full, int *unavailable)
@@ -2575,6 +2928,14 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
 static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, int pack, chain_t *seg);
 static const planner_history_t *plan_history(const char *uri, int quarantined, planner_history_t *h);
 static const char *plan_class(int fmt);
+static int chain_capacity(int fmt);
+static double members_figure(instance_t *const *list, int n, const planner_member_t *add);
+static double plan_deadline(void);
+static double plan_cost(const char *uri);
+/* the qualification store while one plan, one placement or one estimate reads its figures (qualcost_store, which keeps it
+ * open between them): the one place the daemon reads what a plugin costs. NULL outside a read, and when the store cannot be
+ * opened, which is no figure for any plugin. */
+static pqdb *g_qual;
 /* the code a chain's worker refused the last add's member with, as a member of the chain (0: no refusal of the kind);
  * set by add() and read by sup_add_placed, which then runs the plugin own (omx-clap#299) */
 static int g_chain_refusal;
@@ -2602,12 +2963,19 @@ static int add_chain_id(const char *placement)
 /* the adapter of a worker refused the add of `uri`, for the reason `why`: say so on the feedback port, and the add answers
  * OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP. The plugin is never handed to another host: what our host cannot run is
  * a defect to fix, and which program runs a plugin is the user's choice (lv2_worker, lv2_worker_set), never the daemon's */
-/* the event of an adapter's refusal: the code, the lv2_worker, then what the refusal names after the code (the features
- * it is missing), the rest of the worker's reply whole; a refusal that names nothing more is the three words alone */
+/** The event of an adapter's refusal: the code, the lv2_worker, then what the refusal names after the code (the features
+ * it is missing), the rest of the worker's reply whole; a refusal that names nothing more is the three words alone.
+ * PRE: uri and why are not NULL. POST: the reply of the add, malloc'd: our code, then the adapter's own words; NULL only
+ * when memory runs out. */
 static char *adapter_refused(const char *uri, const char *why)
 {
-    const size_t code = strcspn(why, " \t");
-    const char *named = why + code + strspn(why + code, " \t");
+    size_t code;
+    const char *named;
+    char *reply;
+
+    OMXC_PRE(uri != NULL && why != NULL);
+    code = strcspn(why, " \t");
+    named = why + code + strspn(why + code, " \t");
 
     if (*named)
     {
@@ -2618,15 +2986,25 @@ static char *adapter_refused(const char *uri, const char *why)
     }
     else
         event(PHD_EVENT_LV2_ADAPTER_REFUSED_FMT, uri, why, PHD_LV2_WORKER_CLAP_HOST);
-    return sup_resp(OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP);
+    reply = sup_resp_why(OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP, why);
+    OMXC_POST(!reply || resp_code(reply) == OMX_REPLY_PLUGIN_HOSTD_LV2_ADAPTER_REFUSED_RESP);
+    return reply;
 }
 
-/* the member an add put in a chain's worker joins the chain, at its end, and the worker is told the order. A worker that
- * refuses the order (a member not as wide as the head's output) has the member taken out again and the order without it
- * sent again; the add is then refused. 0, or -1 when the member was refused */
+/**
+ * @brief The member an add put in a chain's worker joins the chain, at its end, and the worker is told the order. A worker
+ * that refuses the order (a member not as wide as the head's output) has the member taken out again and the order without
+ * it sent again; the add is then refused.
+ *
+ * PRE: w holds the instance i, which is in no chain; the chain is seg, or the one of the number chain_id, which may be
+ *      none yet.
+ * POST: 0, or -1 when the member was refused: then its number is free again, and i is gone.
+ */
 static int add_to_chain(int chain_id, chain_t *seg, worker_t *w, instance_t *i)
 {
-    chain_t *c = seg ? seg : g_chain[chain_id];
+    chain_t *c = (OMXC_PRE(w != NULL && i != NULL && !i->chain && (seg || (chain_id >= 0 && chain_id < MAX_INSTANCE))),
+                  seg ? seg : g_chain[chain_id]);
+    const int id = i->id;
     int *ids, rc;
     char line[64], *gone = NULL;
 
@@ -2635,7 +3013,7 @@ static int add_to_chain(int chain_id, chain_t *seg, worker_t *w, instance_t *i)
         c = calloc(1, sizeof(chain_t));
         if (!c)
             goto out_of_memory;
-        c->id = chain_id;
+        c->id = c->wire = chain_id;
         chain_slot(chain_id, c);
         g_nchains++;
     }
@@ -2695,6 +3073,7 @@ static int add_to_chain(int chain_id, chain_t *seg, worker_t *w, instance_t *i)
         if (w->ninst == 0)
             worker_retire(w);
     }
+    OMXC_POST(g_inst[id] == NULL);
     return -1;
 out_of_memory:
     /* no memory to keep the chain's books: the member runs in the worker as a pool's member, outside any chain */
@@ -2836,10 +3215,20 @@ static int bypassed_promote(const char *accepted)
     return refused;
 }
 
+/** An add with a placement word; supervisor.h says more. The plugin's pin, its check and its descriptor each ask for the
+ * digest of its files: they are hashed once (pins_hold).
+ * PRE: uri is not NULL.
+ * POST: the add's reply; none of its digests is kept. */
 char *sup_add(const char *uri, int id, const char *placement, const char *client)
 {
-    assert(uri != NULL);
-    return add(uri, id, placement, client, -1, 0);
+    char *reply;
+
+    OMXC_PRE(uri != NULL);
+    pins_hold();
+    reply = add(uri, id, placement, client, -1, 0);
+    pins_release();
+    OMXC_POST(!reply || *reply);
+    return reply;
 }
 
 /* whether a plugin may share no worker with another chain: its crash history on this host class, or a quarantine of an
@@ -2857,73 +3246,187 @@ static int pack_alone_uri(const char *uri)
     return 0;
 }
 
-/* the client a worker stands for in planner_pack_admits: its class, crashed when any plugin it runs may share with no
- * one, and the type set of its first chain's head */
+/**
+ * @brief Whether a plugin's pin keeps it out of every worker that runs another chain: its verdict is isolated, for
+ * real-time faults only or for more (docs/planner.md, 2.2 rule 2). One that shares with its own chain at most.
+ *
+ * PRE: uri is not NULL.
+ * POST: 0 or 1; 0 while require_pins is off, when no pin is read. Nothing is changed.
+ */
+static int pin_isolated(const char *uri)
+{
+    const char *verdict;
+    int isolated;
+
+    OMXC_PRE(uri != NULL);
+    verdict = g_conf.require_pins ? pins_verdict(uri) : NULL;
+    isolated = verdict && !strcmp(verdict, PHD_PIN_VERDICT_ISOLATED);
+    OMXC_POST(!isolated || g_conf.require_pins);
+    return isolated;
+}
+
+/**
+ * @brief Whether an isolated plugin runs in the worker of its own chain: its verdict is for real-time faults only, as the
+ * qualification store says it, and it has not crashed here (docs/planner.md, 2.2 rule 2b). One that crashed runs alone.
+ *
+ * PRE: uri is not NULL.
+ * POST: 0 or 1; 1 only for a plugin pin_isolated says 1 for. Nothing is changed.
+ */
+static int pin_own_chain(const char *uri)
+{
+    int own;
+
+    OMXC_PRE(uri != NULL);
+    own = g_conf.require_pins && pins_own_chain(uri) && !pack_alone_uri(uri);
+    OMXC_POST(!own || pin_isolated(uri));
+    return own;
+}
+
+/**
+ * @brief Whether a plugin that joined the worker now would run beside the chain of others with a pin that forbids it.
+ *
+ * PRE: w and uri are not NULL.
+ * POST: 0 or 1; 0 for a worker of one chain or none. Nothing is changed.
+ */
+static int beside_other_chains(const worker_t *w, const char *uri)
+{
+    int beside;
+
+    OMXC_PRE(w != NULL && uri != NULL);
+    beside = w->nchains > 1 && pin_isolated(uri);
+    OMXC_POST(!beside || w->nchains > 1);
+    return beside;
+}
+
+/**
+ * @brief The client a worker stands for in planner_pack_admits: its class, crashed when any plugin it runs may share with no
+ * one, isolated when the pin of one keeps every other chain out, and the type set of its first chain's head.
+ *
+ * PRE: w and c are not NULL; the store is open (g_qual), or there is none.
+ * POST: *c is written whole, its cost the figure of the worker's members (planner_figure, docs/planner.md 7(e)), unknown
+ *       for a worker with none or when memory runs out. Nothing else is changed.
+ */
 static void pack_client_of(const worker_t *w, planner_client_t *c)
 {
     int n;
 
+    OMXC_PRE(w != NULL && c != NULL);
     memset(c, 0, sizeof(*c));
     c->id = w->k;
     c->klass = plan_class(w->fmt);
-    c->cost = PLANNER_COST_UNKNOWN;
     c->types = w->ninst ? w->inst[0]->uri : NULL;
-    for (n = 0; n < w->ninst && !c->crashed; n++)
-        c->crashed = pack_alone_uri(w->inst[n]->uri) || meta_of(w->inst[n]->id)->quarantined;
-}
-
-/* whether the worker runs a chain of the number id: its chain lines name a chain by its number alone, so a rack's
- * segments (one number, chain:<rack>.<k>) are never two chains of one worker */
-static int worker_runs_id(const worker_t *w, int id)
-{
-    int n;
-
-    for (n = 0; n < w->nchains; n++)
-        if (w->chains[n]->id == id)
-            return 1;
-    return 0;
+    for (n = 0; n < w->ninst; n++)
+    {
+        c->crashed |= pack_alone_uri(w->inst[n]->uri) || meta_of(w->inst[n]->id)->quarantined;
+        c->isolated |= pin_isolated(w->inst[n]->uri);
+    }
+    c->cost = members_figure(w->inst, w->ninst, NULL);
+    OMXC_POST(c->klass != NULL);
 }
 
 /**
- * The packed worker a new chain of the number chain_id headed by the plugin uri of the row fmt joins: first one whose
- * chains have the same head plugin (homogeneous workers), else the first that admits it, never one that runs a chain of
- * that number already (worker_runs_id).
+ * @brief Whether the worker runs a chain it knows by the number wire (chain_t.wire): its chain lines name a chain by that
+ * number alone, so no two chains of one worker have the same.
  *
- * PRE: fmt is a row (format_at(fmt) is not NULL); uri is not NULL; chain_id >= 0.
- * POST: NULL for none (and then a new one is started), else an up or starting worker w of a packed place with
- *       chain_rows_together(w->fmt, fmt) that runs no chain of the number chain_id; nothing is changed.
+ * PRE: w is not NULL.
+ * POST: 0 or 1; 0 for a worker with no chain. Nothing is changed.
  */
-static worker_t *pack_worker(int fmt, const char *uri, int chain_id)
+static int worker_runs_wire(const worker_t *w, int wire)
 {
-    planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, 0 };
-    planner_client_t x, f;
-    int n, pass;
+    int n, runs = 0;
 
-    assert(format_at(fmt) != NULL && uri != NULL && chain_id >= 0);
+    OMXC_PRE(w != NULL);
+    for (n = 0; n < w->nchains && !runs; n++)
+        runs = w->chains[n]->wire == wire;
+    OMXC_POST(!runs || w->nchains > 0);
+    return runs;
+}
+
+/**
+ * The packed worker a new chain headed by the plugin uri of the row fmt joins, which that worker is to know by the number
+ * wire (chain_t.wire): first one whose chains have the same head plugin (homogeneous workers), else the first that admits
+ * it, never one that knows a chain by that number already (worker_runs_wire). Another chain of the same rack is no
+ * reason to stay out: each is a client of its own there.
+ *
+ * PRE: fmt is a row (format_at(fmt) is not NULL); uri is not NULL; wire >= 0.
+ * POST: NULL for none (and then a new one is started), else an up or starting worker w of a packed place with
+ *       chain_rows_together(w->fmt, fmt) that knows no chain by the number wire; nothing is changed.
+ */
+static worker_t *pack_worker(int fmt, const char *uri, int wire)
+{
+    /* the worker's cap is the deadline (docs/planner.md 7(e)): the figures of its members and the new chain's head,
+     * added, stay within it */
+    planner_pack_settings_t s = { PHD_WORKER_CHAINS_CEILING, plan_deadline() };
+    planner_client_t x, f;
+    worker_t *found = NULL;
+    int n, pass, had = g_qual != NULL;
+
+    assert(format_at(fmt) != NULL && uri != NULL && wire >= 0);
+    if (!had)
+        g_qual = qualcost_store();
     memset(&x, 0, sizeof(x));
     x.id = -1;
     x.klass = plan_class(fmt);
-    x.cost = PLANNER_COST_UNKNOWN;
+    /* the new chain holds its head alone so far: the head's own figure, its 95th percentile, is the chain's */
+    x.cost = plan_cost(uri);
     x.types = uri;
     x.crashed = pack_alone_uri(uri);
-    for (pass = 0; pass < 2; pass++)
-        for (n = 0; n < g_nworkers; n++)
+    x.isolated = pin_isolated(uri);
+    for (pass = 0; pass < 2 && !found; pass++)
+        for (n = 0; n < g_nworkers && !found; n++)
         {
             worker_t *w = g_workers[n];
 
-            if (!chain_rows_together(w->fmt, fmt) || !pack_place(w) || worker_runs_id(w, chain_id) ||
+            if (!chain_rows_together(w->fmt, fmt) || !pack_place(w) || worker_runs_wire(w, wire) ||
                 (w->state != W_UP && w->state != W_STARTING))
                 continue;
             pack_client_of(w, &f);
-            if (!planner_pack_admits(&s, &f, w->nchains, 0, &x))
+            if (!planner_pack_admits(&s, &f, w->nchains, f.cost > 0 ? f.cost : 0, &x))
                 continue;
             if (pass == 0 && !(f.types && !strcmp(f.types, uri)))
                 continue;
-            assert(chain_rows_together(w->fmt, fmt) && !worker_runs_id(w, chain_id) &&
+            assert(chain_rows_together(w->fmt, fmt) && !worker_runs_wire(w, wire) &&
                    (w->state == W_UP || w->state == W_STARTING));
-            return w;
+            found = w;
         }
-    return NULL;
+    if (!had)
+        g_qual = NULL;
+    return found;
+}
+
+/**
+ * @brief The worker that runs another segment of the rack c is a segment of (ports=member) and can run c too, headed by the
+ * plugin uri of the row fmt: one process for the rack, so a cut of it costs a client and no worker.
+ *
+ * PRE: c and uri are not NULL; c has a client; fmt is a row.
+ * POST: NULL for none, else a worker that is up, runs a segment of that rack and may run c beside what it holds: no plugin
+ *       of either whose pin or crashes keep it alone, and the thread pool uri needs. Nothing is changed.
+ */
+static worker_t *rack_worker(const chain_t *c, int fmt, const char *uri)
+{
+    worker_t *found = NULL;
+    int n, k;
+
+    OMXC_PRE(c != NULL && c->client[0] && uri != NULL && format_at(fmt) != NULL);
+    if (pin_isolated(uri) || pack_alone_uri(uri))
+        return NULL;
+    for (n = 0; n < g_nworkers && !found; n++)
+    {
+        worker_t *w = g_workers[n];
+        int ours = 0, apart = 0;
+
+        if (w->state != W_UP || w->nchains >= PHD_WORKER_CHAINS_CEILING || !chain_rows_together(w->fmt, fmt) ||
+            worker_runs_wire(w, c->wire) || worker_wants_pool(w, uri) != w->thread_pool)
+            continue;
+        for (k = 0; k < w->nchains; k++)
+            ours |= w->chains[k]->client[0] && w->chains[k]->id == c->id;
+        for (k = 0; k < w->ninst && ours; k++)
+            apart |= pin_isolated(w->inst[k]->uri) || pack_alone_uri(w->inst[k]->uri);
+        if (ours && !apart)
+            found = w;
+    }
+    OMXC_POST(!found || (found->state == W_UP && !worker_runs(found, c)));
+    return found;
 }
 
 /* the add on the row `row`, or on the row the uri is routed to when it is -1 */
@@ -2933,8 +3436,9 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
 }
 
 /**
- * add, into the rack's segment seg (chain_t.racked) when it is not NULL: placement is then chain:<rack>, which names the
- * rack, and seg the chain of it the member joins; a controller names no segment, so only sup_add_placed passes one.
+ * add, into the rack's chain seg when it is not NULL: placement is then chain:<rack>, which names the rack, and seg the
+ * chain of it the member joins, one of its segments (chain_t.racked) or, with ports=member, any of them; the old placement
+ * word names no segment, so only sup_add_placed passes one.
  *
  * PRE: uri is not NULL; placement and client may be NULL; row is -1 (the uri's route) or a row. An id out of range or
  *      in use is no precondition: it is refused with its reply.
@@ -2966,9 +3470,12 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         return sup_resp(ERR_INSTANCE_INVALID);
     if (g_inst[id])
         return sup_resp(ERR_INSTANCE_ALREADY_EXISTS);
+    snprintf(place, sizeof(place), "effect_%d", id);
+    if (client_taken(client ? client : place))
+        return sup_resp(ERR_INVALID_OPERATION);
     /* a plugin upgraded since the pins were read is hosted by the pins as the file says now, not by a restart */
     sup_pins_poll();
-    if (chain_id == -2 || (placement && chain_id < 0 && strcmp(placement, PHD_PLACE_DEFAULT) && !valid_place(placement)))
+    if (chain_id == -2 || (!seg && rack_ports(chain_id)) || (placement && chain_id < 0 && strcmp(placement, PHD_PLACE_DEFAULT) && !valid_place(placement)))
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     /* into a chain's worker (#348): a planned chain is the planner's, a chain whose members run elsewhere is formed by
      * chain, and a worker of another row cannot take the plugin; each is refused here, and the controller adds it own */
@@ -3006,7 +3513,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         }
         pin_changed_event(fwd, rc);
         if (rc != SUCCESS)
-            return sup_resp(rc);
+            return sup_resp_why(rc, pins_why(fwd, rc));
         /* R-112: a plugin with no verdict is not instantiated in any worker until it has one */
         if (first_use && unqualified(fwd))
         {
@@ -3022,8 +3529,9 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
             snprintf(place, sizeof(place), PHD_PLACE_OWN);
         }
-        /* first-use: only a plugin qualified for a shared worker is placed in one */
-        else if (first_use && !pins_in_process(fwd))
+        /* first-use: only a plugin qualified for a shared worker is placed in one, and in its own chain's one that is
+         * isolated for real-time faults only */
+        else if (first_use && !pins_in_process(fwd) && !(chain_id >= 0 && pin_own_chain(fwd)))
         {
             if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
@@ -3039,9 +3547,14 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         }
     }
 
+    /* its pin, read above, keeps it from the chains of others: a controller that names such a chain adds it own */
+    if (chain_id >= 0 && c && c->w && beside_other_chains(c->w, fwd))
+        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     if (chain_id >= 0 && c && c->w)
         w = c->w;
-    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd, chain_id)) != NULL)
+    else if (c && c->client[0] && (w = rack_worker(c, fmt, fwd)) != NULL)
+        ;   /* a rack with ports=member runs its segments in one worker where it can */
+    else if (chain_id >= 0 && pack && (w = pack_worker(fmt, fwd, seg ? seg->wire : chain_id)) != NULL)
         ;   /* a rack's new chain auto placed joins a packed worker that admits it, as one more client (section 2.1) */
     else if (chain_id >= 0)
     {
@@ -3050,7 +3563,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         /* the chain's first member starts its worker: a pool's, so its world is the whole search path until it has
          * members (narrow_world), and the next members are found in it without a start. A rack's segment is named as
          * a plan's is, chain:<rack>.<k>. A packed one is pack:<k>, k its own number, and takes the chains of other
-         * racks too */
+         * racks too; one started for a plugin that may share with its own chain alone is never that */
         if (seg)
             chain_word(seg, word, sizeof(word));
         else
@@ -3059,7 +3572,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         w = worker_new(chain_start_row(fmt), place);
         if (!w)
             return sup_resp(ERR_MEMORY_ALLOCATION);
-        if (pack && pack_alone_uri(fwd) == 0)
+        if (pack && !pack_alone_uri(fwd) && !pin_isolated(fwd))
             snprintf(w->place, sizeof(w->place), PHD_PLACE_PACK_PREFIX "%d", w->k);
         w->pool = 1;
         is_new = 1;
@@ -3123,13 +3636,34 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
             code = OMX_REPLY_PLUGIN_HOSTD_VERB_DROPPED_RESP;
         }
     }
+    /* a member with ports of its own on its chain's client, the first too: a worker that refuses either line cannot run it
+     * so, and there is no other way to give it those ports: the caller adds it own */
+    if (rc == RPC_OK && !reply && c && c->client[0])
+    {
+        int refused = 0;
+
+        rc = member_expect(w, c, id, &refused);
+        if (rc != RPC_OK)
+        {
+            event(PHD_EVENT_VERB_DROPPED_FMT, id, OMX_VERB_CHAIN_PORTS);
+            code = OMX_REPLY_PLUGIN_HOSTD_VERB_DROPPED_RESP;
+        }
+        else if (refused < 0)
+        {
+            g_chain_refusal = refused;
+            if (w->ninst == 0)
+                worker_retire(w);
+            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+        }
+        expected = 1;
+    }
     /* a member after a chain's first joins the walk at its add, in the head's client, with no client of its own
      * (chain_expect): a worker that refuses the verb takes the add and the order line instead, from then on */
-    if (rc == RPC_OK && !reply && c && c->n && c->w == w && !w->no_chain_expect)
+    else if (rc == RPC_OK && !reply && c && c->n && c->w == w && !w->no_chain_expect)
     {
         char expect[64];
 
-        snprintf(expect, sizeof(expect), OMX_VERB_CHAIN_EXPECT " %d %d", id, chain_id);
+        snprintf(expect, sizeof(expect), OMX_VERB_CHAIN_EXPECT " %d %d", id, c->wire);
         rc = proc_rpc(&g_conf, w->pid, w->fd, expect, &reply);
         if (rc == RPC_OK)
         {
@@ -3145,9 +3679,8 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         }
     }
     add_line_of(format, fwd, id, client, line, sizeof(line));
-    /* the add instantiates the plugin: it waits add_timeout_ms, not every other command's rpc_timeout_ms (#392) */
     if (rc == RPC_OK && !reply)
-        rc = proc_rpc_within(w->pid, w->fd, line, add_limit_ms(), &reply);
+        rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
     if (rc != RPC_OK)
     {
         /* the worker went with `add` or its pin_expect on the wire: the instance is the suspect, and the event names
@@ -3173,6 +3706,8 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     {
         g_chain_refusal = ERR_INVALID_OPERATION;
         free(reply);
+        if (w->ninst == 0)
+            worker_retire(w);
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     }
     if (resp_code(reply) < 0)
@@ -3215,7 +3750,7 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
                 proc_term(w->pid);
                 on_death(w, -1);
             }
-            return sup_resp(loaded);
+            return sup_resp_why(loaded, pins_why(fwd, loaded));
         }
     }
     if (g_conf.require_pins && !layout && format->layout_check)
@@ -3306,7 +3841,7 @@ static void chain_free(chain_t *c)
 /* a member that is gone leaves the order; a chain with no member left is forgotten */
 static void chain_leave(instance_t *i)
 {
-    chain_t *c = i->chain;
+    chain_t *c = (OMXC_PRE(i != NULL), i->chain);
     int n, kept = 0;
 
     if (!c)
@@ -3318,6 +3853,7 @@ static void chain_leave(instance_t *i)
     c->n = kept;
     if (!c->n)
         chain_free(c);
+    OMXC_POST(!i->chain);
 }
 
 /* a chain's worker that is up and runs chains is told the order it holds now */
@@ -3749,13 +4285,33 @@ char *sup_remove_all(void)
     return sup_resp(SUCCESS);
 }
 
+/**
+ * @brief The connect and disconnect verbs; supervisor.h says more. A port of a rack with ports=member is taken by its name
+ * in the graph or by its instance's own client, wherever the instance runs, and the ledger keeps the second.
+ *
+ * PRE: verb, line, port_a and port_b are not NULL.
+ * POST: the worker's reply, malloc'd, or a refusal; a connection made is in the ledger of both its instances.
+ */
 char *sup_connect(const char *verb, const char *line, const char *port_a, const char *port_b)
 {
-    instance_t *a = by_client(port_a), *b = by_client(port_b);
+    const char *own_a, *own_b;
+    instance_t *a = (OMXC_PRE(verb && line && port_a && port_b), port_owner(port_a, &own_a)), *b = port_owner(port_b, &own_b);
     worker_t *w = NULL;
-    char *reply = NULL, ledger[512];
+    char *reply = NULL, ledger[LINK_LINE_SIZE], now_a[LINK_LINE_SIZE], now_b[LINK_LINE_SIZE], now[LINK_LINE_SIZE];
     int rc, n;
 
+    port_now(port_a, now_a, sizeof(now_a));
+    port_now(port_b, now_b, sizeof(now_b));
+    /* a link the ledger has no room for is not made: a restart would lose it. No name JACK takes is that long */
+    if (link_line(EFFECT_CONNECT, own_a, own_b, ledger, sizeof(ledger)) != 0)
+        return sup_resp(ERR_INVALID_OPERATION);
+    /* a port that goes by another name now: the line is written again with it, every other line goes as it came */
+    if (strcmp(now_a, port_a) || strcmp(now_b, port_b))
+    {
+        if (link_line(verb, now_a, now_b, now, sizeof(now)) != 0)
+            return sup_resp(ERR_INVALID_OPERATION);
+        line = now;
+    }
     if (a && a->w && a->w->state == W_UP)
         w = a->w;
     else if (b && b->w && b->w->state == W_UP)
@@ -3774,7 +4330,6 @@ char *sup_connect(const char *verb, const char *line, const char *port_a, const 
     }
     if (resp_code(reply) >= 0)
     {
-        snprintf(ledger, sizeof(ledger), EFFECT_CONNECT, port_a, port_b);
         if (verb_is(verb, EFFECT_CONNECT))
         {
             /* connected, and the books cannot say so, so a restart would lose it: the controller hears */
@@ -3792,6 +4347,7 @@ char *sup_connect(const char *verb, const char *line, const char *port_a, const 
                 conn_del(b, ledger);
         }
     }
+    OMXC_POST(reply != NULL);
     return reply;
 }
 
@@ -4287,7 +4843,7 @@ char *sup_pin_accept(const char *uri)
     rc = pins_accept(format_at(fmt), fwd, search_of(fmt));
     if (rc == SUCCESS)
         rc = bypassed_promote(fwd);
-    reply = sup_resp(rc);
+    reply = rc == SUCCESS ? sup_resp(rc) : sup_resp_why(rc, pins_why(fwd, rc));
     OMXC_POST(reply == NULL || resp_code(reply) == rc);
     return reply;
 }
@@ -4332,6 +4888,25 @@ void sup_pins_poll(void)
     /* a reload reads the store back: not while a write of it waits, or it would read the older one; the next tick looks */
     if (g_conf.require_pins && !writer_busy() && pins_changed())
         free(sup_pin_reload());
+}
+
+/** the store looked at again when a check the daemon asked for has ended, as before an add, so that the insert that waits
+ * for it goes live. Nothing is read, and no file is asked for, on any other tick (the owner's ruling of 2026-12-03).
+ * PRE: none is being promoted.
+ * POST: the same; a look that had to wait for a write of the pins stays due. */
+void sup_check_ended(void)
+{
+    static int due;
+
+    OMXC_PRE(!g_promoting);
+    if (qualify_answer_landed())
+        due = 1;
+    if (due && !writer_busy())
+    {
+        due = 0;
+        sup_pins_poll();
+    }
+    OMXC_POST(!g_promoting);
 }
 
 char *sup_policy_set(const char *format, const char *place)
@@ -4430,13 +5005,37 @@ char *sup_worker_env(const char *format, const char *cpus, const char *nice)
 
 /* ---------------------------------------------------------------- chains */
 
-/* an instance leaves the worker it is in, which is told to remove it once its state is saved; the worker is retired
- * when it holds no one else. The instance is in no worker after it */
-static void evict(instance_t *i)
+/**
+ * @brief An instance out of the process that runs it; the daemon's books keep it where it was.
+ *
+ * PRE: w is up; id is an instance's number, 0 to MAX_INSTANCE - 1.
+ * POST: the worker answered the remove and is up, or it died on it, its death handled (w may be gone); 1 or 0 for that.
+ */
+static int worker_removes(worker_t *w, int id)
 {
-    worker_t *w = i->w;
     char line[32], *reply = NULL;
     int rc;
+
+    OMXC_PRE(w != NULL && w->state == W_UP && id >= 0 && id < MAX_INSTANCE);
+    snprintf(line, sizeof(line), EFFECT_REMOVE, id);
+    rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+    free(reply);
+    if (rc != RPC_OK)
+        on_death(w, -1);
+    OMXC_POST(rc != RPC_OK || w->state == W_UP);
+    return rc == RPC_OK;
+}
+
+/**
+ * @brief An instance leaves the worker it is in, which is told to remove it once its state is saved; the worker is
+ * retired when it holds no one else.
+ *
+ * PRE: i is not NULL.
+ * POST: i is in no worker.
+ */
+static void evict(instance_t *i)
+{
+    worker_t *w = (OMXC_PRE(i != NULL), i->w);
 
     /* a bypassed insert is in no worker */
     if (!w)
@@ -4447,17 +5046,14 @@ static void evict(instance_t *i)
     w = i->w;
     if (w->state == W_UP)
     {
-        snprintf(line, sizeof(line), EFFECT_REMOVE, i->id);
-        rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
-        if (rc != RPC_OK)
-            on_death(w, -1);
-        free(reply);
+        worker_removes(w, i->id);
         w = i->w;
     }
     relay_instance_gone(i->id);
     worker_detach(w, i);
     if (w->ninst == 0)
         worker_retire(w);
+    OMXC_POST(i->w == NULL);
 }
 
 /* an instance into a fresh worker of its own, started now */
@@ -4569,13 +5165,19 @@ static int chain_form(chain_t *c)
     return 0;
 }
 
-/* whether a chain declared again takes its new order (c->ids) in the worker that runs it now: that worker is up, no
- * rejoin is pending, and every member that joins it is in a worker that is up, to save its state, and is of a format
- * whose world the running worker need not be started again for */
+/**
+ * @brief Whether a chain declared again takes its new order (c->ids) in the worker that runs it now: that worker is up, no
+ * rejoin is pending, and every member that joins it is in a worker that is up, to save its state, is of a format whose
+ * world the running worker need not be started again for, and may run beside the other chains that worker runs.
+ *
+ * PRE: c is not NULL and every id of it is an instance.
+ * POST: 0 or 1; 1 only with c->w up. Nothing is changed.
+ */
 static int chain_in_place(const chain_t *c)
 {
     int k;
 
+    OMXC_PRE(c != NULL);
     if (!c->w || c->w->state != W_UP || c->rejoin)
         return 0;
     /* the running worker's CLAP thread pool is fixed at its start: members that change it need a worker of their own */
@@ -4587,9 +5189,10 @@ static int chain_in_place(const chain_t *c)
 
         if (i->w == c->w || meta_of(i->id)->quarantined)
             continue;
-        if (!i->w || i->w->state != W_UP || format_at(i->fmt)->narrow_world)
+        if (!i->w || i->w->state != W_UP || format_at(i->fmt)->narrow_world || beside_other_chains(c->w, i->uri))
             return 0;
     }
+    OMXC_POST(c->w->state == W_UP);
     return 1;
 }
 
@@ -4620,29 +5223,57 @@ static void chain_reorder(const chain_t *c)
 }
 
 /**
- * @brief A chain's new order in the worker that runs it: each member that joins leaves its worker and is replayed into
- * this one (its add, then the order, then its state alone, its ledger and its connections); no other member is
- * restarted.
+ * @brief The members of a chain that joins another one in the same worker, out of the chain the worker runs them in: it
+ * takes no line that names a member of another chain. Their state is saved, then each is removed there, the last first,
+ * so none behind it is given a client of its own on the way. The daemon's books keep them in w, for the replay.
  *
- * PRE: chain_in_place(c): the chain's worker is up.
- * POST: 0 when the worker was given the order and the members that join, its instances of other chains as they were, or
- *       died on them, its death handled; -1 when memory ran out, nothing moved and c->rejoin set.
+ * PRE: c's worker is up; out holds n of its instances, at least one, in their chain's order.
+ * POST: 1 when that worker is up and runs none of them; 0 when it died, its death handled.
  */
-static int chain_update(chain_t *c)
+static int chain_let_go(const chain_t *c, instance_t **out, int n)
 {
     worker_t *w = c->w;
-    instance_t **join = (chain_forming(c), malloc(c->n * sizeof(instance_t *)));
-    char msg[PATH_MAX + 16], dir[PATH_MAX];
-    int k, nj = 0, rc;
+    int k = n, up;
 
-    OMXC_PRE(w != NULL && w->state == W_UP);
-    /* the memory comes first: nothing has moved */
-    if (!join || worker_reserve(w, w->ninst + c->n) != 0)
+    OMXC_PRE(w != NULL && w->state == W_UP && out != NULL && n > 0);
+    checkpoint(w);
+    /* a worker freed by its death is no chain's any more, so c is asked first */
+    for (up = c->w == w && w->state == W_UP; up && k > 0; k--)
     {
-        free(join);
+        up = worker_removes(w, out[k - 1]->id);
+        relay_instance_gone(out[k - 1]->id);
+    }
+    OMXC_POST(!up || k == 0);
+    return up;
+}
+
+/**
+ * @brief A chain's new order in the worker that runs it: each member that joins leaves its worker, or the chain it was in
+ * there, and is replayed into this one (its add, then the order, then its state alone, its ledger and its connections);
+ * no other member is restarted.
+ *
+ * PRE: chain_in_place(c): the chain's worker is up. join has room for c's members and holds the nj of them that this
+ *      worker runs in another chain, in its order.
+ * POST: 0 when the worker was given the order and the members that join, its instances of other chains as they were, or
+ *       died on them, its death handled; -1 when memory ran out, no member moved and c->rejoin set.
+ */
+static int chain_update(chain_t *c, instance_t **join, int nj)
+{
+    worker_t *w = c->w;
+    char msg[PATH_MAX + 16], dir[PATH_MAX];
+    int k, rc;
+
+    OMXC_PRE(w != NULL && w->state == W_UP && join != NULL && nj >= 0 && nj <= c->n);
+    chain_forming(c);
+    /* the memory comes first: nothing has moved */
+    if (worker_reserve(w, w->ninst + c->n) != 0)
+    {
         c->rejoin = 1;
         return -1;
     }
+    /* died on it: all are gathered in a worker of their own, as when it had not been up */
+    if (nj && !chain_let_go(c, join, nj))
+        return chain_form(c);
     for (k = 0; k < c->n; k++)
     {
         instance_t *i = g_inst[c->ids[k]];
@@ -4704,17 +5335,29 @@ static int chain_update(chain_t *c)
         chain_formed(w);
 out:
     OMXC_POST(nj <= c->n);
-    free(join);
     return 0;
 }
 
-/* a plugin that may not share a worker: the rule of a pool, while require_pins is on; a chain's worker sees the union of
- * its members' worlds, so what a format pins in a world of its own holds there and is judged by chain_world_found */
+/**
+ * @brief Whether an instance may be in no chain: under first-use, one with no verdict that lets it share. A chain's worker
+ * sees the union of its members' worlds, so the pin of a format that pins in a world of its own holds there, is judged by
+ * chain_world_found and needs no verdict: only an isolated one keeps it alone (#176). A plugin whose pin grants the CLAP
+ * thread pool may share a chain: its worker then has the pool (#355). So may one that is isolated for real-time faults only
+ * (pin_own_chain); one that crashed in its chain is still a member of it, in a worker of its own while it is quarantined.
+ *
+ * PRE: i is an instance of the table.
+ * POST: 0 or 1; 0 while require_pins is off. Nothing is changed.
+ */
 static int must_run_own(const instance_t *i)
 {
-    /* a plugin whose pin grants the CLAP thread pool may share a chain: the chain's worker then has the pool (#355) */
-    return g_conf.require_pins && !format_at(i->fmt)->pinned_own_only && conf_pins_first_use(&g_conf) &&
-           !pins_in_process(i->uri);
+    const char *verdict = (OMXC_PRE(i != NULL), pins_verdict(i->uri));
+    int own;
+
+    own = g_conf.require_pins && conf_pins_first_use(&g_conf) && !pins_in_process(i->uri) &&
+          (!format_at(i->fmt)->pinned_own_only || (verdict && !strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))) &&
+          !(i->chain ? pins_own_chain(i->uri) : pin_own_chain(i->uri));
+    OMXC_POST(!own || g_conf.require_pins);
+    return own;
 }
 
 /* whether a world holding the m uris of the row can be built for one worker, or none needs building */
@@ -4761,56 +5404,84 @@ static int chain_world_found(const int *ids, int n)
     return found;
 }
 
-char *sup_chain(int id, const int *ids, int n)
+/**
+ * @brief Whether the instances can be one chain, of members that are in no chain, in c (NULL for a new one) or in from
+ * (the chain that joins c, NULL for none); nothing moves.
+ *
+ * PRE: ids holds n ids, n at least PHD_CHAIN_MEMBERS_MIN.
+ * POST: SUCCESS, or the code the chain verb refuses them with.
+ */
+static int chain_takes(const int *ids, int n, const chain_t *c, const chain_t *from)
 {
-    chain_t *c = (id >= 0 && id < MAX_INSTANCE) ? g_chain[id] : NULL;
-    int *new_ids, k, m, found, rc;
+    int k, m, found;
 
-    if (id < 0 || id >= MAX_INSTANCE || n < PHD_CHAIN_MEMBERS_MIN)
-        return sup_resp(ERR_INVALID_OPERATION);
+    OMXC_PRE(ids != NULL && n >= PHD_CHAIN_MEMBERS_MIN);
     for (k = 0; k < n; k++)
     {
         instance_t *i = (ids[k] >= 0 && ids[k] < MAX_INSTANCE) ? g_inst[ids[k]] : NULL;
 
         if (!i)
-            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_UNKNOWN_INSTANCE_RESP);
+            return OMX_REPLY_PLUGIN_HOSTD_CHAIN_UNKNOWN_INSTANCE_RESP;
         for (m = 0; m < k; m++)
             if (ids[m] == ids[k])
-                return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_DUPLICATE_RESP);
-        if (i->chain && i->chain != c)
-            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP);
+                return OMX_REPLY_PLUGIN_HOSTD_CHAIN_DUPLICATE_RESP;
+        if (i->chain && i->chain != c && i->chain != from)
+            return OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP;
+        /* a member of a rack with ports=member goes where its rack puts it, one that runs own now too */
+        if (in_rack_ports(i->id) && !(c && c->client[0] && c->id == g_rack_of[i->id] - 1))
+            return OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP;
         if (!chain_rows_together(i->fmt, g_inst[ids[0]]->fmt))
-            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_MIXED_FORMAT_RESP);
+            return OMX_REPLY_PLUGIN_HOSTD_CHAIN_MIXED_FORMAT_RESP;
         if (must_run_own(i))
-            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+            return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
     }
     found = chain_world_found(ids, n);
     if (found < 0)
-        return sup_resp(ERR_MEMORY_ALLOCATION);
+        return ERR_MEMORY_ALLOCATION;
     if (!found)
-        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
-    /* the memory comes first: nothing has moved */
-    new_ids = malloc(n * sizeof(int));
-    if (!new_ids)
-        return sup_resp(ERR_MEMORY_ALLOCATION);
-    if (!c)
+        return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    OMXC_POST(k == n);
+    return SUCCESS;
+}
+
+/**
+ * @brief The members of a chain and their order, new: a member left out goes back to a worker of its own, one that is new
+ * joins the chain's worker, from (NULL for none) is forgotten with its members in c.
+ *
+ * PRE: c is a chain of the tables; chain_takes(ids, n, c, from); rack is the rack whose chains are numbered again in its
+ *      order before anything starts, -1 for a chain that keeps its number.
+ * POST: SUCCESS; ERR_MEMORY_ALLOCATION with nothing moved, or with the chain the tick's to form again; or
+ *       placement-invalid when the worker refused the chain, which then ended. c may be gone after it.
+ */
+static int chain_declare(chain_t *c, chain_t *from, const int *ids, int n, int rack)
+{
+    int *held, k, m, id, rc, nj = 0;
+    instance_t **join;
+
+    OMXC_PRE(c != NULL && c != from && ids != NULL && n >= PHD_CHAIN_MEMBERS_MIN);
+    /* the memory comes first: nothing has moved. The copy too: ids may be c's own */
+    held = malloc(n * sizeof(int));
+    join = malloc(n * sizeof(instance_t *));
+    if (!held || !join)
     {
-        c = calloc(1, sizeof(chain_t));
-        if (!c)
-        {
-            free(new_ids);
-            return sup_resp(ERR_MEMORY_ALLOCATION);
-        }
-        c->id = id;
-        chain_slot(id, c);
-        g_nchains++;
+        free(held);
+        free(join);
+        return ERR_MEMORY_ALLOCATION;
     }
+    memcpy(held, ids, n * sizeof(int));
+    id = c->id;
+    /* the ones that join and are in c's worker already, before from is forgotten: the worker runs them as another chain */
+    for (k = 0; c->w && k < n; k++)
+        if (g_inst[held[k]]->w == c->w && g_inst[held[k]]->chain != c)
+            join[nj++] = g_inst[held[k]];
+    if (from)
+        chain_free(from);
     /* a member the new order leaves out goes back to a worker of its own */
     for (k = 0; k < c->n; k++)
     {
         instance_t *i = g_inst[c->ids[k]];
 
-        for (m = 0; m < n && ids[m] != c->ids[k]; m++)
+        for (m = 0; m < n && held[m] != c->ids[k]; m++)
             ;
         if (m < n || !i)
             continue;
@@ -4819,20 +5490,55 @@ char *sup_chain(int id, const int *ids, int n)
             to_own(i);
     }
     free(c->ids);
-    c->ids = new_ids;
-    memcpy(c->ids, ids, n * sizeof(int));
+    c->ids = held;
     c->n = n;
     for (k = 0; k < n; k++)
-        g_inst[ids[k]]->chain = c;
+        g_inst[held[k]]->chain = c;
+    if (rack >= 0)
+        rack_order(rack);
     /* a chain with no memory to form yet is the tick's to try again */
-    rc = (chain_in_place(c) ? chain_update(c) : chain_form(c)) == 0 ? SUCCESS : ERR_MEMORY_ALLOCATION;
+    rc = (chain_in_place(c) ? chain_update(c, join, nj) : chain_form(c)) == 0 ? SUCCESS : ERR_MEMORY_ALLOCATION;
+    free(join);
     /* the worker may have died forming it, and the chain have gone with its members */
-    c = g_chain[id];
-    if (c && c->refused)
+    if ((g_chain[id] == c || rack_segment_listed(c)) && c->refused)
     {
         chain_refused(c);
-        return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+        rc = OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
     }
+    OMXC_POST(rc <= SUCCESS);
+    return rc;
+}
+
+/**
+ * @brief The chain verb; supervisor.h says more.
+ *
+ * PRE: ids holds n ids.
+ * POST: a malloc'd reply, or NULL when memory ran out; a refused chain leaves the chain of that number as it was.
+ */
+char *sup_chain(int id, const int *ids, int n)
+{
+    chain_t *c = (id >= 0 && id < MAX_INSTANCE) ? g_chain[id] : NULL;
+    int rc;
+
+    OMXC_PRE(ids != NULL);
+    if (id < 0 || id >= MAX_INSTANCE || n < PHD_CHAIN_MEMBERS_MIN || rack_ports(id))
+        return sup_resp(ERR_INVALID_OPERATION);
+    if ((rc = chain_takes(ids, n, c, NULL)) != SUCCESS)
+        return sup_resp(rc);
+    if (!c)
+    {
+        c = calloc(1, sizeof(chain_t));
+        if (!c)
+            return sup_resp(ERR_MEMORY_ALLOCATION);
+        c->id = c->wire = id;
+        chain_slot(id, c);
+        g_nchains++;
+    }
+    rc = chain_declare(c, NULL, ids, n, -1);
+    /* no memory for its members: the chain made for them is forgotten */
+    if (rc == ERR_MEMORY_ALLOCATION && g_chain[id] && !g_chain[id]->n)
+        chain_free(g_chain[id]);
+    OMXC_POST(!g_chain[id] || g_chain[id]->n > 0);
     return sup_resp(rc);
 }
 
@@ -4868,13 +5574,23 @@ static void chain_refused(chain_t *c)
     chain_end(c);
 }
 
+/**
+ * @brief The chain_clear verb; supervisor.h says more.
+ *
+ * PRE: none.
+ * POST: a malloc'd reply, or NULL when memory ran out; on resp 0 no chain has the number.
+ */
 char *sup_chain_clear(int id)
 {
     chain_t *c = (id >= 0 && id < MAX_INSTANCE) ? g_chain[id] : NULL;
 
+    /* the chain of a rack with ports=member is the rack's: its members are placed one by one */
+    if (rack_ports(id))
+        return sup_resp(ERR_INVALID_OPERATION);
     if (!c)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_NO_SUCH_CHAIN_RESP);
     chain_end(c);
+    OMXC_POST(!g_chain[id]);
     return sup_resp(SUCCESS);
 }
 
@@ -4944,36 +5660,115 @@ static const planner_history_t *plan_history(const char *uri, int quarantined, p
     return any ? h : NULL;
 }
 
-/* what a pin's verdict is to the planner */
+/**
+ * @brief What a pin's verdict is to the planner. A grant of the CLAP thread pool keeps no plugin alone: its segment's
+ * worker has the pool (#355).
+ *
+ * PRE: uri is not NULL.
+ * POST: a PLANNER_PIN_*; PLANNER_PIN_OWN_CHAIN only where pin_own_chain says so. Nothing is changed.
+ */
 static int plan_pin(const char *uri)
 {
-    const char *verdict = pins_verdict(uri);
+    const char *verdict = (OMXC_PRE(uri != NULL), pins_verdict(uri));
+    int pin;
 
     if (!verdict)
-        return PLANNER_PIN_NONE;
-    /* a grant of the CLAP thread pool keeps no plugin alone: its segment's worker has the pool (#355) */
-    if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))
-        return PLANNER_PIN_IN_PROCESS;
-    if (!strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))
-        return PLANNER_PIN_ISOLATED;
-    if (!strcmp(verdict, PHD_PIN_VERDICT_REFUSED))
-        return PLANNER_PIN_REFUSED;
-    return PLANNER_PIN_NO_VERDICT;
+        pin = PLANNER_PIN_NONE;
+    else if (!strcmp(verdict, PHD_PIN_VERDICT_IN_PROCESS))
+        pin = PLANNER_PIN_IN_PROCESS;
+    else if (!strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))
+        pin = pin_own_chain(uri) ? PLANNER_PIN_OWN_CHAIN : PLANNER_PIN_ISOLATED;
+    else if (!strcmp(verdict, PHD_PIN_VERDICT_REFUSED))
+        pin = PLANNER_PIN_REFUSED;
+    else
+        pin = PLANNER_PIN_NO_VERDICT;
+    OMXC_POST(verdict || pin == PLANNER_PIN_NONE);
+    return pin;
 }
 
-/* the qualification store while one plan, one placement or one estimate reads its figures (qualcost_store, which keeps it
- * open between them): the one place the daemon reads what a plugin costs. NULL outside a read, and when the store cannot be
- * opened, which is no figure for any plugin. */
-static pqdb *g_qual;
+/**
+ * @brief The rate the planner reads its figures at: the running server's, through the daemon's own client
+ * (docs/planner.md 7(e)); the settings' group_rate when there is no server to read it from.
+ *
+ * PRE: none.
+ * POST: the server's rate while the observer is open, else group_rate; nothing is written.
+ */
+static int plan_rate(void)
+{
+    int rate = observe_rate();
 
-/* the cost the planner reads for a plugin: its record's at group_rate and group_quantum, PLANNER_COST_UNKNOWN for none */
+    if (rate <= 0)
+        rate = g_conf.group_rate;
+    OMXC_POST(!(observe_rate() > 0) || rate > 0);
+    return rate;
+}
+
+/**
+ * @brief The quantum the planner reads its figures at, as plan_rate reads the rate; group_quantum with no server.
+ *
+ * PRE: none.
+ * POST: the server's quantum while the observer is open, else group_quantum; nothing is written.
+ */
+static int plan_quantum(void)
+{
+    int quantum = observe_quantum();
+
+    if (quantum <= 0)
+        quantum = g_conf.group_quantum;
+    OMXC_POST(!observe_open() || quantum > 0);
+    return quantum;
+}
+
+/**
+ * @brief The deadline: PHD_DEADLINE_MAX_PERCENT of the period, a declaration and never a setting.
+ *
+ * PRE: none.
+ * POST: a fraction of one core, above 0 and at most 1; nothing is written.
+ */
+static double plan_deadline(void)
+{
+    double deadline = PHD_DEADLINE_MAX_PERCENT / 100.0;
+
+    OMXC_POST(deadline > 0 && deadline <= 1);
+    return deadline;
+}
+
+/**
+ * @brief The cost the planner reads for a plugin: its record's 95th percentile at the planner's rate and quantum.
+ *
+ * PRE: uri is not NULL; the store is open (g_qual), or there is none.
+ * POST: a fraction of one core, 0 or more, or PLANNER_COST_UNKNOWN for none; nothing is written.
+ */
 static double plan_cost(const char *uri)
 {
-    double cost = g_conf.group_rate > 0 && g_conf.group_quantum > 0
-                      ? qualcost_read(g_qual, record_id(uri), g_conf.group_rate, g_conf.group_quantum)
-                      : PLANNER_COST_UNKNOWN;
+    int rate = plan_rate(), quantum = plan_quantum();
+    double cost;
 
-    return cost < 0 ? PLANNER_COST_UNKNOWN : cost;
+    OMXC_PRE(uri != NULL);
+    cost = rate > 0 && quantum > 0 ? qualcost_read(g_qual, record_id(uri), rate, quantum) : PLANNER_COST_UNKNOWN;
+    if (cost < 0)
+        cost = PLANNER_COST_UNKNOWN;
+    OMXC_POST(cost >= 0 || cost == PLANNER_COST_UNKNOWN);
+    return cost;
+}
+
+/**
+ * @brief The median the planner reads for a plugin: its record's block median at the planner's rate and quantum.
+ *
+ * PRE: uri is not NULL; the store is open (g_qual), or there is none.
+ * POST: a fraction of one core as plan_cost counts it, 0 or more, or PLANNER_COST_UNKNOWN for none; nothing is written.
+ */
+static double plan_median(const char *uri)
+{
+    int rate = plan_rate(), quantum = plan_quantum();
+    double median;
+
+    OMXC_PRE(uri != NULL);
+    median = rate > 0 && quantum > 0 ? qualcost_median(g_qual, record_id(uri), rate, quantum) : PLANNER_COST_UNKNOWN;
+    if (median < 0)
+        median = PLANNER_COST_UNKNOWN;
+    OMXC_POST(median >= 0 || median == PLANNER_COST_UNKNOWN);
+    return median;
 }
 
 /* the class of the planner of a row: the worker program that runs chains in one client, else the row alone */
@@ -4985,20 +5780,61 @@ static const char *plan_class(int fmt)
     return f->native_chain && bin ? bin : f->name;
 }
 
-/* what the planner is told of an instance: its worker program's class, its pin, whether a world can be built for it,
- * its cost and its history */
+/**
+ * @brief What the planner is told of an instance: its worker program's class and chain_members, its pin, whether a world
+ * can be built for it, its cost, its median, its history and the edge before it.
+ *
+ * PRE: i, m and h are not NULL; the store is open (g_qual), or there is none.
+ * POST: *m is written whole, with a klass; its history is h or NULL. Nothing else is changed.
+ */
 static void plan_member(const instance_t *i, planner_member_t *m, planner_history_t *h)
 {
+    OMXC_PRE(i != NULL && m != NULL && h != NULL);
     memset(m, 0, sizeof(*m));
     m->id = i->id;
     m->klass = plan_class(i->fmt);
     m->pin = plan_pin(i->uri);
     m->world_ok = chain_world_found(&m->id, 1);
     m->cost = plan_cost(i->uri);
+    m->median = plan_median(i->uri);
+    m->chain_members = chain_capacity(i->fmt);
     m->history = plan_history(i->uri, meta_of(i->id)->quarantined, h);
     /* the edge before it, from its descriptor: a source takes no output of the member before it; none known yet is a
      * member in series, the plan of before the edge was read */
     m->sibling = descriptors_source(i->uri) == 1;
+    OMXC_POST(m->klass != NULL && (m->history == NULL || m->history == h));
+}
+
+/**
+ * @brief The figure of n instances run in series, and of one more member after them (planner_figure, docs/planner.md 7(e)).
+ *
+ * PRE: list holds n instances; add is the member after them, NULL for none; the store is open (g_qual), or there is none.
+ * POST: a fraction of one core, 0 or more, or PLANNER_COST_UNKNOWN for no member at all or no memory; nothing is written.
+ */
+static double members_figure(instance_t *const *list, int n, const planner_member_t *add)
+{
+    int total = n + (add != NULL), k;
+    planner_member_t *m;
+    planner_history_t *h;
+    double figure = PLANNER_COST_UNKNOWN;
+
+    OMXC_PRE(n >= 0 && (list != NULL || n == 0));
+    if (!total)
+        return figure;
+    m = calloc(total, sizeof(*m));
+    h = calloc(total, sizeof(*h));
+    if (m && h)
+    {
+        for (k = 0; k < n; k++)
+            plan_member(list[k], &m[k], &h[k]);
+        if (add)
+            m[n] = *add;
+        figure = planner_figure(m, total);
+    }
+    free(m);
+    free(h);
+    OMXC_POST(figure >= 0 || figure == PLANNER_COST_UNKNOWN);
+    return figure;
 }
 
 /* the refusal chain would give the members of a segment of two or more, apart from the ones of the numbers: 0 for none */
@@ -5157,14 +5993,21 @@ static int plan_diff_log(int id, const char *why, const char *planned, const cha
     return line && differ;
 }
 
-/* the plan p, made over the ids, is applied to the members that are not running (member_running): the running segment
- * of the old plan that did not change is kept, wherever it now stands; an old segment no worker runs is dissolved, and
- * one a worker runs stays as it is; a member that shares with no one and is not running gets a worker of its own; a
- * segment that is new forms in a worker of its own when none of its members is running. A running member is never
- * moved. p->seg holds the segments of two or more that run, in plan order, then the old ones kept as they run. */
+/**
+ * @brief The plan p, made over the ids, is applied to the members that are not running (member_running): the running
+ * segment of the old plan that did not change is kept, wherever it now stands; an old segment no worker runs is
+ * dissolved, and one a worker runs stays as it is; a member that shares with no one and is not running gets a worker of
+ * its own; a segment that is new forms in a worker of its own when none of its members is running. A running member is
+ * never moved.
+ *
+ * PRE: p is a new plan with no segment; pp is what the planner made of the ids; old is NULL for a first plan.
+ * POST: 0, and p->seg holds the segments of two or more that run, in plan order, then the old ones kept as they run; -1
+ *       for no memory, and then nothing moved.
+ */
 static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const int *ids)
 {
-    chain_t **at = calloc(pp->nseg, sizeof(chain_t *)), **was = NULL, **fresh = calloc(pp->nseg, sizeof(chain_t *));
+    chain_t **at = (OMXC_PRE(p != NULL && pp != NULL && ids != NULL && p->nseg == 0), calloc(pp->nseg, sizeof(chain_t *))),
+            **was = NULL, **fresh = calloc(pp->nseg, sizeof(chain_t *));
     char *kept = NULL, *formed = calloc(pp->nseg, 1);
     chain_t **held = NULL;
     int k, j, first, nwas = old ? old->nseg : 0, nheld = 0;
@@ -5188,7 +6031,7 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
             fresh[k] = c;
             if (c)
             {
-                c->id = p->id;
+                c->id = c->wire = p->id;
                 c->planned = 1;
                 c->seg = k;
                 c->n = pp->seg_len[k];
@@ -5268,6 +6111,7 @@ static int plan_apply(plan_t *old, plan_t *p, const planner_plan_t *pp, const in
             p->seg[p->nseg++] = at[k];
     for (j = 0; j < nheld; j++)
         p->seg[p->nseg++] = held[j];
+    OMXC_POST(p->nseg >= nheld && p->nseg <= pp->nseg + nheld);
     /* a segment that did not change but whose members a death split is gathered again: that is what a plan made again
      * after the regroup timer is for. A member that runs outside it is not gathered: it would move */
     for (k = 0; k < pp->nseg; k++)
@@ -5336,14 +6180,20 @@ static int plan_worker_refused(plan_t *p)
     return code;
 }
 
-/* the planner's settings, the daemon's */
+/**
+ * @brief The planner's settings, the daemon's.
+ *
+ * PRE: s is not NULL.
+ * POST: every setting of *s is written, its deadline plan_deadline's.
+ */
 static void plan_settings(planner_settings_t *s)
 {
+    OMXC_PRE(s != NULL);
     s->require_pins = g_conf.require_pins;
     s->pins_first_use = conf_pins_first_use(&g_conf);
-    s->group_max = g_conf.group_max;
-    s->group_cost_max = g_conf.group_cost_max / 100.0;
+    s->deadline = plan_deadline();
     s->history_unavailable = !history_available();
+    OMXC_POST(s->deadline > 0);
 }
 
 /** the members are planned and the plan is applied to the members that are not running (plan_apply), or only kept while
@@ -5544,6 +6394,7 @@ char *sup_plan(int id, const int *ids, int n)
     char *reply, *cores;
     size_t used = 0, cap = 64;
 
+    OMXC_PRE(ids != NULL || n <= 0);
     if (id < 0 || id >= MAX_INSTANCE || n < PHD_CHAIN_MEMBERS_MIN || n > PLANNER_MEMBERS_MAX)
         return sup_resp(ERR_INVALID_OPERATION);
     for (k = 0; k < n; k++)
@@ -5555,8 +6406,9 @@ char *sup_plan(int id, const int *ids, int n)
         for (j = 0; j < k; j++)
             if (ids[j] == ids[k])
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_DUPLICATE_RESP);
-        /* the member of a chain, or of the plan of another chain, is not this plan's to place */
-        if (i->chain && !(i->chain->planned && i->chain->id == id))
+        /* the member of a chain, of a rack with ports=member, or of the plan of another chain, is not this plan's to
+         * place */
+        if ((i->chain && !(i->chain->planned && i->chain->id == id)) || in_rack_ports(i->id))
             return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP);
     }
     p = plan_run(id, ids, n, PHD_PLAN_WHY_PLAN, &refused);
@@ -5567,6 +6419,7 @@ char *sup_plan(int id, const int *ids, int n)
     if (reply)
         put(&reply, &used, &cap, "resp 0 %s %s", p->segments, cores);
     free(cores);
+    OMXC_POST(g_plan[id] == p);
     return reply;
 }
 
@@ -5998,20 +6851,6 @@ char *sup_estimate(int rate, int quantum, const char *const *uris, int n)
 
 enum { RACK_BY_AUTO, RACK_BY_PERSON, RACK_BY_RACK };
 
-typedef struct RACK_MEMBER_T {
-    int id;                 /* the instance */
-    char request[48];       /* the mode its add or place asked for: auto, own, chain, pool or pool:<name> */
-} rack_member_t;
-
-typedef struct RACK_T {
-    rack_member_t *m;       /* the members, in signal order */
-    int n, cap;
-    char deflt[48];         /* the rack's placement=, auto until rack_set names another */
-} rack_t;
-
-static rack_t *g_rack[MAX_INSTANCE];
-static int g_rack_of[MAX_INSTANCE];     /* the rack of an instance plus one, 0 for none */
-
 /* a placement mode: auto, own, chain, pool or pool:<name> */
 static int mode_valid(const char *mode)
 {
@@ -6044,21 +6883,16 @@ static rack_t *rack_at(int rack, int make)
     return g_rack[rack];
 }
 
-static rack_member_t *rack_member(int id)
-{
-    rack_t *r = id >= 0 && id < MAX_INSTANCE && g_rack_of[id] ? g_rack[g_rack_of[id] - 1] : NULL;
-    int k;
-
-    for (k = 0; r && k < r->n; k++)
-        if (r->m[k].id == id)
-            return &r->m[k];
-    return NULL;
-}
-
-/* the instance leaves its rack: its remove */
+/**
+ * @brief The instance leaves its rack: its remove. With the last member goes the rack's ports=member (rack_set), so that a
+ * rack number used again is an ordinary rack unless its controller says otherwise.
+ *
+ * PRE: id is an instance's number; the instance is in no chain any more. One in no rack is none to forget.
+ * POST: the instance is in no rack; a rack with no member left has no client.
+ */
 static void rack_forget(int id)
 {
-    rack_t *r = id >= 0 && id < MAX_INSTANCE && g_rack_of[id] ? g_rack[g_rack_of[id] - 1] : NULL;
+    rack_t *r = (OMXC_PRE(id >= 0 && id < MAX_INSTANCE), g_rack_of[id]) ? g_rack[g_rack_of[id] - 1] : NULL;
     int k;
 
     if (!r)
@@ -6070,13 +6904,23 @@ static void rack_forget(int id)
             r->n--;
             break;
         }
+    if (!r->n)
+        r->client[0] = '\0';
     g_rack_of[id] = 0;
+    OMXC_POST(!in_rack_ports(id) && (r->n || !r->client[0]));
 }
 
+/**
+ * @brief An instance joins a rack, at its end.
+ *
+ * PRE: id is an instance's number, in no rack; request is not NULL.
+ * POST: 0 with the instance the rack's last member, or -1 when memory ran out, nothing changed.
+ */
 static int rack_join(int rack, int id, const char *request)
 {
     rack_t *r = rack_at(rack, 1);
 
+    OMXC_PRE(id >= 0 && id < MAX_INSTANCE && request != NULL);
     if (!r)
         return -1;
     if (r->n == r->cap)
@@ -6089,9 +6933,12 @@ static int rack_join(int rack, int id, const char *request)
         r->cap = r->cap ? 2 * r->cap : 8;
     }
     r->m[r->n].id = id;
+    r->m[r->n].seg = r->m[r->n].refused = 0;
     snprintf(r->m[r->n].request, sizeof(r->m[r->n].request), "%s", request);
     r->n++;
+    OMXC_INVARIANT(r->n >= 0 && r->n <= r->cap);
     g_rack_of[id] = rack + 1;
+    OMXC_POST(rack_member(id) == &r->m[r->n - 1]);
     return 0;
 }
 
@@ -6166,19 +7013,28 @@ static int rack_plan(int rack, char **segments, char **reasons, char **running)
     return 1;
 }
 
-/* the placement an instance runs in now, as a reply names it: own, chain or pool:<name> (a full pool's sibling is its pool) */
+/**
+ * @brief The placement an instance runs in now, as a reply names it: own, chain or pool:<name> (a full pool's sibling is its
+ * pool). A member with ports of its own that runs apart from its chain (quarantined, split) is said to run own: its
+ * controller names the next segment by it.
+ *
+ * PRE: i and out are not NULL; size > 0.
+ * POST: out holds the word, cut at size.
+ */
 static void placed_of(const instance_t *i, char *out, size_t size)
 {
-    const char *place = i->w ? i->w->place : i->byp_place ? i->byp_place : PHD_PLACE_OWN;
+    const char *place = (OMXC_PRE(i != NULL && out != NULL && size > 0),
+                         i->w ? i->w->place : i->byp_place ? i->byp_place : PHD_PLACE_OWN);
     size_t n = strlen(PHD_PLACE_POOL_PREFIX);
 
-    if (i->chain || !strncmp(place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)))
+    if ((i->chain && (!i->chain->client[0] || worker_runs(i->w, i->chain))) || !strncmp(place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)))
         snprintf(out, size, "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN);
     else if (!strncmp(place, PHD_PLACE_POOL_PREFIX, n))
         snprintf(out, size, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR "%.*s",
                  (int)strcspn(place + n, PHD_POOL_SIBLING_SEPARATOR), place + n);
     else
         snprintf(out, size, "%s", OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+    OMXC_POST(*out != '\0');
 }
 
 /* what the placement of one plugin is decided as */
@@ -6187,6 +7043,10 @@ typedef struct DECISION_T {
     char reasons[320];      /* words of PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS joined by ',' */
     char why[48];           /* a safety conflict: the reason word that requires own; empty for none */
     int invalid;            /* chain asked for with no rack: -501 */
+    /* under auto the rack's chain passes the deadline with the member (docs/planner.md 7(e)): refused, -547, nothing
+     * placed; percent is what the chain would take of the period */
+    int over;
+    double percent;
 } decision_t;
 
 static void reason(decision_t *d, const char *word, const char *value)
@@ -6197,13 +7057,19 @@ static void reason(decision_t *d, const char *word, const char *value)
              value ? PHD_PLACE_REASON_VALUE_SEPARATOR : "", value ? value : "");
 }
 
-/* how many members a chain's worker of the row fmt holds: the number its program says in --capabilities
- * (chain_members=<n>, omx-clap-host's OMX_CLAP_CHAIN_MEMBERS_MAX), read once for each program as installed (its size and
- * time), so an upgrade is read again; 0 when it says none, or the row runs no chain in one client, and then the worker's
- * own refusal is the bound. Pre: fmt is a row. Post: >= 0; no copy of the number is kept in this tree */
 #define CHAIN_CAPABILITY_TIMEOUT_MS 2000
 /* omx-clap-host's word for it, in its --capabilities (omx-clap-core src/main.c); the number is the host's */
 #define CHAIN_CAPABILITY_WORD "chain_members"
+/**
+ * @brief How many members a chain's worker of the row fmt holds: the number its program says in --capabilities
+ * (chain_members=<n>, omx-clap-host's OMX_CLAP_CHAIN_MEMBERS_MAX).
+ *
+ * It is read once for each program as installed (its size and time), so an upgrade is read again.
+ *
+ * PRE: fmt is below FORMATS_MAX; a negative one is no row.
+ * POST: 0 or more; 0 for no row, when the program says none, or the row runs no chain in one client, and then the worker's own
+ *       refusal is the bound. No copy of the number is kept in this tree.
+ */
 static int chain_capacity(int fmt)
 {
     static struct { char bin[PATH_MAX]; time_t mtime; off_t size; long cap; int read; } cache[FORMATS_MAX];
@@ -6212,6 +7078,7 @@ static int chain_capacity(int fmt)
     struct stat st;
     long cap = 0;
 
+    OMXC_PRE(fmt < FORMATS_MAX);
     if (fmt < 0 || fmt >= FORMATS_MAX || !format_at(fmt)->native_chain)
         return 0;
     bin = bin_of(fmt);
@@ -6237,7 +7104,7 @@ static int chain_capacity(int fmt)
         return 0;
     if (cache[fmt].read && !strcmp(cache[fmt].bin, path) && cache[fmt].mtime == st.st_mtime && cache[fmt].size == st.st_size)
         return (int)cache[fmt].cap;
-    if (proc_capability(path, CHAIN_CAPABILITY_WORD, CHAIN_CAPABILITY_TIMEOUT_MS, &cap) != 1 || cap > INT_MAX)
+    if (proc_capability(path, CHAIN_CAPABILITY_WORD, CHAIN_CAPABILITY_TIMEOUT_MS, &cap) != 1 || cap < 0 || cap > INT_MAX)
         cap = 0;
     snprintf(cache[fmt].bin, sizeof(cache[fmt].bin), "%s", path);
     cache[fmt].mtime = st.st_mtime;
@@ -6246,6 +7113,7 @@ static int chain_capacity(int fmt)
     cache[fmt].read = 1;
     if (cap)
         fprintf(stderr, "plugin-hostd: %s holds %ld members a chain (its --capabilities)\n", path, cap);
+    OMXC_POST(cap >= 0 && cap <= INT_MAX);
     return (int)cap;
 }
 
@@ -6272,12 +7140,79 @@ static int rack_tail_full(int rack, int fmt)
     return cap > 0 && tail->n >= cap;
 }
 
-/* a new segment of the rack, after its last, with no member: added by add_in, and freed by the caller when no member
- * joined it. NULL when memory runs out. Post: in g_rsegs, racked, seg one past the tail's (1 after the chain of its
- * number) */
+/**
+ * @brief Whether an instance is a sibling: it takes no signal from its rack (an instrument), so it stands between no two
+ * of its members. One that runs in a chain, as a person may ask, is a member like any other, and so is every member of a
+ * rack with ports=member: it is in the segment its add named, and the links say what it hears.
+ *
+ * PRE: i is an instance of the table.
+ * POST: 0 or 1. The descriptor file of a chained member is not read.
+ */
+static int rack_sibling(const instance_t *i)
+{
+    int sibling;
+
+    OMXC_PRE(i != NULL);
+    sibling = !i->chain && !in_rack_ports(i->id) && descriptors_source(i->uri) == 1;
+    OMXC_POST(!sibling || !i->chain);
+    return sibling;
+}
+
+/**
+ * @brief Whether a member added now goes on in the rack's last chain: the last member that takes the rack's signal runs
+ * in it. One that runs apart (isolated by its pin, too costly, placed own by a person, bypassed) stands between that
+ * chain and the new member, and a chain is one client: the new one would be heard before it.
+ *
+ * PRE: rack is a rack's number, and the rack has a last chain.
+ * POST: 0 or 1; 1 in a rack with no such member. No worker, chain or rack changes.
+ */
+static int rack_goes_on(int rack)
+{
+    const rack_t *r = (OMXC_PRE(rack >= 0 && rack < MAX_INSTANCE && rack_tail(rack) != NULL), g_rack[rack]);
+    int k, on = 1;
+
+    for (k = r ? r->n - 1 : -1; k >= 0; k--)
+    {
+        const instance_t *i = g_inst[r->m[k].id];
+
+        if (!i || rack_sibling(i))
+            continue;
+        on = i->chain != NULL && i->chain == rack_tail(rack);
+        break;
+    }
+    OMXC_POST(on == 0 || on == 1);
+    return on;
+}
+
+/**
+ * @brief Whether the member uri added now opens the rack's next chain: the last one holds as many members as its worker
+ * takes (#390), the member before the new one does not run in it, or its worker runs the chains of other racks too, which
+ * the pin of the new one keeps it away from: it starts the next chain in a worker that chain has to itself.
+ *
+ * PRE: rack is a rack's number; uri is not NULL.
+ * POST: 0 or 1; 0 in a rack with no chain. No worker, chain or rack changes.
+ */
+static int rack_opens(int rack, int fmt, const char *uri)
+{
+    const chain_t *tail = (OMXC_PRE(rack >= 0 && rack < MAX_INSTANCE && uri != NULL), rack_tail(rack));
+    int opens;
+
+    opens = tail && (rack_tail_full(rack, fmt) || !rack_goes_on(rack) || (tail->w && beside_other_chains(tail->w, uri)));
+    OMXC_POST(!opens || tail != NULL);
+    return opens;
+}
+
+/**
+ * @brief A new segment of the rack, after its last, with no member: added by add_in, and freed by the caller when no
+ * member joined it. Its worker knows it by a number no chain had before, so that it can run beside the rack's others.
+ *
+ * PRE: rack is a rack's number.
+ * POST: NULL when memory runs out, else in g_rsegs, racked, seg one past the tail's (1 after the chain of its number).
+ */
 static chain_t *rack_segment_new(int rack)
 {
-    chain_t *tail = rack_tail(rack), *c;
+    static int wire = MAX_INSTANCE;
+    chain_t *tail = (OMXC_PRE(rack >= 0 && rack < MAX_INSTANCE), rack_tail(rack)), *c;
 
     if (g_nrsegs == g_caprsegs)
     {
@@ -6293,35 +7228,195 @@ static chain_t *rack_segment_new(int rack)
     if (!c)
         return NULL;
     c->id = rack;
+    c->wire = wire;
+    wire = wire < RACK_WIRE_MEMBER_PORTS - 1 ? wire + 1 : MAX_INSTANCE;
     c->racked = 1;
     c->seg = tail && tail->racked ? tail->seg + 1 : 1;
     g_rsegs[g_nrsegs++] = c;
+    OMXC_POST(c->seg == (tail && tail->racked ? tail->seg + 1 : 1));
     return c;
 }
 
-/* whether c is still a rack's segment in the list: one whose last member was refused is freed with it */
+/**
+ * @brief Whether c is still a rack's segment in the list: one whose last member was refused is freed with it.
+ *
+ * PRE: c is not NULL; it is compared only, so it may be a chain that is gone.
+ * POST: 0 or 1. No worker, chain or rack changes.
+ */
 static int rack_segment_listed(const chain_t *c)
 {
-    int k;
+    int k, listed = 0;
 
-    for (k = 0; k < g_nrsegs; k++)
-        if (g_rsegs[k] == c)
-            return 1;
-    return 0;
+    OMXC_PRE(c != NULL);
+    for (k = 0; k < g_nrsegs && !listed; k++)
+        listed = g_rsegs[k] == c;
+    OMXC_POST(!listed || k > 0);
+    return listed;
 }
 
-/* the cost of the members the rack's chain a member joins holds now, known costs only: what that member is added to, as
- * the planner adds a segment's (group_cost_max); 0 when it opens a segment of its own */
-static double rack_chain_cost(int rack, int fmt)
+/**
+ * @brief Whether c is still a chain of the rack: its first, or a segment in the list.
+ *
+ * PRE: c is not NULL, compared only; rack is a rack's number.
+ * POST: 0 or 1. No worker, chain or rack changes.
+ */
+static int rack_chain_listed(int rack, const chain_t *c)
 {
-    chain_t *c = rack >= 0 && rack < MAX_INSTANCE && !rack_tail_full(rack, fmt) ? rack_tail(rack) : NULL;
-    double sum = 0, cost;
+    int listed = (OMXC_PRE(c != NULL && rack >= 0 && rack < MAX_INSTANCE), g_chain[rack] == c || rack_segment_listed(c));
+
+    OMXC_POST(!listed || g_chain[rack] == c || g_nrsegs > 0);
+    return listed;
+}
+
+/**
+ * @brief The segment seg of a rack with ports=member, opened with no member when there is none: segment 0 is the chain of
+ * the rack's number, which chain_get answers for, the others are <rack>.<seg>. Its controller names it, so its place in the
+ * rack is its number and never the count of the ones before it.
+ *
+ * PRE: rack_ports(rack); 0 <= seg < RACK_SEGMENTS.
+ * POST: the segment, its client and the number its worker knows it by its own; NULL when memory runs out. One opened with no
+ *       member is the caller's to free when none joins it.
+ */
+static chain_t *rack_run(int rack, int seg)
+{
+    const rack_t *r = (OMXC_PRE(rack_ports(rack) && seg >= 0 && seg < RACK_SEGMENTS), rack_ports(rack));
+    chain_t *c = seg ? NULL : g_chain[rack];
     int k;
 
+    for (k = 0; k < g_nrsegs && seg && !c; k++)
+        if (g_rsegs[k]->id == rack && g_rsegs[k]->seg == seg)
+            c = g_rsegs[k];
+    if (c)
+        return c;
+    if (seg)
+    {
+        c = rack_segment_new(rack);
+        if (!c)
+            return NULL;
+        c->seg = seg;
+        snprintf(c->client, sizeof(c->client), "%.*s_%d", RACK_CLIENT_SIZE - 5, r->client, seg);
+    }
+    else
+    {
+        c = calloc(1, sizeof(chain_t));
+        if (!c)
+            return NULL;
+        c->id = rack;
+        snprintf(c->client, sizeof(c->client), "%s", r->client);
+        chain_slot(rack, c);
+        g_nchains++;
+    }
+    c->wire = RACK_WIRE_MEMBER_PORTS + rack * RACK_SEGMENTS + seg;
+    OMXC_INVARIANT(c->wire >= RACK_WIRE_MEMBER_PORTS);
+    OMXC_POST(!c->n && c->client[0] && c->seg == seg);
+    return c;
+}
+
+/**
+ * @brief The chains of a rack numbered in the rack's order, after a place changed them: the first is the rack's own, the
+ * one chain_get answers for, the next ones are <rack>.1, <rack>.2 and so on, and a worker of a chain's own is named after
+ * it. A first chain of which the rack has no member (a chain verb declared it) stays the first.
+ *
+ * PRE: rack is a rack's number.
+ * POST: the rack's segments are numbered from 1 on, each number once. No plugin moved.
+ */
+static void rack_order(int rack)
+{
+    const rack_t *r = (OMXC_PRE(rack >= 0 && rack < MAX_INSTANCE), g_rack[rack]);
+    chain_t *first = g_chain[rack], *head = NULL;
+    char word[24];
+    int k, met = 0, nsegs = 0, next = 1;
+
+    for (k = 0; r && k < r->n; k++)
+    {
+        chain_t *c = g_inst[r->m[k].id] ? g_inst[r->m[k].id]->chain : NULL;
+
+        met |= c && c == first;
+        if (!head && c && c->racked && c->id == rack)
+            head = c;
+        if (c && c == first && !head)
+            head = first;
+    }
+    if (head && head != first && (!first || met))
+    {
+        for (k = 0; k < g_nrsegs && g_rsegs[k] != head; k++)
+            ;
+        if (k < g_nrsegs && first)
+        {
+            g_rsegs[k] = first;
+            first->racked = 1;
+        }
+        else if (k < g_nrsegs)
+        {
+            g_rsegs[k] = g_rsegs[--g_nrsegs];
+            g_nchains++;
+        }
+        head->racked = 0;
+        head->seg = 0;
+        chain_slot(rack, head);
+    }
+    for (k = 0; k < g_nrsegs; k++)
+        if (g_rsegs[k]->id == rack)
+        {
+            g_rsegs[k]->seg = 0;
+            nsegs++;
+        }
+    for (k = 0; r && k < r->n; k++)
+    {
+        chain_t *c = g_inst[r->m[k].id] ? g_inst[r->m[k].id]->chain : NULL;
+
+        if (c && c->racked && c->id == rack && !c->seg)
+            c->seg = next++;
+    }
+    for (k = -1; k < g_nrsegs; k++)
+    {
+        chain_t *c = k < 0 ? g_chain[rack] : g_rsegs[k];
+
+        if (!c || c->id != rack)
+            continue;
+        if (c->racked && !c->seg)
+            c->seg = next++;
+        if (!c->w || strncmp(c->w->place, PHD_PLACE_CHAIN_PREFIX, strlen(PHD_PLACE_CHAIN_PREFIX)))
+            continue;
+        chain_word(c, word, sizeof(word));
+        snprintf(c->w->place, sizeof(c->w->place), PHD_PLACE_CHAIN_PREFIX "%s", word);
+    }
+    OMXC_POST(next == nsegs + 1);
+}
+
+/**
+ * @brief The figure of a rack's serial run with the member add in it (docs/planner.md 7(e)): every member that takes the
+ * rack's signal, whatever worker or segment it runs in, since each waits for the one before it in the same period.
+ *
+ * PRE: add is not NULL; 0 <= rack < MAX_INSTANCE; self is the instance add stands for, -1 for one not in the rack yet;
+ *      the store is open (g_qual), or there is none.
+ * POST: 0 or more, or PLANNER_COST_UNKNOWN when memory runs out. A sibling is not counted, and self is counted once.
+ */
+static double rack_figure(int rack, int self, const planner_member_t *add)
+{
+    const rack_t *r = (OMXC_PRE(add != NULL && rack >= 0 && rack < MAX_INSTANCE), g_rack[rack]);
+    const chain_t *c = g_chain[rack];
+    instance_t **list = calloc((r ? r->n : 0) + (c ? c->n : 0) + 1, sizeof(*list));
+    double figure;
+    int k, n = 0;
+
+    if (!list)
+        return PLANNER_COST_UNKNOWN;
+    for (k = 0; r && k < r->n; k++)
+    {
+        instance_t *i = g_inst[r->m[k].id];
+
+        if (i && i->id != self && !rack_sibling(i))
+            list[n++] = i;
+    }
+    /* the members a chain verb gave the rack's own chain, which the rack does not list */
     for (k = 0; c && k < c->n; k++)
-        if (g_inst[c->ids[k]] && (cost = plan_cost(g_inst[c->ids[k]]->uri)) != PLANNER_COST_UNKNOWN)
-            sum += cost;
-    return sum;
+        if (g_inst[c->ids[k]] && c->ids[k] != self && g_rack_of[c->ids[k]] != rack + 1)
+            list[n++] = g_inst[c->ids[k]];
+    figure = members_figure(list, n, add);
+    free(list);
+    OMXC_POST(figure >= 0 || figure == PLANNER_COST_UNKNOWN);
+    return figure;
 }
 
 /* the pool of the shared worker of the binary the row fmt resolves for fwd, bin<key> (docs/groupings.md, #400): the key
@@ -6344,25 +7439,27 @@ static int binary_pool(const char *fwd, int fmt, char *name, size_t size)
  * auto decides from the qualification store, its pin, isolation verdict, history, cost and edge, as the planner judges
  * one member; a mode a person names wins a performance conflict, noted in the reasons, and is refused on a safety one.
  *
- * PRE: fwd and mode are not NULL; d is writable; no read of the store is open.
+ * PRE: fwd and mode are not NULL; d is writable; self is the instance a place moves, -1 for an add; no read of the store
+ * is open.
  * POST: under auto in a rack, a sibling (a source by its descriptor: descriptors_source) that no safety or performance
  * reason keeps own is placed pool:rack<rack> and its reasons carry sibling, never chain; its cost is its own, never
- * added to the rack's chain's. A plugin whose descriptor is not in place yet is decided as a member in series. Under auto
+ * added to the rack's chain's; a rack with ports=member has none. A plugin whose descriptor is not in place yet is decided as a member in series. Under auto
  * with no rack, one that no safety or performance reason (nor a thread pool its pin grants) keeps own is placed
- * pool:bin<key>, the shared worker of its binary (binary_pool, #400), and its reasons carry shared-binary. No read of the
- * store is open.
+ * pool:bin<key>, the shared worker of its binary (binary_pool, #400), and its reasons carry shared-binary. One isolated
+ * for real-time faults only is placed chain or own, never in a pool: what would put it in one is a safety conflict. No
+ * read of the store is open.
  */
-static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, decision_t *d)
+static void decide(const char *fwd, int fmt, const char *mode, int by, int rack, int self, decision_t *d)
 {
     planner_settings_t s;
     planner_member_t m;
     planner_history_t h;
-    char cost_text[32];
-    double cost;
+    char cost_text[32], percent_text[32];
+    double figure, deadline = plan_deadline();
     int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
-    int shared = 0;
+    int shared = 0, told_over = 0;
     char binary[PHD_POOL_NAME_MAX + 1];
-    int sibling = rack >= 0 && descriptors_source(fwd) == 1;
+    int sibling = rack >= 0 && !rack_ports(rack) && descriptors_source(fwd) == 1;
     const char *alone_word = NULL;
 
     OMXC_PRE(fwd != NULL && mode != NULL && d != NULL && g_qual == NULL);
@@ -6382,13 +7479,13 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     m.world_ok = world_found(fmt, &fwd, 1) > 0;
     g_qual = qualcost_store();
     m.cost = plan_cost(fwd);
+    m.median = plan_median(fwd);
+    m.chain_members = chain_capacity(fmt);
     m.history = plan_history(fwd, 0, &h);
     m.sibling = sibling;
-    /* a sibling never joins the chain, so its cost is never added to the chain's */
-    if (m.cost != PLANNER_COST_UNKNOWN && rack >= 0 && rack < MAX_INSTANCE && rack_tail(rack) && !sibling)
-        cost = rack_chain_cost(rack, fmt) + m.cost;
-    else
-        cost = m.cost;
+    /* the figure of the rack's serial run with this member in it (docs/planner.md 7(e)); a sibling takes no signal of the
+     * rack, so its cost is never added, and with no rack there is no run */
+    figure = rack >= 0 && rack < MAX_INSTANCE && !sibling ? rack_figure(rack, self, &m) : PLANNER_COST_UNKNOWN;
     g_qual = NULL;
     alone = planner_alone_reason(&s, &m);
     switch (alone)
@@ -6409,12 +7506,18 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
             perf = 1;
             alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_HISTORY;
             break;
-        case PLANNER_REASON_COST_OVER:
-            perf = 1;
-            alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_COST_OVER;
-            break;
         default:
             break;
+    }
+    /* its own chain is the one worker it shares: with no rack, as a sibling, which runs beside the chain, or in a pool a
+     * person names, it is as any isolated plugin */
+    if (!safety && s.require_pins && pin == PLANNER_PIN_OWN_CHAIN &&
+        (rack < 0 || mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL) ||
+         (sibling && !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))))
+    {
+        safety = 1;
+        perf = 0;
+        alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NEEDS_ISOLATION;
     }
     /* a format whose pin holds only in a world of the plugin's own shares no worker while pins are read, unless its
      * shared worker's world grows by each member (docs/placement.md, Pinned LV2 plugins in a shared worker) */
@@ -6423,12 +7526,21 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         safety = 1;
         alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NOT_QUALIFIED_SHARED;
     }
-    /* the rack's chain past group_cost_max with this member in it: a performance conflict, as the planner's group-cost */
-    if (!safety && !perf && s.group_cost_max > 0 && cost != PLANNER_COST_UNKNOWN && cost > s.group_cost_max &&
-        (mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN) || !strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO)))
+    /* the rack's serial run past the deadline with this member in it (docs/planner.md 7(e)): never a cut. Under auto the
+     * member is refused by name (-547) and nothing is placed, one that would run own too: it is in series all the same;
+     * a chain a person names stands, and the reasons say so */
+    if (figure > deadline)
     {
-        perf = 1;
-        alone_word = OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_COST_OVER;
+        if (!strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
+        {
+            d->over = 1;
+            d->percent = figure * 100.0;
+        }
+        else if (mode_is(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+        {
+            told_over = 1;
+            snprintf(percent_text, sizeof(percent_text), "%d", (int)ceil(figure * 100.0));
+        }
     }
     if (m.cost != PLANNER_COST_UNKNOWN)
         snprintf(cost_text, sizeof(cost_text), "%.3f", m.cost);
@@ -6503,6 +7615,9 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     /* a performance conflict: auto runs it own; a mode a person named stands, and the reasons say what it costs */
     if (perf)
         reason(d, alone_word, NULL);
+    /* a chain a person named that passes the deadline with the member: placed, and told what it would take */
+    if (told_over)
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_DEADLINE_OVER, percent_text);
     if (m.cost != PLANNER_COST_UNKNOWN)
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_MEASURED_COST, cost_text);
     else
@@ -6519,6 +7634,26 @@ static char *refusal(const char *mode, const decision_t *d)
 
     snprintf(buf, sizeof(buf), "resp %d %s %s %s", OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_REFUSED_RESP, mode,
              OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN, d->why);
+    return strdup(buf);
+}
+
+/**
+ * @brief The deadline refusal of an auto add, resp -547 <rack> <percent> <deadline>: rack <rack> with this plugin would
+ * take <percent> % of the period, over the <deadline> % admitted (docs/planner.md 7(e)).
+ *
+ * PRE: d is not NULL and d->over is set.
+ * POST: the reply, malloc'd, NULL for no memory; the percent is rounded up, so a refusal never names a figure under the
+ *       deadline.
+ */
+static char *deadline_refusal(int rack, const decision_t *d)
+{
+    char buf[160];
+    int len;
+
+    OMXC_PRE(d != NULL && d->over);
+    len = snprintf(buf, sizeof(buf), "resp %d %d %d %d", OMX_REPLY_PLUGIN_HOSTD_DEADLINE_OVER_RESP, rack, (int)ceil(d->percent),
+                   PHD_DEADLINE_MAX_PERCENT);
+    OMXC_POST(len > 0 && (size_t)len < sizeof(buf));
     return strdup(buf);
 }
 
@@ -6580,7 +7715,27 @@ static char *chain_refused_own(const char *uri, int id, const char *client, char
     return reply;
 }
 
-char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
+/**
+ * @brief Whether an add or a place may name the segment seg of a rack: none (-1), or one a rack with ports=member has.
+ *
+ * PRE: none.
+ * POST: 0 or 1. Nothing is changed.
+ */
+static int segment_valid(int rack, int seg)
+{
+    int valid = seg == -1 || (rack_ports(rack) && seg >= 0 && seg < RACK_SEGMENTS);
+
+    OMXC_POST(!valid || seg < RACK_SEGMENTS);
+    return valid;
+}
+
+/**
+ * @brief An add with a placement, a rack or both, while its files' digests are held (sup_add_placed).
+ *
+ * PRE: uri is not NULL.
+ * POST: a malloc'd reply, or NULL when memory ran out; a segment opened for a member that did not join it is gone.
+ */
+static char *add_placed(const char *uri, int id, int rack, int named, const char *mode, const char *client)
 {
     const char *fwd, *request = mode ? mode : NULL;
     int fmt, by = RACK_BY_PERSON;
@@ -6588,11 +7743,12 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     chain_t *seg = NULL;
     decision_t d;
     char place[64], *reply, *out;
+    int kept_out = 0;
     size_t size;
 
-    assert(uri != NULL);
+    OMXC_PRE(uri != NULL);
     fmt = format_of_uri(uri, &fwd);
-    if ((rack != -1 && (rack < 0 || rack >= MAX_INSTANCE)) || (mode && !mode_valid(mode)))
+    if ((rack != -1 && (rack < 0 || rack >= MAX_INSTANCE)) || (mode && !mode_valid(mode)) || !segment_valid(rack, named))
         return sup_resp(ERR_INVALID_OPERATION);
     if (id < 0 || id >= MAX_INSTANCE)
         return sup_resp(ERR_INSTANCE_INVALID);
@@ -6608,33 +7764,64 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     else if (!strcmp(request, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO))
         by = RACK_BY_AUTO;
     sup_pins_poll();
-    decide(fwd, fmt, request, by, rack, &d);
+    decide(fwd, fmt, request, by, rack, -1, &d);
     if (d.invalid)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     if (d.why[0])
         return refusal(request, &d);
+    /* the rack's chain would pass the deadline with it: refused by name, nothing started (docs/planner.md 7(e)) */
+    if (d.over)
+        return deadline_refusal(rack, &d);
     add_place(&d, rack, place, sizeof(place));
-    /* a member placed chain goes on in the rack's last segment, or opens the next one where that is full: never a
-     * member its worker's chain cannot hold (#390) */
-    if (rack >= 0 && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    /* a member placed chain goes on in the rack's last segment, or opens the next one: where that is full, never a
+     * member its worker's chain cannot hold (#390), where the member before it runs apart, never a member heard before one
+     * it follows (#164), and where its pin keeps it from the other chains of that segment's worker */
+    if (rack_ports(rack) && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    {
+        seg = rack_run(rack, named > 0 ? named : 0);
+        if (!seg)
+            return sup_resp(ERR_MEMORY_ALLOCATION);
+    }
+    else if (rack >= 0 && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
     {
         chain_t *tail = rack_tail(rack);
 
-        if (rack_tail_full(rack, fmt))
+        if (rack_opens(rack, fmt, fwd))
+        {
             seg = rack_segment_new(rack);
+            if (!seg)
+                return sup_resp(ERR_MEMORY_ALLOCATION);
+        }
         else if (tail && tail->racked)
             seg = tail;
-        if (rack_tail_full(rack, fmt) && !seg)
-            return sup_resp(ERR_MEMORY_ALLOCATION);
     }
     /* the planner design v2.1 slice (b): a rack's chain that auto placed, and no person, starts in a packed worker */
-    reply = add_in(uri, id, place, client, -1,
-                   by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN), seg);
+    if (seg && rack_ports(rack) && !format_at(chain_start_row(fmt))->native_chain)
+    {
+        /* mod-host's row: its worker runs no chain in one client, so no member's ports can be there; nothing is started */
+        g_chain_refusal = ERR_INVALID_OPERATION;
+        reply = sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+    }
+    else
+        reply = add_in(uri, id, place, client, -1,
+                       by == RACK_BY_AUTO && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN), seg);
     /* a segment opened for it that it did not join is forgotten, unless the refusal forgot it already */
-    if (seg && rack_segment_listed(seg) && !seg->n)
+    if (seg && rack_chain_listed(rack, seg) && !seg->n)
+    {
         chain_free(seg);
+        OMXC_POST(!rack_chain_listed(rack, seg));
+    }
+    /* with ports=member the links are the order, so a segment that cannot take it now (its worker is starting again, or
+     * runs chains its pin keeps it from) is no reason to refuse the plugin: it runs own, as one its worker refused */
+    if (seg && rack_ports(rack) && !g_chain_refusal &&
+        (resp_code(reply) == OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP ||
+         resp_code(reply) == OMX_REPLY_PLUGIN_HOSTD_CHAIN_MIXED_FORMAT_RESP))
+        g_chain_refusal = resp_code(reply);
     if (resp_code(reply) < 0 && g_chain_refusal)
+    {
+        kept_out = g_chain_refusal;
         reply = chain_refused_own(uri, id, client, reply, &d);
+    }
     if (resp_code(reply) < 0)
         return reply;
     /* the request persists in the rack, never the decision: auto stays auto, decided again at the next add */
@@ -6643,6 +7830,11 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
         free(reply);
         free(sup_remove(id));
         return sup_resp(ERR_MEMORY_ALLOCATION);
+    }
+    if (rack_ports(rack))
+    {
+        rack_member(id)->seg = named > 0 ? named : 0;
+        rack_member(id)->refused = kept_out;
     }
     if (g_inst[id])
         placed_of(g_inst[id], d.placed, sizeof(d.placed));
@@ -6655,22 +7847,164 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     return out;
 }
 
-/* the members of a rack placed chain, in rack order, with id moved in or left out as `in` says */
-static int rack_chain_ids(int rack, int id, int in, int *ids)
+/** An add with a placement, a rack or both; supervisor.h says more. The plugin's place, its pin, its check and its
+ * descriptor each ask for the digest of its files: they are hashed once (pins_hold).
+ * PRE: uri is not NULL.
+ * POST: the add's reply; none of its digests is kept. */
+char *sup_add_placed(const char *uri, int id, int rack, int seg, const char *mode, const char *client)
 {
-    rack_t *r = g_rack[rack];
-    int k, n = 0;
+    char *reply;
 
-    for (k = 0; r && k < r->n; k++)
+    OMXC_PRE(uri != NULL);
+    pins_hold();
+    reply = add_placed(uri, id, rack, seg, mode, client);
+    pins_release();
+    OMXC_POST(!reply || *reply);
+    return reply;
+}
+
+/**
+ * @brief The member of a rack that comes before an instance (step -1) or after it (step 1) in the signal: siblings, which
+ * take none, are passed over.
+ *
+ * PRE: id is an instance of the rack; step is -1 or 1.
+ * POST: an instance of the table, or NULL for none. No worker, chain or rack changes.
+ */
+static const instance_t *rack_neighbour(int rack, int id, int step)
+{
+    const rack_t *r = (OMXC_PRE(rack >= 0 && rack < MAX_INSTANCE && (step == -1 || step == 1)), g_rack[rack]);
+    const instance_t *found = NULL;
+    int k;
+
+    for (k = 0; r && k < r->n && r->m[k].id != id; k++)
+        ;
+    for (k += step; r && k >= 0 && k < r->n && !found; k += step)
+        if (g_inst[r->m[k].id] && !rack_sibling(g_inst[r->m[k].id]))
+            found = g_inst[r->m[k].id];
+    OMXC_POST(!found || found->id != id);
+    return found;
+}
+
+/**
+ * @brief An instance out of its chain, into a worker of its own: the others go on in the chain, and where the instance
+ * stood in the middle of a rack's chain, the members behind it run in the rack's next chain from now on, in a worker that
+ * starts with them. A chain is one client, so left in one they would all be heard before the instance.
+ *
+ * PRE: i runs in a chain; rack is its rack, -1 for none.
+ * POST: SUCCESS with i in no chain; or the chain verb's code: chain-instance-busy for a plan's segment, nothing moved,
+ *       a memory refusal, or placement-invalid when a worker refused the others.
+ */
+static int place_out(instance_t *i, int rack)
+{
+    chain_t *c = (OMXC_PRE(i != NULL && i->chain != NULL), i->chain), *rest;
+    int id = c->id, *ids, at, k, n, rc = SUCCESS;
+
+    if (c->planned)
+        return OMX_REPLY_PLUGIN_HOSTD_CHAIN_INSTANCE_BUSY_RESP;
+    /* the memory comes first: nothing has moved */
+    ids = malloc(c->n * sizeof(int));
+    if (!ids)
+        return ERR_MEMORY_ALLOCATION;
+    for (at = 0; at < c->n && c->ids[at] != i->id; at++)
+        ;
+    if (id == rack && at > 0 && at < c->n - 1)
     {
-        instance_t *i = g_inst[r->m[k].id];
-
-        if (!i)
-            continue;
-        if (r->m[k].id == id ? in : (i->chain && i->chain == g_chain[rack]))
-            ids[n++] = r->m[k].id;
+        rest = rack_segment_new(rack);
+        if (rest)
+            rest->ids = malloc((c->n - at - 1) * sizeof(int));
+        if (!rest || !rest->ids)
+        {
+            if (rest)
+                chain_free(rest);
+            free(ids);
+            return ERR_MEMORY_ALLOCATION;
+        }
+        rest->n = c->n - at - 1;
+        memcpy(rest->ids, c->ids + at + 1, rest->n * sizeof(int));
+        for (k = 0; k < rest->n; k++)
+            g_inst[rest->ids[k]]->chain = rest;
+        c->n = at + 1;
+        rack_order(rack);
+        /* one with no memory to form yet is the tick's to try again */
+        (void)chain_form(rest);
+        if (rack_segment_listed(rest) && rest->refused)
+            chain_refused(rest);
     }
-    return n;
+    /* c may have gone with its worker, as in chain_declare */
+    if (g_chain[id] == c || rack_segment_listed(c))
+    {
+        for (k = n = 0; k < c->n; k++)
+            if (c->ids[k] != i->id)
+                ids[n++] = c->ids[k];
+        if (n)
+            rc = chain_declare(c, NULL, ids, n, id == rack ? rack : -1);
+        else
+            chain_end(c);
+    }
+    free(ids);
+    OMXC_POST(rc != SUCCESS || !i->chain);
+    return rc;
+}
+
+/**
+ * @brief An instance into the chain of its rack that its place in the signal gives: with the member before it and the one
+ * after it, whose chains then are one; where that is too long for a worker, or cannot be one chain, with the one before
+ * it, with the one after it, or in a chain of its own.
+ *
+ * PRE: i runs in no chain; rack is its rack.
+ * POST: SUCCESS with i in a chain of the rack, or the chain gone with its worker; or the chain verb's code for the last
+ *       of these ways, placement-invalid for a member between two of a full chain.
+ */
+static int place_chain(instance_t *i, int rack)
+{
+    static const struct { int before, after; } way[] = { { 1, 1 }, { 1, 0 }, { 0, 1 }, { 0, 0 } };
+    const instance_t *before = (OMXC_PRE(i != NULL && !i->chain && rack >= 0 && rack < MAX_INSTANCE),
+                                rack_neighbour(rack, i->id, -1)), *after = rack_neighbour(rack, i->id, 1);
+    chain_t *a = before && before->chain && before->chain->id == rack && !before->chain->planned ? before->chain : NULL;
+    chain_t *b = after && after->chain && after->chain->id == rack && !after->chain->planned ? after->chain : NULL;
+    chain_t *c = NULL, *opened = NULL;
+    int cap = chain_capacity(i->fmt), between = a && a == b, at = 0, k, n, w, rc = OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    int *ids = malloc(((a ? a->n : 0) + (b ? b->n : 0) + 1) * sizeof(int));
+
+    if (!ids)
+        return ERR_MEMORY_ALLOCATION;
+    if (between)
+        b = NULL;
+    for (k = 0; a && k < a->n; k++)
+        if (a->ids[k] == before->id)
+            at = k + 1;
+    /* one that stands between two members of one chain has only its place there */
+    for (w = between ? 1 : 0; w < (between ? 2 : (int)(sizeof(way) / sizeof(way[0]))); w++)
+    {
+        chain_t *x = way[w].before ? a : NULL, *y = way[w].after ? b : NULL;
+
+        if ((way[w].before && !a) || (way[w].after && !b))
+            continue;
+        for (k = n = 0; x && k < at; k++)
+            ids[n++] = x->ids[k];
+        ids[n++] = i->id;
+        for (k = at; x && k < x->n; k++)
+            ids[n++] = x->ids[k];
+        for (k = 0; y && k < y->n; k++)
+            ids[n++] = y->ids[k];
+        if (cap > 0 && n > cap)
+            continue;
+        c = x ? x : y;
+        rc = chain_takes(ids, n, c, x ? y : NULL);
+        if (rc != SUCCESS && rc != ERR_MEMORY_ALLOCATION)
+            continue;
+        if (rc == SUCCESS && !c && !(c = opened = rack_segment_new(rack)))
+            rc = ERR_MEMORY_ALLOCATION;
+        if (rc == SUCCESS)
+            rc = chain_declare(c, x ? y : NULL, ids, n, rack);
+        break;
+    }
+    /* no memory for its member: the segment opened for it is forgotten */
+    if (opened && rack_segment_listed(opened) && !opened->n)
+        chain_free(opened);
+    free(ids);
+    OMXC_POST(rc <= SUCCESS);
+    return rc;
 }
 
 /**
@@ -6729,81 +8063,192 @@ static int to_pool(instance_t *i, const char *name)
     return SUCCESS;
 }
 
-char *sup_place(int id, const char *mode)
+/**
+ * @brief An instance into the segment seg of its rack with ports=member, from another segment or from a worker of its own.
+ *
+ * PRE: i is an instance of the table; rack_ports(rack); 0 <= seg < RACK_SEGMENTS.
+ * POST: SUCCESS with i a member of the segment, in its worker unless the plugin is quarantined; or the code that kept it out,
+ *       i then in no chain when a worker refused it, else where it was. A segment opened for it that it did not join is gone.
+ */
+static int place_in_run(instance_t *i, int rack, int seg)
+{
+    chain_t *c = (OMXC_PRE(i != NULL && rack_ports(rack) && seg >= 0 && seg < RACK_SEGMENTS), NULL);
+    int cap = chain_capacity(i->fmt), k, n, held = 0, rc, *ids = NULL;
+
+    if (!format_at(chain_start_row(i->fmt))->native_chain)
+        return ERR_INVALID_OPERATION;
+    if (meta_of(i->id)->quarantined)
+        return OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    c = rack_run(rack, seg);
+    if (!c)
+        return ERR_MEMORY_ALLOCATION;
+    if (i->chain == c && worker_runs(i->w, c))
+        return SUCCESS;
+    n = c->n;
+    ids = malloc((n + 1) * sizeof(int));
+    for (k = 0; ids && k < n; k++)
+    {
+        ids[k] = c->ids[k];
+        held |= ids[k] == i->id;
+    }
+    if (ids && !held)
+        ids[n++] = i->id;
+    if (!ids)
+        rc = ERR_MEMORY_ALLOCATION;
+    else if (cap > 0 && n > cap)
+        rc = OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP;
+    else
+        rc = chain_takes(ids, n, c, i->chain);
+    if (rc == SUCCESS)
+    {
+        /* its old segment goes with it when it was the last there; the worker they shared is told by the move */
+        if (i->chain != c)
+            chain_leave(i);
+        if (!c->w)
+        {
+            worker_t *w = rack_worker(c, i->fmt, i->uri);
+
+            if (w && worker_take_chain(w, c) == 0)
+                c->w = w;
+        }
+        rc = chain_declare(c, NULL, ids, n, -1);
+    }
+    free(ids);
+    if (rack_chain_listed(rack, c) && !c->n)
+        chain_free(c);
+    if (rc == SUCCESS && i->unfit)
+    {
+        rc = i->unfit;
+        unfit_own(i);
+    }
+    OMXC_POST(rc <= SUCCESS);
+    return rc;
+}
+
+/**
+ * @brief An instance of a rack with ports=member out of its segment, to a worker of its own or a pool. The members behind it
+ * stay where they are: the links are the order, and which segment runs after it is its controller's to name.
+ *
+ * PRE: i is an instance of the table; placed is own or pool:<name>.
+ * POST: SUCCESS with i in no chain, in the worker placed says or where it ran when memory ran out; or to_pool's code.
+ */
+static int place_apart(instance_t *i, const char *placed)
+{
+    const size_t pn = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR);
+    char now[48];
+    int rc = SUCCESS;
+
+    OMXC_PRE(i != NULL && placed != NULL);
+    chain_leave(i);
+    placed_of(i, now, sizeof(now));
+    if (!strncmp(placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, pn))
+        rc = strcmp(now, placed) ? to_pool(i, placed + pn) : SUCCESS;
+    /* out of its segment it is said to run own, and it still is in the rack's worker: the worker's place decides */
+    else if (i->w && strncmp(i->w->place, PHD_PLACE_OWN, strlen(PHD_PLACE_OWN)))
+        to_own(i);
+    OMXC_POST(!i->chain);
+    return rc;
+}
+
+/**
+ * @brief The number of the segment an instance runs in, as its worker knows it: a crashed member is of its chain still, and
+ * runs in a worker of its own.
+ *
+ * PRE: i is not NULL.
+ * POST: 0 or more, or -1 for an instance that runs in no segment.
+ */
+static int ran_in(const instance_t *i)
+{
+    int wire = (OMXC_PRE(i != NULL), i->chain && i->w == i->chain->w ? i->chain->wire : -1);
+
+    OMXC_POST(wire >= -1);
+    return wire;
+}
+
+/**
+ * @brief The place verb; supervisor.h says more.
+ *
+ * PRE: mode is not NULL.
+ * POST: a malloc'd reply, or NULL when memory ran out; the rack keeps the mode of a place that was not refused.
+ */
+char *sup_place(int id, const char *mode, int to, int seg)
 {
     instance_t *i = id >= 0 && id < MAX_INSTANCE ? g_inst[id] : NULL;
     rack_member_t *member = rack_member(id);
-    int rack = member ? g_rack_of[id] - 1 : -1, by, ids[MAX_INSTANCE > 4096 ? 4096 : MAX_INSTANCE], n, rc = SUCCESS;
-    char now[48], *out, *r;
+    int rack = member ? g_rack_of[id] - 1 : -1, by, rc = SUCCESS;
+    char now[48], *out;
     decision_t d;
     pid_t before;
+    int ran, kept_out = 0;
     size_t size;
 
-    assert(mode != NULL);
+    OMXC_PRE(mode != NULL);
     if (!mode_valid(mode))
         return sup_resp(ERR_INVALID_OPERATION);
     if (!i)
         return sup_resp(ERR_INSTANCE_NON_EXISTS);
+    /* place moves a plugin within its rack: another one, or a segment of a rack that has none, is no place */
+    if (to != -1 && (to != rack || !segment_valid(rack, seg)))
+        return sup_resp(ERR_INVALID_OPERATION);
     by = strcmp(mode, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_AUTO) ? RACK_BY_PERSON : RACK_BY_AUTO;
-    decide(i->uri, i->fmt, mode, by, rack, &d);
+    decide(i->uri, i->fmt, mode, by, rack, id, &d);
     if (d.invalid)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
     if (d.why[0])
         return refusal(mode, &d);
+    if (d.over)
+        return deadline_refusal(rack, &d);
     placed_of(i, now, sizeof(now));
     before = i->w ? i->w->pid : 0;
-    /* a rack gone on past its first chain takes no member moved into it: where it would sit in the signal is a
-     * segment's, which place does not choose (#390); nor one more than the first chain's worker holds. Refused before
-     * anything moves */
-    if (strcmp(now, d.placed) && rack >= 0 && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+    ran = ran_in(i);
+    if (rack_ports(rack))
     {
-        int cap = chain_capacity(i->fmt);
-        chain_t *tail = rack_tail(rack);
+        int asked = to == -1 ? member->seg : seg > 0 ? seg : 0;
 
-        if ((tail && tail->racked) || (cap > 0 && rack_chain_ids(rack, id, 1, ids) > cap))
+        if (!strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
         {
-            fprintf(stderr, "plugin-hostd: place %d chain: rack %d runs in more than one chain, or its chain is full "
-                    "(%d members a chain)\n", id, rack, cap);
-            return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
+            char code[16];
+
+            rc = place_in_run(i, rack, asked);
+            /* auto is never refused for what a segment cannot hold: the plugin runs own, and the reasons say why */
+            if (rc != SUCCESS && rc != ERR_MEMORY_ALLOCATION && by == RACK_BY_AUTO)
+            {
+                snprintf(code, sizeof(code), "%d", rc);
+                reason(&d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_CHAIN_REFUSED, code);
+                kept_out = rc;
+                rc = place_apart(i, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_OWN);
+            }
         }
+        else
+            rc = place_apart(i, d.placed);
+        if (rc != SUCCESS)
+            return sup_resp(rc);
+        /* a place that was refused names no segment for the next one */
+        member->seg = asked;
     }
-    if (strcmp(now, d.placed))
+    else if (strcmp(now, d.placed))
     {
         size_t pn = strlen(OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR);
 
-        /* out of its chain first: the chain declared again without it sends it to a worker of its own */
-        if (i->chain)
-        {
-            chain_t *c = i->chain;
-            int cid = c->id, k;
-
-            for (k = n = 0; k < c->n && n < (int)(sizeof(ids) / sizeof(ids[0])); k++)
-                if (c->ids[k] != id && g_inst[c->ids[k]])
-                    ids[n++] = c->ids[k];
-            if (n)
-                r = sup_chain(cid, ids, n);
-            else
-                r = sup_chain_clear(cid);
-            rc = resp_code(r);
-            free(r);
-        }
-        if (rc == SUCCESS && !strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
-        {
-            n = rack_chain_ids(rack, id, 1, ids);
-            r = sup_chain(rack, ids, n);
-            rc = resp_code(r);
-            free(r);
-        }
-        else if (rc == SUCCESS && !strncmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, pn))
+        if (!strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN))
+            rc = place_chain(i, rack);
+        else if (i->chain)
+            rc = place_out(i, rack);
+        if (rc == SUCCESS && !strncmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_POOL PHD_PLACE_MODE_NAME_SEPARATOR, pn))
             rc = to_pool(i, d.placed + pn);
-        else if (rc == SUCCESS && g_inst[id] && g_inst[id]->w && strncmp(g_inst[id]->w->place, PHD_PLACE_OWN, strlen(PHD_PLACE_OWN)))
+        else if (rc == SUCCESS && strcmp(d.placed, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENTS_CHAIN) && g_inst[id] && g_inst[id]->w &&
+                 strncmp(g_inst[id]->w->place, PHD_PLACE_OWN, strlen(PHD_PLACE_OWN)))
             to_own(g_inst[id]);
         if (rc != SUCCESS)
             return sup_resp(rc);
     }
     i = g_inst[id];
     if (member)
+    {
+        member->refused = kept_out;
         snprintf(member->request, sizeof(member->request), "%s", mode);
+        OMXC_POST(member->request[0] != '\0');
+    }
     if (i)
         placed_of(i, d.placed, sizeof(d.placed));
     size = strlen(d.placed) + strlen(d.reasons) + 32;
@@ -6811,8 +8256,42 @@ char *sup_place(int id, const char *mode)
     if (!out)
         return sup_resp(ERR_MEMORY_ALLOCATION);
     snprintf(out, size, "resp 0 %s %s %s", d.placed, d.reasons[0] ? d.reasons : PHD_WORD_NONE,
-             i && i->w && i->w->pid == before && before ? PHD_PLACE_UNCHANGED : PHD_PLACE_RESTART);
+             i && i->w && i->w->pid == before && before && (!rack_ports(rack) || ran_in(i) == ran) ? PHD_PLACE_UNCHANGED : PHD_PLACE_RESTART);
     return out;
+}
+
+/**
+ * @brief A rack whose members have ports of their own: rack_set <rack> ports=member client=<name>; supervisor.h says more.
+ *
+ * PRE: client is not NULL.
+ * POST: a malloc'd reply, or NULL when memory ran out; on resp 0 rack_ports(rack), its client the name; else nothing changed.
+ */
+char *sup_rack_set_ports(int rack, const char *client)
+{
+    size_t n = (OMXC_PRE(client != NULL), strlen(client));
+    rack_t *r;
+    int k;
+
+    /* a client's name with room for the longest segment's: JACK would cut it, and two segments would have one name */
+    if (rack < 0 || rack >= MAX_INSTANCE || !n || n + strlen("_999") >= RACK_CLIENT_SIZE || strpbrk(client, ": \t"))
+        return sup_resp(ERR_INVALID_OPERATION);
+    if (rack_ports(rack) && !strcmp(rack_ports(rack)->client, client))
+        return sup_resp(SUCCESS);
+    if ((g_rack[rack] && g_rack[rack]->n) || g_chain[rack])
+        return sup_resp(ERR_INVALID_OPERATION);
+    for (k = 0; k < g_nrsegs; k++)
+        if (g_rsegs[k]->id == rack)
+            return sup_resp(ERR_INVALID_OPERATION);
+    for (k = 0; k < MAX_INSTANCE; k++)
+        if ((k != rack && rack_ports(k) && clients_meet(client, g_rack[k]->client)) ||
+            (g_inst[k] && clients_meet(client, g_inst[k]->client)))
+            return sup_resp(ERR_INVALID_OPERATION);
+    r = rack_at(rack, 1);
+    if (!r)
+        return sup_resp(ERR_MEMORY_ALLOCATION);
+    snprintf(r->client, sizeof(r->client), "%s", client);
+    OMXC_POST(rack_ports(rack) == r);
+    return sup_resp(SUCCESS);
 }
 
 char *sup_rack_set(int rack, const char *mode)
@@ -6853,5 +8332,13 @@ char *sup_rack_get(int rack)
     }
     if (!any)
         put(&buf, &used, &cap, PHD_WORD_NONE);
+    for (k = any = 0; rack_ports(rack) && k < r->n; k++)
+        if (r->m[k].refused && g_inst[r->m[k].id])
+        {
+            put(&buf, &used, &cap, "%s%d" PHD_RACK_MEMBER_SEPARATOR OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_CHAIN_REFUSED
+                PHD_PLACE_REASON_VALUE_SEPARATOR "%d", any ? "," : " ", r->m[k].id, r->m[k].refused);
+            any = 1;
+        }
+    OMXC_POST(!buf || !strncmp(buf, "resp 0 ", strlen("resp 0 ")));
     return buf ? buf : sup_resp(ERR_MEMORY_ALLOCATION);
 }

@@ -15,36 +15,36 @@ STARTS = int(os.environ.get("READY_CONNECT_STARTS", "150"))
 def start_and_connect():
     tmp = tempfile.mkdtemp(prefix="plugin-hostd-ready.")
     try:
-        cmd, fb = harness.port_pair()
         conf = os.path.join(tmp, "plugin-hostd.conf")
         with open(conf, "w") as f:
             for k, v in (("mod_host", FAKE), ("clap_host", FAKE), ("state_root", tmp), ("require_pins", 0), ("pins_dir", ""),
                          ("history_file", tmp + "/history"), ("descriptor_dir", tmp + "/descriptors"),
                          ("probe", tmp + "/no-probe")):
                 f.write("%s %s\n" % (k, v))
-        p = subprocess.Popen([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", conf], stdout=subprocess.PIPE,
-                             stderr=subprocess.STDOUT)
-        try:
-            for line in iter(p.stdout.readline, b""):
-                if line.decode().rstrip("\n") == harness.READY_LINE:
-                    break
-            else:
-                return ["the daemon ended before its ready line"]
-            refused = []
-            for name, port in (("command", cmd), ("feedback", fb)):
-                try:
-                    socket.create_connection(("127.0.0.1", port), timeout=5).close()
-                except OSError as e:
-                    refused.append("%s port %d: %s" % (name, port, e))
-            return refused
-        finally:
-            p.terminate()
+        with harness.port_pair() as (cmd, fb):
+            p = subprocess.Popen([EXE, "-n", "-p", str(cmd), "-f", str(fb), "-c", conf], stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, env=harness.private_server(dict(os.environ)))
             try:
-                p.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-                return ["the daemon did not end on SIGTERM sent right after its ready line"]
+                for line in iter(p.stdout.readline, b""):
+                    if line.decode().rstrip("\n") == harness.READY_LINE:
+                        break
+                else:
+                    return ["the daemon ended before its ready line"]
+                refused = []
+                for name, port in (("command", cmd), ("feedback", fb)):
+                    try:
+                        socket.create_connection(("127.0.0.1", port), timeout=5).close()
+                    except OSError as e:
+                        refused.append("%s port %d: %s" % (name, port, e))
+                return refused
+            finally:
+                p.terminate()
+                try:
+                    p.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+                    return ["the daemon did not end on SIGTERM sent right after its ready line"]
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

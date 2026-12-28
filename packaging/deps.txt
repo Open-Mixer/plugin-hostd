@@ -18,7 +18,7 @@ sqlite-libs                    libsqlite3-0                   3.37.0
 # omx-clap's contract, the domains omx-clap/clap and omx-clap/lv2 the format tables are read from: 0.42.0 is the first with
 # them there. It stands for the worker too: omx-clap-host requires the contract at its own version
 omx-clap-contract              omx-clap-contract              0.42.0
-# the protocol library: 0.25.0 is the first with phd_utf8_valid and phd_word_quoted, which the daemon checks and writes its words with
-plugin-hostd-protocol          libplugin-hostd-protocol0      0.25.0
+# the protocol library: 0.29.0 is the first with socket_accept and socket_serve_user, by which the ports serve only the users they should
+plugin-hostd-protocol          libplugin-hostd-protocol0      0.29.0
 # omx-panel's store library, <omx-panel/db.h>: 0.19.0 is the first release of the package
 omx-panel-db                   libomx-panel-db0               0.19.0

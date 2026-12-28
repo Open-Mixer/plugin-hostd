@@ -29,10 +29,10 @@ SPEC = "packaging/plugin-hostd.spec"
 CI = ".github/workflows/ci.yml"
 NAME = "plugin-hostd"
 MACROS = {"%{_includedir}": "/usr/include", "%{_datadir}": "/usr/share", "%{_libexecdir}": "/usr/libexec",
-          "%{_bindir}": "/usr/bin", "%{_mandir}": "/usr/share/man", "%{_libdir}": "/usr/lib64"}
+          "%{_bindir}": "/usr/bin", "%{_libdir}": "/usr/lib64"}
 
 
-SUBS = ("devel", "jalv", "tests")  # the subpackages whose file list the rpm job diffs against a printf'd expected.txt
+SUBS = ("devel", "tests")  # the subpackages whose file list the rpm job diffs against a printf'd expected.txt
 
 
 def spec_files(spec, sub):
@@ -52,7 +52,7 @@ def spec_files(spec, sub):
         else:
             for k, v in MACROS.items():
                 line = line.replace(k, v)
-            out.add(re.sub(r"^(/usr/share/man/man\d/.*\.\d)\*$", r"\1.gz", line))
+            out.add(line)
     return out
 
 
@@ -132,16 +132,12 @@ def self_test():
     """a spec file the list lacks and a required sibling the rpms lack are each named; an agreeing pair is not"""
     spec = ("%package devel\nRequires: %{name}-contract = %{version}-%{release}\n%package tests\n"
             "Requires: %{name}%{?_isa} = %{version}-%{release}\nRequires: %{name}-devel = %{version}-%{release}\n"
-            "%package jalv\nRequires: %{name} = %{version}-%{release}\n%package -n plugin-hostd-contract\n%files devel\n%license COPYING\n%doc README.md\n"
-            "%{_includedir}/plugin-hostd/vocabulary.h\n%{_datadir}/pkgconfig/plugin-hostd.pc\n%files jalv\n"
-            "%{_bindir}/plugin-hostd-jalv\n%{_mandir}/man1/plugin-hostd-jalv.1*\n%files tests\n%license COPYING\n"
+            "%package -n plugin-hostd-contract\n%files devel\n%license COPYING\n%doc README.md\n"
+            "%{_includedir}/plugin-hostd/vocabulary.h\n%{_datadir}/pkgconfig/plugin-hostd.pc\n%files tests\n%license COPYING\n"
             "%dir %{_libexecdir}/plugin-hostd/tests\n%{_libexecdir}/plugin-hostd/tests/fake-host\n%changelog\n")
     ci = ("          for rpm in rpms/plugin-hostd-devel-[0-9]*.noarch.rpm; do\n            rpm -qlp \"$rpm\"\n"
           "            printf '%s\\n' /usr/share/pkgconfig/plugin-hostd.pc \\\n              /usr/include/plugin-hostd/vocabulary.h \\\n"
           "              /usr/share/doc/plugin-hostd-devel/README.md /usr/share/licenses/plugin-hostd-devel/COPYING | sort > expected.txt\n"
-          "            diff -u expected.txt files.txt\n          done\n"
-          "          for rpm in rpms/plugin-hostd-jalv-[0-9]*.noarch.rpm; do\n            rpm -qlp \"$rpm\"\n"
-          "            printf '%s\\n' /usr/bin/plugin-hostd-jalv /usr/share/man/man1/plugin-hostd-jalv.1.gz | sort > expected.txt\n"
           "            diff -u expected.txt files.txt\n          done\n"
           "          for rpm in rpms/plugin-hostd-tests-[0-9]*.${{ matrix.arch }}.rpm; do\n            rpm -qlp \"$rpm\"\n"
           "            printf '%s\\n' /usr/libexec/plugin-hostd/tests/fake-host \\\n"
@@ -164,10 +160,7 @@ def self_test():
     planted = spec.replace("%{_libexecdir}/plugin-hostd/tests/fake-host\n", "%{_libexecdir}/plugin-hostd/tests/fake-host\n%{_libexecdir}/plugin-hostd/tests/store_tests.py\n")
     why = judge(planted, ci)
     assert why == ["the spec's %files tests installs /usr/libexec/plugin-hostd/tests/store_tests.py and the rpm job's expected list does not name it"], why
-    planted = ci.replace(" /usr/share/man/man1/plugin-hostd-jalv.1.gz", "")
-    why = judge(spec, planted)
-    assert why == ["the spec's %files jalv installs /usr/share/man/man1/plugin-hostd-jalv.1.gz and the rpm job's expected list does not name it"], why
-    print("ok   rpm_job_lists: a spec file a list lacks (devel, jalv, tests), a list file the spec lacks and a required sibling the rpms lack are each named")
+    print("ok   rpm_job_lists: a spec file a list lacks (devel, tests), a list file the spec lacks and a required sibling the rpms lack are each named")
 
 
 def main():
@@ -182,7 +175,7 @@ def main():
         print("FAIL " + w)
     if why:
         sys.exit("rpm_job_lists: %d disagreement(s) between %s and %s" % (len(why), CI, SPEC))
-    print("ok   rpm_job_lists: the rpm job's devel, jalv and tests file lists and clean-root rpms are what the spec declares")
+    print("ok   rpm_job_lists: the rpm job's devel and tests file lists and clean-root rpms are what the spec declares")
 
 
 main()

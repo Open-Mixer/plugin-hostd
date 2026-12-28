@@ -33,6 +33,7 @@ HOST_FAMILY = ["idle", "clap1", "lv2-1", "chain3", "clap16"]
 
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 SCHEMA = os.path.join(REPO, "bench", "schema", "omx-bench.v1.schema.json")
+CONTRACT_DIR = "/usr/share/omx-contract/contract.d"  # where the contract packages install their domains
 
 
 def _need(obj, keys, where, errs):
@@ -146,9 +147,9 @@ def parse_earlier(dirpath):
 
 def rating_words():
     """The verdict ratings, title -> word, read from the `qualification` domain (QUALIFICATION_MEASUREMENT_VERDICT_RATINGS,
-    plugin-hostd's contract.d): the first directory of OMX_CONTRACT_PATH (a ':' list) holding the domain, else this
-    checkout's contract.d. A domain that is absent, or without the item, ends the run naming it."""
-    dirs = [d for d in os.environ.get("OMX_CONTRACT_PATH", "").split(":") if d] + [os.path.join(REPO, "contract.d")]
+    plugin-qualification-contract's): the first directory of OMX_CONTRACT_PATH (a ':' list) holding the domain, else the
+    installed contract directory. A domain that is absent, or without the item, ends the run naming it."""
+    dirs = [d for d in os.environ.get("OMX_CONTRACT_PATH", "").split(":") if d] + [CONTRACT_DIR]
     for d in dirs:
         path = os.path.join(d, "qualification", "qualification.json")
         if os.path.isfile(path):

@@ -45,11 +45,14 @@
 
 #include <omx-contract/check.h>
 #include <plugin-db/vocabulary.h>
+#include <plugin-hostd-protocol/mod_host.h>
 
 #include "confine.h"
 #include "proc.h"
+#include "verbs.h"
 
 #define MANIFEST_MAX (4 * 1024 * 1024)
+#define MANIFEST_FILE "manifest.ttl"
 
 int64_t proc_now_ms(void)
 {
@@ -275,45 +278,82 @@ int proc_have_binary(const char *bin)
     return found;
 }
 
-static int free_port(int other)
+/**
+ * @brief A free loopback port in the socket that holds it, bound and not listening.
+ *
+ * While it is open the kernel gives the port to nobody who asks for any port, a bind of port 0 or a connect: let go of
+ * before the worker listens, it went to another daemon's worker now and then, and that daemon's connection to this
+ * worker as well, which the worker took for its controller's (#145). The worker binds the number it is told beside it,
+ * with SO_REUSEADDR as omx-clap-host and the mod-host of the OpenMixer channel do, or with SO_REUSEPORT as mod-host's
+ * own authors do.
+ *
+ * PRE: port is not NULL.
+ * POST: the socket, *port its number; or -1, *port -1 and nothing held.
+ */
+static int hold_port(int *port)
 {
     struct sockaddr_in addr;
     socklen_t len = sizeof(addr);
-    int fd = socket(AF_INET, SOCK_STREAM, 0), port = -1;
+    int one = 1, fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
-    if (fd < 0)
-        return -1;
+    OMXC_PRE(port != NULL);
+    *port = -1;
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && getsockname(fd, (struct sockaddr *)&addr, &len) == 0)
-        port = ntohs(addr.sin_port);
-    close(fd);
-    /* the kernel may hand the same ephemeral port out twice in a row */
-    return port == other ? free_port(other) : port;
+    if (fd >= 0 && setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one)) == 0 &&
+        setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one)) == 0 &&
+        bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && getsockname(fd, (struct sockaddr *)&addr, &len) == 0)
+        *port = ntohs(addr.sin_port);
+    else if (fd >= 0)
+    {
+        close(fd);
+        fd = -1;
+    }
+    OMXC_POST((fd >= 0) == (*port > 0));
+    return fd;
+}
+
+/**
+ * @brief The ports are the worker's own from here on, or nobody's.
+ *
+ * PRE: ports is not NULL.
+ * POST: nothing holds them any more; the numbers stay.
+ */
+static void let_go(worker_ports_t *ports)
+{
+    OMXC_PRE(ports != NULL);
+    OMXC_INVARIANT((ports->hold < 0 || ports->port > 0) && (ports->fb_hold < 0 || ports->fb_port > 0));
+    if (ports->hold >= 0)
+        close(ports->hold);
+    if (ports->fb_hold >= 0)
+        close(ports->fb_hold);
+    ports->hold = ports->fb_hold = -1;
+    OMXC_POST(ports->hold < 0 && ports->fb_hold < 0);
 }
 
 int proc_spawn(const conf_t *conf, const char *bin, const char *world_env, const char *world, const worker_env_t *env,
-               const char *logfile, pid_t *pid, int *port, int *fb_port)
+               const char *logfile, pid_t *pid, worker_ports_t *ports)
 {
     char port_arg[16], fb_arg[16];
-    pid_t child;
+    pid_t child = -1;
     int log;
 
+    OMXC_PRE(bin != NULL && logfile != NULL && pid != NULL && ports != NULL);
     (void)conf;
-    *port = free_port(-1);
-    *fb_port = *port < 0 ? -1 : free_port(*port);
-    if (*port < 0 || *fb_port < 0)
-        return -1;
-    snprintf(port_arg, sizeof(port_arg), "%d", *port);
-    snprintf(fb_arg, sizeof(fb_arg), "%d", *fb_port);
+    ports->hold = hold_port(&ports->port);
+    ports->fb_hold = hold_port(&ports->fb_port);
+    snprintf(port_arg, sizeof(port_arg), "%d", ports->port);
+    snprintf(fb_arg, sizeof(fb_arg), "%d", ports->fb_port);
     log = open(logfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (log < 0)
-        return -1;
-    child = fork();
+    if (log >= 0 && ports->hold >= 0 && ports->fb_hold >= 0)
+        child = fork();
     if (child < 0)
     {
-        close(log);
+        if (log >= 0)
+            close(log);
+        let_go(ports);
+        OMXC_POST(ports->hold < 0 && ports->fb_hold < 0);
         return -1;
     }
     if (child == 0)
@@ -350,6 +390,7 @@ int proc_spawn(const conf_t *conf, const char *bin, const char *world_env, const
     }
     close(log);
     *pid = child;
+    OMXC_POST(*pid > 0 && ports->hold >= 0 && ports->fb_hold >= 0);
     return 0;
 }
 
@@ -404,14 +445,15 @@ static int connect_loopback(int port)
     return fd;
 }
 
-int proc_connect(const conf_t *conf, pid_t pid, int port, int fb_port, const char *logfile, int *fb_fd)
+int proc_connect(const conf_t *conf, pid_t pid, worker_ports_t *ports, const char *logfile, int *fb_fd)
 {
     int64_t start = proc_now_ms();
     int fd = -1, status, exited = 0;
 
+    OMXC_PRE(conf != NULL && ports != NULL && logfile != NULL && fb_fd != NULL);
     *fb_fd = -1;
 
-    while (proc_now_ms() - start < conf->ready_timeout_ms)
+    while (*fb_fd < 0 && proc_now_ms() - start < conf->ready_timeout_ms)
     {
         if (proc_exited(pid, &status))
         {
@@ -419,19 +461,25 @@ int proc_connect(const conf_t *conf, pid_t pid, int port, int fb_port, const cha
             break;
         }
         if (fd < 0)
-            fd = connect_loopback(port);
+            fd = connect_loopback(ports->port);
         /* the worker takes the command connection first, then the feedback one: both listen before "ready!" */
         if (fd >= 0 && log_has_ready(logfile))
         {
-            *fb_fd = connect_loopback(fb_port);
+            *fb_fd = connect_loopback(ports->fb_port);
             if (*fb_fd >= 0)
-                return fd;
+                break;
         }
         usleep(2000);
     }
-    if (fd >= 0)
-        close(fd);
-    return exited ? PROC_EXITED : -1;
+    let_go(ports);
+    if (*fb_fd < 0)
+    {
+        if (fd >= 0)
+            close(fd);
+        fd = exited ? PROC_EXITED : -1;
+    }
+    OMXC_POST((fd >= 0) == (*fb_fd >= 0) && ports->hold < 0 && ports->fb_hold < 0);
+    return fd;
 }
 
 int proc_dead(pid_t pid)
@@ -619,9 +667,9 @@ static void say_threads(char *out, size_t size, const char *task)
         out[used - 1] = '\0';
 }
 
-/* a worker that did not answer in its limit (rpc_timeout_ms, add_timeout_ms for an add) is said before it is sent SIGTERM (and SIGKILL if it stays): the command, how long it waited, how much
- * of the command it had not read, where each of its threads was, and the daemon's own threads, so a slow machine and a
- * worker stuck behind something each say which */
+/* a worker that did not answer in its limit (proc_limit_ms) is said before it is sent SIGTERM (and SIGKILL if it stays):
+ * the command, how long it waited, how much of the command it had not read, where each of its threads was, and the
+ * daemon's own threads, so a slow machine and a worker stuck behind something each say which */
 static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
 {
     char task[64], worker[1024], daemon[512];
@@ -636,17 +684,32 @@ static void say_unanswered(pid_t pid, int fd, const char *msg, int64_t waited)
                     "the daemon's:%s\n", (int)pid, msg, (long long)waited, unread, worker, daemon);
 }
 
-int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+int proc_limit_ms(const conf_t *conf, const char *msg)
 {
-    return proc_rpc_within(pid, fd, msg, conf->rpc_timeout_ms, reply);
+    static const char *const loads[] = { EFFECT_ADD, STATE_LOAD, STATE_SAVE, EFFECT_PRESET_LOAD, EFFECT_PRESET_SAVE,
+                                         PHD_VERB_SHOW_EXTERNAL_UI };
+    int limit;
+    size_t n;
+
+    OMXC_PRE(conf != NULL && msg != NULL);
+    limit = conf->rpc_timeout_ms;
+    for (n = 0; n < sizeof(loads) / sizeof(loads[0]); n++)
+        if (verb_is(msg, loads[n]) && conf->add_timeout_ms > limit)
+            limit = conf->add_timeout_ms;
+    OMXC_POST(limit == conf->rpc_timeout_ms || (limit == conf->add_timeout_ms && limit > conf->rpc_timeout_ms));
+    return limit;
 }
 
-int proc_rpc_within(pid_t pid, int fd, const char *msg, int timeout_ms, char **reply)
+int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
 {
-    size_t len = strlen(msg) + 1, used = 0, cap = 256;
+    size_t len, used = 0, cap = 256;
     char *buffer;
     int64_t start;
+    int timeout_ms;
 
+    OMXC_PRE(conf != NULL && msg != NULL && reply != NULL);
+    len = strlen(msg) + 1;
+    timeout_ms = proc_limit_ms(conf, msg);
     if (proc_dead(pid))
         return RPC_WAS_DEAD;
     if (send(fd, msg, len, MSG_NOSIGNAL) != (ssize_t)len)
@@ -700,6 +763,7 @@ int proc_rpc_within(pid_t pid, int fd, const char *msg, int timeout_ms, char **r
         if (memchr(buffer, '\0', used))
             break;
     }
+    OMXC_POST(memchr(buffer, '\0', used) != NULL);
     *reply = buffer;
     return RPC_OK;
 }
@@ -786,49 +850,68 @@ static int holds_plugin_binary(const char *text)
     return 0;
 }
 
-/* the text of the file `name` of `bundle`, malloc'd, when it is a regular file of at most MANIFEST_MAX bytes; NULL
- * otherwise. Counted as a manifest read */
-static char *bundle_text(const char *bundle, const char *name)
+/** the text of the file `name` of `bundle`, malloc'd, and in *seen the file it was read from. Counted as a manifest read
+ *
+ * PRE: bundle, name and seen are not NULL.
+ * POST: a text that ends in a NUL, or NULL when `name` is no regular file of 1 to MANIFEST_MAX bytes or could not be read;
+ * *seen is all 0 when the answer says nothing of the file: it could not be opened or read, or memory ran out.
+ */
+static char *bundle_text(const char *bundle, const char *name, struct stat *seen)
 {
-    char path[PATH_MAX];
-    FILE *file;
-    long size;
-    char *text;
-    size_t got;
+    char path[PATH_MAX], *text = NULL;
+    size_t got = 0;
+    ssize_t n = 0;
+    int fd = -1;
 
-    if ((size_t)snprintf(path, sizeof(path), "%s/%s", bundle, name) >= sizeof(path))
-        return NULL;
+    OMXC_PRE(bundle != NULL && name != NULL && seen != NULL);
+    memset(seen, 0, sizeof(*seen));
     proc_manifest_reads++;
-    if (!(file = fopen(path, "rb")))
+    if ((size_t)snprintf(path, sizeof(path), "%s/%s", bundle, name) < sizeof(path))
+        fd = open(path, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (fd < 0)
         return NULL;
-    if (fseek(file, 0, SEEK_END) != 0 || (size = ftell(file)) <= 0 || size > MANIFEST_MAX || fseek(file, 0, SEEK_SET) != 0 ||
-        !(text = malloc((size_t)size + 1)))
+    if (fstat(fd, seen) == 0 && S_ISREG(seen->st_mode) && seen->st_size > 0 && seen->st_size <= MANIFEST_MAX)
     {
-        fclose(file);
-        return NULL;
+        text = malloc((size_t)seen->st_size + 1);
+        while (text && got < (size_t)seen->st_size &&
+               ((n = read(fd, text + got, (size_t)seen->st_size - got)) > 0 || (n < 0 && errno == EINTR)))
+            got += n > 0 ? (size_t)n : 0;
+        if (!text || n < 0)
+        {
+            free(text);
+            text = NULL;
+            memset(seen, 0, sizeof(*seen));
+        }
+        else
+            text[got] = '\0';
     }
-    got = fread(text, 1, (size_t)size, file);
-    fclose(file);
-    text[got] = '\0';
+    close(fd);
+    OMXC_POST(!text || text[got] == '\0');
     return text;
 }
 
-/* whether a Turtle file the manifest `text` links by a relative IRI (<name.ttl>, inside the bundle: no scheme, no "..")
- * holds a plugin binary */
+/** whether a Turtle file the manifest `text` links by a relative IRI (<name.ttl>, inside the bundle: no scheme, no "..")
+ * holds a plugin binary
+ *
+ * PRE: bundle and text are not NULL.
+ * POST: none: 0 or 1.
+ */
 static int linked_binary(const char *bundle, const char *text)
 {
     const char *open, *close;
 
+    OMXC_PRE(bundle != NULL && text != NULL);
     for (open = strchr(text, '<'); open && (close = strchr(open, '>')) != NULL; open = strchr(close, '<'))
     {
         char name[PATH_MAX], *linked;
+        struct stat seen;
         size_t len = (size_t)(close - open - 1);
         int holds;
 
         if (len < 5 || len >= sizeof(name) || strncmp(close - 4, ".ttl", 4) || memchr(open + 1, ':', len))
             continue;
         snprintf(name, sizeof(name), "%.*s", (int)len, open + 1);
-        if (strstr(name, "..") || !strcmp(name, "manifest.ttl") || !(linked = bundle_text(bundle, name)))
+        if (strstr(name, "..") || !strcmp(name, "manifest.ttl") || !(linked = bundle_text(bundle, name, &seen)))
             continue;
         holds = holds_plugin_binary(linked);
         free(linked);
@@ -861,53 +944,272 @@ static int declares_plugin(const char *text)
     return 0;
 }
 
-static int manifest_names(const char *bundle, const char *uri)
+/** what the manifest `text` of `bundle` is to the plugin: MANIFEST_NOT, MANIFEST_NAMES or MANIFEST_REALISES
+ *
+ * PRE: bundle and uri are not NULL; a NULL text is a bundle with no manifest to read.
+ * POST: one of the three.
+ */
+static int text_names(const char *bundle, const char *text, const char *uri)
 {
-    char path[PATH_MAX], *text, needle[2048];
-    FILE *file;
-    long size;
-    size_t got;
-    int found;
+    char needle[2048];
+    int found = MANIFEST_NOT;
 
-    snprintf(path, sizeof(path), "%s/manifest.ttl", bundle);
-    proc_manifest_reads++;
-    file = fopen(path, "rb");
-    if (!file)
-        return 0;
-    fseek(file, 0, SEEK_END);
-    size = ftell(file);
-    if (size <= 0 || size > MANIFEST_MAX)
-    {
-        fclose(file);
-        return 0;
-    }
-    rewind(file);
-    text = malloc(size + 1);
-    if (!text)
-    {
-        fclose(file);
-        return 0;
-    }
-    got = fread(text, 1, size, file);
-    fclose(file);
-    text[got] = '\0';
+    OMXC_PRE(bundle != NULL && uri != NULL);
     snprintf(needle, sizeof(needle), "<%s>", uri);
-    found = MANIFEST_NOT;
-    if (strstr(text, needle) != NULL || manifest_prefixed(text, uri))
+    if (text && (strstr(text, needle) != NULL || manifest_prefixed(text, uri)))
         found = holds_plugin_binary(text) || (declares_plugin(text) && linked_binary(bundle, text)) ? MANIFEST_REALISES
                                                                                           : MANIFEST_NAMES;
+    OMXC_POST(found == MANIFEST_NOT || found == MANIFEST_NAMES || found == MANIFEST_REALISES);
+    return found;
+}
+
+/** what the bundle is to the plugin by its manifest as the disk holds it now
+ *
+ * PRE: bundle and uri are not NULL.
+ * POST: none: text_names()'s answer.
+ */
+static int manifest_names(const char *bundle, const char *uri)
+{
+    struct stat seen;
+    char *text;
+    int found;
+
+    OMXC_PRE(bundle != NULL && uri != NULL);
+    text = bundle_text(bundle, MANIFEST_FILE, &seen);
+    found = text_names(bundle, text, uri);
     free(text);
     return found;
 }
 
-static int path_dir_times(const char *lv2_path, struct timespec **out);
+struct stat proc_file_now(const char *bundle, const char *name)
+{
+    char full[PATH_MAX];
+    struct stat st;
+
+    OMXC_PRE(bundle != NULL && name != NULL);
+    if ((size_t)snprintf(full, sizeof(full), "%s/%s", bundle, name) >= sizeof(full) || stat(full, &st) != 0)
+        memset(&st, 0, sizeof(st));
+    return st;
+}
+
+int proc_same_file(const struct stat *a, const struct stat *b)
+{
+    OMXC_PRE(a != NULL && b != NULL);
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino && a->st_size == b->st_size &&
+           a->st_ctim.tv_sec == b->st_ctim.tv_sec && a->st_ctim.tv_nsec == b->st_ctim.tv_nsec;
+}
+
+/** the change times of the directories of lv2_path, in order, into *out (malloc'd): tv_sec -1 for one that is not there.
+ * Not their modification times, which an unpacked archive sets back to its own
+ *
+ * PRE: lv2_path and out are not NULL.
+ * POST: how many directories; -1 short of memory, and *out is untouched.
+ */
+static int path_dir_times(const char *lv2_path, struct timespec **out)
+{
+    char *copy, *dir, *save = NULL;
+    struct timespec *t = NULL, *grown;
+    int n = 0;
+
+    OMXC_PRE(lv2_path != NULL && out != NULL);
+    copy = strdup(lv2_path);
+    if (!copy)
+        return -1;
+    for (dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save))
+    {
+        struct stat st;
+
+        if (!(grown = realloc(t, (n + 1) * sizeof(*t))))
+        {
+            free(t);
+            free(copy);
+            return -1;
+        }
+        t = grown;
+        if (stat(dir, &st) == 0)
+            t[n] = st.st_ctim;
+        else
+            t[n].tv_sec = -1, t[n].tv_nsec = 0;
+        n++;
+    }
+    free(copy);
+    *out = t;
+    OMXC_POST(n >= 0);
+    return n;
+}
+
+/** whether two readings of one path's directory times are the same: no bundle was added or removed between them
+ *
+ * PRE: a holds na times and b nb; a count of -1 is a reading that could not be made, the same as no other.
+ * POST: none: 0 or 1.
+ */
+static int same_times(const struct timespec *a, int na, const struct timespec *b, int nb)
+{
+    int k;
+
+    OMXC_PRE((a != NULL || na <= 0) && (b != NULL || nb <= 0));
+    if (na < 0 || na != nb)
+        return 0;
+    for (k = 0; k < na; k++)
+        if (a[k].tv_sec != b[k].tv_sec || a[k].tv_nsec != b[k].tv_nsec)
+            return 0;
+    return 1;
+}
+
+/** whether the entry of a directory is a bundle, by its name
+ *
+ * PRE: none: scandir's entry.
+ * POST: none: 0 or 1.
+ */
+static int bundle_name(const struct dirent *entry)
+{
+    size_t n = strlen(entry->d_name);
+
+    return n >= 5 && strcmp(entry->d_name + n - 4, ".lv2") == 0;
+}
+
+/** the bundles of one directory in byte order of their names: the order the rule takes them in, not readdir's
+ *
+ * PRE: none: scandir's entries.
+ * POST: none: strcmp's answer.
+ */
+static int byte_order(const struct dirent **a, const struct dirent **b)
+{
+    return strcmp((*a)->d_name, (*b)->d_name);
+}
+
+/* the bundles of the search path last looked at, its directories in order and the bundles of one directory in byte order,
+ * each with its manifest's text. A plugin not looked up before is found in these texts: the path is listed again only when
+ * a directory of it has changed, and a manifest read again only when its file is not the one it was read from (another in
+ * its place, or written to), so the answer is the one a new walk would give. A Zynthian's path holds 931 bundles and
+ * 1.8 MB of manifests. The daemon's lookups run on its one control thread. */
+static struct
+{
+    char *path;                 // NULL: nothing is kept
+    struct timespec *dirs;      // as path_dir_times gave them before the path was listed
+    int ndirs;                  // -1: a directory could not be listed, so the next lookup lists the path again
+    struct manifest
+    {
+        char *bundle, *text;    // text NULL: no manifest to read
+        struct stat seen;       // the file the text is of, all 0 when there was none
+    } *bundle;
+    int n;
+} g_walk;
+
+unsigned long proc_path_looks;
+
+/** nothing kept of the path any more
+ *
+ * PRE: none.
+ * POST: g_walk is of no path and holds no memory.
+ */
+static void walk_drop(void)
+{
+    int k;
+
+    for (k = 0; k < g_walk.n; k++)
+    {
+        free(g_walk.bundle[k].bundle);
+        free(g_walk.bundle[k].text);
+    }
+    free(g_walk.bundle);
+    free(g_walk.dirs);
+    free(g_walk.path);
+    memset(&g_walk, 0, sizeof(g_walk));
+    OMXC_POST(g_walk.path == NULL && g_walk.n == 0);
+}
+
+/** the bundles of the directory `dir` of the path and their manifests, behind those g_walk holds
+ *
+ * PRE: dir is not NULL; g_walk is of the path `dir` is of.
+ * POST: 0; -1 short of memory. A directory that is there and cannot be listed is one of no bundles, and g_walk.ndirs is
+ * -1: no later lookup takes that for an answer.
+ */
+static int walk_add_dir(const char *dir)
+{
+    struct dirent **list = NULL;
+    struct manifest *grown;
+    int n, k, known, whole = 1;
+
+    OMXC_PRE(dir != NULL && g_walk.path != NULL);
+    n = scandir(dir, &list, bundle_name, byte_order);
+    known = n >= 0 || errno == ENOENT;
+    if (!known)
+        g_walk.ndirs = -1;
+    if (n > 0 && (grown = realloc(g_walk.bundle, (size_t)(g_walk.n + n) * sizeof(*grown))) != NULL)
+        g_walk.bundle = grown;
+    else
+        whole = n <= 0;
+    for (k = 0; k < n; k++)
+    {
+        char bundle[PATH_MAX];
+        struct manifest *m = whole ? &g_walk.bundle[g_walk.n] : NULL;
+
+        snprintf(bundle, sizeof(bundle), "%s/%s", dir, list[k]->d_name);
+        free(list[k]);
+        if (m && (m->bundle = strdup(bundle)) != NULL)
+        {
+            m->text = bundle_text(bundle, MANIFEST_FILE, &m->seen);
+            g_walk.n++;
+        }
+        else
+            whole = 0;
+    }
+    free(list);
+    OMXC_POST(known || g_walk.ndirs == -1);
+    return whole ? 0 : -1;
+}
+
+/** g_walk is made the bundles of lv2_path as they are now, and their manifests; dirs and ndirs are path_dir_times() of it,
+ * taken just before: a bundle added while the path is read changes them, and the next lookup lists it again
+ *
+ * PRE: lv2_path is not NULL; dirs holds ndirs times.
+ * POST: 0 and g_walk is of lv2_path; -1 short of memory, and g_walk is of no path.
+ */
+static int walk_of(const char *lv2_path, const struct timespec *dirs, int ndirs)
+{
+    char *copy = NULL, *dir, *save = NULL;
+    int k, whole = 1;
+
+    OMXC_PRE(lv2_path != NULL && (dirs != NULL || ndirs <= 0));
+    proc_path_looks++;
+    if (g_walk.path && !strcmp(g_walk.path, lv2_path) && same_times(g_walk.dirs, g_walk.ndirs, dirs, ndirs))
+        for (k = 0; k < g_walk.n; k++)
+        {
+            struct manifest *m = &g_walk.bundle[k];
+            const struct stat now = proc_file_now(m->bundle, MANIFEST_FILE);
+
+            if (proc_same_file(&now, &m->seen))
+                continue;
+            free(m->text);
+            m->text = bundle_text(m->bundle, MANIFEST_FILE, &m->seen);
+        }
+    else
+    {
+        walk_drop();
+        g_walk.path = strdup(lv2_path);
+        g_walk.dirs = malloc((size_t)(ndirs > 0 ? ndirs : 1) * sizeof(*dirs));
+        g_walk.ndirs = ndirs;
+        copy = strdup(lv2_path);
+        whole = g_walk.path && g_walk.dirs && copy && ndirs >= 0;
+        if (whole && ndirs > 0)
+            memcpy(g_walk.dirs, dirs, (size_t)ndirs * sizeof(*dirs));
+        for (dir = whole ? strtok_r(copy, ":", &save) : NULL; dir && whole; dir = strtok_r(NULL, ":", &save))
+            whole = walk_add_dir(dir) == 0;
+        free(copy);
+        if (!whole)
+            walk_drop();
+    }
+    OMXC_POST(whole ? !strcmp(g_walk.path, lv2_path) : !g_walk.path);
+    return whole ? 0 : -1;
+}
 
 /* the rule proc_find_lv2_bundle applies is plugin-db's one declared bundle rule, newest-version: a second rule declared
  * there is a choice this lookup does not make yet */
 _Static_assert(OMX_PLUGIN_DB_BUNDLE_RULES_COUNT == 1u, "plugin-db declares one bundle rule, newest-version");
 
 /* the bundles found holding a plugin's binary, by search path and uri: a repeat lookup reads that one manifest again
- * instead of walking the path. Only an answer that holds the binary is kept, only while its manifest still holds it, and
+ * and looks at no other. Only an answer that holds the binary is kept, only while its manifest still holds it, and
  * only while no directory of the path has changed since (no bundle added or removed: a newer version installed beside
  * it is found as a walk finds it). The daemon's lookups run on its one control thread. */
 #define BUNDLE_MEMO_MAX 4096
@@ -973,32 +1275,6 @@ static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *
     g_bundle_memos++;
 }
 
-/* whether the path's directories have the times the memo was kept with */
-static int bundle_memo_current(const struct bundle_memo *m, const struct timespec *now, int ndirs)
-{
-    int k;
-
-    if (!m->dirs || ndirs < 0 || ndirs != m->ndirs)
-        return 0;
-    for (k = 0; k < ndirs; k++)
-        if (now[k].tv_sec != m->dirs[k].tv_sec || now[k].tv_nsec != m->dirs[k].tv_nsec)
-            return 0;
-    return 1;
-}
-
-/* the bundles of one directory, in byte order of their names: the order the rule takes them in, not readdir's */
-static int bundle_name(const struct dirent *entry)
-{
-    size_t n = strlen(entry->d_name);
-
-    return n >= 5 && strcmp(entry->d_name + n - 4, ".lv2") == 0;
-}
-
-static int byte_order(const struct dirent **a, const struct dirent **b)
-{
-    return strcmp((*a)->d_name, (*b)->d_name);
-}
-
 /* the best candidate so far, and its version once a second candidate made it needed */
 struct candidate
 {
@@ -1036,24 +1312,75 @@ static void candidate_offer(struct candidate *c, const char *bundle, const char 
     c->micro = micro;
 }
 
-static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+#define PRESET_MEMO_MAX 1024
+
+/** bundles found, by directory: whole is 0 when one of them is missing for want of memory
+ *
+ * @invariant `list-has-its-bundles`: a list of n > 0 bundles has them.
+ */
+struct bundle_list
+{
+    char **bundle;
+    int n, whole;
+};
+
+/** the bundle behind those of the list; a list that misses one takes no more
+ *
+ * PRE: l and bundle are not NULL.
+ * POST: the list holds it, or is not whole.
+ */
+static void list_add(struct bundle_list *l, const char *bundle)
+{
+    char **grown;
+
+    OMXC_PRE(l != NULL && bundle != NULL);
+    OMXC_INVARIANT(l->n == 0 || l->bundle != NULL);
+    grown = l->whole ? realloc(l->bundle, (size_t)(l->n + 1) * sizeof(*grown)) : NULL;
+    if (grown)
+        l->bundle = grown;
+    if (grown && (grown[l->n] = strdup(bundle)) != NULL)
+        l->n++;
+    else
+        l->whole = 0;
+    OMXC_POST(!l->whole || l->n > 0);
+}
+
+/** the list's memory given back
+ *
+ * PRE: l is not NULL.
+ * POST: the list holds nothing.
+ */
+static void list_free(struct bundle_list *l)
+{
+    OMXC_PRE(l != NULL);
+    OMXC_INVARIANT(l->n == 0 || l->bundle != NULL);
+    while (l->n > 0)
+        free(l->bundle[--l->n]);
+    free(l->bundle);
+    l->bundle = NULL;
+    OMXC_POST(l->n == 0);
+}
+
+static void preset_memo_keep(const char *lv2_path, const char *uri, struct bundle_list *data, const struct timespec *dirs,
                              int ndirs);
 
 char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_version_fn version)
 {
-    struct bundle_memo *m = bundle_memo_find(lv2_path, uri);
     struct candidate real = { NULL, 0, 0, 0 }, named = { NULL, 0, 0, 0 };
+    struct bundle_list data = { NULL, 0, 1 };
+    struct bundle_memo *m;
     struct timespec *now = NULL;
-    int ndirs = path_dir_times(lv2_path, &now), ndata = 0, data_whole = 1;
-    char *copy, *dir, *save = NULL, **data = NULL;
+    int ndirs, k;
 
-    if (m && bundle_memo_current(m, now, ndirs) && manifest_names(m->bundle, uri) == MANIFEST_REALISES)
+    OMXC_PRE(lv2_path != NULL && uri != NULL);
+    m = bundle_memo_find(lv2_path, uri);
+    ndirs = path_dir_times(lv2_path, &now);
+    if (m && same_times(now, ndirs, m->dirs, m->ndirs) && manifest_names(m->bundle, uri) == MANIFEST_REALISES)
     {
         free(now);
         return strdup(m->bundle);
     }
-    copy = strdup(lv2_path);
-    if (!copy)
+    if (walk_of(lv2_path, now, ndirs) != 0)
     {
         free(now);
         return NULL;
@@ -1061,54 +1388,28 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
     /* plugin-db's one rule (OMX_PLUGIN_DB_BUNDLE_RULES_NEWEST_VERSION): of the candidates, the realising bundles or, when
      * none realises the plugin, the ones that name it, the highest lv2:minorVersion then lv2:microVersion; of equal
      * versions the first in the path, its directories in order and the bundles of one directory in byte order */
-    for (dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save))
+    for (k = 0; k < g_walk.n; k++)
     {
-        struct dirent **list;
-        int n = scandir(dir, &list, bundle_name, byte_order), k;
+        const char *bundle = g_walk.bundle[k].bundle;
 
-        for (k = 0; k < n; k++)
+        switch (text_names(bundle, g_walk.bundle[k].text, uri))
         {
-            char bundle[PATH_MAX];
-
-            snprintf(bundle, sizeof(bundle), "%s/%s", dir, list[k]->d_name);
-            free(list[k]);
-            switch (manifest_names(bundle, uri))
-            {
-            case MANIFEST_REALISES:
-                candidate_offer(&real, bundle, uri, version);
-                break;
-            case MANIFEST_NAMES:
-            {
-                char **grown = data_whole ? realloc(data, (ndata + 1) * sizeof(char *)) : NULL;
-
-                /* a manifest may leave the binary to a file it links: those that name the plugin, when none holds one */
-                candidate_offer(&named, bundle, uri, version);
-                /* and every one of them is a data bundle of the plugin, which its worker's world links (#422) */
-                if (grown)
-                    data = grown;
-                if (grown && (data[ndata] = strdup(bundle)) != NULL)
-                    ndata++;
-                else
-                    data_whole = 0;
-                break;
-            }
-            }
+        case MANIFEST_REALISES:
+            candidate_offer(&real, bundle, uri, version);
+            break;
+        case MANIFEST_NAMES:
+            /* a manifest may leave the binary to a file it links: those that name the plugin, when none holds one */
+            candidate_offer(&named, bundle, uri, version);
+            /* and every one of them is a data bundle of the plugin, which its worker's world links (#422) */
+            list_add(&data, bundle);
+            break;
         }
-        if (n >= 0)
-            free(list);
     }
-    free(copy);
-    /* the walk read every manifest the walk for the data bundles reads, and classed each as it does: what it found of
-     * them is kept as that walk keeps it, so a new plugin's add walks the path once, not twice (#422). A list short of
-     * one for want of memory is kept by no one */
-    if (data_whole)
-        preset_memo_keep(lv2_path, uri, data, ndata, now, ndirs);
-    else
-    {
-        while (ndata > 0)
-            free(data[--ndata]);
-        free(data);
-    }
+    /* the look at every manifest found the data bundles too: they are kept as the look for them keeps them, so a new
+     * plugin's add looks once (#422). A list short of one for want of memory is kept by no one */
+    if (data.whole)
+        preset_memo_keep(lv2_path, uri, &data, now, ndirs);
+    list_free(&data);
     if (real.bundle)
     {
         free(named.bundle);
@@ -1116,178 +1417,99 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
         return real.bundle;
     }
     free(now);
+    OMXC_POST(!named.bundle || *named.bundle);
     return named.bundle;
 }
 
-/* the data bundles of a plugin by search path and uri, as the last walk found them, with the time each directory of the
+/** the data bundles of a plugin by search path and uri, as the last walk found them, with the time each directory of the
  * path was last changed then: a bundle added to or removed from a directory changes it, so while none has changed the
- * walk would find the same bundles, and no manifest is read. A memo that cannot be kept is no memo: the next call walks. */
-#define PRESET_MEMO_MAX 1024
-static struct preset_memo
+ * same bundles are answered, and no manifest is looked at. A memo that cannot be kept is no memo: the next call looks.
+ *
+ * @invariant `found-with-its-times`: a memo that holds bundles holds the times they were found at.
+ */
+struct preset_memo
 {
     char *path, *uri;
-    char **bundles;
-    int n;
-    struct timespec *dirs;      // each directory of the path, in order: its st_mtim, or tv_sec -1 when it is not there
+    struct bundle_list data;
+    struct timespec *dirs;      // each directory of the path, in order: its st_ctim, or tv_sec -1 when it is not there
     int ndirs;
-} g_preset_memo[PRESET_MEMO_MAX];
+};
+static struct preset_memo g_preset_memo[PRESET_MEMO_MAX];
 static int g_preset_memos;
 
-/* the change times of the directories of lv2_path into *out (malloc'd), their count, or -1 short of memory */
-static int path_dir_times(const char *lv2_path, struct timespec **out)
-{
-    char *copy = strdup(lv2_path), *dir, *save = NULL;
-    struct timespec *t = NULL, *grown;
-    int n = 0;
-
-    if (!copy)
-        return -1;
-    for (dir = strtok_r(copy, ":", &save); dir; dir = strtok_r(NULL, ":", &save))
-    {
-        struct stat st;
-
-        if (!(grown = realloc(t, (n + 1) * sizeof(*t))))
-        {
-            free(t);
-            free(copy);
-            return -1;
-        }
-        t = grown;
-        if (stat(dir, &st) == 0)
-            t[n] = st.st_mtim;
-        else
-            t[n].tv_sec = -1, t[n].tv_nsec = 0;
-        n++;
-    }
-    free(copy);
-    *out = t;
-    return n;
-}
-
+/** the memo holds no answer: the next call looks
+ *
+ * PRE: m is not NULL.
+ * POST: m holds no bundle and no times; its path and uri stay.
+ */
 static void preset_memo_clear(struct preset_memo *m)
 {
-    int k;
-
-    for (k = 0; k < m->n; k++)
-        free(m->bundles[k]);
-    free(m->bundles);
+    OMXC_PRE(m != NULL);
+    OMXC_INVARIANT(m->data.n == 0 || m->dirs != NULL);
+    list_free(&m->data);
     free(m->dirs);
-    m->bundles = NULL;
     m->dirs = NULL;
-    m->n = m->ndirs = 0;
-}
-
-struct preset_walk
-{
-    char **bundles;
-    int n, short_of_memory;
-};
-
-static int preset_walk_keep(void *ctx, const char *bundle)
-{
-    struct preset_walk *w = ctx;
-    char **grown = realloc(w->bundles, (w->n + 1) * sizeof(char *));
-
-    if (!grown || !(grown[w->n] = strdup(bundle)))
-    {
-        if (grown)
-            w->bundles = grown;
-        w->short_of_memory = 1;
-        return 1;
-    }
-    w->bundles = grown;
-    w->n++;
-    return 0;
-}
-
-/* every bundle of LV2_PATH whose manifest names the plugin and holds no binary, by a walk of the path */
-static int preset_bundles_walk(const char *lv2_path, const char *uri, int (*fn)(void *ctx, const char *bundle), void *ctx)
-{
-    char *copy = strdup(lv2_path), *dir, *save = NULL;
-    int found = 0, stop = 0;
-
-    if (!copy)
-        return -1;
-    for (dir = strtok_r(copy, ":", &save); dir && !stop; dir = strtok_r(NULL, ":", &save))
-    {
-        DIR *d = opendir(dir);
-        struct dirent *entry;
-
-        if (!d)
-            continue;
-        while (!stop && (entry = readdir(d)))
-        {
-            size_t n = strlen(entry->d_name);
-            char bundle[PATH_MAX];
-
-            if (n < 5 || strcmp(entry->d_name + n - 4, ".lv2") != 0)
-                continue;
-            snprintf(bundle, sizeof(bundle), "%s/%s", dir, entry->d_name);
-            /* a manifest that names the plugin and holds no binary: presets, a MOD GUI, data for it; never code */
-            if (manifest_names(bundle, uri) == MANIFEST_NAMES)
-            {
-                found++;
-                stop = fn(ctx, bundle) != 0;
-            }
-        }
-        closedir(d);
-    }
-    free(copy);
-    return stop ? -1 : found;
+    m->ndirs = 0;
+    OMXC_POST(m->data.n == 0 && m->dirs == NULL);
 }
 
 int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(void *ctx, const char *bundle), void *ctx)
 {
     struct preset_memo *m = NULL;
-    struct preset_walk w = { NULL, 0, 0 };
+    struct bundle_list data = { NULL, 0, 1 };
     struct timespec *now = NULL;
-    int ndirs = path_dir_times(lv2_path, &now), k, same;
+    int ndirs, k, found;
 
+    OMXC_PRE(lv2_path != NULL && uri != NULL && fn != NULL);
+    ndirs = path_dir_times(lv2_path, &now);
     for (k = 0; k < g_preset_memos && !m; k++)
         if (!strcmp(g_preset_memo[k].uri, uri) && !strcmp(g_preset_memo[k].path, lv2_path))
             m = &g_preset_memo[k];
-    same = m && m->dirs && ndirs == m->ndirs;
-    for (k = 0; same && k < ndirs; k++)
-        same = now[k].tv_sec == m->dirs[k].tv_sec && now[k].tv_nsec == m->dirs[k].tv_nsec;
-    if (same)
+    if (m && m->dirs && same_times(now, ndirs, m->dirs, m->ndirs))
     {
         free(now);
-        for (k = 0; k < m->n; k++)
-            if (fn(ctx, m->bundles[k]) != 0)
+        for (k = 0; k < m->data.n; k++)
+            if (fn(ctx, m->data.bundle[k]) != 0)
                 return -1;
-        return m->n;
+        return m->data.n;
     }
-    if (preset_bundles_walk(lv2_path, uri, preset_walk_keep, &w) < 0 || w.short_of_memory)
-    {
-        for (k = 0; k < w.n; k++)
-            free(w.bundles[k]);
-        free(w.bundles);
-        free(now);
-        /* no memory for the list: the walk again, handing each bundle on as it is found */
-        return preset_bundles_walk(lv2_path, uri, fn, ctx);
-    }
-    for (k = 0; k < w.n && fn(ctx, w.bundles[k]) == 0; k++)
+    if (walk_of(lv2_path, now, ndirs) != 0)
+        data.whole = 0;
+    /* a manifest that names the plugin and holds no binary: presets, a MOD GUI, data for it; never code */
+    for (k = 0; k < g_walk.n && data.whole; k++)
+        if (text_names(g_walk.bundle[k].bundle, g_walk.bundle[k].text, uri) == MANIFEST_NAMES)
+            list_add(&data, g_walk.bundle[k].bundle);
+    for (k = 0; k < data.n && data.whole && fn(ctx, data.bundle[k]) == 0; k++)
         ;
-    same = k < w.n ? -1 : w.n;
-    /* kept with the times the walk began with: a bundle added during it changes them, and the next call walks */
-    preset_memo_keep(lv2_path, uri, w.bundles, w.n, now, ndirs);
+    found = data.whole && k == data.n ? data.n : -1;
+    /* kept with the times read before the look: a bundle added since changes them, and the next call looks again */
+    if (data.whole)
+        preset_memo_keep(lv2_path, uri, &data, now, ndirs);
+    list_free(&data);
     free(now);
-    return same;
+    OMXC_POST(found >= -1);
+    return found;
 }
 
-/* keeps the data bundles a walk found for the plugin (bundles, n: taken over, freed when they cannot be kept) with the
- * path's directory times the walk began with (dirs, ndirs: copied), as proc_lv2_preset_bundles answers them back */
-static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundles, int n, const struct timespec *dirs,
+/** keeps the data bundles found for the plugin with the path's directory times read before they were looked for (dirs,
+ * ndirs: copied), as proc_lv2_preset_bundles answers them back
+ *
+ * PRE: lv2_path, uri and data are not NULL; data is whole; dirs holds ndirs times.
+ * POST: data holds nothing: its bundles are the memo's, or are given back when they cannot be kept.
+ */
+static void preset_memo_keep(const char *lv2_path, const char *uri, struct bundle_list *data, const struct timespec *dirs,
                              int ndirs)
 {
     struct preset_memo *m = NULL;
-    struct timespec *copy = ndirs > 0 ? malloc((size_t)ndirs * sizeof(*copy)) : NULL;
+    struct timespec *copy;
     int k;
 
+    OMXC_PRE(lv2_path != NULL && uri != NULL && data != NULL && data->whole && (dirs != NULL || ndirs <= 0));
+    copy = ndirs > 0 ? malloc((size_t)ndirs * sizeof(*copy)) : NULL;
     for (k = 0; k < g_preset_memos && !m; k++)
         if (!strcmp(g_preset_memo[k].uri, uri) && !strcmp(g_preset_memo[k].path, lv2_path))
             m = &g_preset_memo[k];
-    if (!m && g_preset_memos < PRESET_MEMO_MAX && ndirs > 0 && copy)
+    if (!m && g_preset_memos < PRESET_MEMO_MAX && copy)
     {
         m = &g_preset_memo[g_preset_memos];
         memset(m, 0, sizeof(*m));
@@ -1299,23 +1521,23 @@ static void preset_memo_keep(const char *lv2_path, const char *uri, char **bundl
             m = NULL;
         }
     }
-    if (!m || !copy)
+    /* no times to hold it by: a memo that is kept is one that would answer a walk's question, or none at all */
+    if (m)
+        preset_memo_clear(m);
+    if (m && copy)
     {
-        /* no times to hold it by: a memo that is kept is one that would answer a walk's question, or none at all */
-        if (m)
-            preset_memo_clear(m);
-        for (k = 0; k < n; k++)
-            free(bundles[k]);
-        free(bundles);
-        free(copy);
-        return;
+        memcpy(copy, dirs, (size_t)ndirs * sizeof(*copy));
+        m->data = *data;
+        m->dirs = copy;
+        m->ndirs = ndirs;
+        data->bundle = NULL;
+        data->n = 0;
+        OMXC_INVARIANT(m->data.n == 0 || m->dirs != NULL);
     }
-    memcpy(copy, dirs, (size_t)ndirs * sizeof(*copy));
-    preset_memo_clear(m);
-    m->bundles = bundles;
-    m->n = n;
-    m->dirs = copy;
-    m->ndirs = ndirs;
+    else
+        free(copy);
+    list_free(data);
+    OMXC_POST(data->bundle == NULL && data->n == 0);
 }
 
 int proc_parse_stat(const char *text, long long *utime, long long *stime)

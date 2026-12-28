@@ -15,6 +15,9 @@
  * daemon infers no group. A plugin no layer holds is asked for, once per key while the daemon runs: after the add's
  * scan, plugin-qualify-sync --plugin, omx-panel describe --plugin ... --store and the LV2 generators with that plugin's
  * --only run one after the other as children of the daemon, at nice 19, SCHED_IDLE and the idle I/O class, confined.
+ * One ask runs at a time, in the order of the adds: the others wait, and one whose plugin no instance has any more when its
+ * turn comes is dropped, to be made again by a later add. A program that fails, or takes more time or memory than it may,
+ * is stopped with every process it started and its ask ends, the reason in the log; the plugin keeps its declared groups.
  * When the ask ends the entry is read again and description_changed tells the clients. description_get answers the key.
  * Never in a real-time path: every call reads files and takes locks; the daemon reads after an add and copies what it keeps.
  * This header names no type of the store's library: src/verbs.c and the fuzz harness that builds it include it, and need
@@ -84,17 +87,20 @@ const desc_groups_t *descriptions_groups(const char *uri);
 
 /**
  * @brief description_get \<uri\>: "resp 0 \<sha256\> \<format\> \<uri\> \<layer\>", -529 when no layer holds it, -530
- *        while its ask runs.
+ *        while its ask waits or runs.
  *
  * @param uri the plugin as a client names it
  * @return the reply, malloc'd
  */
 char *descriptions_get(const char *uri);
 
-/** @brief Reaps the ask's children that ended, starts its next program or ends it. */
+/**
+ * @brief Reaps the child of the ask that runs when it ended, and starts its next program or ends the ask; stops one that
+ *        takes too long or too much memory; with none running, starts the ask that waited longest.
+ */
 void descriptions_tick(void);
 
-/** @brief Stops the children of the asks still running; the adds that wait ask nothing. */
+/** @brief Stops the ask that runs, with every process it started; the asks and the adds that wait ask nothing. */
 void descriptions_finish(void);
 
 #endif

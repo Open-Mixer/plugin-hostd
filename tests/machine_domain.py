@@ -47,6 +47,7 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import contract_views  # noqa: E402
 import domain_source  # noqa: E402
+import harness  # noqa: E402
 import qualification_source  # noqa: E402
 from tree_files import tracked as tree_tracked  # noqa: E402
 
@@ -346,7 +347,7 @@ def arm6(doc, tmp):
     def daemon(exe, path):
         try:
             d = subprocess.run([exe, "-c", conf], capture_output=True, text=True, timeout=2,
-                               env=dict(os.environ, OMX_CONTRACT_PATH=path))
+                               env=harness.private_server(dict(os.environ, OMX_CONTRACT_PATH=path)))
             return d.returncode, d.stderr
         except subprocess.TimeoutExpired as e:
             return None, (e.stderr or b"").decode(errors="replace")

@@ -24,16 +24,26 @@
 /** @brief resolves descriptor_dir, makes it when missing and tries a write in it
  *
  * An empty setting is the default of protocol.h. The resolved paths are written back into conf, which is kept for
- * the scans.
+ * the scans. The probe is asked which scanner is installed; its answer is not waited for here (descriptors_ready).
  *
  * @param[in,out] conf the configuration; it must outlive the scans.
  * @return SUCCESS, or OMX_REPLY_PLUGIN_HOSTD_DIR_NOT_WRITABLE_RESP with the key, the path and why on stderr.
  */
 int descriptors_init(conf_t *conf);
 
+/** @brief whether it is known which scanner is installed, or that the probe does not say
+ *
+ * A descriptor another scanner wrote does not count: the plugin is scanned again (omx-contract docs/descriptors.md, `scan`).
+ * Until the answer is there the adds keep waiting for their scans, so that no add's tick waits for it; descriptor_get and
+ * panel_get wait for it, three seconds from the daemon's start at most.
+ *
+ * @return 1 when it is, else 0
+ */
+int descriptors_ready(void);
+
 /** @brief notes a plugin whose add was answered: its scan starts at a descriptors_settle, or when it is asked about
  *
- * The scan starts unless the plugin's files have a descriptor or a scan of them runs.
+ * The scan starts unless the plugin's files have a descriptor of the installed scanner or a scan of them runs.
  *
  * @param uri the plugin.
  */

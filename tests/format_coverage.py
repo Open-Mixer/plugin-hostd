@@ -247,6 +247,9 @@ def run(fmt, table, opts, quiet=False):
 
 
 def self_test(opts):
+    # the planted RED lines below are this self-test's own output, never a step's red: the range they lie in is declared, BEGIN
+    # to OK, so a reader of the step's output (the CI planner's planted-line rule) leaves them out of a red step's name
+    print("FORMAT-COVERAGE SELF-TEST BEGIN")
     failed = 0
     for fmt in ("clap", "lv2"):
         table = opts.tables[fmt]

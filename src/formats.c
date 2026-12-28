@@ -31,8 +31,8 @@
 #include "formats.h"
 #include "pins.h"
 #include "words.h"
+#include "uri_prefix.h"
 
-#define LV2_PREFIX  "lv2:"
 
 static const char *clap_worker(const conf_t *conf)
 {
@@ -194,6 +194,7 @@ static const format_t g_builtin[] = {
         .narrow_world = lv2_narrow_world,
         .pin_collect = lv2_pin_collect,
         .binary = lv2_binary,
+        .pin_text = lv2_pin_text,
         .route = lv2_route,
         .layout_check = 0,
         .pinned_own_only = 1,
@@ -244,6 +245,7 @@ static const format_t g_builtin[] = {
         .narrow_world = lv2_narrow_world,
         .pin_collect = lv2_pin_collect,
         .binary = lv2_binary,
+        .pin_text = lv2_pin_text,
         .layout_check = 0,
         .pinned_own_only = 1,
         .world_grows = 1,
@@ -341,24 +343,24 @@ int format_by_name(const char *name)
 
 int format_of_uri(const char *uri, const char **worker_uri)
 {
+    const char *rest = NULL;
     int n, found = -1;
 
+    OMXC_PRE(uri != NULL);
     builtin();
-    for (n = 0; n < g_count; n++)
+    for (n = 0; n < g_count && !rest; n++)
     {
-        if (g_format[n].prefix && !strncmp(uri, g_format[n].prefix, strlen(g_format[n].prefix)))
-        {
-            found = n;
-            break;
-        }
-        if (g_format[n].fallback)
+        const format_t *f = &g_format[n];
+
+        /* a format whose worker is given the uri whole has an address after its prefix, not a uri of its own */
+        if (f->prefix)
+            rest = f->strip_prefix ? uri_after_prefix(uri, f->prefix) : strncmp(uri, f->prefix, strlen(f->prefix)) ? NULL : uri;
+        if (rest || f->fallback)
             found = n;
     }
     if (worker_uri)
-        *worker_uri = found >= 0 && g_format[found].strip_prefix && g_format[found].prefix &&
-                              !strncmp(uri, g_format[found].prefix, strlen(g_format[found].prefix))
-                          ? uri + strlen(g_format[found].prefix)
-                          : uri;
+        *worker_uri = rest ? rest : uri;
+    OMXC_POST(found < g_count && (!worker_uri || (*worker_uri >= uri && *worker_uri <= uri + strlen(uri))));
     return found;
 }
 

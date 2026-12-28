@@ -9,6 +9,12 @@ import declared
 exe, fake, cc, cflags, objs, libs = sys.argv[1:7]
 
 ARMS = [
+    ("the feedback port serves every user",
+     [("src/relay.c", "fd = socket_accept(g_listen);", "fd = accept(g_listen, NULL, NULL);")]),
+    ("the users of the settings are not served",
+     [("src/main.c", "if (socket_serve_user((unsigned int)uid) != 0)", "if (0)")]),
+    ("a user nobody knows does not stop the daemon",
+     [("src/main.c", "if (serve_client_users(g_conf.client_users) != 0)", "if ((serve_client_users(g_conf.client_users), 0))")]),
     ("the default is every address",
      [("include/plugin-hostd-protocol/surface.h", '#define PHD_DEFAULT_BIND_ADDRESS      "127.0.0.1"', '#define PHD_DEFAULT_BIND_ADDRESS      "0.0.0.0"')]),
     ("the command port listens on every address",
@@ -21,6 +27,10 @@ ARMS = [
      [("src/main.c", "g_commands < 0 || socket_adopt(g_commands, -1, SOCKET_MSG_BUFFER_SIZE) != 0 ||", "")]),
     ("a feedback port that cannot listen does not stop the daemon",
      [("src/main.c", "relay_start(feedback_port, g_conf.bind_address) < 0", "(relay_start(feedback_port, g_conf.bind_address), 0)")]),
+    ("a daemon given no port keeps to the default one",
+     [("src/main.c", "if (!port_named && ", "if (0 && ")]),
+    ("the feedback port does not follow the command port",
+     [("src/main.c", "        feedback_port = socket_port + 1;\n    /* one daemon", "        (void)0;\n    /* one daemon")]),
 ]
 
 failures = 0

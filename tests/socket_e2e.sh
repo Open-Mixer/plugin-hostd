@@ -25,9 +25,12 @@ done
 log=$(mktemp)
 # what an add gathers goes to a directory of the test's own, never the user's state
 state=$(mktemp -d)
+# the daemon has a sound server of its own, with none behind the name (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=plugin-hostd-socket-e2e-$$
+export JACK_DEFAULT_SERVER=$PLUGIN_HOSTD_TEST_SERVER PIPEWIRE_REMOTE=/nonexistent/$PLUGIN_HOSTD_TEST_SERVER
 OMX_DESCRIPTOR_DIR=$state/descriptors "$daemon" -n -p "$port" >"$log" 2>&1 &
 pid=$!
-trap 'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$log" "$state"' EXIT
+trap 'kill "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -rf "$log" "$state" /dev/shm/plugin-hostd.*"$PLUGIN_HOSTD_TEST_SERVER"' EXIT
 for _ in $(seq 50); do grep -q "ready" "$log" && break; sleep 0.1; done
 grep -q "ready" "$log" || { echo "plugin-hostd did not come up" >&2; cat "$log" >&2; exit 2; }
 echo "plugin-hostd on port $port, protocol library: $(grep -o '/[^ ]*libplugin-hostd-protocol[^ ]*' /proc/$pid/maps | sort -u)"

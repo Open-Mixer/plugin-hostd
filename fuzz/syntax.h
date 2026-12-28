@@ -81,19 +81,36 @@ static inline int syntax_group_inner(const char *item, size_t len, char *buf)
 
 /* the fewest and the most words a declared argument syntax takes: a [...] group is left out whole or written whole,
  * so "[to <rack>]" is two words or none ("add <uri> <instance> [to <rack>] [place=...]", the one add of the ruling of
- * 2026-11-30); a group holding "..." has no most */
+ * 2026-11-30); a group holding "..." has no most. After a "|" stands the alternative of the word before it, or, when it is
+ * the syntax's first word again, a whole second form ("<rack> placement=<mode> | <rack> ports=member client=<name>"): the
+ * fewest and the most of both forms.
+ * PRE: syntax, min and max are not NULL. POST: 0 <= *min, and *min <= *max unless *max is SYNTAX_UNBOUNDED. */
 static inline void syntax_arity(const char *syntax, int *min, int *max)
 {
-    const char *s = syntax, *item;
-    size_t len;
+    const char *s = syntax, *item, *first = NULL;
+    size_t len, flen = 0;
 
     *min = *max = 0;
     while ((item = syntax_item(&s, &len)))
     {
+        if (!first)
+        {
+            first = item;
+            flen = len;
+        }
         if (len == 1 && *item == '|')
         {
             /* the alternative of the word before it: no word of its own */
-            syntax_item(&s, &len);
+            item = syntax_item(&s, &len);
+            if (item && len == flen && !memcmp(item, first, len))
+            {
+                int fmin, fmax;
+
+                syntax_arity(item, &fmin, &fmax);
+                *min = fmin < *min ? fmin : *min;
+                *max = *max == SYNTAX_UNBOUNDED || fmax == SYNTAX_UNBOUNDED ? SYNTAX_UNBOUNDED : fmax > *max ? fmax : *max;
+                return;
+            }
             continue;
         }
         if (item[0] == '[' && item[len - 1] == ']')

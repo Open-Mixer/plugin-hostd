@@ -1,0 +1,39 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
+#
+# The one plugin-hostd of a session's PipeWire. The sound server starts it, and when the server stops or starts again so
+# does the daemon. The machine's JACK service has its own: ../system/plugin-hostd.service.
+
+[Unit]
+Description=plugin-hostd, the plugins of this session's sound server
+Documentation=man:plugin-hostd(1) https://www.openmixer.org/projects/plugin-hostd
+After=pipewire.service
+BindsTo=pipewire.service
+# as pipewire.service itself for root; a greeter's session plays no plugin
+ConditionUser=!root
+ConditionUser=!@system
+# no limit on the starts: a sound server that comes up only at its sixth try finds its daemon starting too
+StartLimitIntervalSec=0
+
+[Service]
+Type=exec
+# with no port named it takes the first free pair from 5555 and 5556, so the daemon of another server is no obstacle
+ExecStart=/usr/bin/plugin-hostd
+# PipeWire's own libjack.so.0, as pw-jack puts it first: where the distribution's is JACK's, a plugin would otherwise look
+# for a JACK server. The loader fills in ${LIB}, and a directory that is not there is passed over
+Environment="LD_LIBRARY_PATH=/usr/${LIB}/pipewire-0.3/jack"
+# it comes back however it ends, by the quit verb too, and is asked to stop only by systemctl
+Restart=always
+RestartSec=1
+# 75: the server has its plugin-hostd already. 78: a package older than this daemon needs. Neither changes by trying again
+SuccessExitStatus=75
+RestartPreventExitStatus=75 78
+# the daemon ends its own workers, and what is left after that is killed
+KillMode=mixed
+TimeoutStopSec=15
+# what a plugin's audio thread may ask for; the session's own limits hold where they are lower
+LimitRTPRIO=95
+LimitMEMLOCK=infinity
+
+[Install]
+WantedBy=pipewire.service

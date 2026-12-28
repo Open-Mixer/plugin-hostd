@@ -24,6 +24,7 @@
 #include <string.h>
 #include <sys/socket.h>
 
+#include <omx-contract/check.h>
 #include <plugin-hostd-protocol/errors.h>
 #include <plugin-hostd-protocol/mod_host.h>
 #include <plugin-hostd-protocol/commands.h>
@@ -130,6 +131,29 @@ static int number(const char *word, int *out)
     return 1;
 }
 
+/**
+ * @brief Reads the rack word of add and place: <rack>, or <rack>.<k> for a segment of it.
+ *
+ * PRE: word, rack and seg are not NULL.
+ * POST: 1 with rack at 0 or more, and seg the segment or -1 for none named; or 0 for a word that is neither.
+ */
+static int rack_word(const char *word, int *rack, int *seg)
+{
+    const size_t whole = (OMXC_PRE(word != NULL && rack != NULL && seg != NULL), strcspn(word, PHD_RACK_SEGMENT_SEPARATOR));
+    char digits[16];
+    int ok;
+
+    *seg = -1;
+    if (whole >= sizeof(digits))
+        return 0;
+    snprintf(digits, sizeof(digits), "%.*s", (int)whole, word);
+    ok = number(digits, rack) && *rack >= 0;
+    if (ok && word[whole])
+        ok = number(word + whole + strlen(PHD_RACK_SEGMENT_SEPARATOR), seg) && *seg >= 0;
+    OMXC_POST(!ok || (*rack >= 0 && *seg >= -1));
+    return ok;
+}
+
 /* chain <chain> <instance> [<instance> ...]: at least PHD_CHAIN_MEMBERS_MIN members */
 static char *chain_words(char **tok, int ntok)
 {
@@ -184,9 +208,16 @@ static void reply(int fd, char *text, const char *tag, size_t tag_len)
     free(text);
 }
 
+/**
+ * @brief Answers one line of a controller: finds its verb and gives its words to the function that does it.
+ *
+ * PRE: line is the line as it came, tok its ntok words, at least one.
+ * POST: none (a malloc'd reply of the verb's own function, or NULL when memory ran out; what changed is that function's to
+ *       say).
+ */
 static char *handle(char *line, char **tok, int ntok)
 {
-    const char *verb = tok[0];
+    const char *verb = (OMXC_PRE(line != NULL && tok != NULL && ntok > 0), tok[0]);
     char *reply_text;
 
     /* hello and request tags are the session's (session.c; plugin-hostd-protocol, doc/protocol.md, Sessions): the daemon
@@ -239,7 +270,7 @@ static char *handle(char *line, char **tok, int ntok)
         const char *placement = NULL, *client = NULL, *uri, *mode = NULL;
         char joined[PATH_MAX + 256];
         unsigned at;
-        int next, ask = DESC_ASK_DEFAULT, rack = -1, placed = 0;
+        int next, ask = DESC_ASK_DEFAULT, rack = -1, seg = -1, placed = 0;
 
         /* the uri whole: a bare clap: uri whose path holds a space is joined again (phd_add_uri) */
         uri = phd_add_uri(tok, (unsigned)ntok, joined, sizeof(joined), &at);
@@ -249,11 +280,11 @@ static char *handle(char *line, char **tok, int ntok)
         /* the ask word is the line's last word, after any placement and client name, and never a client name */
         if (ntok > next && (!strcmp(tok[ntok - 1], PHD_ADD_ASK) || !strcmp(tok[ntok - 1], PHD_ADD_NO_ASK)))
             ask = !strcmp(tok[--ntok], PHD_ADD_ASK) ? DESC_ASK_YES : DESC_ASK_NO;
-        /* the one add of the ruling: to <rack>, then place=<mode>, each optional; a line with either is answered with its
+        /* the one add of the ruling: to <rack>[.<k>], then place=<mode>, each optional; a line with either is answered with its
          * placement and reasons, and takes none of the old placement words */
         if (ntok > next + 1 && !strcmp(tok[next], PHD_ADD_TO))
         {
-            if (!number(tok[next + 1], &rack) || rack < 0)
+            if (!rack_word(tok[next + 1], &rack, &seg))
                 return sup_resp(ERR_INVALID_OPERATION);
             next += 2;
             placed = 1;
@@ -275,7 +306,8 @@ static char *handle(char *line, char **tok, int ntok)
             client = tok[next++];
         if (ntok > next)
             return sup_resp(ERR_INVALID_OPERATION);
-        reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, mode, client) : sup_add(uri, atoi(tok[at]), placement, client);
+        reply_text = placed ? sup_add_placed(uri, atoi(tok[at]), rack, seg, mode, client)
+                            : sup_add(uri, atoi(tok[at]), placement, client);
         /* the plugin is running: its files are scanned after the reply, never before it; its store entry is read, and
          * a plugin no layer holds is asked for once the scan has ended */
         if (reply_text && sup_reply_code(reply_text) >= 0)
@@ -326,18 +358,24 @@ static char *handle(char *line, char **tok, int ntok)
         deprecated(ALIAS_CHAIN);
         return chain_words(tok, ntok);
     }
-    /* place <instance> <mode>: moves a running plugin, the reply says whether it was restarted */
+    /* place <instance> <mode> [to <rack>[.<k>]]: moves a running plugin, the reply says whether it was restarted */
     if (!strcmp(verb, OMX_VERB_PLACE))
     {
-        int id;
+        int id, rack = -1, seg = -1;
 
-        return ntok == 3 && number(tok[1], &id) ? sup_place(id, tok[2]) : sup_resp(ERR_INVALID_OPERATION);
+        if ((ntok != 3 && ntok != 5) || !number(tok[1], &id) ||
+            (ntok == 5 && (strcmp(tok[3], PHD_ADD_TO) || !rack_word(tok[4], &rack, &seg))))
+            return sup_resp(ERR_INVALID_OPERATION);
+        return sup_place(id, tok[2], rack, seg);
     }
-    /* rack_set <rack> placement=<mode> */
+    /* rack_set <rack> placement=<mode>, or rack_set <rack> ports=member client=<name> */
     if (!strcmp(verb, OMX_VERB_RACK_SET))
     {
         int rack;
 
+        if (ntok == 4 && number(tok[1], &rack) && !strcmp(tok[2], PHD_RACK_PORTS_KEY PHD_RACK_PORTS_MEMBER) &&
+            !strncmp(tok[3], PHD_RACK_CLIENT_KEY, strlen(PHD_RACK_CLIENT_KEY)))
+            return sup_rack_set_ports(rack, tok[3] + strlen(PHD_RACK_CLIENT_KEY));
         if (ntok != 3 || !number(tok[1], &rack) || strncmp(tok[2], PHD_RACK_PLACEMENT_KEY, strlen(PHD_RACK_PLACEMENT_KEY)))
             return sup_resp(ERR_INVALID_OPERATION);
         return sup_rack_set(rack, tok[2] + strlen(PHD_RACK_PLACEMENT_KEY));
@@ -388,7 +426,7 @@ static char *handle(char *line, char **tok, int ntok)
         /* a pin of a verdict makes a bypassed insert of that plugin live (R-112) */
         if (rc == SUCCESS)
             sup_pins_applied();
-        return sup_resp(rc);
+        return rc == SUCCESS ? sup_resp(rc) : sup_resp_why(rc, pins_why(tok[1], rc));
     }
     if (!strcmp(verb, OMX_VERB_PIN_ACCEPT))
         return ntok == 2 ? sup_pin_accept(tok[1]) : sup_resp(ERR_INVALID_OPERATION);

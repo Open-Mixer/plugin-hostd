@@ -24,6 +24,7 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -219,6 +220,60 @@ static void reports_are_counted(void)
     close(sv[1]);
 }
 
+/* a listener on 127.0.0.1:port, as another program's (port 0: any); -1 when it is taken */
+static int hold(int port, int *got)
+{
+    struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
+    socklen_t len = sizeof(a);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+
+    if (fd >= 0 && (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 1) != 0))
+    {
+        close(fd);
+        return -1;
+    }
+    if (got && getsockname(fd, (struct sockaddr *)&a, &len) == 0)
+        *got = ntohs(a.sin_port);
+    return fd;
+}
+
+/* the pair a daemon with no port given takes: passed over for either of its ports, and never past the last pair */
+static void free_pair(void)
+{
+    int fds[2 * RELAY_PORT_PAIRS], base = 0, k, n, tries;
+
+    /* a run of ports that are all free, held here; one another program has starts the search again elsewhere */
+    for (tries = 0, n = 0; tries < 200 && n < 2 * RELAY_PORT_PAIRS; tries++)
+    {
+        fds[0] = hold(0, &base);
+        for (n = 1; n < 2 * RELAY_PORT_PAIRS && base + n < 65536 && (fds[n] = hold(base + n, NULL)) >= 0; n++)
+            ;
+        if (n < 2 * RELAY_PORT_PAIRS)
+            for (k = 0; k < n; k++)
+                close(fds[k]);
+    }
+    if (n < 2 * RELAY_PORT_PAIRS)
+    {
+        check(0, "no run of free ports to test the pairs on");
+        return;
+    }
+    check(relay_free_pair(base, "127.0.0.1") == base, "with every pair taken the first is given, so its refusal is the one told");
+    close(fds[2 * RELAY_PORT_PAIRS - 2]);
+    check(relay_free_pair(base, "127.0.0.1") == base, "a pair with one port taken is no pair");
+    close(fds[2 * RELAY_PORT_PAIRS - 1]);
+    check(relay_free_pair(base, "127.0.0.1") == base + 2 * RELAY_PORT_PAIRS - 2, "the last pair is looked at");
+    close(fds[2]);
+    close(fds[3]);
+    check(relay_free_pair(base, "127.0.0.1") == base + 2, "the first free pair is the one given");
+    close(fds[0]);
+    check(relay_free_pair(base, "127.0.0.1") == base + 2, "a feedback port that is taken passes its pair over");
+    close(fds[1]);
+    check(relay_free_pair(base, "127.0.0.1") == base, "the pair asked for is given when it is free");
+    check(relay_free_pair(base, "192.0.2.1") == base, "an address that is not this machine's is not a taken port");
+    for (k = 4; k < 2 * RELAY_PORT_PAIRS - 2; k++)
+        close(fds[k]);
+}
+
 int main(void)
 {
     int kept[2] = { -1, -1 };
@@ -230,6 +285,7 @@ int main(void)
         printf("FAIL relay: relay_start\n");
         return 1;
     }
+    free_pair();
     table_allocation_fails();
     table_allocation_succeeds(kept);
     read_buffer_allocation_fails();

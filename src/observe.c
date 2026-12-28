@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include <jack/jack.h>
+#include <omx-contract/check.h>
 
 #include "observe.h"
 
@@ -51,10 +52,17 @@ static struct
     jack_port_t *(*port_by_name)(jack_client_t *, const char *);
     const char **(*port_get_all_connections)(const jack_client_t *, const jack_port_t *);
     void (*free)(void *);
+    jack_nframes_t (*get_sample_rate)(jack_client_t *);
+    jack_nframes_t (*get_buffer_size)(jack_client_t *);
+    int (*set_buffer_size_callback)(jack_client_t *, JackBufferSizeCallback, void *);
 } J;
 
 static jack_client_t *g_client;
 static atomic_int g_changed;
+/* the server's rate, read when the client opened, and its quantum, which the server may change while the client is up
+ * (the callback writes it, the planner reads it: docs/planner.md 7(e), the figures at the running rate and quantum) */
+static int g_rate;
+static atomic_int g_quantum;
 /* the last reason a start failed, so a reason is logged once and not at every try */
 static char g_why[160];
 
@@ -86,7 +94,12 @@ static void say_once(const char *why)
     fprintf(stderr, "plugin-hostd: the live graph is not observed: %s; plans read the descriptors alone\n", why);
 }
 
-/* PRE: none. POST: J.handle is set exactly when every function resolved. */
+/**
+ * @brief Resolves the libjack functions the client calls, once.
+ *
+ * PRE: none: a second call finds them resolved.
+ * POST: 0 with J.handle set and every function resolved, or -1 with J.handle NULL and the reason said once.
+ */
 static int load(void)
 {
     void *h;
@@ -104,13 +117,16 @@ static int load(void)
         resolve(h, "jack_set_port_connect_callback", &J.set_port_connect_callback) ||
         resolve(h, "jack_set_graph_order_callback", &J.set_graph_order_callback) ||
         resolve(h, "jack_get_ports", &J.get_ports) || resolve(h, "jack_port_by_name", &J.port_by_name) ||
-        resolve(h, "jack_port_get_all_connections", &J.port_get_all_connections) || resolve(h, "jack_free", &J.free))
+        resolve(h, "jack_port_get_all_connections", &J.port_get_all_connections) || resolve(h, "jack_free", &J.free) ||
+        resolve(h, "jack_get_sample_rate", &J.get_sample_rate) || resolve(h, "jack_get_buffer_size", &J.get_buffer_size) ||
+        resolve(h, "jack_set_buffer_size_callback", &J.set_buffer_size_callback))
     {
         dlclose(h);
         say_once(JACK_SONAME " lacks a function the observer calls");
         return -1;
     }
     J.handle = h;
+    OMXC_POST(J.handle != NULL && J.set_buffer_size_callback != NULL);
     return 0;
 }
 
@@ -131,11 +147,45 @@ static int on_graph_order(void *arg)
     return 0;
 }
 
+/**
+ * @brief The server changed its quantum: the planner reads the new one at its next figure.
+ *
+ * PRE: frames is above 0; called on the server's notification thread, never the audio one.
+ * POST: the quantum kept is frames; 0, so the server goes on.
+ */
+static int on_buffer_size(jack_nframes_t frames, void *arg)
+{
+    const int quantum = (int)frames;
+
+    (void)arg;
+    OMXC_PRE(frames > 0);
+    atomic_store(&g_quantum, quantum);
+    OMXC_POST(quantum > 0);
+    return 0;
+}
+
+int observe_rate(void)
+{
+    int rate = g_client ? g_rate : 0;
+
+    OMXC_POST(rate >= 0 && (g_client || rate == 0));
+    return rate;
+}
+
+int observe_quantum(void)
+{
+    int quantum = g_client ? atomic_load(&g_quantum) : 0;
+
+    OMXC_POST(quantum >= 0 && (g_client || quantum == 0));
+    return quantum;
+}
+
 int observe_start(const char *name)
 {
     jack_status_t status = 0;
     jack_client_t *c;
 
+    OMXC_PRE(name != NULL);
     if (g_client)
         return 1;
     if (load() != 0)
@@ -150,16 +200,19 @@ int observe_start(const char *name)
         return 0;
     }
     if (J.set_port_connect_callback(c, on_connect, NULL) != 0 || J.set_graph_order_callback(c, on_graph_order, NULL) != 0 ||
-        J.activate(c) != 0)
+        J.set_buffer_size_callback(c, on_buffer_size, NULL) != 0 || J.activate(c) != 0)
     {
         J.client_close(c);
         say_once("the server refused the observer's callbacks");
         return 0;
     }
+    g_rate = (int)J.get_sample_rate(c);
+    atomic_store(&g_quantum, (int)J.get_buffer_size(c));
     g_client = c;
     g_why[0] = '\0';
     atomic_store(&g_changed, 1);
     fprintf(stderr, "plugin-hostd: the live graph is observed (client %s)\n", name);
+    OMXC_POST(observe_open());
     return 1;
 }
 
@@ -300,8 +353,12 @@ int observe_feeds(const char *from, const char *to)
 
 void observe_finish(void)
 {
+    OMXC_PRE(!g_client || J.handle != NULL);
     snapshot_free();
     if (g_client)
         J.client_close(g_client);
     g_client = NULL;
+    g_rate = 0;
+    atomic_store(&g_quantum, 0);
+    OMXC_POST(!observe_open() && g_nedge == 0 && g_nowner == 0);
 }

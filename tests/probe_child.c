@@ -148,7 +148,8 @@ static void report_limits(const char *file)
             fclose(st);
         fprintf(f, ",\"cap_sys_nice\":\"%s\"", nice_sets);
         fprintf(f, ",\"policy\":\"%s\",\"priority\":%d,\"vmlck_kb\":%ld",
-                policy == SCHED_FIFO ? "fifo" : policy == SCHED_RR ? "rr" : policy == SCHED_OTHER ? "other" : "else",
+                policy == SCHED_FIFO ? "fifo" : policy == SCHED_RR ? "rr" : policy == SCHED_OTHER ? "other" :
+                policy == SCHED_IDLE ? "idle" : "else",
                 sp.sched_priority, vmlck);
     }
     prctl(PR_GET_PDEATHSIG, &sig);

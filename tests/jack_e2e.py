@@ -5,6 +5,7 @@ import filecmp, json, os, re, shutil, signal, socket, subprocess, sys, tempfile,
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from declared import variable
 import harness
+import qual_fixture
 from harness import Daemon, Fail, alive, check, resp, run_tests, wait_for
 from plugin_hostd_protocol import clap_address  # the protocol's codec of a plugin's address
 
@@ -12,6 +13,9 @@ EXE = os.environ["PLUGIN_HOSTD"]
 CLAP_HOST = os.environ["OMX_CLAP_HOST"]
 STRESS = clap_address(os.environ["STRESS_CLAP"], "org.plugin-hostd.test.stress")
 LEVELS = os.environ["JACK_LEVELS"]
+# out = in / 2 + offset, under two ids so that one of them can have a pin of its own (tests/order_plugin.c)
+ORDER, ORDER_APART = (clap_address(os.environ["ORDER_CLAP"], "org.plugin-hostd.test." + n) for n in ("order", "order-apart"))
+PROBE = os.environ["PLUGIN_HOSTD_PROBE"]
 MOD_HOST = os.environ.get("MOD_HOST")
 LV2_DIR = os.environ.get("LV2_DIR")
 LV2_URI = os.environ.get("LV2_URI")          # a stereo effect in a bundle of LV2_DIR, its ports lv2_audio_in_1 ..
@@ -253,6 +257,165 @@ def audio_of_the_other_strip_never_changes_when_one_worker_is_killed():
         if probe:
             probe.kill()
         d.close()
+
+
+class Ear:
+    """what a listener hears behind a rack: the tone of jack_levels (0.3) goes in, the peak that comes out is read"""
+
+    def __init__(self, d):
+        self.d, self.rows, self.links = d, [], []
+        self.probe = subprocess.Popen([LEVELS, "60000"], stdout=subprocess.PIPE, text=True,
+                                      stderr=open(os.path.join(d.tmp, "levels.err"), "w"))
+        assert self.probe.stdout.readline().strip() == "ready"
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.probe.stdout:
+            self.rows.append(float(line.split()[1]))
+
+    def wire(self, members):
+        """the controller's part: the members that are JACK clients of their own, one behind the other in the rack's order"""
+        for a, b in self.links:
+            self.d.send("disconnect %s %s" % (a, b))
+        ends = ["lv_src:out_1"]
+        for i in members:
+            if has_ports(i):
+                ends += ["effect_%d:in_1" % i, "effect_%d:out_1" % i]
+        ends.append("lv_sink:in_1")
+        self.links = list(zip(ends[::2], ends[1::2]))
+        for a, b in self.links:
+            self.d.until_ok("connect %s %s" % (a, b))
+        return [i for i in members if "effect_%d:in_1" % i in ends]
+
+    def hears(self, want, what):
+        """the peak once it stands still, half a second long"""
+        n = len(self.rows)
+        wait_for(lambda: len(self.rows) > n + 12 and max(self.rows[-10:]) - min(self.rows[-10:]) < 0.002,
+                 "a steady peak: %s" % what, 20)
+        check(abs(self.rows[-1] - want) < 0.005, "%s: heard %.4f, the rack's order gives %.4f" % (what, self.rows[-1], want))
+
+    def close(self):
+        self.probe.kill()
+
+
+OFFSETS = {1: 0.1, 2: 0.2, 3: 0.4, 4: 0.05, 5: 0.3, 6: 0.15}
+
+
+def in_order(members):
+    """the tone of 0.3 through the members in this order, each halving what comes in and adding its offset"""
+    peak = 0.3
+    for i in members:
+        peak = peak / 2 + OFFSETS[i]
+    return peak
+
+
+IN_ORDER = in_order([1, 2, 3])
+
+
+@test
+def a_rack_is_heard_in_its_order_when_its_middle_member_is_isolated():
+    """add <uri> <id> to 1, three times, the middle plugin isolated by its pin: 1 and 3 run in chains, 2 in a worker of its
+    own. The controller wires the clients it finds in the rack's order, and the peak at the end is 1, 2, 3's: a 3 that
+    joined 1's chain would sound before 2 (0.4625). The same peak comes back after the worker of 3 is killed"""
+    store = os.path.join(tempfile.mkdtemp(prefix="order-pins."), "pins")
+    d = daemon(conf={"probe": PROBE, "require_pins": 1, "pin_mode": "first-use", "pin_store": store,
+                     "clap_path": os.path.dirname(ORDER.split(":", 1)[1])})
+    ear = None
+
+    def pinned():
+        rows = [line.split()[1:] for line in open(store)] if os.path.exists(store) else []      # pin_set <uri> ...
+        return {w[0]: w[:3] for w in rows if len(w) > 2 and w[2].count(":") == 1}
+    try:
+        for i, uri in ((1, ORDER), (2, ORDER_APART)):
+            check(d.send("add %s %d" % (uri, i)).split()[1] == "%d" % i, "%d added, bypassed until its pin is accepted" % i)
+            d.expect("pin_accept " + uri, "resp 0")
+        wait_for(lambda: {ORDER, ORDER_APART} <= set(pinned()), "the pins of the first adds, with their layouts")
+        pins = pinned()
+        for i, uri, verdict in ((1, ORDER, "in-process"), (2, ORDER_APART, "isolated")):
+            d.expect("remove %d" % i, "resp 0")
+            d.expect("pin_set %s verdict=%s" % (" ".join(pins[uri]), verdict), "resp 0")
+        wait_for(lambda: not any(l.startswith("effect_") for l in links()), "the graph to hold no effect_ port", 10)
+        said = [d.send("add %s %d to 1" % (uri, i)).split() for i, uri in ((1, ORDER), (2, ORDER_APART), (3, ORDER))]
+        check([s[2] for s in said] == ["chain", "own", "chain"] and "needs-isolation" in said[1][3], "placed: %s" % said)
+        for i in (1, 2, 3):
+            d.expect("param_set %d 0 %s" % (i, OFFSETS[i]), "resp 0")
+        ear = Ear(d)
+        wired = ear.wire([1, 2, 3])
+        ear.hears(IN_ORDER, "1, 2 isolated, 3 (clients %s)" % wired)
+        mark = d.mark()
+        os.kill(d.holder(3)[1]["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 3 ", since=mark)
+        wait_for(lambda: has_ports(3), "3 back in the graph")
+        ear.wire([1, 2, 3])
+        ear.hears(IN_ORDER, "after the worker of 3 was killed")
+    finally:
+        if ear:
+            ear.close()
+        d.close()
+        shutil.rmtree(os.path.dirname(store))
+
+
+@test
+def a_rack_is_heard_in_its_order_when_its_middle_member_leaves_the_chain_and_comes_back():
+    """three members in one chain, one client: the middle one placed own is heard between the two others, and placed chain
+    again the three are one client as before"""
+    d = daemon(conf={"probe": PROBE})
+    ear = None
+    try:
+        for i in (1, 2, 3):
+            check(d.send("add %s %d to 1" % (ORDER, i)).split()[2] == "chain", "%d in the chain" % i)
+            d.expect("param_set %d 0 %s" % (i, OFFSETS[i]), "resp 0")
+        ear = Ear(d)
+        check(ear.wire([1, 2, 3]) == [1], "one client for the three")
+        ear.hears(IN_ORDER, "one chain")
+        check(d.send("place 2 own").split()[:3] == ["resp", "0", "own"], "2 runs alone: %s" % d.workers())
+        wait_for(lambda: has_ports(2), "2's own ports")
+        wired = ear.wire([1, 2, 3])
+        ear.hears(IN_ORDER, "2 placed own (clients %s)" % wired)
+        check(d.send("place 2 chain").split()[:3] == ["resp", "0", "chain"], "2 back in the chain: %s" % d.workers())
+        wait_for(lambda: has_ports(1) and not has_ports(2) and not has_ports(3), "one client again")
+        ear.wire([1, 2, 3])
+        ear.hears(IN_ORDER, "2 back in the chain")
+    finally:
+        if ear:
+            ear.close()
+        d.close()
+
+
+@test
+def two_chains_of_one_worker_are_heard_as_one_when_the_member_between_them_comes_back():
+    """1, 3, 4 and 6 are placed by auto, 2 and 5 own: the rack is three chains in one packed worker, each a client of its
+    own. 2 placed chain, 1 to 4 are one client there and are heard in the rack's order, with the values they had; the same
+    for 5 once 1 has left, when the worker holds the chain behind 5 before the one in front of it"""
+    d = daemon(conf={"probe": PROBE})
+    ear = None
+
+    def heard(members, clients, why):
+        wait_for(lambda: [i for i in members if has_ports(i)] == clients, "%s: the clients %s" % (why, clients))
+        wired = ear.wire(members)
+        check(wired == clients, "%s: the clients %s, not %s" % (why, clients, wired))
+        ear.hears(in_order(members), why)
+
+    try:
+        for i, how in ((1, ""), (2, " place=own"), (3, ""), (4, ""), (5, " place=own"), (6, "")):
+            check(d.send("add %s %d to 1%s" % (ORDER, i, how)).split()[1] == "%d" % i, "%d added" % i)
+            d.expect("param_set %d 0 %s" % (i, OFFSETS[i]), "resp 0")
+        k, pack = d.holder(1)
+        check(pack["place"].startswith("pack:") and sorted(pack["inst"]) == [1, 3, 4, 6], "one packed worker: %s" % d.workers())
+        ear = Ear(d)
+        heard([1, 2, 3, 4, 5, 6], [1, 2, 3, 5, 6], "2 and 5 own")
+        check(d.send("place 2 chain").split()[:3] == ["resp", "0", "chain"], "2 back: %s" % d.workers())
+        heard([1, 2, 3, 4, 5, 6], [1, 5, 6], "2 back in the chain")
+        check(d.send("place 1 own").split()[:3] == ["resp", "0", "own"], "1 out: %s" % d.workers())
+        heard([1, 2, 3, 4, 5, 6], [1, 2, 5, 6], "1 own")
+        check(d.send("place 5 chain").split()[:3] == ["resp", "0", "chain"], "5 back: %s" % d.workers())
+        heard([1, 2, 3, 4, 5, 6], [1, 2], "5 back in the chain")
+        check(d.holder(6)[1]["pid"] == pack["pid"], "the packed worker w%s ran on: %s" % (k, d.workers()))
+    finally:
+        if ear:
+            ear.close()
+        d.close()
+
 
 
 # An address of this machine that is not 127.0.0.1, as a machine on the network connects to it: 198.18.0.1 on the namespace's
@@ -588,6 +751,36 @@ if FAKE_CLAP:
             d.expect("remote_pages 0", "resp 2")
         finally:
             d.close()
+
+
+@test
+def the_figures_are_read_at_the_quantum_of_the_running_server():
+    """docs/planner.md 7(e): the server runs at 256 frames and the settings say 128 (group_quantum's default): the cost an
+    add is judged by is the record's at 256, cheap or dear"""
+    jackd = os.environ.get("JACK_SERVER") == "jackd"     # its dummy driver runs at 256 already (tests/jack_e2e.sh)
+    if not jackd:
+        subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "256"], check=True, capture_output=True, timeout=10)
+    d = daemon()
+    try:
+        d.expect("add %s 1" % STRESS, "resp 1")
+        d.wait_up(1)
+        wait_for(lambda: "the live graph is observed" in d.log(), "the observer's client: %s" % d.log()[-800:])
+
+        def costs(at_128, at_256):
+            qual_fixture.build(os.path.join(d.tmp, "q.new"), [["a", "org.plugin-hostd.test.stress", 48000, q, ns / 2, ns] + ["-"] * 4
+                                                              for q, ns in ((128, at_128), (256, at_256))])
+            os.replace(os.path.join(d.tmp, "q.new"), os.path.join(d.tmp, "qualification.sqlite"))
+
+        costs(13000, 100)
+        r = d.send("add %s 2 to 5" % STRESS)
+        check(r.startswith("resp 2 chain ") and "measured-cost:0.005" in r, "cheap at 256, dear at 128: %s" % r)
+        d.expect("remove 2", "resp 0")
+        costs(100, 13000)
+        d.expect("add %s 3 to 5" % STRESS, resp("DEADLINE_OVER") + " 5 63 60")
+    finally:
+        d.close()
+        if not jackd:
+            subprocess.run(["pw-metadata", "-n", "settings", "0", "clock.force-quantum", "0"], check=True, capture_output=True, timeout=10)
 
 
 @test

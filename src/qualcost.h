@@ -25,7 +25,10 @@
  */
 pqdb_scope qualcost_scope(void);
 
-/** The store of that scope, opened for one verb's reads (closed with qualcost_close).
+/** The store of that scope, opened (closed with qualcost_close); the daemon reads the one qualcost_store keeps.
+ *
+ * PRE: none.
+ * POST: an open store, every word of it checked, or NULL.
  * @return the open store, or NULL when it cannot be opened, which is no figure for any plugin; the refusal is said once on
  *         stderr, by its qualification-db.* name
  */
@@ -37,11 +40,13 @@ pqdb *qualcost_open(void);
 void qualcost_close(pqdb *db);
 
 /** The store of that scope, kept open from the first call to qualcost_finish: an open checks the schema and every word the
- * store holds, 0.15 s on a Raspberry Pi 5 for a store of 30 MB, so the reads of an add, a plan and an estimate share one.
+ * store holds, 0.17 s on a Raspberry Pi 5 for a store of 30 MB, so the pins, an add, a plan and an estimate share one.
  * A store whose file changed since it was opened (pqdb_changed: a new one renamed over it, a row written) is closed and
- * opened again here, and one that could not be opened is tried again at every call.
+ * opened again here, and one that could not be opened is tried again at every call. What qualcost_read and qualcost_pin
+ * read from it is kept with it: a question asked again is answered with no query, until the store is another one.
  *
- * PRE: none; the main thread only, the handle has no lock.
+ * PRE: none; the main thread only, the handle has no lock. Whoever holds the handle of an earlier call reads no more from
+ *      it: this one may close it.
  * POST: the store as its file is now, or NULL when it cannot be opened (qualcost_open says why, once).
  * @return the open store, never closed by the caller, or NULL
  */
@@ -53,6 +58,16 @@ pqdb *qualcost_store(void);
  * POST: no store is kept; the next qualcost_store opens one.
  */
 void qualcost_finish(void);
+
+/** Which store qualcost_store keeps, as a number: another one after each open of a store and each close of the kept one, so
+ * whoever holds what a store said (src/pins.c) knows by comparing two of them whether it is still that store's, whoever
+ * opened it again in between.
+ *
+ * PRE: none.
+ * POST: none (the store's file is not looked at).
+ * @return the number, which only grows; the same as before when qualcost_store kept the store, or found none to open twice
+ */
+unsigned long qualcost_generation(void);
 
 /** A refusal of pqdb_open as "<code>: <message>", the code by name (err->code, else pqdb_code(status)), the message naming
  * the file.
@@ -72,6 +87,9 @@ void qualcost_use_opener(int (*opener)(pqdb **db, pqdb_error *err));
 /** The cost of the plugin with this id (the CLAP id, or the LV2 URI) at this rate and quantum, as a fraction of one core:
  * the 95th-percentile nanoseconds per sample of the grid point, times the rate, over 1e9. When several records hold the
  * point (a plugin tested in several versions) the largest wins, since the planner must not be optimistic.
+ *
+ * PRE: none.
+ * POST: a fraction from 0 up, or -1.0. From the store qualcost_store keeps, the same as at the first time it was asked.
  * @param db the open store, or NULL for none
  * @param id the CLAP id or the LV2 URI, in either spelling of an IRI
  * @param rate the rate in Hz
@@ -79,6 +97,20 @@ void qualcost_use_opener(int (*opener)(pqdb **db, pqdb_error *err));
  * @return the fraction of one core, or -1.0 when the store holds no point, there is no store, or the arguments are none
  */
 double qualcost_read(pqdb *db, const char *id, int rate, int quantum);
+
+/** The cost median of the plugin with this id at this rate and quantum, as a fraction of one core, read as qualcost_read
+ * reads the 95th percentile. It asks nothing else of the record: a point with a cost and no latency has it, where
+ * qualcost_cell answers QUALCOST_CELL_NO_POINT.
+ *
+ * PRE: none.
+ * POST: a fraction from 0 up, or -1.0. From the store qualcost_store keeps, the same as at the first time it was asked.
+ * @param db the open store, or NULL for none
+ * @param id the CLAP id or the LV2 URI, in either spelling of an IRI
+ * @param rate the rate in Hz
+ * @param quantum the quantum in frames
+ * @return the fraction of one core, or -1.0 when the store holds no point, there is no store, or the arguments are none
+ */
+double qualcost_median(pqdb *db, const char *id, int rate, int quantum);
 
 /** What the records of a plugin hold at one rate and quantum, as the estimate verb reads them. */
 typedef struct QUALCOST_CELL_T {
@@ -131,18 +163,32 @@ typedef struct QUALCOST_PIN_T {
     char verdict[16];   /**< in-process, isolated, refused, or "" for none */
     char pool[8];       /**< cores, off, or "" for none */
     char layout[160];   /**< the layout pin, \<scheme\>:\<sha256\> */
+    int own_chain;      /**< 1 with isolated for real-time faults only: the plugin may run in its own chain's worker */
+    char reason[160];        /**< with verdict refused, what refused it: the rating and its deciding code, or the check's
+                                  own word; else empty */
 } qualcost_pin_t;
 
 /** The history class the adjusted verdicts are read under (the host_class setting, else the class of this machine).
+ *
+ * PRE: none.
+ * POST: the next pin is read under this class, whatever was read before.
  * @param klass the class, arch/cores/clock; NULL or "" reads every class's adjustment
  */
 void qualcost_use_history_class(const char *klass);
 
 /** The pin the store gives the files of an installed plugin: every record of the plugin (format, id, and for a CLAP the
  * main binary's name) whose file list is exactly these files and digests, read through pqdb_pin_of under
- * QUALCOST_HOST_PROFILE and the history class (qualcost_use_history_class). Of several, the worst verdict stands (refused over isolated over in-process over none), and the
- * pool word only when every one that gives a verdict other than refused says it. A quick check of exactly these files
- * that ended with no figures (pqdb_no_figures_of) is a refusal, its layout unknown when no record gives one.
+ * QUALCOST_HOST_PROFILE and the history class (qualcost_use_history_class). Of several, the worst verdict stands (refused
+ * over isolated over isolated for real-time faults only, pqdb_own_chain_of, over in-process over none), and the pool word
+ * only when every one that gives a verdict other than refused says it. A quick check of exactly these files that ended
+ * with no figures (pqdb_no_figures_of) is a refusal, its layout unknown when no record gives one; it is said on stderr,
+ * once for the store qualcost_store keeps.
+ *
+ * A refused pin says why (reason).
+ *
+ * PRE: with a store, an id and n > 0: format, path, digest and out are not NULL, and both lists hold n entries.
+ * POST: 1 and *out the pin, or 0 and *out as it was. From the store qualcost_store keeps, the same as at the first time it
+ *       was asked, unless the reader refused then.
  * @param db the open store, or NULL for none
  * @param format the store's format word: clap or lv2
  * @param id the CLAP id or the LV2 URI, in either spelling of an IRI

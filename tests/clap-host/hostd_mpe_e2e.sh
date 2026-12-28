@@ -65,6 +65,8 @@ midi_has() { grep -q -E "^$2 [0-9]+ midi $3\$" "$1"; }
 
 runtime=$(mktemp -d "${TMPDIR:-/tmp}/omx-hostd-mpe.XXXXXX")
 export JACK_DEFAULT_SERVER=omx-hostd-mpe-$$ JACK_NO_AUDIO_RESERVATION=1
+# the daemon's sound server is this script's own (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=$JACK_DEFAULT_SERVER
 pids=()
 cleanup() {
     exec 3>&- 4>&- 2>/dev/null

@@ -16,8 +16,12 @@
  * no plugin has a figure or a pin from the store, and an add with no verdict is qualified as it is added. The other
  * functions are only reached with a handle an open gave, so with no library they answer as for an empty store.
  *
- * Pre: none (any thread; the load is done once, under pthread_once). Post: either every function resolves from
- * PQDB_SONAME, or none does and the opens say why by name.
+ * Two functions are optional by themselves. pqdb_own_chain_of, which a reader older than it does not have: the daemon then
+ * hears 0 for every record, so an isolated plugin runs alone. pqdb_verdict_of, which says a record is rated unsuitable and
+ * why: the daemon then hears 1, no verdict, goes by the pin's word alone and says a refusal without its code. No reader is refused for want of them.
+ *
+ * Pre: none (any thread; the load is done once, under pthread_once). Post: either every function but the optional ones
+ * resolves from PQDB_SONAME, or none does and the opens say why by name.
  */
 
 #include <dlfcn.h>
@@ -68,6 +72,8 @@ static struct
     int (*no_figures_of)(const pqdb *, const char *, const char *, const char *, int, const char *const *,
                          const char *const *, const char **);
     int (*changed)(const pqdb *);
+    int (*own_chain_of)(const pqdb *, const pqdb_result *, const char *, const char *);     /* NULL: the reader has none */
+    int (*verdict_of)(const pqdb *, const pqdb_result *, const char *, pqdb_verdict *);         /* the same */
 } R;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static char g_why[200];
@@ -92,12 +98,12 @@ static int resolve(void *h, const char *name, void *slot)
     return 0;
 }
 
-/** PRE: none (run once, under pthread_once). POST: R.handle is set exactly when every function resolved; else g_why says
- * why. */
+/** PRE: none (run once, under pthread_once). POST: R.handle is set exactly when every function but the optional one
+ * resolved; else g_why says why. */
 static void load(void)
 {
     const char *soname = reader_soname();
-    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
+    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL), *f;
 
     if (!h)
     {
@@ -116,6 +122,10 @@ static void load(void)
         OMXC_POST(R.handle == NULL && g_why[0] != '\0');
         return;
     }
+    f = dlsym(h, "pqdb_own_chain_of");
+    memcpy(&R.own_chain_of, &f, sizeof(f));
+    f = dlsym(h, "pqdb_verdict_of");
+    memcpy(&R.verdict_of, &f, sizeof(f));
     R.handle = h;
     OMXC_POST(R.handle != NULL);
 }
@@ -193,6 +203,26 @@ int pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, const ch
     OMXC_PRE(db != NULL && r != NULL && host != NULL && out != NULL);
     st = db && loaded() ? R.pin_of(db, r, host, history_class, out) : -1;
     OMXC_POST(st != 1 || (out->verdict == NULL && out->pool == NULL));
+    return st;
+}
+
+int pqdb_own_chain_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class)
+{
+    int st;
+
+    OMXC_PRE(db != NULL && r != NULL && host != NULL);
+    st = !db || !loaded() ? -1 : R.own_chain_of ? R.own_chain_of(db, r, host, history_class) : 0;
+    OMXC_POST(st != 1 || R.own_chain_of != NULL);
+    return st;
+}
+
+int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_verdict *out)
+{
+    int st;
+
+    OMXC_PRE(db != NULL && r != NULL && host != NULL && out != NULL);
+    st = loaded() && R.verdict_of ? R.verdict_of(db, r, host, out) : 1;
+    OMXC_POST(st != 0 || R.verdict_of != NULL);
     return st;
 }
 

@@ -32,10 +32,14 @@
  * The child writes its facts on stdout (clap-qualify's one JSON line) and may write step records, one JSON object per
  * line, on file descriptor 3; its stderr goes to the log. Nothing a plugin prints can enter the document.
  *
- * The measured child runs as the host runs the plugin: SCHED_FIFO at the highest priority the runner may give it (all
- * of it with CAP_SYS_NICE, else its RLIMIT_RTPRIO hard limit), with its memory locked by the lock preload
- * (src/probe_lock.c); the runner itself, its supervisor and its reading of the pipes stay SCHED_OTHER. The document
- * says what the kernel reported after the exec (run.realtime) and whether the lock held (run.memoryLock).
+ * Which scheduler the measured child runs in is the caller's to say, never the runner's rights: with --quiet-machine
+ * (nothing plays here, the machine is there for measuring) it runs as the host runs the plugin, SCHED_FIFO at the
+ * highest priority the runner may give it (all of it with CAP_SYS_NICE, else its RLIMIT_RTPRIO hard limit). With nothing
+ * said audio may be playing, and a measurement at that priority would stand above the audio threads: the child takes no
+ * real-time class, gives up one it would inherit, and stays at the lowest priority a caller chose (SCHED_IDLE, a nice).
+ * Either way its memory is locked by the lock preload (src/probe_lock.c), and the runner itself, its supervisor and its
+ * reading of the pipes take no real-time class. The document says what the kernel reported after the exec
+ * (run.realtime) and whether the lock held (run.memoryLock).
  *
  * Limits applied here, on every Linux: the wall clock with the tree kill, RLIMIT_CPU, the memory limit (cgroup memory.max
  * on the measured child, src/probe_cgroup.c; RLIMIT_DATA where the controller is not delegated, and on every other child,
@@ -106,6 +110,7 @@
 #include "probe_lock.h"
 #include "probe_words.h"
 #include "qualification_words.h"
+#include "uri_prefix.h"
 
 #ifndef SCHED_DEADLINE
 #define SCHED_DEADLINE 6
@@ -144,6 +149,8 @@ typedef struct
     long grace_ms;
     char require[16][32];
     int nrequire;
+    /* the caller's word that nothing plays on this machine: only then the measured child takes the real-time grant */
+    int quiet_machine;
 } options_t;
 
 /* the words a run writes (reasons, outcomes, steps, signals) are the probe domain's, read once at start-up (probe_words_open);
@@ -652,11 +659,11 @@ static void reap_all(long ms)
  * exec (the policy survives the exec, so every thread the prober starts inherits it), and read back from the kernel. */
 typedef struct
 {
-    int requested;          /* sched_get_priority_max(SCHED_FIFO): what the probe asks for */
-    int chosen;             /* the priority the child asks the kernel for; 0 when there is no grant */
+    int requested;          /* sched_get_priority_max(SCHED_FIFO): what a measurement alone on its machine asks for */
+    int chosen;             /* the priority the child asks the kernel for; 0 without a quiet machine or without a grant */
     const char *granted_by; /* GRANT_CAP or GRANT_RLIMIT when chosen, else GRANT_NONE */
     long bound;             /* the RLIMIT_RTPRIO the measured child keeps */
-    char reason[200];       /* why there is no grant */
+    char reason[200];       /* why nothing was chosen */
     int ran;                /* a measured child was started */
     int refused;            /* its sched_setscheduler failed, with this errno */
     int observed;           /* the kernel answered sched_getscheduler for it after the exec */
@@ -761,18 +768,25 @@ static int has_cap_sys_nice(void)
     return (int)(eff >> CAP_SYS_NICE & 1) && in_initial_user_namespace();
 }
 
-/* what the measurement may take: all of SCHED_FIFO with CAP_SYS_NICE, else the RLIMIT_RTPRIO hard limit, else none
- * (this version does not ask rtkit) */
-static void realtime_choose(void)
+/** What the measurement takes. On a quiet machine all of SCHED_FIFO with CAP_SYS_NICE, else the RLIMIT_RTPRIO hard limit,
+ * else none (this version does not ask rtkit). On any other nothing, whatever the runner may do: a plugin measured beside
+ * playing audio stays below the audio threads.
+ * PRE: none.
+ * POST: a priority is chosen only on a quiet machine, and a reason stands wherever none is. */
+static void realtime_choose(int quiet)
 {
     struct rlimit r = { 0, 0 };
     long hard;
 
     memset(&g_rt, 0, sizeof(g_rt));
     g_rt.requested = sched_get_priority_max(SCHED_FIFO);
+    g_rt.granted_by = GRANT_NONE;
     getrlimit(RLIMIT_RTPRIO, &r);
     hard = r.rlim_max == RLIM_INFINITY || r.rlim_max > (rlim_t)g_rt.requested ? g_rt.requested : (long)r.rlim_max;
-    if (has_cap_sys_nice())
+    if (!quiet)
+        snprintf(g_rt.reason, sizeof(g_rt.reason), "no --quiet-machine: audio may be playing here, and the measurement "
+                                                   "stays below it");
+    else if (has_cap_sys_nice())
     {
         g_rt.chosen = g_rt.requested;
         g_rt.granted_by = GRANT_CAP;
@@ -786,11 +800,9 @@ static void realtime_choose(void)
         g_rt.bound = hard;
     }
     else
-    {
-        g_rt.granted_by = GRANT_NONE;
         snprintf(g_rt.reason, sizeof(g_rt.reason), "no CAP_SYS_NICE and an RLIMIT_RTPRIO hard limit of 0; this version "
                                                    "does not ask rtkit");
-    }
+    OMXC_POST((quiet || g_rt.chosen == 0) && (g_rt.chosen > 0 || g_rt.reason[0] != '\0'));
 }
 
 /* whether the measured child gets the lock preload: only when the bound covers the memory limit, since a lock past
@@ -949,8 +961,24 @@ static void drop_capabilities(void)
         _exit(120);
 }
 
-/* in the child, before the exec: the limits of the set; exits 120 when one cannot be applied. A measured child also takes
- * its real-time priority, last, and writes sched_setscheduler's errno (0 when it took it) on rt_fd */
+/** In a child that takes no real-time priority of its own: one its caller runs in, and every process it starts would
+ * inherit, is given up for SCHED_OTHER. A caller's SCHED_IDLE, SCHED_BATCH and nice value stay: they keep it below.
+ * PRE: none.
+ * POST: this process runs in no real-time class; it has exited 120 when the kernel did not let it. */
+static void realtime_give_up(void)
+{
+    const struct sched_param none = { .sched_priority = 0 };
+    int policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
+
+    if (policy == SCHED_FIFO || policy == SCHED_RR)
+    {
+        if (sched_setscheduler(0, SCHED_OTHER, &none) != 0)
+            _exit(120);
+        policy = sched_getscheduler(0) & ~SCHED_RESET_ON_FORK;
+    }
+    OMXC_POST(policy != SCHED_FIFO && policy != SCHED_RR);
+}
+
 /* the measured child's cgroup, when the machine gives one */
 static probe_cgroup_t g_cgroup;
 
@@ -959,8 +987,13 @@ static void close_cgroup(void)
     probe_cgroup_close(&g_cgroup);
 }
 
+/** In the child, before the exec: the limits of the set. A measured child with a chosen priority also takes it, last, and
+ * writes sched_setscheduler's errno (0 when it took it) on rt_fd; any other child gives up a real-time class.
+ * PRE: the options are there, and the cpus to pin to when pin_option asks for them.
+ * POST: none: every limit applied and no capability held, or the child has exited 120. */
 static void apply_limits(const options_t *o, const cpu_set_t *pinned, int pin_option, int measuring, int rt_fd)
 {
+    OMXC_PRE(o != NULL && (!pin_option || pinned != NULL));
     setpgid(0, 0);
     prctl(PR_SET_PDEATHSIG, SIGKILL);
     put_rlimit(RLIMIT_CPU, (rlim_t)o->cpu_s, (rlim_t)o->cpu_s + 5);
@@ -1004,7 +1037,10 @@ static void apply_limits(const options_t *o, const cpu_set_t *pinned, int pin_op
         put_rlimit(RLIMIT_RTPRIO, e ? 0 : (rlim_t)g_rt.bound, e ? 0 : (rlim_t)g_rt.bound);
     }
     else
+    {
+        realtime_give_up();
         put_rlimit(RLIMIT_RTPRIO, 0, 0);
+    }
     drop_capabilities();
 }
 
@@ -1061,12 +1097,15 @@ static int list_limits(const options_t *o, int pin_option, const char *cpus)
     return 0;
 }
 
-/* --list-limits: the limits a run would apply on this machine, as the document lists them, one per line */
+/** --list-limits: the limits a run would apply on this machine, as the document lists them, one per line.
+ * PRE: the options are there.
+ * POST: 0, all printed; or 2, a required limit unavailable or stdout not writable. */
 static int print_limits(const options_t *o, const char *cpus)
 {
-    int i;
+    int i, rc;
 
-    realtime_choose();
+    OMXC_PRE(o != NULL);
+    realtime_choose(o->quiet_machine);
     memlock_choose(o);
     if (list_limits(o, cpus != NULL, cpus) != 0)
         return 2;
@@ -1085,7 +1124,9 @@ static int print_limits(const options_t *o, const char *cpus)
         printf("%s\tunavailable\t%s\n", g_unavailable[i].name, g_unavailable[i].code);
     printf("realtime\t%s\t%d of %d%s%s\n", g_rt.granted_by, g_rt.chosen, g_rt.requested, g_rt.reason[0] ? "\t" : "", g_rt.reason);
     printf("lock-preload\t%s%s%s\n", g_lock.asked ? "asked" : "not asked", g_lock.reason[0] ? "\t" : "", g_lock.reason);
-    return fflush(stdout) == 0 ? 0 : 2;
+    rc = fflush(stdout) == 0 ? 0 : 2;
+    OMXC_POST(rc == 0 || rc == 2);
+    return rc;
 }
 
 /* ---------------------------------------------------------------- the run */
@@ -1549,7 +1590,6 @@ static const char *child_end(const char *name, const options_t *o, const run_t *
 
 /* an LV2 plugin is named lv2:<uri>, and measured by plugin-qualify's lv2_measure, looked up where plugin-qualify installs
  * it; plugin-qualify is no dependency of this package (it builds against it), so the program is looked for at run time */
-#define PROBE_LV2_PREFIX "lv2:"
 #define PROBE_LV2_CHILD "/usr/libexec/plugin-qualify/lv2_measure"
 /* both measurements run as plugin-qualify runs them: under its allocation-and-syscall interposer, the file of this name
  * beside the child (none beside it: rtSafety says interposer false, and the rt-safety step says why); an LV2 one also
@@ -1736,11 +1776,12 @@ static void add_lv2_figure_step(const char *name, const cJSON *map, long rate, u
 
 static void add_state_restore_step(const cJSON *sr, unsigned quantum);
 
-/* lv2_measure's passes as today's LV2 hosting pass runs them: the pin (--pin, nothing instantiated), then one measurement
+/** lv2_measure's passes as today's LV2 hosting pass runs them: the pin (--pin, nothing instantiated), then one measurement
  * at `rate` in blocks of the run's quantum, PHD_PROBE_LV2_LIFECYCLES instantiate/destroy cycles and
  * PHD_PROBE_LV2_REPEATS swept rt-safety runs. Each pass is a child of its own under the same limits and the one wall
  * clock. 3 when no bundle holds the plugin (no document); else 0, with *library the pinned file that is the plugin's
- * library, NULL when nothing was pinned. */
+ * library, NULL when nothing was pinned.
+ * PRE: no argument is NULL and rate is over 0. POST: 3 and nothing measured, or 0 with *outcome a word of the format. */
 static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set_t *pinned, int pin_option, long deadline, run_t *r,
                    cJSON **pin, cJSON **measure, const cJSON **library, const char **outcome, int *complete)
 {
@@ -1748,6 +1789,7 @@ static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set
     const cJSON *integrity, *files;
     size_t k;
 
+    OMXC_PRE(o && uri && rate > 0 && pinned && r && pin && measure && library && outcome && complete);
     argv[0] = (char *)o->child;
     argv[1] = "--pin";
     argv[2] = (char *)uri;
@@ -1757,7 +1799,7 @@ static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set
     if (!r->killed_by_deadline && !r->cancelled && WIFEXITED(r->status) && WEXITSTATUS(r->status) == 3 &&
         !jbool(*pin, "found", 1))
     {
-        fprintf(stderr, RUNNER_NAME ": %s%s: %s\n", PROBE_LV2_PREFIX, uri, OUT(NOT_FOUND));
+        fprintf(stderr, RUNNER_NAME ": %s%s: %s\n", LV2_PREFIX, uri, OUT(NOT_FOUND));
         return 3;
     }
     *outcome = child_end(STEP(HASH), o, r, complete);
@@ -1823,6 +1865,7 @@ static int run_lv2(const options_t *o, const char *uri, long rate, const cpu_set
         set_detail(s, "the child could not instantiate the plugin");
     }
     *outcome = child_end(STEP(LIFECYCLE), o, r, complete);
+    OMXC_POST(*outcome != NULL);
     return 0;
 }
 
@@ -2188,6 +2231,69 @@ static int clap_target_refused(const char *verb, const char *target)
     return 1;
 }
 
+/** The scanner by the two words it prints as the preamble of its --json run, read from it over an empty folder: what a
+ * descriptor of its scan carries as `scan` (omx-contract docs/descriptors.md). It runs under the runner's limits.
+ * PRE: o and scan are not NULL, and scan is empty.
+ * POST: 0 with the JSON object of the two words in scan; -1 with nothing in it, when the program prints none or could not
+ *       run. */
+static int scanner_words(const options_t *o, sb_t *scan)
+{
+    char dir[PATH_MAX];
+    const char *tmp = getenv("TMPDIR"), *name, *version;
+    char *argv[] = { (char *)o->child, "--json", dir, NULL };
+    cpu_set_t none;
+    cJSON *doc;
+    run_t r;
+
+    OMXC_PRE(o != NULL && scan != NULL && scan->len == 0);
+    if (snprintf(dir, sizeof(dir), "%s/" RUNNER_NAME ".XXXXXX", tmp && *tmp ? tmp : "/tmp") >= (int)sizeof(dir) ||
+        mkdtemp(dir) == NULL)
+        return -1;
+    CPU_ZERO(&none);
+    memset(&r, 0, sizeof(r));
+    run_child(o, argv, &none, 0, &r, now_ms() + o->wall_s * 1000);
+    rmdir(dir);
+    doc = r.killed_by_deadline || r.cancelled || r.out_over || r.out.s == NULL ? NULL : jparse(r.out.s);
+    name = jstr(doc, "scanner");
+    version = jstr(doc, "version");
+    if (name && *name && version && *version)
+    {
+        sb_printf(scan, "{\"scanner\": ");
+        sb_str(scan, name);
+        sb_printf(scan, ", \"version\": ");
+        sb_str(scan, version);
+        sb_printf(scan, "}");
+    }
+    cJSON_Delete(doc);
+    free(r.out.s);
+    OMXC_POST(scan->len == 0 || scan->s[scan->len - 1] == '}');
+    return scan->len ? 0 : -1;
+}
+
+/** plugin-hostd-probe describe --scanner: the installed scanner's two words, which a reader of descriptors holds beside their
+ * `scan`.
+ * PRE: o names the child.
+ * POST: 0 with the object on stdout, or 3 with the reason on stderr. */
+static int describe_scanner_main(const options_t *o)
+{
+    sb_t scan = { 0 };
+    int rc = 0;
+
+    OMXC_PRE(o != NULL && o->child != NULL);
+    signal(SIGPIPE, SIG_IGN);
+    prctl(PR_SET_CHILD_SUBREAPER, 1);
+    if (scanner_words(o, &scan) != 0)
+    {
+        fprintf(stderr, RUNNER_NAME ": describe: %s --json does not say which scanner it is\n", o->child);
+        rc = 3;
+    }
+    else if (puts(scan.s) == EOF || fflush(stdout) != 0)
+        rc = 3;
+    free(scan.s);
+    OMXC_POST(rc == 0 || rc == 3);
+    return rc;
+}
+
 /** plugin-hostd-probe describe: the field dump of a plugin, made by omx-clap-scan --fields in a child under the runner's
  * limits or read from a recorded dump, through its format's table (docs/formats.md#the-descriptor-describe-writes): the
  * --table given, else omx-clap's domain omx-clap/<format> where omx-clap-contract installs it.
@@ -2199,15 +2305,16 @@ static int describe_main(int argc, char **argv)
                     .file_bytes = 64LL << 20, .grace_ms = 300 };
     const char *table = NULL, *fields = NULL, *contract_dir = NULL, *target, *format;
     char path[PATH_MAX], roles_dir[PATH_MAX], owner_dirs[2 * PATH_MAX + 2], why[512];
-    sb_t table_text = { 0 }, dump = { 0 }, out = { 0 };
-    int a, pages = 0;
+    sb_t table_text = { 0 }, dump = { 0 }, out = { 0 }, scan = { 0 };
+    int a, pages = 0, scanner = 0;
 
     OMXC_PRE(argc >= 2 && argv != NULL);
     for (a = 2; a < argc && argv[a][0] == '-';)
     {
-        if (!strcmp(argv[a], "--pages"))
+        if (!strcmp(argv[a], "--pages") || !strcmp(argv[a], "--scanner"))
         {
-            pages = 1;
+            pages |= !strcmp(argv[a], "--pages");
+            scanner |= !strcmp(argv[a], "--scanner");
             a += 1;
             continue;
         }
@@ -2223,11 +2330,14 @@ static int describe_main(int argc, char **argv)
             break;
         a += 2;
     }
+    if (scanner && a == argc && o.wall_s > 0)
+        return describe_scanner_main(&o);
     if (a + 1 == argc && argv[a][0] != '-' && clap_target_refused("describe", argv[a]))
         return 2;
-    if (a + 1 != argc || argv[a][0] == '-' || (format = describe_format(argv[a])) == NULL || o.wall_s <= 0)
+    if (scanner || a + 1 != argc || argv[a][0] == '-' || (format = describe_format(argv[a])) == NULL || o.wall_s <= 0)
     {
         fprintf(stderr, "usage: " RUNNER_NAME " describe [options] clap:<path>#<id> | lv2:<uri>\n"
+                        "       " RUNNER_NAME " describe [--child PROGRAM] --scanner\n"
                         "  --table FILE         the format's table (default " PROBE_CONTRACTDIR
                         "/omx-clap/<format>/<format>.json)\n"
                         "  --fields-from FILE   a recorded field dump, in place of running the child\n"
@@ -2239,7 +2349,9 @@ static int describe_main(int argc, char **argv)
                         "  --log FILE           the child's stderr (default discarded)\n"
                         "  --wall-s N           the child's wall clock (default 60)\n"
                         "  --pages              the pages of the descriptor's controls, not the descriptor "
-                        "(docs/formats.md#the-pages-describe-pages-writes)\n");
+                        "(docs/formats.md#the-pages-describe-pages-writes)\n"
+                        "  --scanner            the name and the version of the scanner, as a descriptor of its scan carries\n"
+                        "                       them, and no plugin\n");
         return 2;
     }
     target = argv[a];
@@ -2316,6 +2428,9 @@ static int describe_main(int argc, char **argv)
         dump = r.out;
         if (dump.s == NULL)
             sb_put(&dump, "", 0);
+        /* a scanner that does not say which it is makes a descriptor all the same, which carries no `scan` */
+        if (!pages)
+            describe_scanner(scanner_words(&o, &scan) == 0 ? scan.s : NULL);
     }
     /* the contract directory as omx-contract's readers find it (docs/contract-dir.md): the option, the environment, the
      * built-in path */
@@ -2501,6 +2616,9 @@ out:
     return rc;
 }
 
+/** PRE: none: argc and argv are the kernel's, and every option is read before it is believed.
+ *  POST: none: 0 a complete run, 1 a document with a step that ended early, 2 nothing was run (an option, a file or a limit
+ *  that cannot be had, said on stderr), 3 the plugin was not found. */
 int main(int argc, char **argv)
 {
     options_t o = { .child = "clap-qualify", .rates = floor_rates(), .quantum = 512, .reason = NULL,
@@ -2550,6 +2668,8 @@ int main(int argc, char **argv)
                         "  --wall-s N  --cpu-s N  --data-bytes N  --files N  --file-bytes N  --grace-ms N\n"
                         "  --cgroup-root DIR  the cgroup v2 hierarchy the memory limit is set in (default " PROBE_CGROUP_ROOT ")\n"
                         "  --cpus LIST          pin the child to these cpus (\"0-3,8\")\n"
+                        "  --quiet-machine      nothing plays on this machine: measure at the highest real-time priority the\n"
+                        "                       runner may give; without it the plugin is measured below every audio thread\n"
                         "  --require LIMIT      refuse to run unless the limit is applied (repeatable)\n"
                         "  --lock-preload FILE  the library that locks the measured child's memory (default " PROBE_LOCK_PRELOAD ")\n"
                         "  $OMX_CONTRACT_PATH   test and development only: a ':' list of directories, the first holding the\n"
@@ -2568,6 +2688,11 @@ int main(int argc, char **argv)
         if (!strcmp(k, "--list-limits"))
         {
             list_only = 1;
+            continue;
+        }
+        if (!strcmp(k, "--quiet-machine"))
+        {
+            o.quiet_machine = 1;
             continue;
         }
         if (v == NULL)
@@ -2657,11 +2782,11 @@ int main(int argc, char **argv)
         fprintf(stderr, RUNNER_NAME ": --reason %s is not one of the reasons of the format\n", o.reason);
         return 2;
     }
-    if (!strncmp(o.plugin, PROBE_LV2_PREFIX, strlen(PROBE_LV2_PREFIX)))
+    lv2_uri = uri_after_prefix(o.plugin, LV2_PREFIX);
+    if (lv2_uri)
     {
         char *end;
 
-        lv2_uri = o.plugin + strlen(PROBE_LV2_PREFIX);
         if (!child_set)
             o.child = PROBE_LV2_CHILD;
         /* today's LV2 pass measures at the highest rate asked for */
@@ -2714,7 +2839,7 @@ int main(int argc, char **argv)
         pin_option = 1;
     }
     cpu_list_text(&pinned, cpus_text, sizeof(cpus_text));
-    realtime_choose();
+    realtime_choose(o.quiet_machine);
     memlock_choose(&o);
     if (list_limits(&o, pin_option, cpus_text) != 0)
         return 2;

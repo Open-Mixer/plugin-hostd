@@ -337,6 +337,13 @@ char *sup_resp(int code)
     return xstrdup(buf);
 }
 
+/* the recorder's pins refuse without words (pins_why), so a reply with a reason is one without */
+char *sup_resp_why(int code, const char *why)
+{
+    (void)why;
+    return sup_resp(code);
+}
+
 int sup_reply_code(const char *reply)
 {
     return strncmp(reply, "resp ", 5) == 0 ? atoi(reply + 5) : -999;
@@ -656,19 +663,30 @@ static int place_mode_valid(const char *mode)
            (!strncmp(mode, named, sizeof(named) - 1) && phd_pool_name_valid(mode + sizeof(named) - 1));
 }
 
-/* the one add of the ruling of 2026-11-30, add <uri> <instance> [to <rack>] [place=<mode>] [<client>]: the rack is -1
- * for none and the mode NULL for none, as src/verbs.c hands them; the reply is the add's with its placement and
+/* a rack and its segment as the line has them, <rack> or <rack>.<k>. PRE: c is a call with room for one more argument.
+ * POST: that word is its next argument, -1 for no rack. */
+static void arg_rack(struct rec_call *c, int rack, int seg)
+{
+    char word[32];
+
+    snprintf(word, sizeof(word), seg < 0 ? "%d" : "%d" PHD_RACK_SEGMENT_SEPARATOR "%d", rack, seg);
+    arg_s(c, word);
+}
+
+/* the one add of the ruling of 2026-11-30, add <uri> <instance> [to <rack>[.<k>]] [place=<mode>] [<client>]: the rack
+ * is -1 for none, the segment -1 for none and the mode NULL for none, as src/verbs.c hands them; the reply is the add's with its placement and
  * reasons (PHD_VERBS add, "resp <instance> [<placement> <reasons>]"), the mode asked for standing as the placement.
- * PRE: uri is not NULL. POST: the call is recorded with five arguments; a malloc'd reply, a refusal for a mode that is
+ * PRE: uri is not NULL. POST: the call is recorded with five arguments, the rack and its segment one word as the line has
+ * them; a malloc'd reply, a refusal for a mode that is
  * none or an instance past the table, the state then unchanged. */
-char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const char *client)
+char *sup_add_placed(const char *uri, int id, int rack, int seg, const char *mode, const char *client)
 {
     struct rec_call *c = record(REC_ADD_PLACED);
     char buf[64];
 
     arg_s(c, uri);
     arg_i(c, id);
-    arg_i(c, rack);
+    arg_rack(c, rack, seg);
     arg_s(c, mode ? mode : "-");
     arg_s(c, client ? client : "-");
     /* a mode the supervisor refuses is not answered as a placement: place= with nothing after it has none to show */
@@ -690,13 +708,15 @@ char *sup_add_placed(const char *uri, int id, int rack, const char *mode, const 
     return hand_back(buf);
 }
 
-/* place <instance> <mode>: a running plugin moved. PRE: mode is not NULL. POST: recorded; a malloc'd reply. */
-char *sup_place(int id, const char *mode)
+/* place <instance> <mode> [to <rack>[.<k>]]: a running plugin moved. PRE: mode is not NULL. POST: recorded, the rack -1 for
+ * none named; a malloc'd reply. */
+char *sup_place(int id, const char *mode, int rack, int seg)
 {
     struct rec_call *c = record(REC_PLACE);
 
     arg_i(c, id);
     arg_s(c, mode);
+    arg_rack(c, rack, seg);
     return answer(c, daemon_shape(OMX_VERB_PLACE), 1);
 }
 
@@ -708,6 +728,18 @@ char *sup_rack_set(int rack, const char *mode)
 
     arg_i(c, rack);
     arg_s(c, mode);
+    return answer(c, daemon_shape(OMX_VERB_RACK_SET), 1);
+}
+
+/* rack_set <rack> ports=member client=<name>: the name without its key, after the word it stands behind.
+ * PRE: client is not NULL. POST: recorded as a rack_set of three arguments; a malloc'd reply. */
+char *sup_rack_set_ports(int rack, const char *client)
+{
+    struct rec_call *c = record(REC_RACK_SET);
+
+    arg_i(c, rack);
+    arg_s(c, PHD_RACK_PORTS_KEY PHD_RACK_PORTS_MEMBER);
+    arg_s(c, client);
     return answer(c, daemon_shape(OMX_VERB_RACK_SET), 1);
 }
 
@@ -758,6 +790,14 @@ int pins_set(const char *uri, const char *files, const char *layout, const char 
         return answer_code(g_rec.code);
     g_rec.state = mix_call(g_rec.state, c);
     return answer_code(SUCCESS);
+}
+
+/* a reason asked for is no call of the verb's */
+const char *pins_why(const char *uri, int code)
+{
+    (void)uri;
+    (void)code;
+    return "";
 }
 
 int pins_clear(const char *uri)

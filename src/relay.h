@@ -55,6 +55,24 @@ void relay_set_prefix(size_t (*prefix)(char *buf, size_t size));
  */
 int relay_listen(int port, const char *address, const char *what);
 
+/** How many pairs of ports relay_free_pair looks at. */
+#define RELAY_PORT_PAIRS 16
+
+/**
+ * @brief The first of the pairs port and port + 1, port + 2 and port + 3, ... of which `address` has both free.
+ *
+ * A daemon that was given no port takes it, so the daemons of two sound servers on one machine need no setting. Nothing
+ * holds the pair on return: one that is taken in between is a port relay_listen cannot take.
+ *
+ * @param port the first pair's command port
+ * @param address the IPv4 address to listen on
+ * @return the pair's command port; `port` when RELAY_PORT_PAIRS pairs are taken or it is not the ports that refuse, so
+ *         relay_listen says the reason
+ * @pre address is not NULL.
+ * @post no port is held.
+ */
+int relay_free_pair(int port, const char *address);
+
 /**
  * @brief Listens on `port`, 0 for none, and starts the thread that reads the workers.
  *

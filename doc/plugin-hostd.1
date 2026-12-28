@@ -61,6 +61,9 @@ and starts. Nothing turns the comparison off: upgrade the named package.
 .\" BEGIN GENERATED protocol:man-port
 Command port (default 5555).
 .\" END GENERATED protocol:man-port
+With neither this option nor
+.B \-f
+given, a daemon that finds the default pair taken uses the next free pair, and says so on standard error.
 .TP
 .BR \-f ", " \-\-feedback\-port =\fIport\fR
 Feedback port (default the command port plus one, unless
@@ -71,8 +74,10 @@ is given).
 The IPv4 address both ports listen on; over the setting
 .BR bind_address .
 The default, 127.0.0.1, is this machine alone. 0.0.0.0 is every address of the machine.
-A controller is not authenticated and can load a plugin from any path, so widen it only on a
-network whose hosts you trust.
+On 127.0.0.1 only the daemon's own user, root and the users of the setting
+.B client_users
+are served, and a connection of anyone else is closed. On another address nobody is refused and a controller can load a
+plugin from any path, so widen it only on a network whose hosts you trust.
 .TP
 .BR \-c ", " \-\-config =\fIfile\fR
 Settings file.
@@ -116,7 +121,7 @@ or in
 one
 .\" BEGIN GENERATED protocol:man-keys
 .RI \(dq key " value" \(dq
-per line: mod_host, clap_host, lv2_worker, lv2_path, lv2_extra, clap_path, state_root, pin_mode, bind_address, placement, audio_cores, pin_store, pins_dir, descriptor_dir, probe, history_file, host_class, ask_unknown, ready_timeout_ms, rpc_timeout_ms, add_timeout_ms, backoff_base_ms, backoff_max_ms, storm_deaths, storm_window_ms, suspect_window_ms, checkpoint_ms, chain_form_timeout_ms, idle_ms, pool_max, history_window_s, history_save_s, history_regroup_s, ram_budget_mb, group_max, group_cost_max, group_rate, group_quantum, require_pins.
+per line: mod_host, clap_host, lv2_worker, lv2_path, lv2_extra, clap_path, state_root, pin_mode, bind_address, client_users, placement, audio_cores, pin_store, pins_dir, descriptor_dir, probe, history_file, host_class, ask_unknown, ready_timeout_ms, rpc_timeout_ms, add_timeout_ms, backoff_base_ms, backoff_max_ms, storm_deaths, storm_window_ms, suspect_window_ms, checkpoint_ms, chain_form_timeout_ms, idle_ms, pool_max, history_window_s, history_save_s, history_regroup_s, ram_budget_mb, group_rate, group_quantum, require_pins.
 .\" END GENERATED protocol:man-keys
 .PP
 The protocol itself, its JSON and the schema of it are plugin\-hostd\-protocol's, in
@@ -243,6 +248,49 @@ a worker is handed them before anything else: a respawned one before its first a
 .IP \(bu 2
 a line whose words are not that command's grammar is passed on and not kept.
 .\" END GENERATED protocol:man-host-settings
+.SH SERVICES
+The packages install the daemon as a systemd service of its sound server, enabled.
+.TP
+.B systemctl \-\-user status plugin\-hostd
+the daemon of a session's PipeWire. It runs as the session's user, never for root or a system user, and starts and stops
+with pipewire.service. Its workers use PipeWire's JACK library.
+.TP
+.B systemctl status plugin\-hostd
+the daemon of a JACK server that is a service of the machine, jack2.service, jackd.service or jack.service. It runs as root
+and starts and stops with that service. Where the JACK service has a
+.BR User= ,
+give this one the same, or it does not find the server. As root it serves root alone. A client in a user's session needs
+that user in the setting
+.BR client_users ,
+names or numbers with commas between them, and each of them can then have the daemon load plugin code as root.
+.PP
+An install starts nothing: the daemon starts at the sound server's next start, on Debian from the next login. An upgrade
+does not restart a running daemon. The service comes back one second after the daemon ends, by
+.B quit
+too; only
+.B systemctl stop
+stops it. It does not try again after status 75 or 78. The journal names the command port when it is not the default.
+.PP
+A setting is a drop-in,
+.B systemctl \-\-user edit plugin\-hostd
+or, for the machine's,
+.BR "systemctl edit plugin\-hostd" :
+.PP
+.nf
+[Service]
+User=jack
+Environment=LV2_PATH=/opt/plugins/lv2
+.fi
+.PP
+A service of the same name in /etc/systemd/system replaces the packaged one.
+.SH EXIT STATUS
+.TP
+.B 75
+the sound server already has a plugin\-hostd: the line on stderr names its process and its command port. A sound server
+has one daemon, and every program on it uses that one.
+.TP
+.B 78
+an installed package is older than this daemon needs: the line on stderr names it.
 .SH SEE ALSO
 .BR mod\-host (1),
 .BR omx\-clap\-host (1)

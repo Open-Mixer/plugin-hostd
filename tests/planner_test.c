@@ -18,6 +18,8 @@
 
 static int g_failed;
 
+#include <math.h>
+
 #define CHECK(cond, ...) \
     do { \
         if (!(cond)) \
@@ -35,8 +37,18 @@ static int g_failed;
 /* a member of the CLAP program's chain class with a pin that lets it share and a small cost */
 static planner_member_t member(int id)
 {
-    planner_member_t m = { id, "omx-clap-host", PLANNER_PIN_IN_PROCESS, 1, 0.01, NULL, 0 };
+    planner_member_t m = { id, "omx-clap-host", PLANNER_PIN_IN_PROCESS, 1, 0.01, PLANNER_COST_UNKNOWN, 0, NULL, 0 };
 
+    return m;
+}
+
+/* a member with both figures of its block: its median and its 95th percentile (cost), fractions of one core */
+static planner_member_t figured(int id, double median, double cost)
+{
+    planner_member_t m = member(id);
+
+    m.median = median;
+    m.cost = cost;
     return m;
 }
 
@@ -56,10 +68,10 @@ static planner_member_t costed(int id, double cost)
     return m;
 }
 
-/* require_pins, first-use pins, no limits */
+/* require_pins, first-use pins, no deadline, the history there */
 static planner_settings_t settings(void)
 {
-    planner_settings_t s = { 1, 1, 0, 0, 0 };
+    planner_settings_t s = { 1, 1, 0, 0 };
 
     return s;
 }
@@ -99,6 +111,7 @@ static void the_reasons_are_the_words_of_the_declaration(void)
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_GROUP_COST, OMX_PLUGIN_HOSTD_GROUPING_REASONS_COST_ASSUMED,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_NO_NEIGHBOUR,
         OMX_PLUGIN_HOSTD_GROUPING_REASONS_HISTORY_UNAVAILABLE, OMX_PLUGIN_HOSTD_GROUPING_REASONS_PLAN_REFUSED,
+        OMX_PLUGIN_HOSTD_GROUPING_REASONS_DEADLINE_OVER,
     };
     int r;
 
@@ -185,23 +198,43 @@ static void format_world_leaves_the_member_alone(void)
     unfit_middle("no world for the format", c, &s, PLANNER_REASON_FORMAT_WORLD, "format-world");
 }
 
-static void cost_over_leaves_the_member_alone(void)
+/* no cost leaves a member alone (docs/planner.md 2.1, plugin-hostd#163): a member far over the deadline keeps its
+ * segment, and the word says what its segment comes to with it */
+static void no_cost_leaves_a_member_alone(void)
 {
     planner_settings_t s = settings();
+    planner_member_t m[3] = { member(1), costed(2, 0.9), member(3) };
+    planner_plan_t p;
 
-    s.group_cost_max = 0.5;
-    unfit_middle("one member over the limit", costed(3, 0.51), &s, PLANNER_REASON_COST_OVER, "cost-over");
+    s.deadline = 0.5;
+    CHECK(planner_alone_reason(&s, &m[1]) == PLANNER_REASON_NONE, "a cost alone is a reason");
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "the cost cut the segment: %s", segments(m, &p));
+    CHECK(p.reason[1] == PLANNER_REASON_DEADLINE_OVER && p.reason[2] == PLANNER_REASON_DEADLINE_OVER && p.reason[0] == PLANNER_REASON_NONE,
+          "the member and the ones after it say deadline-over: %s", reasons(m, &p));
+    CHECK(!strcmp(reasons(m, &p), "2:deadline-over,3:deadline-over"), "the reasons are %s", reasons(m, &p));
 }
 
-/* a member that exactly meets the limit is not over it */
-static void a_cost_at_the_limit_is_not_over(void)
+/* a segment whose figure exactly meets the deadline is not over it */
+static void a_figure_at_the_deadline_is_not_over(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[2] = { costed(1, 0.5), costed(2, 0.0) };
     planner_plan_t p;
 
-    s.group_cost_max = 0.5;
-    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(segments(m, &p), "1,2"), "0.5 against 0.5 joins: %s", segments(m, &p));
+    s.deadline = 0.5;
+    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(segments(m, &p), "1,2") && !strcmp(reasons(m, &p), "-"),
+          "0.5 against 0.5 says nothing: %s %s", segments(m, &p), reasons(m, &p));
+}
+
+/* with no deadline set, no figure is ever over */
+static void deadline_zero_is_no_deadline(void)
+{
+    planner_settings_t s = settings();
+    planner_member_t m[2] = { costed(1, 0.9), costed(2, 0.9) };
+    planner_plan_t p;
+
+    CHECK(plan(&s, m, 2, &p) == 0 && !strcmp(segments(m, &p), "1,2") && !strcmp(reasons(m, &p), "-"),
+          "1.8 under no deadline says nothing: %s %s", segments(m, &p), reasons(m, &p));
 }
 
 static void format_mixed_starts_a_new_segment(void)
@@ -219,13 +252,16 @@ static void format_mixed_starts_a_new_segment(void)
     CHECK(!strcmp(reasons(m, &p), "3:format-mixed"), "the reasons are %s", reasons(m, &p));
 }
 
+/* the one count limit of a segment is what its worker program runs in one chain (chain_members of its --capabilities) */
 static void group_full_starts_a_new_segment(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[5] = { member(1), member(2), member(3), member(4), member(5) };
     planner_plan_t p;
+    int k;
 
-    s.group_max = 2;
+    for (k = 0; k < 5; k++)
+        m[k].chain_members = 2;
     CHECK(plan(&s, m, 5, &p) == 0, "planned");
     CHECK(!strcmp(segments(m, &p), "1,2;3,4;5"), "two to a segment: %s", segments(m, &p));
     CHECK(p.reason[2] == PLANNER_REASON_GROUP_FULL && p.reason[3] == PLANNER_REASON_NONE &&
@@ -233,7 +269,7 @@ static void group_full_starts_a_new_segment(void)
     CHECK(!strcmp(reasons(m, &p), "3:group-full,5:group-full"), "the reasons are %s", reasons(m, &p));
 }
 
-static void group_max_zero_is_no_limit(void)
+static void no_chain_members_is_no_limit(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[PLANNER_MEMBERS_MAX];
@@ -246,71 +282,103 @@ static void group_max_zero_is_no_limit(void)
           "all %d in one segment, not %d", PLANNER_MEMBERS_MAX, p.nseg);
 }
 
-static void group_cost_starts_a_new_segment(void)
+/* four of 0.25 under a deadline of 0.6: one segment (a cut would save nothing, the chain runs in series), and the members
+ * from the one that passes the deadline on say so */
+static void no_cost_cuts_a_segment(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[4] = { costed(1, 0.25), costed(2, 0.25), costed(3, 0.25), costed(4, 0.25) };
     planner_plan_t p;
 
-    s.group_cost_max = 0.6;
+    s.deadline = 0.6;
     CHECK(plan(&s, m, 4, &p) == 0, "planned");
-    CHECK(!strcmp(segments(m, &p), "1,2;3,4"), "0.5 fits under 0.6, 0.75 does not: %s", segments(m, &p));
-    CHECK(!strcmp(reasons(m, &p), "3:group-cost"), "the reasons are %s", reasons(m, &p));
+    CHECK(!strcmp(segments(m, &p), "1,2,3,4") && p.nseg == 1, "the cost cut the segment: %s", segments(m, &p));
+    CHECK(!strcmp(reasons(m, &p), "3:deadline-over,4:deadline-over"), "the reasons are %s", reasons(m, &p));
+    s.deadline = 1.0;
+    CHECK(plan(&s, m, 4, &p) == 0 && !strcmp(reasons(m, &p), "-"), "1.0 holds all four: %s", reasons(m, &p));
 }
 
-/* a segment's costs add: three of 0.25 are over 0.7 on the third, though each is far under it alone */
-static void the_costs_of_a_segment_add_up(void)
+/* the figure of a run (docs/planner.md 7(e)): the medians add, and the peaks add by the root of the sum of their squares.
+ * Three members of median 0.1 and 95th percentile 0.4: 0.3 of medians, three peaks of 0.3 add to sqrt(0.27) = 0.5196, so
+ * the figure is 0.8196: under the 1.2 of the percentiles added, over the 0.6 of the medians and one peak */
+static void the_figure_adds_the_medians_and_the_peaks_by_their_squares(void)
 {
-    planner_settings_t s = settings();
-    planner_member_t m[3] = { costed(1, 0.25), costed(2, 0.25), costed(3, 0.25) };
-    planner_plan_t p;
+    planner_member_t m[3] = { figured(1, 0.1, 0.4), figured(2, 0.1, 0.4), figured(3, 0.1, 0.4) };
+    double f = planner_figure(m, 3);
 
-    s.group_cost_max = 0.7;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2;3"), "the third is over: %s", segments(m, &p));
-    CHECK(p.reason[2] == PLANNER_REASON_GROUP_COST, "and says group-cost");
-    s.group_cost_max = 0.75;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "0.75 holds all three: %s", segments(m, &p));
+    CHECK(fabs(f - (0.3 + sqrt(0.27))) < 1e-9, "the figure is %.4f", f);
+    CHECK(f < 1.2 && f > 0.6, "under the sum of the percentiles and over the medians plus one peak: %.4f", f);
+    CHECK(fabs(planner_figure(m, 1) - 0.4) < 1e-9, "one member's figure is its own 95th percentile: %.4f", planner_figure(m, 1));
+    CHECK(planner_figure(m, 0) == 0, "no member is 0");
+    /* the peaks fall together seldom: six equal peaks are sqrt(6) of one, not six */
+    m[0] = figured(1, 0, 0.1);
+    m[1] = figured(2, 0, 0.1);
+    m[2] = figured(3, 0, 0.1);
+    CHECK(fabs(planner_figure(m, 3) - sqrt(0.03)) < 1e-9, "three peaks of 0.1 are %.4f", planner_figure(m, 3));
 }
 
-/* a member of unknown cost counts as the median of the known costs of its segment: three known at 1/8, 1/2 and 1/4 add
- * 7/8 and have the median 1/4, so the first unknown member makes 9/8 and the second 11/8, which is over 5/4 (the costs
- * are halves and quarters, so the sums are exact) */
+/* a member with a cost and no median counts its whole cost among the medians and no peak: nothing of it is lost, and a
+ * cost under its median is no peak */
+static void a_member_with_a_cost_and_no_median_counts_its_whole_cost(void)
+{
+    planner_member_t m[2] = { costed(1, 0.25), figured(2, 0.3, 0.2) };
+
+    CHECK(fabs(planner_figure(m, 2) - 0.55) < 1e-9, "0.25 whole and 0.3 with no peak: %.4f", planner_figure(m, 2));
+}
+
+/* a member of unknown cost counts the median of the known medians of its run and no peak: three known at 1/8, 1/2 and
+ * 1/4 add 7/8 with the median 1/4, so two unknown ones make 11/8 (the figures are halves and quarters, so the sums are
+ * exact); in a plan the segment stays whole and the member that passes the deadline says so */
 static void a_member_of_unknown_cost_counts_as_the_median_of_its_segment(void)
 {
     planner_settings_t s = settings();
-    planner_member_t m[5] = { costed(1, 0.125), costed(2, 0.5), costed(3, 0.25), unknown(4), unknown(5) };
+    planner_member_t m[5] = { figured(1, 0.125, 0.125), figured(2, 0.5, 0.5), figured(3, 0.25, 0.25), unknown(4), unknown(5) };
     planner_plan_t p;
 
-    s.group_cost_max = 1.25;
+    CHECK(fabs(planner_figure(m, 5) - 1.375) < 1e-9, "11/8: %.4f", planner_figure(m, 5));
+    CHECK(fabs(planner_figure(m, 4) - 1.125) < 1e-9, "9/8: %.4f", planner_figure(m, 4));
+    s.deadline = 1.25;
     CHECK(plan(&s, m, 5, &p) == 0, "planned");
-    CHECK(!strcmp(segments(m, &p), "1,2,3,4;5"), "9/8 fits 5/4, 11/8 does not: %s", segments(m, &p));
-    CHECK(p.reason[3] == PLANNER_REASON_COST_ASSUMED && p.reason[4] == PLANNER_REASON_GROUP_COST, "the reasons: %s", reasons(m, &p));
-    CHECK(!strcmp(reasons(m, &p), "4:cost-assumed,5:group-cost"), "the reasons are %s", reasons(m, &p));
+    CHECK(!strcmp(segments(m, &p), "1,2,3,4,5"), "one segment whatever the figure: %s", segments(m, &p));
+    CHECK(p.reason[3] == PLANNER_REASON_COST_ASSUMED && p.reason[4] == PLANNER_REASON_DEADLINE_OVER, "the reasons: %s", reasons(m, &p));
+    CHECK(!strcmp(reasons(m, &p), "4:cost-assumed,5:deadline-over"), "the reasons are %s", reasons(m, &p));
 }
 
 /* the median of an even number is the mean of the middle two */
 static void the_median_of_an_even_number_is_the_mean_of_the_middle_two(void)
 {
-    planner_settings_t s = settings();
-    planner_member_t m[4] = { costed(1, 0.0625), costed(2, 0.1875), unknown(3), unknown(4) };
-    planner_plan_t p;
+    planner_member_t m[4] = { figured(1, 0.0625, 0.0625), figured(2, 0.1875, 0.1875), unknown(3), unknown(4) };
 
     /* 1/16 and 3/16 known: the median is 1/8, so the third makes 3/8 and the fourth 1/2 */
-    s.group_cost_max = 0.45;
-    CHECK(plan(&s, m, 4, &p) == 0 && !strcmp(segments(m, &p), "1,2,3;4"), "1/8 more is over 0.45 on the fourth: %s", segments(m, &p));
-    s.group_cost_max = 0.5;
-    CHECK(plan(&s, m, 4, &p) == 0 && !strcmp(segments(m, &p), "1,2,3,4"), "1/2 holds all four: %s", segments(m, &p));
+    CHECK(fabs(planner_figure(m, 3) - 0.375) < 1e-9, "3/8: %.4f", planner_figure(m, 3));
+    CHECK(fabs(planner_figure(m, 4) - 0.5) < 1e-9, "1/2: %.4f", planner_figure(m, 4));
 }
 
-/* with no cost known in the segment a member counts for nothing, and says so */
+/* a rack or a packed worker may hold more members than one plan: every one of them counts, the last too */
+static void a_figure_counts_more_members_than_one_plan_holds(void)
+{
+    planner_member_t m[PLANNER_MEMBERS_MAX + 38];
+    const int n = (int)(sizeof(m) / sizeof(m[0]));
+    int k;
+
+    for (k = 0; k < n; k++)
+        m[k] = k % 2 ? unknown(k + 1) : figured(k + 1, 0.0078125, 0.0078125);
+    /* half of them unknown, each counted the median of the known ones, 1/128 */
+    CHECK(fabs(planner_figure(m, n) - n * 0.0078125) < 1e-9, "%d members of 1/128: %.4f", n, planner_figure(m, n));
+    m[n - 1] = figured(n, 0.0078125, 0.5078125);
+    CHECK(fabs(planner_figure(m, n) - n * 0.0078125 - 0.5) < 1e-9, "the last one's peak counts: %.4f", planner_figure(m, n));
+}
+
+/* with no figure known in the segment a member counts for nothing, and says so */
 static void members_of_unknown_cost_alone_in_a_segment_count_for_nothing(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[3] = { unknown(1), unknown(2), unknown(3) };
     planner_plan_t p;
 
-    s.group_cost_max = 0.01;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "no cost, no limit reached: %s", segments(m, &p));
+    s.deadline = 0.01;
+    CHECK(planner_figure(m, 3) == 0, "no figure is 0: %.4f", planner_figure(m, 3));
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "no cost, no deadline passed: %s", segments(m, &p));
     CHECK(!strcmp(reasons(m, &p), "1:cost-assumed,2:cost-assumed,3:cost-assumed"), "each says so: %s", reasons(m, &p));
 }
 
@@ -360,31 +428,30 @@ static void the_first_rule_that_matches_decides(void)
     planner_member_t m[1];
     planner_plan_t p;
 
-    s.group_cost_max = 0.1;
+    s.deadline = 0.1;
     m[0] = costed(1, 0.9);
     m[0].pin = PLANNER_PIN_REFUSED;
     m[0].world_ok = 0;
-    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_REFUSED, "refused before the world and the cost");
+    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_REFUSED, "refused before the world and the deadline");
     m[0].pin = PLANNER_PIN_ISOLATED;
-    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_VERDICT_ISOLATED, "isolated before the world and the cost");
+    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_VERDICT_ISOLATED, "isolated before the world and the deadline");
     m[0].pin = PLANNER_PIN_NO_VERDICT;
     CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_NO_VERDICT, "no verdict before isolated and the world");
     m[0].pin = PLANNER_PIN_IN_PROCESS;
-    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_FORMAT_WORLD, "the world before the cost");
+    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_FORMAT_WORLD, "the world before the deadline");
     m[0].world_ok = 1;
-    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_COST_OVER, "then the cost");
+    CHECK(plan(&s, m, 1, &p) == 0 && p.reason[0] == PLANNER_REASON_DEADLINE_OVER, "then the deadline, which cuts nothing");
 }
 
-/* a member that meets format-mixed, group-full and group-cost at once is told the first of them */
-static void format_mixed_comes_before_group_full_and_group_cost(void)
+/* a member that meets format-mixed and group-full at once is told the first of them */
+static void format_mixed_comes_before_group_full(void)
 {
     planner_settings_t s = settings();
     planner_member_t m[2] = { costed(1, 0.5), costed(2, 0.5) };
     planner_plan_t p;
 
-    s.group_max = 1;
-    s.group_cost_max = 0.6;
-    CHECK(plan(&s, m, 2, &p) == 0 && p.reason[1] == PLANNER_REASON_GROUP_FULL, "full before cost: %s", reasons(m, &p));
+    m[0].chain_members = m[1].chain_members = 1;
+    CHECK(plan(&s, m, 2, &p) == 0 && p.reason[1] == PLANNER_REASON_GROUP_FULL, "full: %s", reasons(m, &p));
     m[1].klass = "mod-host";
     CHECK(plan(&s, m, 2, &p) == 0 && p.reason[1] == PLANNER_REASON_FORMAT_MIXED, "mixed before full: %s", reasons(m, &p));
 }
@@ -492,8 +559,7 @@ static void the_same_members_give_the_same_bytes(void)
     char seg[128], why[256], seg2[128], why2[256];
     int round;
 
-    s.group_max = 3;
-    s.group_cost_max = 0.7;
+    s.deadline = 0.7;
     a[1].pin = PLANNER_PIN_ISOLATED;
     a[4].pin = PLANNER_PIN_NO_VERDICT;
     memset(&first, 0x00, sizeof(first));
@@ -607,8 +673,8 @@ static void the_first_member_is_never_a_sibling(void)
           "a source first heads the segment: %s %s", segments(m, &p), reasons(m, &p));
 }
 
-/* eight instruments at 0.5 of a core each under a limit of 0.6: eight segments for sibling, none for group-cost, since a
- * sibling's cost is never added to a segment it is not in (ZynAddSubFX x8 spilled on that sum, plan-vs-pool) */
+/* eight instruments at 0.5 of a core each under a deadline of 0.6: eight segments for sibling, none over the deadline,
+ * since a sibling's cost is never added to a segment it is not in (ZynAddSubFX x8 spilled on that sum, plan-vs-pool) */
 static void a_siblings_cost_is_never_added_to_another_segment(void)
 {
     planner_settings_t s = settings();
@@ -621,7 +687,7 @@ static void a_siblings_cost_is_never_added_to_another_segment(void)
         m[k] = sib(k + 1);
         m[k].cost = 0.5;
     }
-    s.group_cost_max = 0.6;
+    s.deadline = 0.6;
     CHECK(plan(&s, m, 8, &p) == 0 && !strcmp(segments(m, &p), "1;2;3;4;5;6;7;8"), "segments: %s", segments(m, &p));
     for (k = 1; k < 8; k++)
         CHECK(p.reason[k] == PLANNER_REASON_SIBLING, "member %d says %s, not sibling", k + 1, planner_reason_word(p.reason[k]));
@@ -693,15 +759,16 @@ static void siblings_never_share_a_segment_property(void)
         int n = 1 + (int)(rnd(&st) % PLANNER_MEMBERS_MAX), k, j, at;
         char cut_p[PLANNER_MEMBERS_MAX + 1] = { 0 }, cut_q[PLANNER_MEMBERS_MAX + 1] = { 0 };
 
-        s.group_max = (int)(rnd(&st) % 5);
-        s.group_cost_max = rnd(&st) % 2 ? 0 : 0.2 + (rnd(&st) % 80) / 100.0;
+        s.deadline = rnd(&st) % 2 ? 0 : 0.2 + (rnd(&st) % 80) / 100.0;
         s.pins_first_use = (int)(rnd(&st) % 2);
         for (k = 0; k < n; k++)
         {
             m[k] = member(k + 1);
             m[k].klass = klass[rnd(&st) % 8 == 0];
-            m[k].pin = (int)(rnd(&st) % 16 == 0 ? rnd(&st) % 5 : PLANNER_PIN_IN_PROCESS);
+            m[k].chain_members = (int)(rnd(&st) % 5);
+            m[k].pin = (int)(rnd(&st) % 16 == 0 ? rnd(&st) % (PLANNER_PIN_REFUSED + 1) : PLANNER_PIN_IN_PROCESS);
             m[k].cost = rnd(&st) % 4 == 0 ? PLANNER_COST_UNKNOWN : (rnd(&st) % 60) / 100.0;
+            m[k].median = m[k].cost == PLANNER_COST_UNKNOWN || rnd(&st) % 3 == 0 ? PLANNER_COST_UNKNOWN : m[k].cost * (rnd(&st) % 100) / 100.0;
             h[k] = hist(rnd(&st) % 20 == 0, rnd(&st) % 20 == 0, PLANNER_COST_UNKNOWN);
             m[k].history = rnd(&st) % 3 == 0 ? &h[k] : NULL;
             m[k].sibling = (int)(rnd(&st) % 3 == 0);
@@ -778,8 +845,10 @@ static void a_history_that_marks_nothing_changes_nothing(void)
     int k;
 
     for (k = 0; k < 4; k++)
+    {
         with[k].history = &clean;
-    s.group_max = 3;
+        with[k].chain_members = without[k].chain_members = 3;
+    }
     CHECK(plan(&s, with, 4, &a) == 0 && plan(&s, without, 4, &b) == 0, "planned");
     CHECK(!strcmp(segments(with, &a), "1,2,3;4") && !strcmp(segments(without, &b), "1,2,3;4"), "the segments: %s, %s",
           segments(with, &a), segments(without, &b));
@@ -816,16 +885,39 @@ static void the_pin_rules_come_before_the_history_rules(void)
     unfit_middle("no world and crashed", c, &s, PLANNER_REASON_FORMAT_WORLD, "format-world");
 }
 
-/* and the history rules before the cost rule */
-static void the_history_rules_come_before_cost_over(void)
+/* and the history rules before the deadline word: a member the history keeps alone is alone, over the deadline or not */
+static void the_history_rules_come_before_the_deadline(void)
 {
     planner_settings_t s = settings();
     planner_history_t h = hist(0, 1, PLANNER_COST_UNKNOWN);
     planner_member_t c = costed(3, 0.9);
 
-    s.group_cost_max = 0.5;
+    s.deadline = 0.5;
     c.history = &h;
-    unfit_middle("raises xruns and over the cost", c, &s, PLANNER_REASON_HISTORY_XRUNS, "history-xruns");
+    unfit_middle("raises xruns and over the deadline", c, &s, PLANNER_REASON_HISTORY_XRUNS, "history-xruns");
+}
+
+/* a verdict isolated for real-time faults only shares the worker of its own chain: it is cut from no neighbour, and says
+ * nothing. What it is cut by is what cuts any member: a crash here, a sibling; its cost cuts nothing and the word tells */
+static void an_own_chain_verdict_shares_the_segment_of_its_neighbours(void)
+{
+    planner_settings_t s = settings();
+    planner_history_t h = hist(1, 0, PLANNER_COST_UNKNOWN);
+    planner_member_t m[5] = { member(1), member(2), member(3), member(4), member(5) }, c = costed(3, 0.9);
+    planner_plan_t p;
+
+    m[0].pin = m[2].pin = m[4].pin = PLANNER_PIN_OWN_CHAIN;
+    CHECK(plan(&s, m, 5, &p) == 0 && !strcmp(segments(m, &p), "1,2,3,4,5") && !strcmp(reasons(m, &p), "-"), "%s %s",
+          segments(m, &p), reasons(m, &p));
+    c.pin = PLANNER_PIN_OWN_CHAIN;
+    s.deadline = 0.5;
+    m[2] = c;
+    CHECK(plan(&s, m, 5, &p) == 0 && !strcmp(segments(m, &p), "1,2,3,4,5") && p.reason[2] == PLANNER_REASON_DEADLINE_OVER,
+          "real-time faults only and over the deadline: in its segment, told: %s %s", segments(m, &p), reasons(m, &p));
+    c = member(3);
+    c.pin = PLANNER_PIN_OWN_CHAIN;
+    c.history = &h;
+    unfit_middle("real-time faults only and crashed here", c, &s, PLANNER_REASON_HISTORY_CRASHED, "history-crashed");
 }
 
 /* the pins are read only while require_pins is on, the history always: a quarantine needs no pin */
@@ -862,17 +954,15 @@ static void a_member_costs_the_larger_of_its_qualified_cost_and_its_solo_cost(vo
     planner_member_t m[3] = { costed(1, 0.25), costed(2, 0.25), costed(3, 0.25) };
     planner_plan_t p;
 
-    s.group_cost_max = 0.875;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "0.75 fits 0.875: %s", segments(m, &p));
+    s.deadline = 0.875;
+    CHECK(fabs(planner_figure(m, 3) - 0.75) < 1e-9 && plan(&s, m, 3, &p) == 0 && !strcmp(reasons(m, &p), "-"),
+          "0.75 fits 0.875: %s", reasons(m, &p));
     m[1].history = &heavy;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2;3"), "the second counts 0.5, not 0.25, and the third is over: %s",
-          segments(m, &p));
-    CHECK(!strcmp(reasons(m, &p), "3:group-cost"), "the reasons: %s", reasons(m, &p));
+    CHECK(fabs(planner_figure(m, 3) - 1.0) < 1e-9, "the second counts 0.5, not 0.25: %.4f", planner_figure(m, 3));
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3") && !strcmp(reasons(m, &p), "3:deadline-over"),
+          "and the third passes the deadline, in one segment: %s %s", segments(m, &p), reasons(m, &p));
     m[1].history = &light;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "a solo cost under the qualified one does not lower it: %s",
-          segments(m, &p));
-    s.group_cost_max = 0.7;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2;3"), "the qualified 0.25 still counts: %s", segments(m, &p));
+    CHECK(fabs(planner_figure(m, 3) - 0.75) < 1e-9, "a solo cost under the qualified one does not lower it: %.4f", planner_figure(m, 3));
 }
 
 /* a plugin whose qualification nobody has can still be known by the machine it runs on */
@@ -883,14 +973,15 @@ static void a_solo_cost_stands_for_a_cost_nobody_qualified(void)
     planner_member_t m[3] = { costed(1, 0.25), unknown(2), costed(3, 0.25) };
     planner_plan_t p;
 
-    s.group_cost_max = 0.875;
+    s.deadline = 0.875;
     m[1].history = &known;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2;3"), "0.25 + 0.5 and 0.25 more is over 0.875: %s", segments(m, &p));
-    CHECK(!strcmp(reasons(m, &p), "3:group-cost"), "and the member is no longer an assumption: %s", reasons(m, &p));
-    s.group_cost_max = 0.4;
-    m[1].history = &known;
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1;2;3"), "0.5 alone is over 0.4: %s", segments(m, &p));
-    CHECK(p.reason[1] == PLANNER_REASON_COST_OVER, "cost-over, from the solo cost: %s", reasons(m, &p));
+    CHECK(fabs(planner_figure(m, 3) - 1.0) < 1e-9, "0.25 + 0.5 + 0.25: %.4f", planner_figure(m, 3));
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3") && !strcmp(reasons(m, &p), "3:deadline-over"),
+          "over 0.875 on the third, and the member is no longer an assumption: %s %s", segments(m, &p), reasons(m, &p));
+    s.deadline = 0.4;
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3"), "no cut for a cost, whatever the deadline: %s", segments(m, &p));
+    CHECK(p.reason[1] == PLANNER_REASON_DEADLINE_OVER && p.reason[2] == PLANNER_REASON_DEADLINE_OVER,
+          "deadline-over from the solo cost: %s", reasons(m, &p));
 }
 
 /* it is also what the median of an unknown member is made from */
@@ -902,9 +993,11 @@ static void the_solo_cost_of_a_member_enters_the_median_of_the_unknown_ones(void
     planner_plan_t p;
 
     m[0].history = &known;
-    s.group_cost_max = 1.4;
+    s.deadline = 1.4;
     /* the first counts 0.5 (not 0.125); the unknown ones count 0.5 each: 1.5 is over 1.4 on the third */
-    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2;3"), "%s", segments(m, &p));
+    CHECK(fabs(planner_figure(m, 3) - 1.5) < 1e-9, "%.4f", planner_figure(m, 3));
+    CHECK(plan(&s, m, 3, &p) == 0 && !strcmp(segments(m, &p), "1,2,3") && !strcmp(reasons(m, &p), "2:cost-assumed,3:deadline-over"),
+          "%s %s", segments(m, &p), reasons(m, &p));
 }
 
 /* a plan made without the history says so, of every member that has nothing harder to say */
@@ -929,9 +1022,11 @@ static void a_plan_without_the_history_has_the_segments_of_a_plan_with_none(void
     planner_settings_t s = settings();
     planner_member_t m[6] = { costed(1, 0.2), member(2), costed(3, 0.3), costed(4, 0.35), member(5), costed(6, 0.1) };
     planner_plan_t on, off;
+    int k;
 
-    s.group_max = 3;
-    s.group_cost_max = 0.7;
+    for (k = 0; k < 6; k++)
+        m[k].chain_members = 3;
+    s.deadline = 0.7;
     m[1].pin = PLANNER_PIN_ISOLATED;
     CHECK(plan(&s, m, 6, &on) == 0, "planned with the history");
     s.history_unavailable = 1;
@@ -949,7 +1044,7 @@ static void the_same_members_with_a_history_give_the_same_bytes(void)
     char seg[128], why[256], seg2[128], why2[256];
     int round;
 
-    s.group_cost_max = 0.8;
+    s.deadline = 0.8;
     a[1].history = &crashed;
     a[3].history = &slow;
     a[4].history = &bad;
@@ -1227,22 +1322,26 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(no_verdict_leaves_the_member_alone),
     T(a_pin_that_is_gone_under_first_use_has_no_verdict),
     T(verdict_isolated_leaves_the_member_alone),
+    T(an_own_chain_verdict_shares_the_segment_of_its_neighbours),
     T(format_world_leaves_the_member_alone),
-    T(cost_over_leaves_the_member_alone),
-    T(a_cost_at_the_limit_is_not_over),
+    T(no_cost_leaves_a_member_alone),
+    T(a_figure_at_the_deadline_is_not_over),
+    T(deadline_zero_is_no_deadline),
     T(format_mixed_starts_a_new_segment),
     T(group_full_starts_a_new_segment),
-    T(group_max_zero_is_no_limit),
-    T(group_cost_starts_a_new_segment),
-    T(the_costs_of_a_segment_add_up),
+    T(no_chain_members_is_no_limit),
+    T(no_cost_cuts_a_segment),
+    T(the_figure_adds_the_medians_and_the_peaks_by_their_squares),
+    T(a_member_with_a_cost_and_no_median_counts_its_whole_cost),
     T(a_member_of_unknown_cost_counts_as_the_median_of_its_segment),
     T(the_median_of_an_even_number_is_the_mean_of_the_middle_two),
+    T(a_figure_counts_more_members_than_one_plan_holds),
     T(members_of_unknown_cost_alone_in_a_segment_count_for_nothing),
     T(cost_assumed_is_said_of_a_member_that_joined_on_an_assumption),
     T(no_neighbour_is_said_of_a_member_alone_for_the_members_around_it),
     T(a_refused_plan_gives_every_member_the_refusal),
     T(the_first_rule_that_matches_decides),
-    T(format_mixed_comes_before_group_full_and_group_cost),
+    T(format_mixed_comes_before_group_full),
     T(without_require_pins_no_pin_is_read),
     T(under_strict_a_pin_without_a_verdict_shares),
     T(a_plan_of_unfit_members_is_all_segments_of_one),
@@ -1256,7 +1355,7 @@ static const struct { const char *name; void (*fn)(void); } g_tests[] = {
     T(a_history_that_marks_nothing_changes_nothing),
     T(history_crashed_comes_before_history_xruns),
     T(the_pin_rules_come_before_the_history_rules),
-    T(the_history_rules_come_before_cost_over),
+    T(the_history_rules_come_before_the_deadline),
     T(the_history_is_read_without_require_pins),
     T(a_crashed_member_leaves_its_neighbours_in_their_segments),
     T(a_member_costs_the_larger_of_its_qualified_cost_and_its_solo_cost),

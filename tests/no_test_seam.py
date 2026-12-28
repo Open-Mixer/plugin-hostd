@@ -17,7 +17,7 @@ import sys
 # the test double of the store's reader (tests/libpqdb-double.so, plugin-hostd#26): a daemon that names it would load the
 # double in place of the installed reader; and the variable the test builds read the reader's name from (PQDB_SONAME_ENV,
 # src/pqdb_load.c): a daemon that reads it would load whatever library the environment names
-SEAMS = (b"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE", b"PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE", b"libpqdb-double", b"PQDB_TEST_SONAME")
+SEAMS = (b"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE", b"PLUGIN_HOSTD_TEST_DESCRIPTIONS_STORE", b"PLUGIN_HOSTD_TEST_SERVER", b"libpqdb-double", b"PQDB_TEST_SONAME")
 CONTROL = b"PLUGIN_HOSTD_CONF"
 
 

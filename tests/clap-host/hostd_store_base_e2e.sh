@@ -55,6 +55,8 @@ step() {
 
 runtime=$(mktemp -d /tmp/omx-clap-host-store-e2e.XXXXXX)
 export XDG_RUNTIME_DIR=$runtime PIPEWIRE_RUNTIME_DIR=$runtime PULSE_RUNTIME_PATH=$runtime/pulse
+# the daemon's sound server is this script's own (tests/harness.py, private_server)
+export PLUGIN_HOSTD_TEST_SERVER=$runtime
 unset DBUS_SESSION_BUS_ADDRESS FAKE_LAYOUT_DEFAULT
 pids=()
 cleanup() {

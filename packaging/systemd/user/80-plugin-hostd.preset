@@ -1,0 +1,2 @@
+# plugin-hostd starts with its sound server from the install on: https://www.openmixer.org/projects/plugin-hostd
+enable plugin-hostd.service

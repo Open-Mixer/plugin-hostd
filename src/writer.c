@@ -18,6 +18,8 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <omx-contract/check.h>
+
 #include <errno.h>
 #include <pthread.h>
 #include <signal.h>
@@ -348,17 +350,21 @@ int writer_put(const char *path, char *bytes, size_t len, int flags, writer_done
     return submit(j);
 }
 
+/** a written file handed over to be synced and put in place, over a file that has the name
+ * PRE: tmp and final are not NULL.
+ * POST: 0 with done to come, or -1 with done never called. */
 int writer_place(const char *tmp, const char *final, writer_done_fn done, void *arg, const char *what)
 {
-    job_t *j = job_new(KIND_PLACE, final, tmp, done, arg, what);
+    job_t *j;
+    int r = -1;
 
-    if (!j)
-    {
-        if (g_verb_group)
-            g_verb_refused = 1;
-        return -1;
-    }
-    return submit(j);
+    OMXC_PRE(tmp != NULL && final != NULL);
+    if ((j = job_new(KIND_PLACE, final, tmp, done, arg, what)) != NULL)
+        r = submit(j);
+    else if (g_verb_group)
+        g_verb_refused = 1;
+    OMXC_POST(r == 0 || r == -1);
+    return r;
 }
 
 void writer_verb_begin(int promises)
