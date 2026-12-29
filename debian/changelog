@@ -1,3 +1,18 @@
+plugin-hostd (0.30.0) unstable; urgency=medium
+
+  * Plugins load in less time. Adds that wait share one open store and one
+    source of each plugin, the digests of a pinned bundle are kept, and what
+    the first add needs is read while no one waits.
+  * Presets sent together, a snapshot or a ZS3, go to the worker together and
+    make one checkpoint.
+  * A predicted cost never refuses a plugin. A plugin whose run alone crashed
+    is refused, and a reload counts it once.
+  * An add held for its check says on stderr when no worker runs it.
+  * The store tests run as the package builds them, with any version of
+    plugin-qualification-db.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Tue, 29 Dec 2026 03:15:00 +0100
+
 plugin-hostd (0.29.0) unstable; urgency=medium
 
   * The packages bring systemd units. The daemon starts with the sound server,

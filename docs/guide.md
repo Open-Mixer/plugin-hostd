@@ -963,9 +963,9 @@ lands. The daemon runs no check: the service that watches the spool does (plugin
 plugin as plugin-qualify-sync does), and its verdict arrives as a record of the plugin's files in the qualification
 store, never as a pin file. The daemon reads the store when that service's answer lands
 beside the request, which the kernel tells it, at the next `add` or plan, `pin_reload` or `pin_changed`, never by the
-idle tick. A verdict other than `refused` answers the request and makes
-the insert live in the worker its verdict places it in, with no restart; `refused` answers it too and the insert stays
-bypassed, its `add` answering `-516`, until `pin_accept`, which makes it live alone. An instance that is live when its
+idle tick. A verdict answers the request and makes the insert live in the worker the verdict places it in, with no restart;
+`refused` places it alone, in a worker of its own, and stderr says what the check found, except after a crash: the insert
+then stays bypassed, its `add` answering `-516`, until `pin_accept`. An instance that is live when its
 verdict later turns `refused` keeps playing.
 
 <!-- BEGIN GENERATED protocol:held-instance -->
@@ -981,9 +981,11 @@ a link put outside the search path that points into it is not. A plugin anywhere
 path it names trusted; such a plugin needs a `pin_set`, a store record of its files or a directory added to the search path. A host that pins by itself sets `pin_mode strict`.
 The pin store, a `pins_dir` file and `pin_set` carry one line format, `pin_set <uri> <files> <layout> [verdict=<word>]` with the
 verb optional in a file. In `first-use` only a pin with `verdict=in-process`, which the store gives a plugin
-plugin-qualify judged fit to share, lets a plugin share a worker. A pin with `verdict=refused` names files that failed qualification. Their `add` answers `-516`
-(`PIN_REFUSED`), no worker sees it, and a replay is refused with the same code, until the user chooses to load the
-plugin anyway (`pin_accept`, below). A pin that changes to `refused` while
+plugin-qualify judged fit to share, lets a plugin share a worker. A pin with `verdict=refused` names files that failed qualification. Under `first-use` a verdict of the qualification store refuses a plugin only
+when its cause is a crash (docs/verdicts.md names the codes); any other runs, alone in a worker of its own.
+For a crash, under `strict`, and for a pin a person wrote (`pins_dir`, `pin_set`), the `add` answers `-516` (`PIN_REFUSED`), no worker
+sees it, and a replay is refused with the same code, until the user chooses to load the plugin anyway (`pin_accept`,
+below). A pin that changes to `refused` while
 the instance runs takes effect at its next replay. Files that differ from the pin answer `-509` first, because the
 verdict was given for the pinned files only.
 
@@ -1036,7 +1038,7 @@ daemon never writes it. A pin from this layer is trusted as it is, in both pin m
   and `pin_set` never override it: `pin_set` of its uri answers `-516` (`PIN_REFUSED`), and a line of the pin store for
   it is kept but has no effect, which stderr says at start.
 - A failed qualification is our advice, not a wall: the user decides. Under `pin_mode first-use`, `pin_accept <uri>` of
-  a plugin whose pin carries `verdict=refused`, from a pins.d file or the qualification store, or none (the plugin is bypassed, R-112), records the user's choice, kept beside the pin store in
+  a plugin whose pin carries `verdict=refused`, or none (the plugin is bypassed, R-112), records the user's choice, kept beside the pin store in
   `<pin_store>.accepted`, one uri per line, and takes the plugin's files as they are now as its pin, in the store with no
   verdict: the user's choice, not a pass. The plugin then runs alone in a worker of its own, as any plugin not qualified
   for a shared one does, and an explicit `pool:<name>` answers `-501`. The choice holds across a restart and over a

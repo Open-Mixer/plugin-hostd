@@ -31,7 +31,7 @@ every fact a pin needs. **No column is missing, so no migration**:
 | the layout | `record.layout_scheme`, `record.layout_sha256`; `record.unpinnable` | `pqdb_result.layout_*`, `.unpinnable` |
 | the verdict of a host profile | `verdict (host, measured, rating)` | `pqdb_verdict_of` |
 | why a conditional verdict is conditional | `reason (verdict_ord, rating, code)` | **nothing** |
-| the isolated step and the pool step | `run_step (step, result)` | **nothing** |
+| the isolated step and the pool step | `run_step (step, result)` | `pqdb_record_json`, whose `run.steps` also hold the code of a refused step |
 | that the store changed | the layer files (base, and the scope's user layer) | **nothing** |
 
 So the reader library gains two functions (section 5), and a third with plugin-hostd#171, and the store's schema does
@@ -92,7 +92,11 @@ said once on stderr by its `qualification-db.*` name and gives no pin, never a s
   3. the record's `pool` step: `cores` or `off` is the pool word, none for a `refused` verdict (`pinAfterPool`).
 - `int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_verdict *out)`: 0 and the rating with
   the code that decided it, which the daemon puts into the answer of a refused `add`. A reader without this function is
-  not refused: the answer then says only that the record refuses it.
+  not refused: the daemon then cannot tell a crash from another cause and refuses the plugin.
+- `int pqdb_record_json(const pqdb *db, const pqdb_result *r, char **json, pqdb_error *err)`: 0 and the record's document,
+  which the caller frees. Of a record whose pin refuses, the daemon reads the code of the first `isolated` step in
+  `run.steps`: it says whether the plugin crashed in its run alone. A reader without this function is not refused: that
+  code is then unread.
 - `int pqdb_changed(const pqdb *db)`: 1 when a layer the handle opened is no longer the file it opened (device, inode,
   size or modification time of the file or of its `-wal`), or a layer that was absent at the open now exists; 0
   otherwise. It opens nothing and reads no row, so a daemon may call it before every load.
@@ -190,8 +194,9 @@ remove it on upgrade.
    SQL with no re-measure. Its reason is a word of `QUALIFICATION_NO_FIGURES_REASONS` (qualification domain 0.1.2:
    `probe.crashed`, `probe.memory-limit`, `probe.timeout`), and the writer (`plugin-qualification-db-write no-figures`)
    refuses one with no reason or another word by name. The reader gives it (`pqdb_no_figures_of`, the exact file list as
-   a record's) as `verdict=refused` with that reason and an unknown layout; the daemon answers `-516` for those files
-   until `pin_accept`, as the pin file made it. A record with figures put later for the plugin takes its place: the
+   a record's) as `verdict=refused` with that reason and an unknown layout; the daemon answers `-516` for those
+   files after `probe.crashed`, and runs the plugin alone in a worker of its own after the other two, the reason on stderr;
+   under strict it answers `-516` for all three. A record with figures put later for the plugin takes its place: the
    writer's `put` removes the plugin's figure-less records.
 
 ## 10. Red-first tests
@@ -205,11 +210,12 @@ remove it on upgrade.
   code, a refusing step, a history block that counts a crash or moved the verdict, a suitable verdict, and a domain
   without the item.
 - plugin-hostd: under strict, a plugin whose bytes a store record holds is admitted with no `pin_file`; a record of other
-  bytes admits nothing (`-509`/`-508`); a `refused` record refuses the add (`-516`); an `isolated` record runs it in a
+  bytes admits nothing (`-509`/`-508`); a `refused` record refuses the add (`-516`), and under first-use, unless its cause is a
+  crash, it runs the plugin alone; an `isolated` record runs it in a
   worker of its own and an `in-process` one shares; an `isolated` one for real-time faults only shares with its chain
   (tests/daemon_test.py, the section on #171); under first-use, a bypassed insert goes live when a record of its
-  files is written into the store while the daemon runs, with no restart and no `pin_reload`; `pin_accept` overrides a
-  store refusal; settings that name no `pin_file` read no `/var/lib/omx/qualified.pins`.
+  files is written into the store while the daemon runs, with no restart and no `pin_reload`; a store refusal
+  that is no crash makes it live too, alone; settings that name no `pin_file` read no `/var/lib/omx/qualified.pins`.
 - plugin-qualify: a sync writes no pin file and sends no `pin_set`; its settings know no `pin_file`.
 
 ## 11. Who owns the interface, and what each repository tests (owner ruling 2026-12-17, plugin-hostd#26)

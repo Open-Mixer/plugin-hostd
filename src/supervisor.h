@@ -113,6 +113,9 @@ typedef struct INSTANCE_T {
      * it goes on in a worker of its own (unfit_own) */
     int unfit;
     struct CHAIN_T *chain;      /**< the chain it is a member of, NULL for none */
+    /** the edge before it, from its plugin's descriptor (descriptors_source): 1 for a source, -1 for one that is none, 0
+     * while no descriptor said. The worker runs the plugin it was added with, so what was said once stands */
+    int edge;
     int bypassed;               /**< it has no verdict and no worker: its insert passes dry, its quick check is asked for
                                  * (R-112); w is NULL until its verdict is a pass or the user accepted it */
     char *byp_uri;              /**< the uri and the client as the add had them, for the add that makes it live */
@@ -170,6 +173,8 @@ typedef struct WORKER_T {
     /** the last xrun count (PHD_EVENT_XRUNS) read from the process: the count the last window ended at and the
      * baseline of the next; the first count a process writes is only that baseline */
     unsigned long long xr_base;
+    int64_t save_first_ms;      /**< proc_now_ms of the first preset or patch answered that no checkpoint holds; 0: none */
+    int64_t save_last_ms;       /**< and of the last one; 0 together with the first */
 } worker_t;
 
 /** the size of a JACK client's name with its NUL, jack_client_name_size() of both servers */
@@ -379,9 +384,39 @@ char *sup_rack_get(int rack);
  *         worker is not up; worker-spawn when the worker was found dead before the line was sent; verb-dropped when
  *         it died with the line on the wire
  * @pre line is not NULL.
+ * @post a recorded line the worker did is in the ledger, or the reply is a refusal.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_call(int id, const char *line);
+/**
+ * @brief The first half of a sup_call: the line goes to the instance's worker, and its answer waits for sup_call_answer.
+ *
+ * Until every line sent this way is answered, in the order they were sent, no other command may go to a worker: the
+ * supervisor would read the answer of an earlier line as its own.
+ *
+ * @param id the instance
+ * @param line the whole verb line
+ * @return what sup_call_answer asks for; 0 when the line was not sent, which sup_call then says why
+ * @pre line is not NULL.
+ * @post nothing is recorded, and no worker was restarted.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+pid_t sup_call_send(int id, const char *line);
+/**
+ * @brief The second half: the answer sup_call gives, to the oldest line sent and not answered.
+ *
+ * When the worker died of an earlier line, the later ones were lost with it, and each goes through sup_call: refused while no
+ * worker is up, or sent to the one in its place. The controller reads what it reads when it waits for each answer.
+ *
+ * @param id the instance
+ * @param line the line as it was sent
+ * @param sent what sup_call_send returned
+ * @return as sup_call
+ * @pre line is not NULL and sent is above 0.
+ * @post as sup_call.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+char *sup_call_answer(int id, const char *line, pid_t sent);
 /**
  * @brief Gives the instance's worker a command, kept out of the verb tail: once the worker did it, the line is kept as
  *        the latest of its key (its verb and second word) in the instance's properties and replayed after the state
@@ -786,14 +821,17 @@ char *sup_history_clear(const char *uri);
 void sup_tick(void);
 
 /**
- * @brief Checkpoints what a preset or patch just changed, after its reply has gone to the controller.
+ * @brief Asks for a checkpoint of what a preset or patch just changed, after its reply has gone to the controller.
  *
- * The instance's worker is checkpointed when the verb is a preset load or a patch set, the instance is dirty and its
- * worker is up; nothing is done otherwise.
+ * A checkpoint saves every instance of a worker, so a scene that loads one preset after the other gets one for all of them:
+ * the tick takes it at the first moment with no other preset or patch for a tick, SAVE_WAIT_MAX_MS after the first at most.
+ * Until then the instance's ledger holds the verb. It is asked for when the verb is a preset load or a patch set, the
+ * instance is dirty and its worker is up; nothing is done otherwise.
  *
  * @param id the instance
  * @param verb the verb that was answered
  * @pre verb is not NULL.
+ * @post a state load on a running worker has the time its save waits from.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_after_reply(int id, const char *verb);

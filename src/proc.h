@@ -128,20 +128,50 @@ int proc_connect(const conf_t *conf, pid_t pid, worker_ports_t *ports, const cha
 int proc_limit_ms(const conf_t *conf, const char *msg);
 
 /**
- * @brief Sends one command and reads one reply.
+ * @brief Sends one command, whose reply proc_answer reads.
  *
- * A worker that does not answer within the command's limit (proc_limit_ms), or whose reply there is no memory for, is stopped as proc_term
- * stops it (SIGTERM now, SIGKILL from proc_term_poll once PROC_TERM_GRACE_MS has passed) and counts as having died with the
- * command on the wire. It returns at once: the worker may still be leaving, and it is not reaped here.
+ * Several may be on the wire of one worker: it answers them in their order. The caller keeps what waits small, so that the
+ * send never waits for a worker that does not read.
+ *
+ * @param pid the worker's process
+ * @param fd its command socket
+ * @param msg the command line
+ * @return RPC_OK, RPC_DIED or RPC_WAS_DEAD
+ * @pre msg is not NULL.
+ * @post on RPC_OK the whole line is on the wire; on RPC_WAS_DEAD nothing of it is.
+ */
+int proc_send(pid_t pid, int fd, const char *msg);
+
+/**
+ * @brief Reads the reply to the oldest command on the wire, and nothing of the one after it.
+ *
+ * A worker that does not answer within the command's limit (proc_limit_ms, from this call on), or whose reply there is no
+ * memory for, is stopped as proc_term stops it (SIGTERM now, SIGKILL from proc_term_poll once PROC_TERM_GRACE_MS has passed)
+ * and counts as having died with the command on the wire. It returns at once: the worker may still be leaving, and it is not
+ * reaped here.
  *
  * @param conf the configuration (rpc_timeout_ms and add_timeout_ms, see proc_limit_ms)
+ * @param pid the worker's process
+ * @param fd its command socket
+ * @param msg the command line it was sent
+ * @param[out] reply on RPC_OK, the reply, malloc'd; the caller frees it. Not written otherwise
+ * @return RPC_OK or RPC_DIED
+ * @pre conf, msg and reply are not NULL. A limit of 0 or below waits for no answer.
+ * @post on RPC_DIED for want of an answer, the worker was sent SIGTERM once its limit had passed, and no sooner.
+ */
+int proc_answer(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply);
+
+/**
+ * @brief Sends one command and reads its reply: proc_send, then proc_answer, with no other command on the wire.
+ *
+ * @param conf the configuration
  * @param pid the worker's process
  * @param fd its command socket
  * @param msg the command line
  * @param[out] reply on RPC_OK, the reply, malloc'd; the caller frees it. Not written otherwise
  * @return RPC_OK, RPC_DIED or RPC_WAS_DEAD
- * @pre conf, msg and reply are not NULL. A limit of 0 or below waits for no answer.
- * @post on RPC_DIED for want of an answer, the worker was sent SIGTERM once its limit had passed, and no sooner.
+ * @pre conf, msg and reply are not NULL.
+ * @post as proc_send's and proc_answer's.
  */
 int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply);
 
@@ -307,6 +337,14 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
  * @note Not thread-safe: what is remembered has no lock; the daemon calls it on its main thread only.
  */
 int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(void *ctx, const char *bundle), void *ctx);
+/**
+ * @brief Reads the bundles of the search path and their manifests, for the lookups to come: no lookup is the first then.
+ *
+ * @param lv2_path the LV2 search path
+ * PRE: lv2_path is not NULL.
+ * POST: the lookups answer as they would without it; short of memory nothing is kept.
+ */
+void proc_lv2_look(const char *lv2_path);
 /** @brief How many manifests, and files they link, the lookups have read: what a test counts to see none read twice. */
 extern unsigned long proc_manifest_reads;
 /** @brief How many times a lookup went over every bundle of a path: what a test counts to see one done for two answers. */

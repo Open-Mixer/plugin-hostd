@@ -22,9 +22,10 @@ MULTIARCH_TEST = tests/multiarch-test
 PLANNER_TEST = tests/planner-test
 PLACEMENT_TEST = tests/placement-test
 QUALCOST_TEST = tests/qualcost-test
-# the test counts the queries src/qualcost.c asks of the reader, refuses one, and reads the store as a reader older than the
-# optional pqdb_own_chain_of does (tests/qualcost_test.c)
-QUALCOST_WRAP = -Wl,--wrap=pqdb_each -Wl,--wrap=pqdb_pin_of -Wl,--wrap=pqdb_own_chain_of -Wl,--wrap=dlsym
+# the test counts the queries src/qualcost.c asks of the reader, refuses one, makes one fail, and reads the store as a reader older than the
+# optional pqdb_own_chain_of does (tests/qualcost_test.c). -fno-lto: with a package's link-time optimisation the calls
+# between the files of one link are resolved before ld wraps them, and the test counts nothing
+QUALCOST_WRAP = -fno-lto -Wl,--wrap=pqdb_each -Wl,--wrap=pqdb_pin_of -Wl,--wrap=pqdb_own_chain_of -Wl,--wrap=pqdb_verdict_of -Wl,--wrap=dlsym
 RELAY_TEST = tests/relay-test
 CLAIM_TEST = tests/claim-test
 GESTURE_ALLOC_TEST = tests/gesture-alloc-test
@@ -491,7 +492,7 @@ $(STORE_TESTS_BUILD)/plugin-hostd-store-tests: tests/plugin-hostd-store-tests.in
 	    -e 's|@PROBE@|$(BINDIR)/plugin-hostd-probe|g' -e 's|@VERSION@|$(VERSION)|g' $< > $@
 	chmod 755 $@
 
-.PHONY: store-tests check-tests-package
+.PHONY: store-tests check-tests-package check-store-tests-as-packaged
 store-tests: $(STORE_TESTS_BIN) $(STORE_TESTS_SHIMS) $(PQDB_DOUBLE) $(FAKE)
 
 # (after STORE_TESTS_BIN and STORE_TESTS_SHIMS: make expands a rule's prerequisites as it reads it, so a rule above
@@ -518,6 +519,18 @@ check-tests-package: store-tests
 	python3 tests/tests_package_files.py --self-test
 	@set -e; t=$$(mktemp -d); trap 'rm -rf $$t' EXIT; $(MAKE) -s install_tests DESTDIR=$$t PREFIX=/usr >/dev/null; \
 	  python3 tests/tests_package_files.py $$t
+
+# the store tests as a package builds and runs them: the tree built with the package's flags (rpm's, dpkg's elsewhere) and
+# link-time optimisation, whether the distribution asks for it or not, installed under a directory of its own, and
+# plugin-hostd-store-tests run from there over the double. A build without those flags cannot see a test they break
+PACKAGE_FLAGS = $(shell rpm --eval '%{?build_$(1)}' 2>/dev/null || dpkg-buildflags --get $(2) 2>/dev/null)
+check-store-tests-as-packaged:
+	@set -e; t=$$(mktemp -d); trap 'rm -rf $$t' EXIT; mkdir $$t/tree; tar c --exclude=./.git . | tar x -C $$t/tree; \
+	  $(MAKE) -s -C $$t/tree clean; \
+	  CFLAGS='$(call PACKAGE_FLAGS,cflags,CFLAGS) -flto=auto -ffat-lto-objects' LDFLAGS='$(call PACKAGE_FLAGS,ldflags,LDFLAGS)' \
+	    $(MAKE) -s -C $$t/tree install PREFIX=$$t/usr > $$t/build.log 2>&1 || { cat $$t/build.log; exit 1; }; \
+	  $$t/usr/libexec/plugin-hostd/tests/plugin-hostd-store-tests
+TEST_ALL += check-store-tests-as-packaged
 
 # the man pages carry @VERSION@ in their .TH line: the spec's Version: is written in at install and in the published
 # reference, never kept by hand (MAN_SUBST)
@@ -760,6 +773,7 @@ test-bench:
 	python3 -I bench/tests/test_native.py
 	python3 -I bench/tests/test_matrix.py
 	python3 -I bench/tests/test_worker_profile.py
+	python3 -I bench/tests/test_scene_load.py
 	python3 -I tools/zynthian/test_matrix.py
 TEST_ALL += test-bench
 
@@ -805,7 +819,7 @@ test-daemon: $(PROG_TEST) $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(OPEN_COUNT)
 # the descriptions store (omx-panel docs/descriptions-store.md, section 7): groups from the store, description_get, the
 # ask and description_changed, over a store of each test's own written with the installed omx-panel-db command
 # (tests/description_test.py). Required here: a build host with no omx-panel-db fails it rather than skipping it
-test-description: $(PROG_TEST) $(FAKE) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap
+test-description: $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap
 	DESCRIPTION_TEST_REQUIRED=1 PLUGIN_HOSTD=./$(PROG_TEST) FAKE_HOST=./$(FAKE) python3 tests/description_test.py
 
 # a timing proof reads the load (ruling 2026-11-11): on a node loaded past its cores a missed bound warns, naming the

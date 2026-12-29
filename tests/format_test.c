@@ -308,10 +308,48 @@ static void a_digest_kept_in_a_hold_is_of_that_file_as_it_was(const char *root)
     phd_sha256_hex("the other", 9, want);
     check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: a file renamed over it has its own");
     pins_release();
-    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: with no add being answered a file has its own, and none is kept");
+    check(digest(one, hex) == 0 && !strcmp(hex, want), "kept digest: with no add being answered a file has its own, and one written a moment ago is kept no longer");
     check(digest(root, hex) == -1, "kept digest: what cannot be read has none");
     unlink(one);
     unlink(two);
+}
+
+/* the digest asked for with the fstat of one file and the descriptor of another: the first's when it is kept, else the
+ * second's, which tells one kept from one taken again */
+static int kept(const char *path, const char *other, const char *hex)
+{
+    int fd = open(other, O_RDONLY | O_CLOEXEC), rc;
+    char got[PHD_SHA256_HEX_LEN + 1] = "";
+    struct stat st;
+
+    rc = fd >= 0 && stat(path, &st) == 0 && pins_fd_digest(fd, &st, got) == 0 && !strcmp(got, hex);
+    if (fd >= 0)
+        close(fd);
+    return rc;
+}
+
+/* a digest outlives the add it was taken for when its file had stood unchanged, and not when it changed a moment before: that
+ * one can change again and show the same change time (plugin-hostd#198) */
+static void a_digest_outlives_the_add_when_its_file_stood_unchanged(const char *root)
+{
+    char recent[PATH_MAX], old[PATH_MAX], hex[PHD_SHA256_HEX_LEN + 1];
+
+    snprintf(recent, sizeof(recent), "%s/recent", root);
+    snprintf(old, sizeof(old), "%s/old", root);
+    write_file(old, "stood unchanged");
+    sleep(4);   /* more than the three seconds a file must stand */
+    write_file(recent, "written just now");
+    pins_hold();
+    check(digest(old, hex) == 0 && kept(old, recent, hex), "kept digest: of an old file, while the add is answered");
+    pins_release();
+    check(kept(old, recent, hex), "kept digest: and for the add after it");
+    pins_hold();
+    check(digest(recent, hex) == 0 && kept(recent, old, hex), "kept digest: of a file written just now, while the add is answered");
+    pins_release();
+    check(!kept(recent, old, hex), "kept digest: and not for the add after it");
+    check(digest(recent, hex) == 0 && !kept(recent, old, hex), "kept digest: nor when it was asked for with no add being answered");
+    unlink(recent);
+    unlink(old);
 }
 
 int main(int argc, char **argv)
@@ -338,6 +376,7 @@ int main(int argc, char **argv)
     capabilities_are_required();
     the_refusal_reason_is_the_whole_line();
     a_digest_kept_in_a_hold_is_of_that_file_as_it_was(root);
+    a_digest_outlives_the_add_when_its_file_stood_unchanged(root);
 
     index = formats_register(&f);
     check(index == formats_count() - 1 && index >= 2, "the third format joins the table");

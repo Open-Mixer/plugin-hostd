@@ -100,6 +100,24 @@ static int (*g_opener)(omx_panel_store **out, omx_panel_store_error *err);
 static known_t *g_known;
 static int g_nknown;
 static added_list_t g_added;    /* the adds whose store entry is not read yet */
+
+/* the source of a plugin's description as installed, by the format and the path it was taken of */
+typedef struct
+{
+    char *format, *path;
+    char source[65];
+} source_t;
+
+/* what the adds that wait are read with. A rack's plugins are added in a row and share a store and often a bundle: opening the
+ * store reads the whole contract and a source every Turtle file of the bundle, so both are kept from one add to the next,
+ * until none waits and for ADDED_WAIT_MAX_MS at most: a layer or a bundle a writer replaced is read as it is from then on */
+static struct
+{
+    omx_panel_store *store;
+    source_t *source;
+    int nsource;
+    int64_t since_ms;
+} g_kept;
 static ask_t **g_asks;
 static int g_nasks;
 static int g_said_absent;
@@ -182,31 +200,100 @@ static desc_groups_t *groups_copy(const omx_panel_store_entry *e)
     return g;
 }
 
-/* The entry of the key, with the plugin's source as installed (3.6: a stale entry is absent): 0 with its layer and its
- * groups (NULL for none), 1 when no layer holds it or no source can be made (a CLAP plugin whose descriptor is not in
- * place), -1 when there is no store to read (no base installed, a layer refused). The store is opened for the read
- * and closed after it: an add is rare, and a layer a writer replaced meanwhile is read as it is now. */
-static int store_read(const descriptors_key_t *k, char *layer, size_t lsize, desc_groups_t **groups)
+/** drops what is kept for the adds that wait
+ * PRE: none.
+ * POST: nothing is kept: the next read opens the store and takes the source again. */
+static void kept_drop(void)
 {
-    omx_panel_store *s = NULL;
+    int n;
+
+    if (g_kept.store)
+        omx_panel_store_close(g_kept.store);
+    for (n = 0; n < g_kept.nsource; n++)
+    {
+        free(g_kept.source[n].format);
+        free(g_kept.source[n].path);
+    }
+    free(g_kept.source);
+    memset(&g_kept, 0, sizeof(g_kept));
+    OMXC_POST(!g_kept.store && !g_kept.nsource);
+}
+
+/** the store as it is kept, opened when it is not
+ * PRE: none.
+ * POST: the open store, which kept_drop closes, or NULL for none to read. */
+static omx_panel_store *kept_store(void)
+{
     omx_panel_store_error err = { NULL, "" };
-    omx_panel_store_key key = { k->sha256, k->format, k->id };
-    omx_panel_store_entry e;
-    char source[65];
     int rc;
 
+    if (g_kept.store)
+        return g_kept.store;
+    rc = g_opener ? g_opener(&g_kept.store, &err)
+                  : omx_panel_store_open(geteuid() == 0 ? OMX_PANEL_STORE_SCOPE_SYSTEM : OMX_PANEL_STORE_SCOPE_USER,
+                                         &g_kept.store, &err);
+    if (rc != OMX_PANEL_STORE_OK)
+        g_kept.store = NULL;
+    else
+        g_kept.since_ms = proc_now_ms();
+    OMXC_POST(rc != OMX_PANEL_STORE_OK || g_kept.store != NULL);
+    return g_kept.store;
+}
+
+/** the source of the key's plugin, taken once while it is kept
+ * PRE: k is not NULL; the store is kept.
+ * POST: 64 digits that kept_drop frees, or NULL when none can be made: it is tried again then. */
+static const char *kept_source(const descriptors_key_t *k)
+{
+    source_t *more, *at;
+    int n;
+
+    OMXC_PRE(k != NULL && g_kept.store != NULL);
+    for (n = 0; n < g_kept.nsource; n++)
+        if (!strcmp(g_kept.source[n].path, k->source) && !strcmp(g_kept.source[n].format, k->format))
+            return g_kept.source[n].source;
+    if (!*k->source || !(more = realloc(g_kept.source, (size_t)(n + 1) * sizeof(*more))))
+        return NULL;
+    g_kept.source = more;
+    at = &more[n];
+    if (omx_panel_store_source(k->format, k->source, at->source) != 0)
+        return NULL;
+    at->format = strdup(k->format);
+    at->path = strdup(k->source);
+    if (!at->format || !at->path)
+    {
+        free(at->format);
+        free(at->path);
+        return NULL;
+    }
+    g_kept.nsource++;
+    OMXC_POST(strlen(at->source) == 64);
+    return at->source;
+}
+
+/** The entry of the key, with the plugin's source as installed (3.6: a stale entry is absent): 0 with its layer and its
+ * groups (NULL for none), 1 when no layer holds it or no source can be made (a CLAP plugin whose descriptor is not in
+ * place), -1 when there is no store to read (no base installed, a layer refused). The store is read as it
+ * is kept (g_kept): the caller drops that first when it wants the layers as they are now.
+ * PRE: k and layer are not NULL and lsize is more than 0.
+ * POST: 0, 1 or -1; the groups are NULL but for a 0. */
+static int store_read(const descriptors_key_t *k, char *layer, size_t lsize, desc_groups_t **groups)
+{
+    omx_panel_store *s = kept_store();
+    omx_panel_store_key key = { k->sha256, k->format, k->id };
+    omx_panel_store_entry e;
+    const char *source;
+    int rc;
+
+    OMXC_PRE(k != NULL && layer != NULL && lsize > 0);
     if (groups)
         *groups = NULL;
-    rc = g_opener ? g_opener(&s, &err) : omx_panel_store_open(geteuid() == 0 ? OMX_PANEL_STORE_SCOPE_SYSTEM : OMX_PANEL_STORE_SCOPE_USER, &s, &err);
-    if (rc != OMX_PANEL_STORE_OK)
+    if (!s)
         return -1;
     /* no source, no entry: a CLAP plugin whose scan has not written its descriptor yet is held by no entry it can be
      * read by, and is unknown until it is */
-    if (!*k->source || omx_panel_store_source(k->format, k->source, source) != 0)
-    {
-        omx_panel_store_close(s);
+    if (!(source = kept_source(k)))
         return 1;
-    }
     memset(&e, 0, sizeof(e));
     rc = omx_panel_store_get(s, &key, source, &e);
     if (rc == OMX_PANEL_STORE_OK)
@@ -215,8 +302,23 @@ static int store_read(const descriptors_key_t *k, char *layer, size_t lsize, des
         if (groups)
             *groups = groups_copy(&e);
     }
-    omx_panel_store_close(s);
+    OMXC_POST(rc == OMX_PANEL_STORE_OK || !groups || !*groups);
     return rc == OMX_PANEL_STORE_OK ? 0 : rc == OMX_PANEL_STORE_NO_ENTRY ? 1 : -1;
+}
+
+/** store_read of the layers and the plugin's source as they are now, for an answer given now
+ * PRE: as store_read.
+ * POST: as store_read, and nothing is kept. */
+static int store_read_now(const descriptors_key_t *k, char *layer, size_t lsize, desc_groups_t **groups)
+{
+    int rc;
+
+    OMXC_PRE(k != NULL && layer != NULL && lsize > 0);
+    kept_drop();
+    rc = store_read(k, layer, lsize, groups);
+    kept_drop();
+    OMXC_POST(!g_kept.store);
+    return rc;
 }
 
 /* the uri as the instance keeps it (the worker's form: an LV2 URI without its lv2: prefix), whichever form the add used */
@@ -481,7 +583,7 @@ static void ask_end(ask_t *a, const char *why)
     a->pid = 0;
     if (why)
         fprintf(stderr, "plugin-hostd: %s: the ask ended: %s\n", a->uri, why);
-    if (descriptors_key(a->uri, &k) == 0 && store_read(&k, layer, sizeof(layer), &groups) == 0)
+    if (descriptors_key(a->uri, &k) == 0 && store_read_now(&k, layer, sizeof(layer), &groups) == 0)
     {
         known_set(a->uri, groups);
         {
@@ -598,7 +700,7 @@ static int ask_stands(int n)
     else if (descriptors_key(a->uri, &a->key) != 0)
         ask_end(a, "the plugin's files are gone");
     /* a CLAP plugin is read by the descriptor its scan wrote: one a layer holds asks nothing */
-    else if (store_read(&a->key, layer, sizeof(layer), NULL) == 0)
+    else if (store_read_now(&a->key, layer, sizeof(layer), NULL) == 0)
         ask_end(a, NULL);
     else
         stands = 1;
@@ -677,9 +779,13 @@ int descriptions_settle(int quiet)
     added_t *a = added_due(&g_added, quiet);
     int left = a != NULL;
 
+    if (g_kept.store && proc_now_ms() - g_kept.since_ms >= ADDED_WAIT_MAX_MS)
+        kept_drop();
     if (a)
         entry_added(a->uri, a->ask);
     added_free(a);
+    if (!g_added.first)
+        kept_drop();
     OMXC_POST(left || !quiet || !g_added.first);
     return left;
 }
@@ -692,6 +798,7 @@ static void settle_plugin(const char *uri)
     added_t *a;
 
     OMXC_PRE(uri != NULL);
+    kept_drop();
     while ((a = added_take(&g_added, uri)) != NULL)
     {
         entry_added(a->uri, a->ask);
@@ -757,7 +864,7 @@ char *descriptions_get(const char *uri)
     OMXC_POST(!added_waits(&g_added, uri));
     if (descriptors_key(uri, &k) != 0)
         return sup_resp(OMX_REPLY_PLUGIN_HOSTD_DESCRIPTOR_ABSENT_RESP);
-    if (store_read(&k, layer, sizeof(layer), NULL) == 0)
+    if (store_read_now(&k, layer, sizeof(layer), NULL) == 0)
     {
         if (asprintf(&reply, "resp 0 %s %s %s %s", k.sha256, k.format, k.id, layer) < 0)
             return sup_resp(ERR_MEMORY_ALLOCATION);
@@ -794,6 +901,7 @@ void descriptions_finish(void)
     int n;
 
     added_clear(&g_added);
+    kept_drop();
     if (a && a->pid > 0)
     {
         /* asked to end, then made to, with every process it started; the daemon's end waits for neither for long */

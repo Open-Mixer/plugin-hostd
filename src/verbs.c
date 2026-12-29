@@ -606,41 +606,124 @@ static out_t *out_command(int fd, const char *data, size_t size)
     return o;
 }
 
-/* one command, run now: answered at once, or the answer that waits for its writes */
-static out_t *run(int fd, const char *data, size_t size)
+/** @brief One command as it came, taken apart: the tag of a session granted tags, and the words after it.
+ *
+ * @invariant `command-in-line`: once read, the command lies in the line, after the tag. */
+typedef struct COMMAND_T
 {
-    char *line = strndup(data, size), *tok[MAX_TOKENS], *copy, *end, *text;
-    const char *tag = NULL, *command;
-    size_t tag_len = 0;
-    int ntok = 0, group;
-    out_t *o = NULL;
+    char *line, *copy, *tok[MAX_TOKENS];
+    const char *command; /* in line, after the tag */
+    size_t tag_len;
+    int ntok; /* below 0 when there was no memory for the words */
+} command_t;
 
-    /* a message there is no memory to copy is refused, and not read */
-    if (!line)
-    {
-        reply(fd, NULL, NULL, 0);
-        return NULL;
-    }
-    end = line + strlen(line);
-    while (end > line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
+/**
+ * @brief Frees what command_read took.
+ *
+ * PRE: command_read answered 0 for c, and c was not freed since.
+ * POST: the words of c are gone; c itself is the caller's.
+ */
+static void command_free(command_t *c)
+{
+    OMXC_PRE(c != NULL && c->line != NULL && c->copy != NULL);
+    free(c->copy);
+    free(c->line);
+    c->copy = c->line = NULL;
+    OMXC_POST(c->line == NULL && c->copy == NULL);
+}
+
+/**
+ * @brief Takes one command apart.
+ *
+ * PRE: c is not NULL; data holds size bytes.
+ * POST: 0 with c read, for command_free to free; or -1 with nothing to free: there is no memory to copy the message.
+ */
+static int command_read(command_t *c, const char *data, size_t size)
+{
+    char *end;
+
+    OMXC_PRE(c != NULL && data != NULL);
+    c->copy = NULL;
+    if (!(c->line = strndup(data, size)))
+        return -1;
+    end = c->line + strlen(c->line);
+    while (end > c->line && (end[-1] == '\n' || end[-1] == '\r' || end[-1] == ' ' || end[-1] == '\t'))
         *--end = '\0';
     /* a session granted tags: a first word "@<tag>" is the request's tag and the command follows it */
-    tag_len = session_tag_len(line);
-    command = line;
-    if (tag_len)
+    c->tag_len = session_tag_len(c->line);
+    c->command = c->line + c->tag_len + (c->tag_len && c->line[c->tag_len] == ' ');
+    if (!(c->copy = strdup(c->command)))
     {
-        tag = line;
-        command = line + tag_len + (line[tag_len] == ' ');
-    }
-    copy = strdup(command);
-    if (!copy)
-    {
-        reply(fd, NULL, NULL, 0);
-        free(line);
-        return NULL;
+        free(c->line);
+        return -1;
     }
     /* the words as the protocol reads them: a word in quotes may hold spaces, and the quotes are not its value */
-    ntok = words_read(copy, tok, MAX_TOKENS);
+    c->ntok = words_read(c->copy, c->tok, MAX_TOKENS);
+    OMXC_INVARIANT(c->command >= c->line + c->tag_len);
+    OMXC_POST(c->ntok <= MAX_TOKENS);
+    return 0;
+}
+
+/**
+ * @brief The answer of a verb, once the writer has said what became of its writes.
+ *
+ * PRE: group is not NULL and holds what writer_verb_end answered.
+ * POST: text with *group as it was; or, for a write the writer had no room for, a memory refusal, text freed and *group 0:
+ *       nothing waits for it.
+ */
+static char *unless_unwritten(char *text, int *group)
+{
+    OMXC_PRE(group != NULL);
+    if (*group >= 0)
+        return text;
+    free(text);
+    *group = 0;
+    OMXC_POST(*group == 0);
+    return sup_resp(ERR_MEMORY_ALLOCATION);
+}
+
+/* A controller that sends the values of a scene does not wait between them, and each cost the daemon a round trip to the
+ * worker before it took the next. A command that sets a value or loads a preset goes to its worker as it comes, and the
+ * answers are read once the messages of that read are over, or before any other command is run. */
+typedef struct
+{
+    int fd, id;
+    pid_t sent;
+    command_t command;
+} ahead_t;
+
+/* few enough to be on a worker's wire with none of it read: a send that waits for a worker that hangs has no limit */
+#define AHEAD_MAX 32
+#define AHEAD_BYTES (16 * 1024)
+
+static ahead_t g_ahead[AHEAD_MAX];
+static int g_nahead;
+static size_t g_ahead_bytes;
+
+/**
+ * @brief Runs one command now.
+ *
+ * PRE: data holds size bytes; no answer of a command before it is owed.
+ * POST: NULL when it was answered; or the answer that waits for the writes of its group, the caller's to queue.
+ */
+static out_t *run(int fd, const char *data, size_t size)
+{
+    command_t c;
+    char **tok = c.tok, *text;
+    const char *tag;
+    size_t tag_len;
+    int ntok, group;
+    out_t *o = NULL;
+
+    OMXC_PRE(data != NULL && g_nahead == 0);
+    if (command_read(&c, data, size) != 0)
+    {
+        reply(fd, NULL, NULL, 0);
+        return NULL;
+    }
+    ntok = c.ntok;
+    tag_len = c.tag_len;
+    tag = tag_len ? c.line : NULL;
     if (ntok < 0)
         reply(fd, NULL, NULL, 0);
     else if (ntok == 0 && tag)
@@ -651,15 +734,9 @@ static out_t *run(int fd, const char *data, size_t size)
     {
         /* the writes of a verb that promises them are its group: its reply goes when they have landed */
         writer_verb_begin(promises_writes(tok[0]));
-        text = handle((char *)command, tok, ntok);
+        text = handle((char *)c.command, tok, ntok);
         group = writer_verb_end();
-        if (group < 0)
-        {
-            /* a write the writer had no room for: the verb is refused, and nothing waits for it */
-            free(text);
-            text = sup_resp(ERR_MEMORY_ALLOCATION);
-            group = 0;
-        }
+        text = unless_unwritten(text, &group);
         if (group > 0 && text && (o = calloc(1, sizeof(*o))) != NULL &&
             (!tag || (o->tag = strndup(tag, tag_len)) != NULL))
         {
@@ -685,9 +762,84 @@ static out_t *run(int fd, const char *data, size_t size)
                 sup_after_reply(atoi(tok[1]), tok[0]);
         }
     }
-    free(copy);
-    free(line);
+    command_free(&c);
+    OMXC_POST(o == NULL || (o->group > 0 && o->text != NULL));
     return o;
+}
+
+/* ---------------------------------------------------------------- the commands on the wire */
+
+/**
+ * @brief Whether a command is one a worker alone answers, that the host settings, the graph and the writer have no part in.
+ *
+ * PRE: c was read by command_read.
+ * POST: 1 for a param_set, a param_set_many or a preset_load with an instance and one word more; else 0.
+ */
+static int goes_ahead(const command_t *c)
+{
+    int ahead;
+
+    OMXC_PRE(c != NULL && c->line != NULL);
+    ahead = c->ntok > 2 && (verb_is(c->tok[0], EFFECT_PARAM_SET) || !strcmp(c->tok[0], OMX_VERB_PARAM_SET_MANY) ||
+                            verb_is(c->tok[0], EFFECT_PRESET_LOAD));
+    OMXC_POST(!ahead || c->ntok > 2);
+    return ahead;
+}
+
+void verbs_answer_ahead(void)
+{
+    int n;
+
+    for (n = 0; n < g_nahead; n++)
+    {
+        ahead_t *a = &g_ahead[n];
+        command_t *c = &a->command;
+        char *text;
+        int group;
+
+        writer_verb_begin(0);
+        text = sup_call_answer(a->id, c->command, a->sent);
+        group = writer_verb_end();
+        reply(a->fd, unless_unwritten(text, &group), c->tag_len ? c->line : NULL, c->tag_len);
+        sup_after_reply(a->id, c->tok[0]);
+        command_free(c);
+    }
+    g_nahead = 0;
+    g_ahead_bytes = 0;
+    OMXC_POST(g_nahead == 0 && g_ahead_bytes == 0);
+}
+
+/**
+ * @brief Sends a command to its worker and leaves its answer for verbs_answer_ahead, when it is one that may go ahead.
+ *
+ * PRE: data holds size bytes; no answer waits in the outbox.
+ * POST: 1 when the command is on the wire of its worker and owed an answer; 0 when nothing of it was sent and it is to be run.
+ */
+static int send_ahead(int fd, const char *data, size_t size)
+{
+    ahead_t *a;
+    char next;
+
+    OMXC_PRE(data != NULL && !g_out);
+    /* the controller has gone, or sends no more: no tick follows a last command with no NUL, so it is answered at once */
+    if (recv(fd, &next, 1, MSG_PEEK | MSG_DONTWAIT) == 0)
+        return 0;
+    if (g_nahead == AHEAD_MAX || g_ahead_bytes + size > AHEAD_BYTES)
+        verbs_answer_ahead();
+    a = &g_ahead[g_nahead];
+    if (size > AHEAD_BYTES || command_read(&a->command, data, size) != 0)
+        return 0;
+    if (!goes_ahead(&a->command) || (a->sent = sup_call_send(atoi(a->command.tok[1]), a->command.command)) == 0)
+    {
+        command_free(&a->command);
+        return 0;
+    }
+    a->fd = fd;
+    a->id = atoi(a->command.tok[1]);
+    g_nahead++;
+    g_ahead_bytes += size;
+    OMXC_POST(g_nahead <= AHEAD_MAX && g_ahead_bytes <= AHEAD_BYTES);
+    return 1;
 }
 
 void verbs_flush(void)
@@ -695,6 +847,7 @@ void verbs_flush(void)
     out_t *o;
     int err;
 
+    verbs_answer_ahead();
     while ((o = g_out) != NULL)
     {
         if (o->line)
@@ -703,7 +856,7 @@ void verbs_flush(void)
             int fd, refused;
 
             if (o->reads && writer_busy())
-                return;
+                break;
             o = out_pop();
             fd = o->fd;
             refused = o->refused;
@@ -720,7 +873,7 @@ void verbs_flush(void)
             continue;
         }
         if (!writer_group(o->group, &err))
-            return;
+            break;
         o = out_pop();
         /* a write that did not land: a verb that would have succeeded says so, with the code of a refused operation */
         if (err && sup_reply_code(o->text) >= 0)
@@ -733,6 +886,7 @@ void verbs_flush(void)
         o->text = NULL;
         out_free(o);
     }
+    OMXC_POST(g_nahead == 0);
 }
 
 int verbs_waiting(void)
@@ -744,18 +898,28 @@ void verbs_drop(void)
 {
     out_t *o;
 
+    /* a command longer than the socket takes ends a connection with no tick: what was ahead of it is read, for nobody */
+    for (int n = 0; n < g_nahead; n++)
+        g_ahead[n].fd = -1;
+    verbs_answer_ahead();
     while ((o = out_pop()) != NULL)
     {
         if (o->group)
             writer_forget(o->group);
         out_free(o);
     }
+    OMXC_POST(!g_out && g_nahead == 0);
 }
 
 void verbs_receive(msg_t *msg)
 {
     out_t *o;
 
+    OMXC_PRE(msg != NULL);
+    /* an answer that waits holds the later ones back, so nothing goes ahead of it */
+    if (!g_out && send_ahead(msg->sender_id, msg->data, (size_t)msg->data_size))
+        return;
+    verbs_answer_ahead();
     /* an answer waits: this command runs in its turn, after it */
     if (g_out)
     {
@@ -784,4 +948,5 @@ void verbs_receive(msg_t *msg)
     }
     if ((o = run(msg->sender_id, msg->data, (size_t)msg->data_size)) != NULL)
         out_push_back(o);
+    OMXC_POST(!g_out || g_nahead == 0);
 }

@@ -65,6 +65,7 @@ typedef struct PIN_T {
     char verdict[16];           /* one of PHD_PIN_VERDICTS, or empty */
     char pool[8];               /* one of PHD_PIN_POOLS, or empty */
     char reason[160];           /* why the store refuses it (qualcost_pin_t) */
+    int crashed;                /* the store refuses it for a crash of the plugin, or for a cause it cannot say (qualcost_pin_t) */
     int own_chain;              /* the store's isolated verdict is for real-time faults only (qualcost_pin_t) */
     int learned;                /* the daemon recorded it: the store keeps it */
     int from_set;               /* a controller's pin_set: a reload keeps it */
@@ -227,6 +228,50 @@ static pin_t *find(const char *uri)
     if (p && p->learned && !*p->verdict && pkg && *pkg->verdict && !accepted(uri))
         return pkg;
     return p ? p : pkg;
+}
+
+/** Whether a pin's verdict of refused refuses the add. One of the qualification store under first-use does not: it says
+ * what a check measured (cost, time, memory), and the plugin runs alone in a worker of its own. One whose cause is a crash
+ * does (the owner's ruling of 2026-12-28), and so does one a person wrote (pins.d, pin_set), unless the user chose to load
+ * the plugin; strict admits what passed and nothing else.
+ * PRE: p is a pin of a table here. POST: 1 only for a pin of verdict refused. */
+static int refuses(const pin_t *p)
+{
+    int store, no;
+
+    OMXC_PRE(p != NULL && p->uri != NULL);
+    store = p >= g_qual && p < g_qual + g_nqual;
+    no = refused(p) && !accepted(p->uri) && !(g_accepting && store && !p->crashed);
+    OMXC_POST(!no || refused(p));
+    return no;
+}
+
+/** PRE: uri is not NULL. POST: 0 when no pin holds for the uri. */
+int pins_refuses(const char *uri)
+{
+    const pin_t *p;
+    int no;
+
+    OMXC_PRE(uri != NULL);
+    p = find(bare(uri));
+    no = p && refuses(p);
+    OMXC_POST(!no || p != NULL);
+    return no;
+}
+
+/** PRE: uri is not NULL. POST: a line is written only for a pin of verdict refused that does not refuse the add. */
+void pins_warn(const char *uri)
+{
+    const pin_t *p;
+    int warned;
+
+    OMXC_PRE(uri != NULL);
+    p = find(bare(uri));
+    warned = p && refused(p) && !refuses(p) && !accepted(p->uri);
+    if (warned)
+        fprintf(stderr, "plugin-hostd: %s: its pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
+                        "%s%s; it runs all the same, alone in a worker of its own\n", uri, *p->reason ? ": " : "", p->reason);
+    OMXC_POST(!warned || !pins_refuses(uri));
 }
 
 /* a path of a pin: relative to the bundle, never out of it, none of the separators of pin_set's words, and every
@@ -968,6 +1013,7 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
     }
     g_qual = grown;
     pin.own_chain = got.own_chain;
+    pin.crashed = got.crashed;
     snprintf(pin.reason, sizeof(pin.reason), "%s", got.reason);
     g_qual[g_nqual++] = pin;
     found = 1;
@@ -1177,10 +1223,12 @@ int pins_clear(const char *uri)
 }
 
 static void seen_free(void);
+static void hashed_drop(int all);
 
 void pins_finish(void)
 {
     seen_free();
+    hashed_drop(1);
     own_free();
     pkg_free();
     accepted_free();
@@ -1293,44 +1341,106 @@ static int seen_add(const char *path, const struct stat *st)
     return 0;
 }
 
-/* ---------------------------------------------------------------- a file hashed once while one add is answered */
+/* ---------------------------------------------------------------- a file hashed once */
 
-/* an add asks for the digest of its plugin's files up to four times: for its place, for its pin, for the check before the
- * worker sees it, and for its descriptor. While the add is answered (pins_hold) each digest is kept beside the file it was
- * taken of, by the rule pins_loaded holds a worker's file to */
+/* an add asks for the digest of its plugin's files up to four times, and for that of every plugin its worker and its rack
+ * hold already: each digest is kept beside the file it was taken of, by the rule pins_loaded holds a worker's file to. The
+ * change time that rule reads moves by the kernel's tick: a file that changed a moment before it was hashed can change again
+ * and show the same time, so its digest is kept while the add is answered (pins_hold) and no longer */
 typedef struct
 {
     seen_t file;
     char hex[PHD_SHA256_HEX_LEN + 1];
+    int settled;
 } hashed_t;
+
+/* how long a file must have stood unchanged for its digest to outlive the add, far above the coarsest tick of a file
+ * system's times (two seconds, FAT's) */
+#define SETTLED_S 3
 
 static hashed_t *g_hashed;
 static int g_nhashed, g_hold;
 
-/* PRE: no hold is on. POST: a digest taken from here on is kept until pins_release. */
+/** Whether a file has stood unchanged long enough.
+ * PRE: st is not NULL.
+ * POST: 1 or 0, 0 for one whose change time is to come. */
+static int settled(const struct stat *st)
+{
+    time_t now;
+    int old;
+
+    OMXC_PRE(st != NULL);
+    now = time(NULL);
+    old = st->st_ctim.tv_sec <= now && now - st->st_ctim.tv_sec >= SETTLED_S;
+    OMXC_POST(!old || st->st_ctim.tv_sec <= now);
+    return old;
+}
+
+/** The digests that do not outlive the add are left out, or with all set every one.
+ * PRE: none.
+ * POST: only settled ones are left, none with all set. */
+static void hashed_drop(int all)
+{
+    int n, kept = 0;
+
+    for (n = 0; n < g_nhashed; n++)
+        if (!all && g_hashed[n].settled)
+            g_hashed[kept++] = g_hashed[n];
+    g_nhashed = kept;
+    if (!kept)
+    {
+        free(g_hashed);
+        g_hashed = NULL;
+    }
+    OMXC_POST(!all || (!g_nhashed && !g_hashed));
+}
+
+/* PRE: no hold is on. POST: a digest taken from here on is kept until pins_release at least. */
 void pins_hold(void)
 {
-    OMXC_PRE(!g_hold && g_nhashed == 0);
+    OMXC_PRE(!g_hold);
     g_hold = 1;
     OMXC_POST(g_hold);
 }
 
-/* PRE: a hold is on. POST: none is, and no digest is kept. */
+/* PRE: a hold is on. POST: none is, and only digests of settled files are kept. */
 void pins_release(void)
 {
     OMXC_PRE(g_hold);
     g_hold = 0;
-    free(g_hashed);
-    g_hashed = NULL;
-    g_nhashed = 0;
-    OMXC_POST(!g_hold && g_nhashed == 0);
+    hashed_drop(0);
+    OMXC_POST(!g_hold);
+}
+
+/** Keeps a digest beside its file, in the place of what the same inode held before.
+ * PRE: st is not NULL and hex holds a digest.
+ * POST: kept, or not for want of memory: it is hashed again then. */
+static void hashed_keep(const struct stat *st, const char *hex)
+{
+    hashed_t *more;
+    int n;
+
+    OMXC_PRE(st != NULL && hex != NULL && strlen(hex) == PHD_SHA256_HEX_LEN);
+    for (n = 0; n < g_nhashed && (g_hashed[n].file.dev != st->st_dev || g_hashed[n].file.ino != st->st_ino); n++)
+        ;
+    if (n == g_nhashed)
+    {
+        if ((more = realloc(g_hashed, (size_t)(n + 1) * sizeof(*more))) == NULL)
+            return;
+        g_hashed = more;
+        g_nhashed++;
+    }
+    g_hashed[n].file.path = NULL;
+    g_hashed[n].settled = settled(st);
+    seen_take(&g_hashed[n].file, st);
+    memcpy(g_hashed[n].hex, hex, sizeof(g_hashed[n].hex));
+    OMXC_POST(n < g_nhashed && seen_still(&g_hashed[n].file, st));
 }
 
 /* PRE: fd is open, st is its fstat taken before this call, hex holds a digest. POST: 0 and hex the digest of the file, one
- * kept in this hold only while the file is the very one it was taken of; else -1. */
+ * kept only while the file is the very one it was taken of; else -1. */
 int pins_fd_digest(int fd, const struct stat *st, char hex[OMX_PLUGIN_DB_PIN_SHA256_HEX_LEN + 1])
 {
-    hashed_t *more;
     int n;
 
     OMXC_PRE(fd >= 0 && st != NULL && hex != NULL);
@@ -1342,15 +1452,9 @@ int pins_fd_digest(int fd, const struct stat *st, char hex[OMX_PLUGIN_DB_PIN_SHA
         }
     if (phd_pin_fd_digest(fd, hex) != 0)
         return -1;
-    /* no memory to keep it: it is hashed again */
-    if (g_hold && (more = realloc(g_hashed, (size_t)(g_nhashed + 1) * sizeof(*more))) != NULL)
-    {
-        g_hashed = more;
-        more[g_nhashed].file.path = NULL;
-        seen_take(&more[g_nhashed].file, st);
-        memcpy(more[g_nhashed++].hex, hex, sizeof(more->hex));
-    }
-    OMXC_POST(strlen(hex) == PHD_SHA256_HEX_LEN && (g_hold || !g_nhashed));
+    if (g_hold || settled(st))
+        hashed_keep(st, hex);
+    OMXC_POST(strlen(hex) == PHD_SHA256_HEX_LEN);
     return 0;
 }
 
@@ -1805,7 +1909,7 @@ int pins_check(const format_t *format, const char *uri, const char *search, cons
             g_why = mismatch;
     }
     /* the verdict is about these very files: only once they are the pinned ones does a refused one refuse the add */
-    if (rc == SUCCESS && !strcmp(p->verdict, PHD_PIN_VERDICT_REFUSED) && !accepted(bare(uri)))
+    if (rc == SUCCESS && refuses(p))
         rc = refuse(OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP, uri, "its pin carries " PHD_PIN_VERDICT_KEY
                     PHD_PIN_VERDICT_REFUSED "%s%s", *p->reason ? ": " : "", p->reason);
     if (rc == SUCCESS)

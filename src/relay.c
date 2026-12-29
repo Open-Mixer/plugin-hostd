@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -601,7 +602,8 @@ static void *relay_thread(void *arg)
 
 /** The socket relay_listen gives.
  * PRE: address is not NULL.
- * POST: the socket listens; or -1, none is left open and errno says why, EINVAL for an address that is not one. */
+ * POST: the socket listens, and no connection accepted on it holds a short line back; or -1, none is left open and
+ * errno says why, EINVAL for an address that is not one. */
 static int listen_on(int port, const char *address)
 {
     struct sockaddr_in addr;
@@ -620,6 +622,9 @@ static int listen_on(int port, const char *address)
     if (fd < 0)
         return -1;
     setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    /* a connection takes it from the socket it was accepted on: a short answer goes out at once, and not when the client has
+     * acknowledged the one before it, which a client that sent several commands together does up to 40 ms later */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     if (bind(fd, (struct sockaddr *)&addr, sizeof(addr)) == 0 && listen(fd, SOMAXCONN) == 0)
         return fd;
     err = errno;

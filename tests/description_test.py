@@ -38,6 +38,7 @@ PROBE = os.path.abspath(os.environ.get("PROBE", "./plugin-hostd-probe"))
 PROBE_LOCK = os.path.abspath(os.environ.get("PROBE_LOCK", "./plugin-hostd-probe-lock.so"))
 PROBE_CHILD = os.path.abspath("tests/probe-child")
 STRESS_CLAP = os.path.abspath("tests/stress.clap")
+OPEN_COUNT = os.path.abspath(os.environ.get("OPEN_COUNT_SHIM", os.path.join(os.path.dirname(FAKE), "open-count.so")))
 TESTS = []
 
 UNGROUPED = "urn:openmixer:test:ungrouped"
@@ -301,6 +302,35 @@ def an_adds_reply_and_the_command_after_it_wait_for_no_file_of_the_plugin():
         finally:
             d.close()
     finally:
+        w.close()
+
+
+@test
+def plugins_added_in_a_row_are_read_with_the_store_opened_once():
+    """opening the store reads its whole contract, and a plugin's source every Turtle file of its bundle, which each add of a
+    rack did again (plugin-hostd#198): the adds that wait together share one opening and one source, and what is written once
+    they are read is seen"""
+    w = World()
+    w.put_lv2()
+    uris = [w.lv2_uri] + more_plugins(w, 11)
+    count = os.path.join(w.dir, "opens.log")
+    d = w.daemon(env={"LD_PRELOAD": OPEN_COUNT, "OPEN_COUNT_LOG": count, "OPEN_COUNT_ROOT": w.store.dir})
+    n = len(uris)
+    try:
+        d.sock.sendall(b"".join(b"add %s %d no-ask\0" % (uri.encode(), k) for k, uri in enumerate(uris)))
+        got = b""
+        while got.count(b"\0") < n:
+            got += d.sock.recv(4096)
+        check(got == b"".join(b"resp %d\0" % k for k in range(n)), "the adds' answers: %r" % got)
+        time.sleep(1.5)
+        with open(count) as f:
+            opened = [l for l in f.read().splitlines() if l == "%d %s" % (d.proc.pid, w.store.base)]
+        check(1 <= len(opened) <= 3, "%d adds in a row opened the store's base %d times" % (n, len(opened)))
+        write(os.path.join(w.bundle, "ungrouped.ttl"), (PORTS % UNGROUPED + "# another\n").encode())
+        got = d.send("description_get " + w.lv2_uri)
+        check(got == "resp -529", "a bundle written since is not the one the store describes: %s" % got)
+    finally:
+        d.close()
         w.close()
 
 
@@ -666,7 +696,8 @@ def many_unknown_plugins_added_at_once_are_asked_for_one_at_a_time_and_each_once
             d.expect("add %s 30" % uris[0], "resp 30")      # its ask runs
             d.expect("add %s 31" % uris[20], "resp 31")     # its ask waits
             write(hold, b"")
-            wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 21, "every plugin is asked for", 60)
+            for n in range(1, 22):      # the asks run in turn: each has the ceiling, not all of them together
+                wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) >= n, "plugin %d of 21 is asked for" % n)
             wait_for(lambda: d.send("description_get %s" % uris[20]) == resp("DESCRIPTOR_ABSENT"), "the last ask ends")
             check(sorted(qualified(w)) == uris, "each once: %s" % qualified(w))
             with open(running + ".counts") as f:

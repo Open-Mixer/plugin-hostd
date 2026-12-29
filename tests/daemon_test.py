@@ -1482,6 +1482,70 @@ def the_verb_the_worker_died_on_is_dropped_and_not_replayed():
         d.close()
 
 
+def at_once(d, lines, end=b"\0"):
+    """the reply of each line, all of them sent in one piece before any reply is read"""
+    d.sock.sendall(b"\0".join(x.encode() for x in lines) + end)
+    if not end:
+        d.sock.shutdown(socket.SHUT_WR)
+    got = b""
+    while got.count(b"\0") < len(lines):
+        chunk = d.sock.recv(65536)
+        if not chunk:
+            break
+        got += chunk
+    return [x.decode() for x in got.split(b"\0")[:-1]]
+
+
+@test
+def lines_sent_at_once_reach_the_worker_before_it_answers_the_first():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        lines = ["preset_load 0 file:///p", "param_set 0 needs_next 1", "param_set_many 0 gain 0.5 mix 0.25",
+                 "param_get 0 gain"]
+        got = at_once(d, lines)
+        check(got == ["resp 0", "resp 0", "resp 0", "resp 0 0.5"], "each its own answer, in order: %s" % got)
+        d.expect("param_get 0 mix", "resp 0 0.25")
+        got = at_once(d, ["param_set 0 gain 0.7", "param_set 9 gain 0.1", "param_set 0 mix 0.1"])
+        check(got[0] == got[2] == "resp 0" and got[1].startswith("resp -"), "a refusal stays in its place: %s" % got)
+    finally:
+        d.close()
+
+
+@test
+def a_worker_that_dies_of_a_line_drops_that_one_and_those_sent_after_it_are_answered_as_after_a_death():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        mark = d.mark()
+        got = at_once(d, ["param_set 0 gain 0.4", "param_set 0 crashnow 1", "param_set 0 mix 0.3", "param_get 0 mix"])
+        check(got == ["resp 0", resp("VERB_DROPPED"), resp("WORKER_SPAWN"), resp("WORKER_SPAWN")],
+              "dropped, and no worker yet for the others: %s" % got)
+        d.wait_event("instance_restored 0 ", since=mark)
+        d.expect("param_get 0 gain", "resp 0 0.4")
+        d.expect("param_get 0 mix", "resp -103")
+        d.expect("param_get 0 crashnow", "resp -103")
+        deaths = [e for e in d.events[mark:] if e.startswith("worker_died")]
+        check(len(deaths) == 1, "one death: %s" % deaths)
+    finally:
+        d.close()
+
+
+@test
+def more_lines_at_once_than_a_wire_takes_are_all_answered_and_so_is_a_last_one_with_no_end():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        many = " ".join(["gain 0.5 mix 0.5"] * 50)
+        got = at_once(d, ["param_set_many 0 %s" % many] * 300 + ["param_set 0 gain 0.%03d" % n for n in range(300)])
+        check(got == ["resp 0"] * 600, "600 answers: %d, %s" % (len(got), set(got)))
+        d.expect("param_get 0 gain", "resp 0 0.299")
+        got = at_once(d, ["param_set 0 gain 0.6", "param_set 0 mix 0.7"], end=b"")
+        check(got == ["resp 0", "resp 0"], "the last one, with no NUL, is answered before the connection ends: %s" % got)
+    finally:
+        d.close()
+
+
 @test
 def pool_drops_the_verb_of_the_instance_it_names_and_replays_the_rest():
     d = daemon()
@@ -2270,7 +2334,14 @@ def a_controller_that_does_not_read_its_feedback_is_answered_and_every_worker_is
         mute = dial(d, d.fb_port)
         d.expect("hello 1 seq", "resp 0 1 seq")
         d.expect("monitor_output 0 gain_reduction", "resp 1")
-        time.sleep(2)
+
+        def lines_dropped():
+            """the relay said that the socket and the queue behind it are full; on the way there a command is answered"""
+            d.expect("param_set 0 gain 0.5", "resp 0")
+            return "the controller does not read its feedback port: lines are dropped" in d.log()
+
+        # never a fixed time: how long the worker takes to fill both is the host's
+        wait_for(lines_dropped, "the overflow this test needs, of the feedback port that nobody reads")
         for n in range(20):
             d.expect("param_set 0 gain 0.%02d" % n, "resp 0")
         pid = d.holder(1)[1]["pid"]
@@ -2781,6 +2852,61 @@ def a_preset_load_supersedes_the_properties_set_before_it_and_a_later_one_replay
         one = [c for c in of(1) if c.startswith(("preset_load ", "property_set "))]
         check(one == ["preset_load 1 file:///presets/two.lv2", 'property_set 1 sample "/b/after.wav"'],
               "instance 1: its preset load, then only the property set after it: %s" % of(1))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+def preset_daemon(log, **conf):
+    """a daemon with instances 0 to 2 in one worker; answers it, that worker's pid and how many saves it was asked for"""
+    d = daemon(conf=conf, env={"FAKE_LOG": log})
+    make_pool(d, (0, 1, 2))
+    pid = d.holder(0)[1]["pid"]
+    time.sleep(0.5)
+    return d, pid, lambda: len([c for c in sent_to(log, pid) if c.startswith("state_save ")])
+
+
+@test
+def a_scenes_presets_are_saved_once_after_the_last_and_a_worker_that_dies_before_that_is_given_them_again():
+    """a checkpoint saves every instance of a worker, so one for each preset of a scene cost as many saves as presets, each
+    before the next preset's answer (plugin-hostd#198): one follows the last. Until it does the ledger holds the presets"""
+    log = tempfile.mktemp(prefix="plugin-hostd-fake-log.")
+    d, pid, saves = preset_daemon(log)
+    try:
+        before = saves()
+        for k in range(9):
+            d.expect("preset_load %d file:///presets/%d.lv2" % (k % 3, k), "resp 0")
+        wait_for(lambda: saves() > before, "the checkpoint after the presets")
+        time.sleep(0.5)
+        check(saves() - before <= 2, "9 presets loaded in a row asked for %d saves" % (saves() - before))
+        for n in range(3):
+            d.expect("preset_load %d file:///presets/last%d.lv2" % (n, n), "resp 0")
+        mark = d.mark()
+        os.kill(pid, signal.SIGKILL)
+        for n in range(3):
+            d.wait_event("instance_restored %d " % n, since=mark)
+            given = sent_to(log, d.holder(n)[1]["pid"])
+            check("preset_load %d file:///presets/last%d.lv2" % (n, n) in given, "instance %d has its preset: %s" % (n, given))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def presets_that_never_pause_are_saved_all_the_same():
+    """the checkpoint waits for the presets that follow, and a second at most: a surface that steps through presets without a
+    pause does not keep it off"""
+    log = tempfile.mktemp(prefix="plugin-hostd-fake-log.")
+    # a busy machine may leave a gap between two presets: a pause is longer than the limit here
+    d, pid, saves = preset_daemon(log, idle_ms=1200)
+    try:
+        before, end, k = saves(), time.monotonic() + 4, 0
+        while time.monotonic() < end and saves() == before:
+            d.expect("preset_load 0 file:///presets/%d.lv2" % k, "resp 0")
+            k += 1
+        check(saves() > before, "no save in 4 s of %d presets in a row" % k)
     finally:
         d.close()
         if os.path.exists(log):
@@ -4499,10 +4625,9 @@ def a_new_lv2_plugins_add_reads_each_manifest_of_its_path_once():
             return [path for pid, path in lines if int(pid) == d.proc.pid and path.endswith("/manifest.ttl")
                     and "/other" in path]
         try:
-            since = os.path.getsize(count) if os.path.exists(count) else 0
             d.expect("add %s 0" % LV2_URI, "resp 0")
             check(d.holder(0)[1]["state"] == "up", "the plugin runs: %s" % d.workers())
-            read = manifests_read(since)
+            read = manifests_read(0)  # since the daemon's start: the walk is made before the first add when no one waits
             twice = sorted(set(m for m in read if read.count(m) > 1))
             check(len(set(read)) == others, "the walk read every other bundle's manifest: %d of %d" % (len(set(read)), others))
             check(not twice, "one add read %d manifests %d times: %s read more than once" % (others, len(read), twice[:3]))
@@ -4530,8 +4655,8 @@ def added_settled(d, uri):
 @test
 def one_add_hashes_each_file_of_its_plugin_once():
     """the place, the pin, the check before the worker and the descriptor of an add each ask for the digest of the plugin's
-    files, which hashed them up to four times: one add hashes each file once, an LV2 bundle's and a CLAP's, and the next
-    add of the plugin hashes them again, so a file replaced between two adds is refused"""
+    files, which hashed them up to four times: one add hashes each file once, an LV2 bundle's and a CLAP's; while the files
+    are a moment old the next add hashes them again, and a file replaced between two adds is refused"""
     if not os.path.exists(OPEN_COUNT):
         raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
     p = Plugins()
@@ -4761,7 +4886,7 @@ def store_opens(counter):
 @test
 def the_pins_are_read_again_once_for_a_replaced_store_whichever_read_opened_it():
     """one open store serves the pins and the figures, so an estimate can be the first to see a replaced one: the next add
-    still takes its pin from the new store (here a refusal), and reads the pins again once. An add with nothing changed
+    still takes its pin from the new store (here a refused one: the plugin runs alone), and reads the pins again once. An add with nothing changed
     reads no file of the pins_dir"""
     if not os.path.exists(OPEN_COUNT):
         raise Fail("the open-count shim %s is not built: make tests/open-count.so" % OPEN_COUNT)
@@ -4790,9 +4915,10 @@ def the_pins_are_read_again_once_for_a_replaced_store_whichever_read_opened_it()
                 check(again == 0, "an add with nothing changed read the pins %d times" % again)
             put_store(store, [store_pin(p, "unsuitable")])
             check(reads("estimate 48000 128 %s" % p.clap_uri, "resp 0") == 0, "an estimate reads no pin again")
-            for expected in (1, 0):
-                again = reads("add %s 2" % p.clap_uri, "resp -516")
+            for n, expected in ((2, 1), (3, 0)):
+                again = reads("add %s %d" % (p.clap_uri, n), "resp %d" % n)
                 check(again == expected, "the add read the pins %d times, not %d" % (again, expected))
+                check(d.holder(n)[1]["place"] == "own", "its pin is the new store's: %s" % d.workers())
         finally:
             d.close()
     finally:
@@ -4982,10 +5108,11 @@ def the_store_pin_takes_the_history_adjusted_verdict_of_this_class():
 
 
 @test
-def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept():
-    """decided by the coordinator 2026-11-28 (the owner to confirm), as the pin file made it: a quick check that crashed,
-    outgrew its memory limit or ran past its budget is a record of the store with no figures, and the daemon answers
-    -516 for those very files, each of the three; other bytes are no match; under first-use pin_accept loads it alone"""
+def a_quick_check_that_ended_with_no_figures_refuses_its_files_and_first_use_only_those_that_crashed():
+    """a quick check that crashed, outgrew its memory limit or ran past its budget is a record of the store with no
+    figures: under strict the daemon answers -516 for those very files, each of the three; other bytes are no match.
+    Under first-use the crash refuses them too, with its reason, until the user accepts the plugin; the other two load
+    alone, with the check's end as a warning (plugin-hostd#197)"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
@@ -4998,8 +5125,11 @@ def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept(
                 why = "%s its pin carries verdict=refused: a check of its files ended with no figures (%s)" % (refused, reason)
                 d.expect("add %s 0" % p.clap_uri, why)
                 d.expect("add %s 0" % p.clap_uri, why)
-                said = [line for line in d.log().splitlines() if "ended with no figures (%s): refused" % reason in line]
+                said = [line for line in d.log().splitlines()
+                        if "the qualification store holds a check" in line and "ended with no figures (%s)" % reason in line]
                 check(len(said) == 1, "stderr names the reason %s once for the store it is from: %s" % (reason, d.log()))
+                check(("the plugin crashed" in said[0]) == (reason == "probe.crashed") and "refused" not in said[0],
+                      "it says a crash of the crash alone, and whether the plugin is refused is the pin mode's: %s" % said[0])
             finally:
                 d.close()
         put_store(store, [], no_figures=[no_figures_of(p, "probe.timeout", digest="0" * 64)])
@@ -5008,13 +5138,25 @@ def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept(
             d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
         finally:
             d.close()
+        for reason in ("probe.memory-limit", "probe.timeout"):
+            put_store(store, [], no_figures=[no_figures_of(p, reason)])
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(d.holder(0)[1]["place"] == "own", "it runs alone: %s" % d.workers())
+                warned = [line for line in d.log().splitlines() if "it runs all the same" in line and reason in line]
+                check(len(warned) == 1 and p.clap_uri in warned[0], "with the end of its check as a warning: %s" % d.log())
+            finally:
+                d.close()
         put_store(store, [], no_figures=[no_figures_of(p, "probe.crashed")])
         d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
-            d.expect("add %s 0" % p.clap_uri, refused)
+            d.expect("add %s 0" % p.clap_uri, "%s its pin carries verdict=refused: a check of its files ended with no figures "
+                     "(probe.crashed)" % refused)
+            check(d.workers() == {}, "no worker saw it: %s" % d.workers())
             d.expect("pin_accept %s" % p.clap_uri, "resp 0")
             d.expect("add %s 0" % p.clap_uri, "resp 0")
-            check(d.holder(0)[1]["place"] == "own", "the accepted plugin runs alone: %s" % d.workers())
+            check(own_worker_of(d, 0), "accepted, it runs alone: %s" % d.workers())
         finally:
             d.close()
     finally:
@@ -5023,8 +5165,9 @@ def a_quick_check_that_ended_with_no_figures_refuses_its_files_until_pin_accept(
 
 @test
 def a_refused_add_says_what_refused_it():
-    """the reason after the code: a plugin the store rates unsuitable names the code that decided it, a changed file names
-    the file, and pin_accept under strict says where it is taken"""
+    """the reason after the code: a plugin the store rates unsuitable names the code that decided it, or the rating alone
+    where the store says no deciding code; a changed file names the file, and pin_accept under strict says where it is taken"""
+    decided = " (hosting.stability.crashed)" if qual_fixture.writes_deciding() else ""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
@@ -5033,8 +5176,8 @@ def a_refused_add_says_what_refused_it():
                                                               ("unsuitable", "hosting.stability.crashed")])])
         d = p.daemon(env=env)
         try:
-            d.expect("add %s 0" % p.clap_uri, "%s its pin carries verdict=refused: rated unsuitable (hosting.stability.crashed)" %
-                     resp("PIN_REFUSED"))
+            d.expect("add %s 0" % p.clap_uri, "%s its pin carries verdict=refused: rated unsuitable%s" %
+                     (resp("PIN_REFUSED"), decided))
             d.expect(p.lv2_pin(), "resp 0")
             write(os.path.join(p.bundle, "pinned.so"), b"another build")
             said = d.send("add %s 1" % LV2_URI)
@@ -5066,9 +5209,10 @@ def a_plugin_whose_uri_starts_with_the_prefix_and_two_slashes_is_added_by_its_wh
 
 
 @test
-def pin_accept_loads_a_plugin_the_store_refused_alone():
-    """a failed qualification in the store is advice: under first-use pin_accept of the refused plugin loads it, alone
-    in a worker of its own; pin_clear takes the choice back and the store's refusal holds again"""
+def a_plugin_the_store_refuses_for_no_crash_runs_alone_under_first_use():
+    """a failed qualification that saw no crash is advice (plugin-hostd#197): under first-use the plugin loads, alone in a
+    worker of its own, never in a pool or a chain. Strict refuses it, and so does a
+    refusal the controller wrote (pin_set), which pin_accept alone lifts"""
     p = Plugins()
     store = os.path.join(p.dir, "qualification.sqlite")
     env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
@@ -5077,15 +5221,141 @@ def pin_accept_loads_a_plugin_the_store_refused_alone():
         put_store(store, [store_pin(p, "unsuitable")])
         d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
         try:
-            d.expect("add %s 0" % p.clap_uri, refused)
-            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("policy_set * pool:shared", "resp 0")
             d.expect("add %s 0" % p.clap_uri, "resp 0")
-            check(d.holder(0)[1]["place"] == "own", "the accepted plugin runs alone: %s" % d.workers())
-            d.expect("pin_clear %s" % p.clap_uri, "resp 0")
-            d.expect("add %s 1" % p.clap_uri, refused)
+            d.expect("add %s 1" % p.clap_uri, "resp 1")
+            check(own_worker_of(d, 0) and own_worker_of(d, 1), "each alone, not in the policy's pool: %s" % d.workers())
+            check("%s: its pin carries verdict=refused" % p.clap_uri in d.log(), "the log says what the store holds: %s" % d.log())
+            d.expect("add %s 2 pool:x" % p.clap_uri, resp("PLACEMENT_INVALID"))
+            d.expect("pin_reload", "resp 0")
+            check(d.holder(0)[1]["pin_refused"] == [], "a warning marks no instance: %s" % d.workers())
+            d.expect(p.clap_pin() + " verdict=refused", "resp 0")
+            d.expect("add %s 2" % p.clap_uri, refused)
+            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 2" % p.clap_uri, "resp 2")
+        finally:
+            d.close()
+        d = p.daemon(env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused)
         finally:
             d.close()
     finally:
+        p.close()
+
+
+@test
+def a_plugin_the_store_saw_crash_is_refused_under_first_use_until_the_user_takes_it():
+    """the owner's ruling of 2026-12-28 (plugin-hostd#197): a crash the qualification found refuses the plugin under
+    first-use too, with the code that says so, whichever way the record says it: the probe's, the host's signal, a crash on
+    the rig, or three crashes alone in its history here. The crash is named over another refusal of the same files. The
+    user can still load it knowingly, by pin_accept or by a pin_set of his own"""
+    if not qual_fixture.writes_deciding():
+        raise harness.Skip("the stores of this writer say no deciding code (its module sets DECIDING = True when they do)")
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    klass = "x86_64/test/class"
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    unsuitable = lambda code: store_pin(p, "unsuitable", reasons=[("unsuitable", code)])
+    refused = resp("PIN_REFUSED") + " its pin carries verdict=refused: "
+    try:
+        for code in ("probe.crashed", "hosting.stability.crashed", "hosting.stability.crashed-attributed-plugin",
+                     "omx-clap-host.signal-SIGABRT", "omx-clap-host.died", "omx-clap-host.died-on-add"):
+            put_store(store, [unsuitable(code)])
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, refused + "rated unsuitable (%s)" % code)
+                check(d.workers() == {}, "no worker saw it: %s" % d.workers())
+                if code == "probe.crashed":
+                    d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+                else:
+                    d.expect(p.clap_pin() + " verdict=isolated", "resp 0")
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(own_worker_of(d, 0), "taken knowingly, it runs alone: %s" % d.workers())
+            finally:
+                d.close()
+            shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+        for code in ("omx-clap-host.resp-102", "hosting.cost.above-ceiling", "hosting.stability.crash-unattributed"):
+            put_store(store, [unsuitable(code)])
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(own_worker_of(d, 0), "%s is no crash, it runs alone: %s" % (code, d.workers()))
+            finally:
+                d.close()
+        put_store(store, [unsuitable("hosting.cost.above-ceiling")], no_figures=[no_figures_of(p, "probe.crashed")])
+        d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused + "a check of its files ended with no figures (probe.crashed)")
+        finally:
+            d.close()
+        put_store(store, [store_pin(p, "suitable", history=[(klass, [("omx-clap-host", "isolated", "refused")])])])
+        d = p.daemon(conf={"pin_mode": "first-use", "host_class": klass}, env=env)
+        try:
+            d.expect("add %s 0" % p.clap_uri, refused + "rated suitable, refused by its history here")
+        finally:
+            d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_plugin_its_run_alone_refused_is_refused_when_it_crashed_there_and_runs_when_it_did_not():
+    """a record rated by its probe while the run alone in a worker refused it: the code of that step says whether the
+    plugin crashed there. A crash refuses it under first-use as any other, over a rating that is no crash too; one that was
+    silent, or that could not be added, runs, alone; one whose step says no code is refused, for it may have crashed"""
+    if not qual_fixture.writes_step_codes():
+        return
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    refused = resp("PIN_REFUSED") + " its pin carries verdict=refused: "
+    unread = "why its record in the qualification store refuses it could not be read"
+    try:
+        for rating, code, why in (("suitable", "isolated.crashed", "rated suitable, refused by its run alone (isolated.crashed)"),
+                                  ("unsuitable", "isolated.crashed", "rated unsuitable, refused by its run alone (isolated.crashed)"),
+                                  ("suitable", None, unread),
+                                  ("suitable", "isolated.silent-output", None), ("suitable", "isolated.not-added", None)):
+            put_store(store, [store_pin(p, rating, steps=[("isolated", "refused")],
+                                        step_codes={"isolated": code} if code else {})])
+            d = p.daemon(conf={"pin_mode": "first-use"}, env=env)
+            try:
+                d.expect("add %s 0" % p.clap_uri, refused + why if why else "resp 0")
+                check(d.workers() == {} if why else own_worker_of(d, 0), "%s %s: %s" % (rating, code, d.workers()))
+            finally:
+                d.close()
+    finally:
+        p.close()
+
+
+@test
+def a_check_that_refuses_a_waiting_insert_makes_it_live_alone_unless_it_crashed():
+    """the insert that waits bypassed for its check (R-112) goes live once the store holds the check's end, a refusal
+    too; a check the plugin crashed keeps it bypassed, its state refused, until pin_accept"""
+    p = Plugins()
+    store = os.path.join(p.dir, "qualification.sqlite")
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        check(d.workers() == {}, "bypassed first: %s" % d.workers())
+        put_store(store, [], no_figures=[no_figures_of(p, "probe.timeout")])
+        d.expect("pin_reload", "resp 0")
+        check(own_worker_of(d, 0), "live, alone: %s" % d.workers())
+    finally:
+        d.close()
+    os.unlink(store)
+    shutil.rmtree(os.path.dirname(p.store), ignore_errors=True)
+    d = p.daemon(conf={"pin_mode": "first-use"}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        put_store(store, [], no_figures=[no_figures_of(p, "probe.crashed")])
+        d.expect("pin_reload", "resp 0")
+        check(d.workers() == {}, "a crash keeps it bypassed: %s" % d.workers())
+        check(d.send("instance_info 0").split()[4] == "refused", "and says so: %s" % d.send("instance_info 0"))
+        d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+        check(own_worker_of(d, 0), "accepted, it is live, alone: %s" % d.workers())
+    finally:
+        d.close()
         p.close()
 
 
@@ -5198,38 +5468,41 @@ def a_user_can_load_a_plugin_its_package_refused_in_a_worker_of_its_own():
 
 
 @test
-def a_user_can_load_a_plugin_the_store_refused_and_the_choice_outlives_a_reload():
-    """the qualification sync of a device writes its refusals in the store and writes it again: the user's pin_accept of
-    such a plugin holds over the refused record through pin_reload and a restart, the plugin runs alone, and pin_clear
-    takes the choice back"""
+def a_user_accepts_a_plugin_the_store_refused_and_the_choice_outlives_a_reload():
+    """the qualification sync of a device writes its refusals in the store and writes it again: such a plugin runs alone and
+    each add says why; the user's pin_accept of it holds over the refused record through pin_reload and a restart, with
+    nothing said, and pin_clear takes the choice back"""
     p = Plugins()
-    refused = resp("PIN_REFUSED")
     try:
         pins = os.path.join(p.dir, "qualification.sqlite")
         put_store(pins, [store_pin(p, "unsuitable")])
         conf = {"pin_mode": "first-use"}
         env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": pins}
-        d = p.daemon(conf=conf, env=env)
-        try:
-            d.expect("add %s 0" % p.clap_uri, refused)
-            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+
+        def add_says(d, lines):
+            """the plugin added, alone in its worker, and removed: the daemon has said so many times that it is refused"""
             d.expect("add %s 0" % p.clap_uri, "resp 0")
             check(d.holder(0)[1]["place"] == "own", "it runs alone: %s" % d.workers())
             d.expect("remove 0", "resp 0")
+            said = d.log().count("it runs all the same")
+            check(said == lines, "the refused verdict was said %d times, not %d: %s" % (said, lines, d.log()))
+        d = p.daemon(conf=conf, env=env)
+        try:
+            add_says(d, 1)
+            d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            add_says(d, 1)
             # the sync writes the store again: the refused record is read again, the user's choice holds
             put_store(pins, [store_pin(p, "unsuitable")])
             d.expect("pin_reload", "resp 0")
-            d.expect("add %s 0" % p.clap_uri, "resp 0")
-            check(d.holder(0)[1]["place"] == "own", "after a reload it still runs alone: %s" % d.workers())
+            add_says(d, 1)
         finally:
             d.close()
         d = p.daemon(conf=conf, env=env)
         try:
-            d.expect("add %s 0" % p.clap_uri, "resp 0")
-            d.expect("remove 0", "resp 0")
+            add_says(d, 0)
             d.expect("pin_clear %s" % p.clap_uri, "resp 0")
             d.expect("pin_reload", "resp 0")
-            d.expect("add %s 0" % p.clap_uri, refused)
+            add_says(d, 1)
         finally:
             d.close()
     finally:
@@ -5365,6 +5638,9 @@ def a_first_add_with_no_verdict_is_bypassed_and_asks_for_one_check_R_112():
         d.expect("add %s 0" % p.clap_uri, "resp 0")
         check(d.workers() == {}, "no worker holds the bypassed insert: %s" % d.workers())
         check(p.received() == [], "no worker was asked anything, its code is loaded by none: %s" % p.received())
+        # the add answered and nothing plays: the log says so, for a plugin with no worker looks like one that failed
+        held = "%s: no verdict: no worker runs instance 0 until its check ends or pin_accept" % p.clap_uri
+        check(held in d.log(), "stderr says that no worker runs it, and until when: %s" % d.log()[-400:])
         d.wait_event("qualify_requested %s" % p.clap_uri)
         req = spool_requests(p)
         check(len(req) == 1, "exactly one request is in the spool: %s" % req)
@@ -7231,7 +7507,7 @@ def member_ports_a_host_that_cannot_name_the_ports_runs_each_plugin_own_and_says
         sent = [c for q, c in commands_in(log) if c.startswith("chain")]
         check(programs.of(w["pid"])[0] == "mod-host" and not sent, "mod-host is asked for no chain: %s" % sent)
         with open(programs.notes) as f:
-            starts = f.read().splitlines()
+            starts = [line for line in f.read().splitlines() if line.split()[1] == "mod-host"]
         check(len(starts) == 1, "and no worker was started to find that out: %s" % starts)
     finally:
         d.close()
@@ -8300,24 +8576,66 @@ def auto_with_no_rack_keys_the_shared_worker_by_the_file_and_pool_max_opens_its_
 
 
 @test
-def an_auto_add_over_the_deadline_is_refused_by_name_and_nothing_starts():
-    """docs/planner.md 7(e): an auto add whose rack would take more than the deadline (60 % of the period) is refused,
-    resp -547 <rack> <percent> <deadline>, never placed own to make it fit: no worker starts, no instance is made, and a
-    member that fits is taken after it"""
+def an_auto_add_over_the_deadline_runs_apart_and_is_told():
+    """docs/planner.md 7(e): a rack whose predicted figure passes the deadline (60 % of the period) refuses nothing. The
+    member that takes the run past it, or is past it alone, runs in a worker of its own; one after it joins the chain, and
+    each reply says what the rack would take"""
     p, d = place_daemon()
     try:
-        d.expect("add %s 3 to 5" % clap_n(p, 3), resp("DEADLINE_OVER") + " 5 63 60")
-        check(d.workers() == {}, "a refused add starts nothing: %s" % d.workers())
-        d.expect("add %s 1 to 5" % clap_n(p, 1), "resp 1 chain pinned,qualified-shared,measured-cost:0.240")
-        d.wait_up(1)
-        before = d.workers()
+        i, where, why = placed(d.send("add %s 3 to 5" % clap_n(p, 3)))
+        check(where == "own" and "deadline-over:63" in why, "3, over it alone: %s %s" % (where, why))
         # the medians 0.120 and 0.312 added, and the peaks 0.120 and 0.312 by the root of their squares: 0.766
-        d.expect("add %s 3 to 5" % clap_n(p, 3), resp("DEADLINE_OVER") + " 5 77 60")
-        check(d.workers() == before, "nothing moved and nothing started: %s" % d.workers())
-        d.expect("instance_info 3", "resp -3")
-        d.expect("rack_get 5", "resp 0 auto 1/auto/chain")
-        i, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 4)))
-        check(where == "chain" and "cost-unknown" in why, "one that fits is taken: %s %s" % (where, why))
+        i, where, why = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))
+        check(where == "chain" and "deadline-over:77" in why, "1, after it: %s %s" % (where, why))
+        d.expect("add %s 11 to 6" % clap_n(p, 1), "resp 11 chain pinned,qualified-shared,measured-cost:0.240")
+        i, where, why = placed(d.send("add %s 13 to 6" % clap_n(p, 3)))
+        check(where == "own" and "deadline-over:77" in why, "13, which takes the run over: %s %s" % (where, why))
+        for i in (1, 3, 11, 13):
+            d.wait_up(i)
+        d.expect("rack_get 5", "resp 0 auto 3/auto/own,1/auto/chain")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_scene_reloaded_over_itself_counts_each_plugin_once():
+    """a controller that reloads a scene adds the new plugins before it removes the old ones: 4 racks of 6 plugins, each
+    0.06 of a core, within the deadline once and past it twice. Every plugin of the reload is placed as the first one was,
+    and one more that replaces nothing is counted with all of them"""
+    p = Plugins()
+    d = p.daemon(conf={"pin_mode": "first-use", "group_rate": 48000, "group_quantum": 128})
+    try:
+        for n in range(1, 8):
+            d.expect(pin_n(p, n, "in-process"), "resp 0")
+            record_for(d, "org.openmixer.fault.%d" % n, 2500)
+        said = {}
+        for load in (0, 1):
+            for rack in range(4):
+                for n in range(1, 7):
+                    inst = 100 * load + 10 * rack + n
+                    _, where, why = placed(d.send("add %s %d to %d" % (clap_n(p, n), inst, rack)))
+                    check(where == "chain" and not any(w.startswith("deadline-over") for w in why),
+                          "load %d, rack %d, plugin %d: %s %s" % (load, rack, n, where, why))
+                    check(said.setdefault((rack, n), (where, why)) == (where, why), "as at the first load: %s" % why)
+        _, where, why = placed(d.send("add %s 200 to 0" % clap_n(p, 7)))
+        check(any(w.startswith("deadline-over") for w in why), "a thirteenth, new, is counted with the twelve: %s" % why)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_plugin_loaded_over_itself_alone_in_its_rack_counts_once():
+    """the shortest reload, a rack of one plugin: 0.36 of the period once, over the deadline twice. The new one is placed
+    as the first was; the first one, still there, is not counted beside it"""
+    p, d = place_daemon()
+    try:
+        record_for(d, "org.openmixer.fault.1", 7500)
+        first = placed(d.send("add %s 1 to 5" % clap_n(p, 1)))[1:]
+        check(first[0] == "chain" and "measured-cost:0.360" in first[1], "the first: %s %s" % first)
+        again = placed(d.send("add %s 2 to 5" % clap_n(p, 1)))[1:]
+        check(again == first, "the same, loaded over it: %s %s" % again)
     finally:
         d.close()
         p.close()
@@ -8325,7 +8643,7 @@ def an_auto_add_over_the_deadline_is_refused_by_name_and_nothing_starts():
 
 @test
 def a_chain_a_person_names_over_the_deadline_is_placed_and_told():
-    """the person names chain for a plugin auto would refuse for the deadline: it runs in the chain, and the reply says
+    """the person names chain for a plugin auto would run apart for the deadline: it runs in the chain, and the reply says
     it was the person's choice, what the rack takes of the period with it and what the plugin costs"""
     p, d = place_daemon()
     try:
@@ -8357,8 +8675,8 @@ def a_chain_a_person_names_for_a_plugin_that_crashed_is_placed_and_told():
 
 @test
 def a_siblings_cost_never_enters_the_chains_figure():
-    """a source takes no signal of its rack, so it waits for no member of it: one over the deadline alone is pooled, not
-    refused, and a member in series added after it is judged without it"""
+    """a source takes no signal of its rack, so it waits for no member of it: one over the deadline alone is pooled, and
+    says nothing of it, and a member in series added after it is judged without it"""
     p, d = place_daemon()
     try:
         instrument_descriptor(d, p, 3)
@@ -8383,11 +8701,13 @@ def the_figure_of_a_rack_counts_every_segment_and_a_member_that_runs_own():
             _, where, why = placed(d.send("add %s %d to 5" % (clap_n(p, 1), i)))
             check(where == "chain", "%d: %s %s" % (i, where, why))
         check(d.holder(3)[1]["place"] != "" and 3 not in d.holder(1)[1]["inst"], "3 is in the rack's next segment: %s" % d.workers())
-        d.expect("add %s 4 to 5" % clap_n(p, 1), resp("DEADLINE_OVER") + " 5 74 60")
+        _, where, why = placed(d.send("add %s 4 to 5" % clap_n(p, 3)))
+        check(where == "own" and "deadline-over:106" in why, "4, after three of them: %s %s" % (where, why))
         # a member a person placed own stands in series too
         i, where, why = placed(d.send("add %s 6 to 6 place=own" % clap_n(p, 3)))
         check(where == "own", "6: %s %s" % (where, why))
-        d.expect("add %s 7 to 6" % clap_n(p, 1), resp("DEADLINE_OVER") + " 6 77 60")
+        _, where, why = placed(d.send("add %s 7 to 6" % clap_n(p, 1)))
+        check(where == "chain" and "deadline-over:77" in why, "7, with the one placed own: %s %s" % (where, why))
     finally:
         d.close()
         p.close()
@@ -8396,7 +8716,7 @@ def the_figure_of_a_rack_counts_every_segment_and_a_member_that_runs_own():
 @test
 def a_member_placed_again_is_counted_once_in_its_racks_figure():
     """place <instance> auto of a member of the rack's chain: the rack holds it already, so its cost is not added again
-    (three of 0.240 take 0.568; a fourth would pass the deadline)"""
+    (three of 0.240 take 0.568; a fourth would take the run past the deadline)"""
     p, d = place_daemon()
     try:
         for i in (1, 2, 3):

@@ -19,7 +19,7 @@
  *    "results": [{the fields of pqdb_result by name, "record": <index into records>}, ...],   in the reader's key order
  *    "records": [{"files": [[path, sha256], ...], "unpinnable": 0,
  *                 "verdicts": {"<host>": {"rating": w, "measured": 1, "reasons": [[rating, code], ...], "own_chain": 0}},
- *                 "steps": {"isolated": w, "pool": w}, "history": [[class, [[host, adjusted or null], ...]], ...]}, ...],
+ *                 "steps": {"isolated": w, "pool": w}, "step_codes": {"isolated": code}, "history": [[class, [[host, adjusted or null], ...]], ...]}, ...],
  *    "no_figures": [{"format", "uri", "host", "reason", "files": [[path, sha256], ...]}, ...]}
  * What the double answers is what the header says the reader answers, rule for rule: an absent base is an empty one
  * (pqdb_base_absent); a user_version of 0 is no store (qualification-db.not-a-store), another than PQDB_SCHEMA_VERSION
@@ -462,6 +462,33 @@ EXPORT int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *hos
             out->deciding = cJSON_GetArrayItem(why, 1)->valuestring;
     out->measured = (int)num(v, "measured", 1);
     return 0;
+}
+
+/* the part of the reader's record document the daemon reads: run.steps, each with its step, result and code */
+EXPORT int pqdb_record_json(const pqdb *db, const pqdb_result *r, char **json, pqdb_error *err)
+{
+    const cJSON *rec = record_of(db, r), *codes = cJSON_GetObjectItemCaseSensitive(rec, "step_codes"), *s;
+    cJSON *doc, *steps;
+
+    (void)err;
+    *json = NULL;
+    if (!rec)
+        return S_UNSUPPORTED;
+    doc = cJSON_CreateObject();
+    steps = cJSON_AddArrayToObject(cJSON_AddObjectToObject(doc, "run"), "steps");
+    cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(rec, "steps"))
+    {
+        cJSON *step = cJSON_CreateObject();
+
+        cJSON_AddStringToObject(step, "step", s->string);
+        cJSON_AddStringToObject(step, "result", s->valuestring);
+        if (str(codes, s->string))
+            cJSON_AddStringToObject(step, "code", str(codes, s->string));
+        cJSON_AddItemToArray(steps, step);
+    }
+    *json = cJSON_PrintUnformatted(doc);
+    cJSON_Delete(doc);
+    return *json ? 0 : S_UNSUPPORTED;
 }
 
 EXPORT int pqdb_no_figures_of(const pqdb *db, const char *format, const char *uri, const char *host, int n,

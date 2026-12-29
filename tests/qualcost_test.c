@@ -33,11 +33,12 @@ static pqdb *g_db;
 
 /* the reader's calls src/qualcost.c makes, linked in front of src/pqdb_load.c's (ld --wrap): how many queries it asked, and
  * one that is refused */
-static int g_asked, g_refuse_each, g_refuse_pin, g_refuse_own;
+static int g_asked, g_refuse_each, g_refuse_pin, g_refuse_own, g_refuse_verdict;
 
 int __real_pqdb_each(const pqdb *db, const pqdb_query *q, int (*each)(const pqdb_result *, void *), void *ctx);
 int __real_pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class, pqdb_pin *out);
 int __real_pqdb_own_chain_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class);
+int __real_pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_verdict *out);
 void *__real_dlsym(void *handle, const char *name);
 
 int __wrap_pqdb_each(const pqdb *db, const pqdb_query *q, int (*each)(const pqdb_result *, void *), void *ctx)
@@ -54,6 +55,11 @@ int __wrap_pqdb_pin_of(const pqdb *db, const pqdb_result *r, const char *host, c
 int __wrap_pqdb_own_chain_of(const pqdb *db, const pqdb_result *r, const char *host, const char *history_class)
 {
     return g_refuse_own && g_refuse_own-- ? 2 : __real_pqdb_own_chain_of(db, r, host, history_class);
+}
+
+int __wrap_pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb_verdict *out)
+{
+    return g_refuse_verdict && g_refuse_verdict-- ? 2 : __real_pqdb_verdict_of(db, r, host, out);
 }
 
 /* set in the environment of a run of this program that reads the store as a reader older than pqdb_own_chain_of does */
@@ -669,6 +675,30 @@ static void an_unsuitable_rating_stands_over_a_run_alone_that_went_well(void)
     CHECK(!strcmp(pin_of_records("cleared", NULL), "isolated 0"), "not known");
 }
 
+/* a pin that refuses while the verdict that says why cannot be read: it may be a crash, so it counts as one, in words that
+ * say it was not read; it is no answer to keep, and the next add reads the cause */
+static void a_refusal_whose_verdict_cannot_be_read_counts_as_a_crash_and_says_so(void)
+{
+    qualcost_pin_t p[2];
+    const char *v[2];
+    int asked[2];
+
+    put_pins("refused");
+    qualcost_use_opener(open_kept);
+    qualcost_use_history_class("a/2/1000");
+    g_refuse_verdict = 1;
+    v[0] = pin_kept('d', &p[0], &asked[0]);
+    v[1] = pin_kept('d', &p[1], &asked[1]);
+    qualcost_finish();
+    qualcost_use_history_class(NULL);
+    qualcost_use_opener(NULL);
+    CHECK(!strcmp(v[0], "refused") && p[0].crashed &&
+          !strcmp(p[0].reason, "why its record in the qualification store refuses it could not be read"),
+          "not read: %s, crashed %d, %s", v[0], p[0].crashed, p[0].reason);
+    CHECK(!strcmp(v[1], "refused") && p[1].crashed && !strcmp(p[1].reason, "rated suitable, refused by its history here"),
+          "read: %s, crashed %d, %s", v[1], p[1].crashed, p[1].reason);
+}
+
 /* several records of the same files: the one that asks for most stands, in any order, and an isolated verdict for more than
  * real-time faults asks for more than one for those alone */
 static void the_record_that_asks_for_most_says_whether_a_plugin_shares_its_own_chain(void)
@@ -777,6 +807,7 @@ static const struct { const char *name; void (*fn)(void); int own_chain; } g_tes
     T(a_pin_of_the_store_kept_is_asked_of_it_once),
     T_OWN(a_pin_says_that_its_isolated_verdict_is_for_real_time_faults_only),
     T(an_unsuitable_rating_stands_over_a_run_alone_that_went_well),
+    T(a_refusal_whose_verdict_cannot_be_read_counts_as_a_crash_and_says_so),
     T_OWN(the_record_that_asks_for_most_says_whether_a_plugin_shares_its_own_chain),
     T_OWN(a_refused_question_about_real_time_faults_leaves_the_plugin_alone_until_it_is_asked_again),
     T(a_reader_older_than_the_question_leaves_an_isolated_plugin_alone),

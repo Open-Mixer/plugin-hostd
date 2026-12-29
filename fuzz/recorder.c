@@ -380,6 +380,20 @@ char *sup_call(int id, const char *line)
     return answer(c, REC_MOD_HOST_SHAPE, 1);
 }
 
+/* a line that goes ahead is recorded when its answer is read: the harness reads it before it looks */
+pid_t sup_call_send(int id, const char *line)
+{
+    (void)id;
+    (void)line;
+    return 1;
+}
+
+char *sup_call_answer(int id, const char *line, pid_t sent)
+{
+    (void)sent;
+    return sup_call(id, line);
+}
+
 /* monitor_output_off asks first whether this connection's monitor stands: the harness holds every one, so the line
  * goes on to sup_call and is recorded there */
 int sup_monitor_held(int id, const char *symbol)

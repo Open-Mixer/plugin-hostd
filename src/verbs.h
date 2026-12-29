@@ -67,10 +67,12 @@ static inline int verb_is(const char *text, const char *format)
  * While an answer waits, the command is queued behind it, or refused with a memory refusal in its place when too many
  * wait or there is no memory to queue it; with no memory to count that refusal either, it is dropped unanswered. A
  * command that reads the daemon's own files back is queued while a write of the writer waits. The reply of a verb
- * that promises its writes waits until they have landed.
+ * that promises its writes waits until they have landed. A param_set, a param_set_many or a preset_load whose worker is up
+ * is only sent: its answer goes with the next command of another kind, or with verbs_flush, which the caller owes it.
  *
  * @param msg the message; its sender and data are read
  * @pre msg is not NULL.
+ * @post the command was answered, refused, queued, or sent to its worker with its answer owed.
  * @note Not thread-safe: the queue has no lock; call on the daemon's main thread only.
  */
 void verbs_receive(msg_t *msg);
@@ -81,13 +83,28 @@ extern volatile int g_quitting;
 /**
  * @brief Sends the answers that wait, as far as they can go.
  *
- * From the front of the queue: a reply whose writes have ended is sent, as invalid-operation when a write failed and
- * the verb had succeeded; a queued command is run; the refusals counted on an answer are sent right after it. It stops
- * at a reply whose writes still wait, and at a command that reads files while a write waits.
+ * First verbs_answer_ahead. Then, from the front of the queue: a reply whose writes have ended is sent, as
+ * invalid-operation when a write failed and the verb had succeeded; a queued command is run; the refusals counted on an
+ * answer are sent right after it. It stops at a reply whose writes still wait, and at a command that reads files while a
+ * write waits.
  *
+ * @pre none (the daemon's main thread, as the note says).
+ * @post no command waits on the wire of a worker, and what still waits is held by a write.
  * @note Not thread-safe: the queue has no lock; call on the daemon's main thread only.
  */
 void verbs_flush(void);
+
+/**
+ * @brief Reads the answers of the commands that went to a worker without waiting, and sends each to its controller.
+ *
+ * They go in the order the commands came, each as if the daemon had waited for it before it took the next: when a worker
+ * dies of one, that one is answered as dropped and those after it as commands that come after a death.
+ *
+ * @pre none (the daemon's main thread, as the note says).
+ * @post no command waits on the wire of a worker.
+ * @note Not thread-safe: call on the daemon's main thread only.
+ */
+void verbs_answer_ahead(void);
 
 /**
  * @brief Whether an answer or a queued command waits.
@@ -102,6 +119,8 @@ int verbs_waiting(void);
  *
  * Every waiting answer and queued command is freed unsent, and the writer is told to forget each answer's group.
  *
+ * @pre none (the daemon's main thread, as the note says).
+ * @post nothing waits, in the queue or on the wire of a worker.
  * @note Not thread-safe: the queue has no lock; call on the daemon's main thread only.
  */
 void verbs_drop(void);

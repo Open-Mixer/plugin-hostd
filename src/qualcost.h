@@ -166,6 +166,8 @@ typedef struct QUALCOST_PIN_T {
     int own_chain;      /**< 1 with isolated for real-time faults only: the plugin may run in its own chain's worker */
     char reason[160];        /**< with verdict refused, what refused it: the rating and its deciding code, or the check's
                                   own word; else empty */
+    int crashed;        /**< 1 with verdict refused when what refused it is a crash of the plugin, or could not be
+                             read and so may be one */
 } qualcost_pin_t;
 
 /** The history class the adjusted verdicts are read under (the host_class setting, else the class of this machine).
@@ -179,8 +181,8 @@ void qualcost_use_history_class(const char *klass);
 /** The pin the store gives the files of an installed plugin: every record of the plugin (format, id, and for a CLAP the
  * main binary's name) whose file list is exactly these files and digests, read through pqdb_pin_of under
  * QUALCOST_HOST_PROFILE and the history class (qualcost_use_history_class). Of several, the worst verdict stands (refused
- * over isolated over isolated for real-time faults only, pqdb_own_chain_of, over in-process over none), and the pool word
- * only when every one that gives a verdict other than refused says it. A quick check of exactly these files that ended
+ * for a crash over refused over isolated over isolated for real-time faults only, pqdb_own_chain_of, over in-process over
+ * none), and the pool word only when every one that gives a verdict other than refused says it. A quick check of exactly these files that ended
  * with no figures (pqdb_no_figures_of) is a refusal, its layout unknown when no record gives one; it is said on stderr,
  * once for the store qualcost_store keeps.
  *

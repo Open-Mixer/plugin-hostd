@@ -157,6 +157,7 @@ static void send_message(const uint8_t *bytes, size_t len)
     g_quitting = 0;
     rec_clear();
     verbs_receive(&msg);
+    verbs_answer_ahead();
     free(msg.data);
 }
 
@@ -247,7 +248,7 @@ __attribute__((noinline)) static void check_reply(const struct words *w)
     int code;
 
     /* one reply, and nothing sent empty
-     * mutant: src/verbs.c:683 `reply(fd, text, tag, tag_len);` -> `free(text);`
+     * mutant: src/verbs.c:760 `reply(fd, text, tag, tag_len);` -> `free(text);`
      * input: add-default */
     if (g_rec.nreplies != 1 || g_rec.reply_size == 0)
         abort();

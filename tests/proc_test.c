@@ -221,6 +221,14 @@ static void test_one_walk_finds_both(void)
     seen = 0;
     check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 2 && seen == 2,
           "a data bundle added since the walk is found");
+    /* the path looked at before anyone asks (plugin-hostd#198): the first lookup reads no manifest */
+    write_manifest(dir, "late.lv2", other);
+    proc_lv2_look(dir);
+    reads = proc_manifest_reads;
+    found = proc_find_lv2_bundle(dir, uri, NULL);
+    check(found && strstr(found, "/organ.lv2"), "a path looked at before the first lookup: the bundle is found");
+    free(found);
+    check(proc_manifest_reads == reads, "and no manifest is read for it");
 }
 
 /* the bundle of the plugin `uri` on `path` is `want` there (none: NULL), and the lookup read `reads` manifests */

@@ -24,6 +24,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <sched.h>
 #include <signal.h>
@@ -53,6 +54,9 @@
 
 #define MANIFEST_MAX (4 * 1024 * 1024)
 #define MANIFEST_FILE "manifest.ttl"
+/* between two looks for a worker that starts, which the add of its first plugin waits for: a worker listens 5 to 10 ms
+ * after its start on a PC */
+#define CONNECT_LOOK_US 400
 
 int64_t proc_now_ms(void)
 {
@@ -426,13 +430,23 @@ static int log_has_ready(const char *logfile)
     return found;
 }
 
+/**
+ * @brief A connection to a port of this machine, each line of which goes at once.
+ *
+ * PRE: port is a TCP port.
+ * POST: the connected socket, the caller's to close; or -1 with nothing left open.
+ */
 static int connect_loopback(int port)
 {
     struct sockaddr_in addr;
-    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int fd, one = 1;
 
+    OMXC_PRE(port > 0 && port <= 65535);
+    fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd < 0)
         return -1;
+    /* several lines may go before the first answer: each at once, not when the worker's kernel acknowledged the one before */
+    setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
     memset(&addr, 0, sizeof(addr));
     addr.sin_family = AF_INET;
     addr.sin_port = htons(port);
@@ -442,6 +456,7 @@ static int connect_loopback(int port)
         close(fd);
         return -1;
     }
+    OMXC_POST(fd >= 0);
     return fd;
 }
 
@@ -469,7 +484,7 @@ int proc_connect(const conf_t *conf, pid_t pid, worker_ports_t *ports, const cha
             if (*fb_fd >= 0)
                 break;
         }
-        usleep(2000);
+        usleep(CONNECT_LOOK_US);
     }
     let_go(ports);
     if (*fb_fd < 0)
@@ -700,20 +715,53 @@ int proc_limit_ms(const conf_t *conf, const char *msg)
     return limit;
 }
 
-int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+int proc_send(pid_t pid, int fd, const char *msg)
 {
-    size_t len, used = 0, cap = 256;
+    size_t len;
+    int rc = RPC_WAS_DEAD;
+
+    OMXC_PRE(msg != NULL);
+    len = strlen(msg) + 1;
+    if (!proc_dead(pid))
+        rc = send(fd, msg, len, MSG_NOSIGNAL) == (ssize_t)len ? RPC_OK : RPC_DIED;
+    OMXC_POST(rc == RPC_OK || rc == RPC_DIED || rc == RPC_WAS_DEAD);
+    return rc;
+}
+
+/**
+ * @brief Reads the next bytes of fd, up to the end of one reply: what follows is the reply to the next command, and stays there.
+ *
+ * They are acknowledged at once: a worker without TCP_NODELAY holds its next reply until then, 40 ms by default.
+ *
+ * PRE: to takes size bytes, at least one.
+ * POST: as recv, and no byte read lies after a NUL.
+ */
+static ssize_t recv_reply(int fd, char *to, size_t size)
+{
+    ssize_t n;
+    const char *end;
+    int one = 1;
+
+    OMXC_PRE(to != NULL && size > 0);
+    n = recv(fd, to, size, MSG_PEEK);
+    if (n <= 0)
+        return n;
+    end = memchr(to, '\0', (size_t)n);
+    n = recv(fd, to, end ? (size_t)(end - to) + 1 : (size_t)n, 0);
+    setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &one, sizeof(one));
+    OMXC_POST(n <= 0 || !memchr(to, '\0', (size_t)n - 1));
+    return n;
+}
+
+int proc_answer(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+{
+    size_t used = 0, cap = 256;
     char *buffer;
     int64_t start;
     int timeout_ms;
 
     OMXC_PRE(conf != NULL && msg != NULL && reply != NULL);
-    len = strlen(msg) + 1;
     timeout_ms = proc_limit_ms(conf, msg);
-    if (proc_dead(pid))
-        return RPC_WAS_DEAD;
-    if (send(fd, msg, len, MSG_NOSIGNAL) != (ssize_t)len)
-        return RPC_DIED;
     buffer = malloc(cap);
     if (buffer == NULL)
     {
@@ -751,7 +799,7 @@ int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **repl
             buffer = bigger;
             cap *= 2;
         }
-        n = recv(fd, buffer + used, cap - used, 0);
+        n = recv_reply(fd, buffer + used, cap - used);
         if (n < 0 && errno == EINTR)
             continue;
         if (n <= 0)
@@ -766,6 +814,18 @@ int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **repl
     OMXC_POST(memchr(buffer, '\0', used) != NULL);
     *reply = buffer;
     return RPC_OK;
+}
+
+int proc_rpc(const conf_t *conf, pid_t pid, int fd, const char *msg, char **reply)
+{
+    int rc;
+
+    OMXC_PRE(conf != NULL && msg != NULL && reply != NULL);
+    rc = proc_send(pid, fd, msg);
+    if (rc == RPC_OK)
+        rc = proc_answer(conf, pid, fd, msg, reply);
+    OMXC_POST(rc != RPC_OK || *reply != NULL);
+    return rc;
 }
 
 /* a name character of a Turtle prefixed name: the byte after or before one is no boundary */
@@ -1202,6 +1262,18 @@ static int walk_of(const char *lv2_path, const struct timespec *dirs, int ndirs)
     }
     OMXC_POST(whole ? !strcmp(g_walk.path, lv2_path) : !g_walk.path);
     return whole ? 0 : -1;
+}
+
+void proc_lv2_look(const char *lv2_path)
+{
+    struct timespec *now = NULL;
+    int ndirs;
+
+    OMXC_PRE(lv2_path != NULL);
+    ndirs = path_dir_times(lv2_path, &now);
+    (void)walk_of(lv2_path, now, ndirs);
+    free(now);
+    OMXC_POST(!g_walk.path || !strcmp(g_walk.path, lv2_path));
 }
 
 /* the rule proc_find_lv2_bundle applies is plugin-db's one declared bundle rule, newest-version: a second rule declared

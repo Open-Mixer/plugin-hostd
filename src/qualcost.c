@@ -14,6 +14,7 @@
 #include <omx-contract/check.h>
 #include <plugin-hostd-protocol/surface.h>
 
+#include "json.h"
 #include "qualcost.h"
 
 static int (*g_opener)(pqdb **db, pqdb_error *err);
@@ -357,7 +358,7 @@ int qualcost_memory(pqdb *db, const char *id, int rate, int quantum, qualcost_me
 static char g_history_class[64];   /* the class the adjusted verdicts are read under; "" is every class */
 
 /* a record's verdict by how much it asks for: the worst of a plugin's records is the pin's */
-enum { RANK_NONE, RANK_IN_PROCESS, RANK_OWN_CHAIN, RANK_ISOLATED, RANK_REFUSED };
+enum { RANK_NONE, RANK_IN_PROCESS, RANK_OWN_CHAIN, RANK_ISOLATED, RANK_REFUSED, RANK_UNREAD, RANK_CRASHED };
 
 struct pin_ctx {
     pqdb *db;
@@ -390,50 +391,139 @@ static int file_of(const char *path, const char *sha256, void *ctx)
 
 /* the rating of a verdict that refuses, as a qualification record spells it */
 #define RATING_UNSUITABLE "unsuitable"
+/* the step of a record's run that ran the plugin alone in a worker */
+#define STEP_ISOLATED "isolated"
 
-/** The rank of a record's verdict: RANK_REFUSED for one whose measured rating is unsuitable, whatever its pin says, because a
- * run alone that went well does not take back a crash; RANK_OWN_CHAIN for one that is isolated for real-time faults only, as the reader says it
- * (pqdb_own_chain_of). PRE: db and r are not NULL, r a result of a walk of db; verdict is the word of its pin, or NULL;
- * refused is not NULL. POST: a RANK_*; *refused is set when the reader refused a question, and the pin's word then stands. */
-static int rank_of(const pqdb *db, const pqdb_result *r, const char *verdict, int *refused)
+/** Whether a reason code says that the plugin crashed: its last word is crashed, alone or followed by where
+ * (probe.crashed, hosting.stability.crashed-live-on-this-rig), or its host went away under it: the signal that killed it
+ * (omx-clap-host.signal-SIGABRT), or died and died-on-add, an end with no signal seen. crash-unattributed is no crash of the plugin. PRE: none. POST: 0 for no code. */
+static int code_is_crash(const char *code)
 {
-    int rank = RANK_IN_PROCESS, own, status;
-    pqdb_verdict v;
+    const char *word = code ? strrchr(code, '.') : NULL;
+    int crash = word && (!strcmp(word, ".crashed") || !strncmp(word, ".crashed-", 9) || !strncmp(word, ".signal-", 8) ||
+                         !strcmp(word, ".died") || !strcmp(word, ".died-on-add"));
+
+    OMXC_POST(!crash || code != NULL);
+    return crash;
+}
+
+/** Whether the history of this class of machine alone refuses the record, which it does after crashes alone in a worker
+ * and for nothing else (plugin-qualify, history.crashed-alone): the pin read under a class no record has, so with no
+ * history, does not refuse. PRE: db and r are not NULL, r a result of a walk of db whose pin refuses; refused is not NULL.
+ * POST: 0 or 1; *refused is set when the reader refused the question. */
+static int history_refuses(const pqdb *db, const pqdb_result *r, int *refused)
+{
+    pqdb_pin pin;
+    int status, history;
 
     OMXC_PRE(db != NULL && r != NULL && refused != NULL);
+    status = pqdb_pin_of(db, r, QUALCOST_HOST_PROFILE, "-", &pin);
+    *refused |= status != 0 && status != 1;
+    history = status == 0 && (!pin.verdict || strcmp(pin.verdict, PHD_PIN_VERDICT_REFUSED));
+    OMXC_POST(!history || status == 0);
+    return history;
+}
+
+/** The code with which the record's run alone refused the plugin: of the `isolated` steps of its run the first, which is
+ * the one its pin was read from. PRE: db and r are not NULL, r a result of a walk of db; code holds size > 0 bytes.
+ * POST: 1 with the code in code; 0 with code empty when its run alone did not refuse it, says no code, or its record
+ * cannot be read. */
+static int run_alone_code(const pqdb *db, const pqdb_result *r, char *code, size_t size)
+{
+    pqdb_error err = { 0 };
+    char *text = NULL;
+    const char *result, *said = NULL;
+    const cJSON *steps, *step;
+    cJSON *doc = NULL;
+
+    OMXC_PRE(db != NULL && r != NULL && code != NULL && size > 0);
+    *code = '\0';
+    if (pqdb_record_json(db, r, &text, &err) == 0 && text)
+        doc = cJSON_Parse(text);
+    steps = jget(jget(doc, "run"), "steps");
+    cJSON_ArrayForEach(step, steps)
+        if (jstr(step, "step") && !strcmp(jstr(step, "step"), STEP_ISOLATED))
+        {
+            result = jstr(step, "result");
+            said = result && !strcmp(result, PHD_PIN_VERDICT_REFUSED) ? jstr(step, "code") : NULL;
+            break;
+        }
+    if (said)
+        snprintf(code, size, "%s", said);
+    cJSON_Delete(doc);
+    free(text);
+    OMXC_POST(strlen(code) < size);
+    return *code != '\0';
+}
+
+/** The rank of a record whose pin refuses it or whose measured rating is unsuitable, and why in one line. RANK_CRASHED
+ * when the cause is a crash of the plugin: the code of its rating, that of its run alone, or its history on this class of
+ * machine. RANK_REFUSED for any other cause that was read. RANK_UNREAD when no cause could be read, which may be a crash.
+ * PRE: db and r are not NULL, r a result of a walk of db; v is its verdict when status is 0; refused is not NULL; why holds
+ * size > 0 bytes. POST: RANK_REFUSED, RANK_UNREAD or RANK_CRASHED, why not empty; *refused is set when the reader refused
+ * a question. */
+static int refusal_rank(const pqdb *db, const pqdb_result *r, int status, const pqdb_verdict *v, int *refused, char *why,
+                        size_t size)
+{
+    char code[80];
+    int unsuitable, alone, rank;
+    const char *rating;
+
+    OMXC_PRE(db != NULL && r != NULL && v != NULL && refused != NULL && why != NULL && size > 0);
+    rating = status == 0 && v->rating ? v->rating : NULL;
+    unsuitable = rating && v->measured && !strcmp(rating, RATING_UNSUITABLE);
+    alone = run_alone_code(db, r, code, sizeof(code));
+    if (unsuitable && (code_is_crash(v->deciding) || !code_is_crash(code)))
+    {
+        rank = code_is_crash(v->deciding) ? RANK_CRASHED : RANK_REFUSED;
+        snprintf(why, size, "rated %s%s%s%s", rating, v->deciding ? " (" : "", v->deciding ? v->deciding : "",
+                 v->deciding ? ")" : "");
+    }
+    else if (code_is_crash(code) || (alone && rating))
+    {
+        rank = code_is_crash(code) ? RANK_CRASHED : RANK_REFUSED;
+        snprintf(why, size, "rated %s, refused by its run alone (%s)", rating ? rating : "nothing", code);
+    }
+    else if (rating && history_refuses(db, r, refused))
+    {
+        rank = RANK_CRASHED;
+        snprintf(why, size, "rated %s, refused by its history here", rating);
+    }
+    else
+    {
+        rank = RANK_UNREAD;
+        snprintf(why, size, "why its record in the qualification store refuses it could not be read");
+    }
+    OMXC_POST(rank >= RANK_REFUSED && rank <= RANK_CRASHED);
+    return rank;
+}
+
+/** The rank of a record's verdict: what refusal_rank says of one whose measured rating is unsuitable, whatever its pin
+ * says, because a run alone that went well does not take back a crash, and of one whose pin refuses; RANK_OWN_CHAIN for
+ * one that is isolated for real-time faults only, as the reader says it (pqdb_own_chain_of). PRE: db and r are not NULL, r
+ * a result of a walk of db; verdict is the word of its pin, or NULL; refused is not NULL; why holds size > 0 bytes.
+ * POST: a RANK_*, with why it refuses in why from RANK_REFUSED on; *refused is set when the reader refused a question. */
+static int rank_of(const pqdb *db, const pqdb_result *r, const char *verdict, int *refused, char *why, size_t size)
+{
+    int rank = RANK_IN_PROCESS, own, status;
+    pqdb_verdict v = { 0 };
+
+    OMXC_PRE(db != NULL && r != NULL && refused != NULL && why != NULL && size > 0);
     status = pqdb_verdict_of(db, r, QUALCOST_HOST_PROFILE, &v);
     *refused |= status != 0 && status != 1;
-    if (status == 0 && v.measured && v.rating && !strcmp(v.rating, RATING_UNSUITABLE))
-        rank = RANK_REFUSED;
+    if ((status == 0 && v.measured && v.rating && !strcmp(v.rating, RATING_UNSUITABLE)) ||
+        (verdict && !strcmp(verdict, PHD_PIN_VERDICT_REFUSED)))
+        rank = refusal_rank(db, r, status, &v, refused, why, size);
     else if (!verdict)
         rank = RANK_NONE;
-    else if (!strcmp(verdict, PHD_PIN_VERDICT_REFUSED))
-        rank = RANK_REFUSED;
     else if (!strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))
     {
         own = pqdb_own_chain_of(db, r, QUALCOST_HOST_PROFILE, *g_history_class ? g_history_class : NULL);
         *refused |= own != 0 && own != 1;
         rank = own == 1 ? RANK_OWN_CHAIN : RANK_ISOLATED;
     }
-    OMXC_POST(rank >= RANK_NONE && rank <= RANK_REFUSED && (rank != RANK_OWN_CHAIN || !strcmp(verdict, PHD_PIN_VERDICT_ISOLATED)));
+    OMXC_POST(rank >= RANK_NONE && rank <= RANK_CRASHED && (rank != RANK_OWN_CHAIN || !strcmp(verdict, PHD_PIN_VERDICT_ISOLATED)));
     return rank;
-}
-
-/** Why a record's pin is refused, in words: its rating and the code that decided it; a record not rated unsuitable is
- * refused by its run alone or by its history on this class of machine. PRE: db and r are not NULL, r a result of a walk of
- * db; out holds size > 0 bytes. POST: out is one non-empty line. */
-static void refusal_words(const pqdb *db, const pqdb_result *r, char *out, size_t size)
-{
-    pqdb_verdict v;
-
-    OMXC_PRE(db != NULL && r != NULL && out != NULL && size > 0);
-    if (pqdb_verdict_of(db, r, QUALCOST_HOST_PROFILE, &v) != 0 || !v.rating)
-        snprintf(out, size, "its record in the qualification store refuses it");
-    else if (strcmp(v.rating, RATING_UNSUITABLE))
-        snprintf(out, size, "rated %s, refused by its run alone or its history here", v.rating);
-    else
-        snprintf(out, size, "rated %s%s%s%s", v.rating, v.deciding ? " (" : "", v.deciding ? v.deciding : "", v.deciding ? ")" : "");
-    OMXC_POST(*out != '\0' || size == 1);
 }
 
 /** One result of the plugin, its record's pin taken into the walk's when its file list is the one asked for.
@@ -444,7 +534,7 @@ static int pin_of(const pqdb_result *r, void *ctx)
     struct pin_ctx *c = ctx;
     struct files_ctx f = { c, 0, 1 };
     pqdb_pin pin;
-    char key[200];
+    char key[200], why[sizeof(c->reason)] = "";
     int n, rank, status;
 
     OMXC_PRE(r != NULL && c != NULL && c->db != NULL);
@@ -469,20 +559,19 @@ static int pin_of(const pqdb_result *r, void *ctx)
         c->refused |= status != 1;
         return 0;
     }
-    rank = rank_of(c->db, r, pin.verdict, &c->refused);
+    rank = rank_of(c->db, r, pin.verdict, &c->refused, why, sizeof(why));
     if (!c->found || rank > c->rank)
     {
         c->rank = rank;
-        if (rank == RANK_REFUSED)
-            refusal_words(c->db, r, c->reason, sizeof(c->reason));
+        snprintf(c->reason, sizeof(c->reason), "%s", why);
         snprintf(c->layout, sizeof(c->layout), "%s:%s", r->layout_scheme, r->layout_sha256);
     }
-    if (rank != RANK_REFUSED && (!pin.pool || strcmp(pin.pool, PHD_PIN_POOL_CORES)))
+    if (rank < RANK_REFUSED && (!pin.pool || strcmp(pin.pool, PHD_PIN_POOL_CORES)))
         c->all_cores = 0;
-    if (rank != RANK_REFUSED)
+    if (rank < RANK_REFUSED)
         c->matched++;
     c->found = 1;
-    OMXC_POST(c->rank >= rank && c->rank <= RANK_REFUSED);
+    OMXC_POST(c->rank >= rank && c->rank <= RANK_CRASHED);
     return 0;
 }
 
@@ -503,7 +592,8 @@ static int pin_ask(pqdb *db, const char *format, const char *id, const char *bin
 {
     static const char *const words[] = { [RANK_NONE] = "", [RANK_IN_PROCESS] = PHD_PIN_VERDICT_IN_PROCESS,
                                          [RANK_OWN_CHAIN] = PHD_PIN_VERDICT_ISOLATED, [RANK_ISOLATED] = PHD_PIN_VERDICT_ISOLATED,
-                                         [RANK_REFUSED] = PHD_PIN_VERDICT_REFUSED };
+                                         [RANK_REFUSED] = PHD_PIN_VERDICT_REFUSED, [RANK_UNREAD] = PHD_PIN_VERDICT_REFUSED,
+                                         [RANK_CRASHED] = PHD_PIN_VERDICT_REFUSED };
     struct pin_ctx *c;
     char plain[PATH_MAX];
     pqdb_query q = PQDB_QUERY_ANY;
@@ -534,8 +624,8 @@ static int pin_ask(pqdb *db, const char *format, const char *id, const char *bin
         }
     }
     /* a quick check that ran and ended with no figures for these very files: a refusal (pins from the store, section 9
-     * point 7), whose layout no worker has read */
-    if (!c->found || c->rank != RANK_REFUSED)
+     * point 7), whose layout no worker has read. Asked over another refusal too: a crash is the cause to name */
+    if (!c->found || c->rank != RANK_CRASHED)
     {
         const char *paths[64], *digests[64], *reason = NULL;
         int k, got = 0;
@@ -559,14 +649,14 @@ static int pin_ask(pqdb *db, const char *format, const char *id, const char *bin
             }
             c->refused |= got != 0 && got != 1;
         }
-        if (got == 1)
+        if (got == 1 && (!c->found || c->rank < RANK_REFUSED || code_is_crash(reason)))
         {
             fprintf(stderr, "plugin-hostd: %s: the qualification store holds a check of its files that ended with no "
-                            "figures (%s): refused\n", id, reason);
+                            "figures (%s)%s\n", id, reason, code_is_crash(reason) ? ": the plugin crashed" : "");
             if (!c->found)
                 snprintf(c->layout, sizeof(c->layout), "%s", PHD_PIN_LAYOUT_UNKNOWN);
             snprintf(c->reason, sizeof(c->reason), "a check of its files ended with no figures (%s)", reason);
-            c->rank = RANK_REFUSED;
+            c->rank = code_is_crash(reason) ? RANK_CRASHED : RANK_REFUSED;
             c->found = 1;
         }
     }
@@ -574,13 +664,14 @@ static int pin_ask(pqdb *db, const char *format, const char *id, const char *bin
     if (found)
     {
         snprintf(out->verdict, sizeof(out->verdict), "%s", words[c->rank]);
-        snprintf(out->pool, sizeof(out->pool), "%s", c->rank != RANK_REFUSED && c->matched && c->all_cores ? PHD_PIN_POOL_CORES : "");
+        snprintf(out->pool, sizeof(out->pool), "%s", c->rank < RANK_REFUSED && c->matched && c->all_cores ? PHD_PIN_POOL_CORES : "");
         snprintf(out->layout, sizeof(out->layout), "%s", c->layout);
         snprintf(out->reason, sizeof(out->reason), "%s", c->reason);
         out->own_chain = c->rank == RANK_OWN_CHAIN;
+        out->crashed = c->rank >= RANK_UNREAD;
     }
     *refused = c->refused;
-    OMXC_POST(!found || c->rank != RANK_REFUSED || (!out->pool[0] && out->reason[0]));
+    OMXC_POST(!found || c->rank < RANK_REFUSED || (!out->pool[0] && out->reason[0]));
     free(c);
     return found;
 }

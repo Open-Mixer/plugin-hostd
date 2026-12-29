@@ -55,9 +55,8 @@ never dispatches, pins no core of its own choosing ([placement.md](placement.md)
 
 A rack is one chain unless cut by a safety reason (`refused`, `verdict-isolated`, `no-verdict`, `format-world` → `own`;
 a verdict that is isolated for real-time faults only cuts nothing, 2.2 rule 2b), by `format-mixed`, by the host's
-`chain_members` (plugin-hostd#398, `chain:<rack>.<k>`), or by the deadline on the serial sum (section 7(e): a chain over
-the period cannot be saved by a cut, so `auto` refuses it; built in #163, with the figure 7(e) gives, and no cost cuts
-anything any more). A **sibling**, a source by its descriptor or a member the
+`chain_members` (plugin-hostd#398, `chain:<rack>.<k>`), or by the deadline on the serial sum: the member
+that takes the rack past it runs `own`, told, never refused (section 7(e), #197), and the rest of the chain stays whole. A **sibling**, a source by its descriptor or a member the
 live graph shows taking no rack member's output, never joins the open chain: it gets a client of its own in the rack. An
 instrument heading its effects is the chain's first member, not a sibling: `[I F F]` is one chain, Zynthian's today. A
 **layer** (omx-clap#303) and a **parallel branch** are siblings. The words are the domain `plugin-hostd/grouping`
@@ -89,7 +88,9 @@ Hard, in order:
    a.
 3. **A named pool** → that pool's workers and cap only.
 4. **One format per worker.**
-5. **The per-worker deadline and the live RAM** (`MemAvailable` or the cgroup; no static budget, owner 2026-12-05).
+5. **The per-worker deadline and the live RAM** (`MemAvailable` or the cgroup; no static budget, owner 2026-12-05). The
+   deadline says which worker a client joins, never whether it loads: where no open worker admits it, a new one is
+   started.
 6. **The blast radius is derived per show from the crash history** (ruled 2026-12-08, 16:45), under a declared ceiling.
    A plugin with crash history on this host class and server (`crashes_solo + crashes_grouped + quarantines > 0` within
    `history_keep_days`) gets a worker of its own and no chain holding it is packed. Chains whose plugins have no crash
@@ -302,9 +303,9 @@ measured, then migrated in by (c); the spare dropped first under RAM pressure (a
 
 ### (e) Deadline admission and live RAM — the serial half BUILT (plugin-hostd#163), the rest `design` (plugin-hostd#81)
 
-Built, 2026-12-26 (#163): **cost cuts no chain.** A plan never says `cost-over`, `group-cost` or `group-full` for a
+Built, 2026-12-26 (#163): **cost cuts no chain** of a plan. A plan never says `cost-over`, `group-cost` or `group-full` for a
 cost; the only count limit of a segment is what its worker program holds in one chain (`chain_members` of its
-`--capabilities`, said as `group-full`). Cost decides one thing: whether the rack's serial chain, with the member in it,
+`--capabilities`, said as `group-full`). Cost answers one question: whether the rack's serial chain, with the member in it,
 fits the deadline. The serial chain is every member that takes the rack's signal: all its segments, and a member
 that runs own among them, since each waits for the one before it in the same period. **The deadline** is `PHD_DEADLINE_MAX_PERCENT` of the period, a declaration of plugin-hostd-protocol
 (60), never a setting. **The figure of a serial chain** is read at the rate and quantum of the running server (the
@@ -314,14 +315,24 @@ independent events do, by the square root of the sum of their squares. The sum o
 peak in every block and refuses chains that run clean (the 24 LV2 plugins of #163 at 48000/256: 0.43 of the period by
 that sum, 12.3 % measured); the medians plus one peak counts them never together. A member with no record counts the
 median of its chain's known medians and no peak (`cost-assumed`); a chain with no record at all has the figure 0 and
-is admitted. Under `auto` a member in series whose chain would pass the deadline is refused by name,
-`resp -547` (`reply.plugin-hostd.deadline-over`, the rack, the percent and the deadline), and nothing is started; a
-mode a person names is placed and told (`deadline-over` in the reasons). A sibling is never added to the chain's
-figure. The same figure, over every member of a worker, caps a packed worker (`worker_cost_max` of `planner_pack`).
+is admitted. **A predicted figure refuses nothing** (#197, the owner's ruling of 2026-12-28: every plugin another host runs, this one
+runs): the plugin loads, and the reply's reasons say `deadline-over:<percent>`, what the rack would take of the period
+with it, rounded up. Under `auto` the member that takes the run past the deadline, and one that is past it alone, runs in
+a worker of its own, where its cost is seen alone. That does not keep a late block there: members in series wait for
+each other, so one late member can make the whole graph late. The members after it join the chain as any other, since a
+client each would only add to the run. A mode a person names is placed as named, and told the same. What acts on a plugin
+is what was measured of it: a crash, a hang, the memory the host has left. A sibling is never added to the chain's
+figure. **A plugin that is being replaced is counted once**: a controller that reloads a scene adds the new plugins
+before it removes the old ones, so while no plugin is in the rack more than twice, and from the first one that is there
+again on every one is, the figure is that of the members before it. The order of the second set is not looked at. A chain
+that names plugins twice on purpose (A B A, or A B A B) is the same list; its figure lacks the second ones until another
+plugin follows them. A reload into a scene of other plugins counts both sets, and only the
+reasons show it. The same figure, over every member of a worker, caps a packed worker (`worker_cost_max` of `planner_pack`).
 `group_cost_max` and `group_max` are retired: unknown to the daemon, refused at once (`--check`, `tools/check-confs.sh`).
 Proof: `tests/planner_test.c` (the figure's three rules, a segment over the deadline is one segment and says so, the
-capacity cut, a figure of more members than one plan), `tests/daemon_test.py` (the refusal with the rack's percent and
-nothing started; every segment and a member that runs own counted, a member placed again counted once, a sibling never;
+capacity cut, a figure of more members than one plan), `tests/daemon_test.py` (the member over the
+deadline placed `own` and told the rack's percent, the ones after it in the chain; a scene of 4 racks of 6 loaded over
+itself with no `deadline-over`; every segment and a member that runs own counted, a member placed again counted once, a sibling never;
 a person's `chain` placed and told; two chains whose figures pass the deadline together never share a worker; the retired
 settings refused), `tests/jack_e2e.py` (the figures read at the running server's quantum), the sabotage rows of each.
 Open from the built half: the running chain's own measured block time, which the worker does not report yet (it writes
@@ -329,8 +340,8 @@ Open from the built half: the running chain's own measured block time, which the
 
 Still `design` (#81): the critical path including joins; a HEFT prediction on the live cores; live RAM admission
 (`MemAvailable` or the cgroup); retiring `group_rate`, `group_quantum`, `ram_budget_mb` and `pool_max`. Fix A (siblings
-to the pool) came before fix B (deadline admission), as ruled 2026-12-08. Proof: v1's makespan tests; a ninth 25 %
-instrument on P = 3 admitted iff D ≥ 75 %; the Pi refuses the add that would pass D before an xrun.
+to the pool) came before fix B (deadline admission), as ruled 2026-12-08. Proof: v1's makespan tests; a ninth 25 % instrument on P = 3 says `deadline-over`
+iff D < 75 %; on the Pi the add that would pass D says so before an xrun.
 
 ## 8. The console and Zynthian send racks — `design` (plugin-hostd#481), amended by the 12-08 and 12-09 rulings
 
@@ -355,8 +366,8 @@ snapshot replay. Zynthian's placement view (zynthian-ui#230) reads the same thre
 
 - Reason words (`plugin-hostd/grouping`, read by controllers, retyped by none): `sibling` (ruled), `measure-first`
   (section 4, `design`), `no-move:state` (section 5, `design`), `deadline-over` (built, 7(e): a member whose segment
-  passes the deadline with it; the add's reply carries the percent) with `reply.plugin-hostd.deadline-over` (built,
-  -547). `cost-over`, `group-cost` and the protocol's placement reason `cost-over` are said by no daemon from 0.28 on and
+  passes the deadline with it; the add's reply carries the percent). `reply.plugin-hostd.deadline-over` (-547) is said by
+  no daemon after 0.29.0 and stays declared for readers of older ones. `cost-over`, `group-cost` and the protocol's placement reason `cost-over` are said by no daemon from 0.28 on and
   stay declared for readers of older daemons; `group-full` now means the worker program's chain is full. There is no
   `after=` word (#473).
 - Declarations, in plugin-hostd-protocol, never settings (derive, don't configure): `PHD_WORKER_CHAINS_CEILING` (built,

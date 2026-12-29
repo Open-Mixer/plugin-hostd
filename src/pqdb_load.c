@@ -16,9 +16,11 @@
  * no plugin has a figure or a pin from the store, and an add with no verdict is qualified as it is added. The other
  * functions are only reached with a handle an open gave, so with no library they answer as for an empty store.
  *
- * Two functions are optional by themselves. pqdb_own_chain_of, which a reader older than it does not have: the daemon then
+ * Three functions are optional by themselves. pqdb_own_chain_of, which a reader older than it does not have: the daemon then
  * hears 0 for every record, so an isolated plugin runs alone. pqdb_verdict_of, which says a record is rated unsuitable and
- * why: the daemon then hears 1, no verdict, goes by the pin's word alone and says a refusal without its code. No reader is refused for want of them.
+ * why: the daemon then hears 1, no verdict, and refuses a plugin whose pin refuses it, for the cause may be a crash.
+ * pqdb_record_json, which holds the code of the run alone: the daemon then hears 1 and takes that code for unread. No
+ * reader is refused for want of them.
  *
  * Pre: none (any thread; the load is done once, under pthread_once). Post: either every function but the optional ones
  * resolves from PQDB_SONAME, or none does and the opens say why by name.
@@ -74,6 +76,7 @@ static struct
     int (*changed)(const pqdb *);
     int (*own_chain_of)(const pqdb *, const pqdb_result *, const char *, const char *);     /* NULL: the reader has none */
     int (*verdict_of)(const pqdb *, const pqdb_result *, const char *, pqdb_verdict *);         /* the same */
+    int (*record_json)(const pqdb *, const pqdb_result *, char **, pqdb_error *);               /* the same */
 } R;
 static pthread_once_t g_once = PTHREAD_ONCE_INIT;
 static char g_why[200];
@@ -126,6 +129,8 @@ static void load(void)
     memcpy(&R.own_chain_of, &f, sizeof(f));
     f = dlsym(h, "pqdb_verdict_of");
     memcpy(&R.verdict_of, &f, sizeof(f));
+    f = dlsym(h, "pqdb_record_json");
+    memcpy(&R.record_json, &f, sizeof(f));
     R.handle = h;
     OMXC_POST(R.handle != NULL);
 }
@@ -223,6 +228,17 @@ int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *host, pqdb
     OMXC_PRE(db != NULL && r != NULL && host != NULL && out != NULL);
     st = loaded() && R.verdict_of ? R.verdict_of(db, r, host, out) : 1;
     OMXC_POST(st != 0 || R.verdict_of != NULL);
+    return st;
+}
+
+int pqdb_record_json(const pqdb *db, const pqdb_result *r, char **json, pqdb_error *err)
+{
+    int st;
+
+    OMXC_PRE(db != NULL && r != NULL && json != NULL && err != NULL);
+    *json = NULL;
+    st = loaded() && R.record_json ? R.record_json(db, r, json, err) : 1;
+    OMXC_POST(st != 0 || R.record_json != NULL);
     return st;
 }
 

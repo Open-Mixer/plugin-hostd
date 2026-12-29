@@ -46,7 +46,7 @@ qualification has checked the plugin for crashes and real-time safety, a verdict
 are checked, only a plugin whose pin says `verdict=in-process` may share a worker. `verdict=isolated` keeps it alone,
 and so does a pin with no verdict yet; a plugin the qualification store isolates for real-time faults only (it asked for
 memory, waited or locked while it played, and never crashed) shares the worker of its own chain and no other.
-`verdict=refused` is not loaded at all.
+`verdict=refused` runs alone too; under `strict`, for a crash, or when a person wrote the pin, it is not loaded at all.
 
 The four hosts
 --------------

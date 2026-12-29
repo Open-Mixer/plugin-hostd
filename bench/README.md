@@ -250,9 +250,26 @@ row and one line in `$OUT/summary.txt`. Wake-ups and Pss repeat within a few per
 moves with the clock a governor picks, and on a hybrid CPU (omx's Pentium Gold 8505) the per-thread instruction count of
 a thread that moves between core types is not reliable, so compare it only where it repeats.
 
+Loading a scene
+---------------
+
+`bench/scene-load.sh --out DIR` times what a player waits for: loading a scene of plugins, loading its next snapshot over
+the running one, and switching a ZS3 (plugin-hostd#198). The scenes of `bench/scenes.json` go from one plugin to 24 in four
+chains. plugin-hostd, mod-host and, where it is installed, jalv run the same scene on a private JACK server each, driven
+with the calls Zynthian makes: the add, the ports and their values, the preset, the values of the snapshot, the
+connections. A ZS3 sends its presets and then its values without waiting between two lines, to every host alike. The hosts
+take turns at running first, and a cell is the median of `--repeats` runs.
+
+The table goes to `DIR/scene-load.txt` and every run with the time of each step to `DIR/scene-load.json`. Under the table
+stand the cells where plugin-hostd is not the best; `--gate` makes them a failure. "MB" is the proportional memory of the
+host's processes without JACK's own segments, whose size no host decides; "MB with the server's" counts them. `--isolated`
+gives every plugin a process of its own, `--cold` starts from an empty state directory, and `--base PROGRAM` puts a second
+build of plugin-hostd in the table.
+
 Tests
 -----
 
+`python3 -I bench/tests/test_scene_load.py` checks the figures of the scene table on texts, with no server and no host.
 `python3 -I bench/tests/test_bench.py` needs no JACK server and no host: the schema and validator rules, the xrun probe
 against a stand-in `libjack`, the stress processes (pinned, resident) on the machine it runs on, the median and spread,
 the plan and pool steps against a stand-in daemon on a socket, the pin verdicts, and the tables. `bench/tests/sabotage.sh`

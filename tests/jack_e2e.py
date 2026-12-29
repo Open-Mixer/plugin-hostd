@@ -776,7 +776,8 @@ def the_figures_are_read_at_the_quantum_of_the_running_server():
         check(r.startswith("resp 2 chain ") and "measured-cost:0.005" in r, "cheap at 256, dear at 128: %s" % r)
         d.expect("remove 2", "resp 0")
         costs(100, 13000)
-        d.expect("add %s 3 to 5" % STRESS, resp("DEADLINE_OVER") + " 5 63 60")
+        r = d.send("add %s 3 to 5" % STRESS)
+        check(r.startswith("resp 3 own ") and "deadline-over:63" in r, "dear at 256: %s" % r)
     finally:
         d.close()
         if not jackd:

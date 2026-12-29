@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.29.0
+Version: 0.30.0
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -207,7 +207,7 @@ sed -i 's,LDFLAGS += -s,LDFLAGS +=,g' Makefile
 # the verb table is checked against mod-host's README, which a build does not have
 %check
 %if %{with check}
-make test-daemon test-jalv-front check-generated check-rendered RENDERED_COMPARE=recorded
+make test-daemon test-jalv-front check-generated check-rendered check-store-tests-as-packaged RENDERED_COMPARE=recorded
 %endif
 
 # enabled by their presets, and started by their sound server from its next start on. An upgrade leaves the running daemon
@@ -294,6 +294,18 @@ systemctl --global preset %{name}.service >/dev/null 2>&1 || :
 %{omx_contract_dir}/plugin-hostd/
 
 %changelog
+* Tue Dec 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.30.0-1
+- Plugins load in less time. Adds that wait share one open store and one
+  source of each plugin, the digests of a pinned bundle are kept, and what
+  the first add needs is read while no one waits.
+- Presets sent together, a snapshot or a ZS3, go to the worker together and
+  make one checkpoint.
+- A predicted cost never refuses a plugin. A plugin whose run alone crashed
+  is refused, and a reload counts it once.
+- An add held for its check says on stderr when no worker runs it.
+- The store tests run as the package builds them, with any version of
+  plugin-qualification-db.
+
 * Mon Dec 28 2026 Pau Aliagas <linuxnow@gmail.com> - 0.29.0-1
 - The packages bring systemd units. The daemon starts with the sound server,
   in the session beside PipeWire and in the machine beside its JACK service,

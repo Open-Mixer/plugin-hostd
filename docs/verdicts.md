@@ -34,21 +34,23 @@ What each verdict does
 | `in-process` | the plugin may share a worker with others | `add` answers `resp 0`; the plugin plays |
 | `isolated` | the plugin runs alone, in a worker of its own | `add` answers `resp 0`; `worker_list` shows a worker for it alone |
 | `isolated`, for real-time faults only | the plugin runs in the worker of its own chain, which no other chain joins; after a crash, alone | `add` answers `resp 0`; `worker_list` shows it with the plugins of its chain |
-| `refused` | no worker loads it | `add` answers `resp -516 <reason>`; the insert passes audio through untouched |
-| nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends |
+| `refused`, because the plugin crashed | nothing is loaded, until you accept the plugin | `resp -516 <reason>` |
+| `refused`, for its cost, time, memory or anything else | the plugin runs alone, in a worker of its own, and the log says what its check found | `add` answers `resp 0`; the plugin plays. Under `pin_mode strict`: `resp -516 <reason>`, and nothing is loaded |
+| nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends, so an instrument is silent and has no ports; the log and `instance_info` (`no-verdict`) say so |
 
 A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
 `qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
 on the cores the audio does not use, at idle priority, and writes the result into the store. The package
 `plugin-qualification` starts the runner as a user service, `plugin-qualify-spool.service`. For a daemon that runs as
 root, enable `plugin-qualify-spool-system.service`. The insert goes live, in the worker its verdict places it in, as
-soon as the check has ended, or stays bypassed if the check refused it. Your `pin_accept` makes it live without a check.
+soon as the check has ended; a plugin the check refused goes live too, alone, unless it crashed the check: then the insert
+stays bypassed. Your `pin_accept` makes it live, with or without a check.
 
 When the check crashed, ran out of memory or timed out
 -------------------------------------------------------
 
 A quick check can end with no figures at all: the plugin crashed the probe, the probe reached its memory limit, or it
-ran past its time budget. That plugin is refused, not left waiting. The store records the files that were checked and
+ran past its time budget. The check is then answered, not left waiting. The store records the files that were checked and
 the reason, one of:
 
 | reason | what happened |
@@ -57,7 +59,14 @@ the reason, one of:
 | `probe.memory-limit` | the probe reached its memory limit |
 | `probe.timeout` | the check ran past its budget |
 
-The `add` of those files answers `-516`, as for any refused plugin, and the answer names the reason:
+A plugin that crashed is refused. One that reached a limit runs all the same, alone in a worker of its own, and the
+daemon's log names the reason:
+
+```
+plugin-hostd: <uri>: its pin carries verdict=refused: a check of its files ended with no figures (probe.timeout); it runs all the same, alone in a worker of its own
+```
+
+The `add` of a plugin that crashed, and under `pin_mode strict` of any of the three, answers `-516` and names it:
 
 ```
 resp -516 its pin carries verdict=refused: a check of its files ended with no figures (probe.crashed)
@@ -69,7 +78,28 @@ A plugin whose check ended with figures and failed names the code that decided i
 resp -516 its pin carries verdict=refused: rated unsuitable (hosting.stability.crashed)
 ```
 
-The refusal covers those exact files, and no other bytes of the plugin. A later run of plugin-qualify that takes real
+These codes say that the plugin crashed: one whose last word is `crashed` (`probe.crashed`,
+`hosting.stability.crashed-live-on-this-rig`), the signal that killed its host (`omx-clap-host.signal-SIGABRT`), and a
+host that died with no signal seen (`omx-clap-host.died`, `omx-clap-host.died-on-add`). Three crashes alone in a worker
+on this class of machine count as one too. A plugin may be rated well by its probe and still be refused by the run of it
+alone in a worker; the code of that run then decides:
+
+| the run alone says | the plugin |
+|---|---|
+| `isolated.crashed` | is refused, as any that crashed |
+| `isolated.silent-output`, `isolated.non-finite-output`, `isolated.not-added` | runs, alone in a worker of its own |
+
+```
+resp -516 its pin carries verdict=refused: rated suitable, refused by its run alone (isolated.crashed)
+```
+
+A refusal whose cause cannot be read is refused as a crash is, since it may be one:
+
+```
+resp -516 its pin carries verdict=refused: why its record in the qualification store refuses it could not be read
+```
+
+The verdict covers those exact files, and no other bytes of the plugin. A later run of plugin-qualify that takes real
 figures for the plugin replaces it.
 
 To see what was refused on this machine, and why:
@@ -119,16 +149,18 @@ It ran at 192000 Hz, was deactivated and activated again at 44100 Hz, and died o
 there. Run the reproducer in an empty directory: `repro.probe.json` says `probe.crashed` at the same step and rates, and
 `repro.stderr.log` holds the backtrace. lsp-plugins 1.2.37 fixes it and passes.
 
-Running a refused plugin anyway: `pin_accept`
----------------------------------------------
+Accepting a refused plugin: `pin_accept`
+----------------------------------------
 
-A refusal is our advice, not a wall. You decide. Under the default `pin_mode first-use`:
+A verdict is our advice, not a wall. Under the default `pin_mode first-use` a plugin that crashed its check, or that a file
+of `pins.d` or your own `pin_set` refuses, answers `-516` until you say otherwise; any other the store refuses runs
+without a word from you:
 
 ```
 pin_accept <uri>     # resp 0
 ```
 
-loads the plugin anyway, alone in a worker of its own, so that if it crashes it takes only itself down; the daemon
+lets the plugin load, alone in a worker of its own, so that if it crashes it takes only itself down; the daemon
 starts that worker again if it dies. The log says so:
 
 ```

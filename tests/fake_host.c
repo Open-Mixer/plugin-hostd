@@ -48,6 +48,8 @@
  *                               OMX_REPLY_HOST_STATE_SAVE_FAILED_RESP, the others saved, as omx-clap-host answers for a
  *                               plugin that would not give its state
  *   param_set <n> crashnow <v>  v other than 0 aborts before the reply, with the command on the wire
+ *   param_set <n> needs_next <v>  answers -902 unless another line reaches it within 2 s, as only a daemon that does not
+ *                               wait for this answer sends
  *   param_set <n> hang <v>      v other than 0 never answers
  *   param_set <n> wedge <v>     v other than 0 never answers and ignores SIGTERM, as a worker stuck in a plugin does
  *   connect <a> <b>             with FAKE_CONNECT_AFTER_MS set, answers -205 until that long after the worker started,
@@ -162,6 +164,7 @@
 #include <errno.h>
 #include <dirent.h>
 #include <getopt.h>
+#include <poll.h>
 #include <fcntl.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -964,6 +967,17 @@ static void receive(msg_t *msg)
         }
         if (!strcmp(tok[2], "crashnow") && atof(tok[3]) != 0.0)
             crash();
+        if (!strcmp(tok[2], "needs_next"))
+        {
+            struct pollfd wire = { fd, POLLIN, 0 };
+
+            /* a line that came with this one stands behind its NUL (socket_run ends what it read with another) */
+            if (!msg->data[msg->data_size + 1] && poll(&wire, 1, 2000) != 1)
+            {
+                answer(fd, "resp -902");
+                return;
+            }
+        }
         set_param(&g_inst[n], tok[2], tok[3]);
         say_file();
         if (!strcmp(tok[2], "pages_changed") && atof(tok[3]) != 0.0)

@@ -180,6 +180,22 @@ int pins_own_chain(const char *uri);
  */
 int pins_accepted(const char *uri);
 /**
+ * @brief Whether the verdict of the uri's pin refuses its add.
+ *
+ * A pin of verdict=refused that a person wrote does until the plugin is accepted (pins_accepted), and so does one of the
+ * qualification store whose cause is a crash. Any other of the store does under strict; under first-use it is a warning:
+ * the plugin runs alone.
+ *
+ * @param uri the plugin's uri, not NULL
+ * @return nonzero when it does, else 0
+ * @note Not thread-safe: call on the daemon's main thread.
+ */
+int pins_refuses(const char *uri);
+/** @brief Says on stderr that a plugin the qualification store refuses is loaded all the same, and why it was refused.
+ * @param uri the plugin's uri, not NULL, which pins_check admitted
+ * @post nothing is changed; a plugin whose pin carries no refusal, or that the user accepted, writes no line */
+void pins_warn(const char *uri);
+/**
  * @brief The n-th file the pin of the uri holds, relative to its bundle, and its SHA-256.
  *
  * @param uri the plugin's uri
@@ -278,7 +294,8 @@ int pins_set_layout(const char *uri, const char *layout);
  * @param[out] layout the layout pin "\<scheme\>:\<sha256\>" (the table's, valid until the next pin verb), or NULL while
  *             the pin's layout is unknown.
  * @return SUCCESS; OMX_REPLY_HOST_PIN_ABSENT_RESP; OMX_REPLY_PLUGIN_HOSTD_PIN_BINARY_MISMATCH_RESP;
- *         OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP for the pinned files under a verdict of refused.
+ *         OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP for the pinned files under a verdict that refuses them
+ *         (pins_refuses).
  * PRE: format, uri and layout are not NULL.
  * POST: SUCCESS and every file the uri's pin holds was hashed and is the pinned one, with *layout set; else a refusal, and
  *       *layout is as it was.
@@ -299,24 +316,26 @@ int pins_check(const format_t *format, const char *uri, const char *search, cons
  */
 int pins_loaded(const char *uri, pid_t worker, const char *binary);
 
-/** @brief from here to pins_release a file is hashed once (pins_fd_digest): the span in which one add is answered
+/** @brief from here to pins_release every file is hashed once (pins_fd_digest), one that changed a moment ago too: the
+ * span in which one add is answered
  *
  * PRE: no hold is on.
  * POST: a digest taken from here on is kept, beside the device, inode, size and change time of its file.
  */
 void pins_hold(void);
 
-/** @brief ends a pins_hold; the digests are not kept from one add to the next
+/** @brief ends a pins_hold; the digests of files that changed a moment before they were hashed are not kept
  *
  * PRE: a hold is on.
- * POST: none is, and no digest is kept.
+ * POST: none is, and every digest kept is of a file that had stood unchanged.
  */
 void pins_release(void);
 
-/** @brief the digest of a file (plugin-db's phd_pin_fd_digest), taken once while a pins_hold is on
+/** @brief the digest of a file (plugin-db's phd_pin_fd_digest), taken once while the file does not change
  *
- * One kept in the hold is given back only while the descriptor's file is the one it was taken of, unchanged: its device,
- * inode, size and change time, the rule pins_loaded holds a worker's file to. With no hold it is taken every time.
+ * One kept is given back only while the descriptor's file is the one it was taken of, unchanged: its device,
+ * inode, size and change time, the rule pins_loaded holds a worker's file to. With no hold, a file that
+ * changed less than three seconds ago is hashed every time: it can change again and show the same change time.
  *
  * @param fd the file, open for reading.
  * @param st its fstat.

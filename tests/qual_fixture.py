@@ -112,6 +112,23 @@ def build(out, cells, user_version=None, bad_word=False):
     return None
 
 
+def _writes(fact):
+    """Whether build_pins writes a fact that came to it later: the double's JSON does, a writer of a real store when its
+    module says so with <fact> = True"""
+    w = _writer()
+    return w is None or bool(getattr(w, fact, False))
+
+
+def writes_step_codes():
+    """Whether build_pins writes the code of a step (STEP_CODES)"""
+    return _writes("STEP_CODES")
+
+
+def writes_deciding():
+    """Whether build_pins writes the code that decided a verdict (DECIDING): the first of its reasons rated as it is"""
+    return _writes("DECIDING")
+
+
 def own_chain_verdict():
     """The keys of a build_pins record whose verdict is isolated for real-time faults only: a real store holds the code of
     the fault the check saw, the double's fixture the answer"""
@@ -122,7 +139,8 @@ def own_chain_verdict():
 def build_pins(out, records, user_version=None, no_figures=()):
     """Write a fixture of records that give pins (docs/pins-from-the-store.md): each record a dict of format, uri (the
     CLAP id or the LV2 URI), files [(path, sha256)] (the first is the binary), layout (scheme, sha256), rating (the
-    omx-clap-host verdict's), and optionally measured (1), reasons [(rating, code)], steps [(step, result)], history
+    omx-clap-host verdict's), and optionally measured (1), reasons [(rating, code)], steps [(step, result)], step_codes
+    {step: code} (a writer that writes them says so, writes_step_codes), history
     [(history class, [(host, measured, adjusted)])], the blocks of a plugin that crashed (a writer of a real store says so
     in their summary), unpinnable, host_class (x86-64). One cell, 48000/256. own_chain (0) is
     what the double answers of a conditional verdict, which it cannot judge from the codes in reasons: 1 for real-time
@@ -140,7 +158,7 @@ def build_pins(out, records, user_version=None, no_figures=()):
             "verdicts": {"omx-clap-host": {"rating": r["rating"], "measured": r.get("measured", 1),
                                            "reasons": [list(x) for x in r.get("reasons", ())],
                                            "own_chain": 1 if r.get("own_chain") else 0}},
-            "steps": dict(r.get("steps", ())),
+            "steps": dict(r.get("steps", ())), "step_codes": dict(r.get("step_codes", {})),
             "history": [[klass, [[host, adjusted] for host, _measured, adjusted in verdicts]]
                         for klass, verdicts in r.get("history", ())]})
         doc["results"].append({

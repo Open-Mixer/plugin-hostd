@@ -1,0 +1,33 @@
+{
+  "_about": "The scenes of bench/scene-load.sh: each a list of chains, each chain a list of plugins in order. A plugin is {uri, preset?, next?}: `preset` is loaded with the scene, `next` by the switch of a ZS3. The control values come from the plugins' own ranges.",
+  "one": {"about": "one plugin, the first of a snapshot: the fixed cost of an add",
+    "chains": [[{"uri": "http://calf.sourceforge.net/plugins/Reverb", "next": "http://calf.sourceforge.net/factory_presets#reverb_DiscoVerb"}]]},
+  "band11": {"about": "eleven of many makers: five instruments with their effects",
+    "chains": [
+      [{"uri": "http://drobilla.net/plugins/mda/EPiano", "preset": "http://drobilla.net/plugins/mda/presets#EPiano-default", "next": "http://drobilla.net/plugins/mda/presets#EPiano-bright"},
+       {"uri": "http://calf.sourceforge.net/plugins/Reverb", "preset": "http://calf.sourceforge.net/factory_presets#reverb_LargeEmptyHall", "next": "http://calf.sourceforge.net/factory_presets#reverb_DiscoVerb"}],
+      [{"uri": "http://www.openavproductions.com/fabla"}, {"uri": "urn:zamaudio:ZamDelay", "preset": "urn:zamaudio:ZamDelay#preset001"}, {"uri": "http://gareus.org/oss/lv2/fil4#stereo"}],
+      [{"uri": "http://code.google.com/p/amsynth/amsynth"}, {"uri": "http://guitarix.sourceforge.net/plugins/gx_zita_rev1_stereo#_zita_rev1_stereo"}],
+      [{"uri": "http://drobilla.net/plugins/mda/JX10", "preset": "http://drobilla.net/plugins/mda/presets#JX10-echo-pad", "next": "http://drobilla.net/plugins/mda/presets#JX10-5th-sweep-pad"}, {"uri": "http://drobilla.net/plugins/mda/Leslie", "next": "http://drobilla.net/plugins/mda/presets#Leslie-slow"}],
+      [{"uri": "http://www.openavproductions.com/sorcer"}, {"uri": "http://lsp-plug.in/plugins/lv2/limiter_stereo"}]]},
+  "band15": {"about": "fifteen of many makers: seven instruments with their effects",
+    "chains": [
+      [{"uri": "http://drobilla.net/plugins/mda/Piano", "preset": "http://drobilla.net/plugins/mda/presets#Piano-mda-piano", "next": "http://drobilla.net/plugins/mda/presets#Piano-plain-piano"},
+       {"uri": "http://calf.sourceforge.net/plugins/Reverb", "preset": "http://calf.sourceforge.net/factory_presets#reverb_LargeEmptyHall", "next": "http://calf.sourceforge.net/factory_presets#reverb_DiscoVerb"}],
+      [{"uri": "http://drobilla.net/plugins/mda/SubSynth"}, {"uri": "urn:zamaudio:ZamDelay"}],
+      [{"uri": "http://code.google.com/p/amsynth/amsynth"}, {"uri": "http://calf.sourceforge.net/plugins/MultiChorus"}, {"uri": "http://gareus.org/oss/lv2/fil4#stereo"}],
+      [{"uri": "http://drobilla.net/plugins/mda/DX10", "preset": "http://drobilla.net/plugins/mda/presets#DX10-bright-e-piano", "next": "http://drobilla.net/plugins/mda/presets#DX10-jazz-e-piano"}, {"uri": "http://calf.sourceforge.net/plugins/VintageDelay"}],
+      [{"uri": "http://www.openavproductions.com/sorcer"}, {"uri": "http://guitarix.sourceforge.net/plugins/gx_zita_rev1_stereo#_zita_rev1_stereo"}],
+      [{"uri": "http://www.openavproductions.com/fabla"}, {"uri": "http://lsp-plug.in/plugins/lv2/para_equalizer_x16_stereo"}],
+      [{"uri": "http://calf.sourceforge.net/plugins/Monosynth", "preset": "http://calf.sourceforge.net/factory_presets#monosynth_SynthBrass", "next": "http://calf.sourceforge.net/factory_presets#monosynth_OctavedSquare"}, {"uri": "http://lsp-plug.in/plugins/lv2/limiter_stereo"}]]},
+  "calf24": {"about": "24 Calf effects in four chains of six", "repeat": 4,
+    "chains": [
+      [{"uri": "http://calf.sourceforge.net/plugins/Equalizer5Band"}, {"uri": "http://calf.sourceforge.net/plugins/Compressor"}, {"uri": "http://calf.sourceforge.net/plugins/Flanger", "next": "http://calf.sourceforge.net/factory_presets#flanger_Waterlike"},
+       {"uri": "http://calf.sourceforge.net/plugins/Phaser"}, {"uri": "http://calf.sourceforge.net/plugins/VintageDelay"}, {"uri": "http://calf.sourceforge.net/plugins/Reverb", "next": "http://calf.sourceforge.net/factory_presets#reverb_DiscoVerb"}]]},
+  "mixed24": {"about": "24 effects of six makers in four chains of six", "repeat": 2,
+    "chains": [
+      [{"uri": "http://calf.sourceforge.net/plugins/Compressor"}, {"uri": "urn:zamaudio:ZamEQ2", "next": "urn:zamaudio:ZamEQ2#preset002"}, {"uri": "http://drobilla.net/plugins/mda/Overdrive"},
+       {"uri": "http://guitarix.sourceforge.net/plugins/gx_echo_stereo#_echo_stereo"}, {"uri": "http://plugin.org.uk/swh-plugins/triplePara"}, {"uri": "http://gareus.org/oss/lv2/fil4#stereo"}],
+      [{"uri": "http://lsp-plug.in/plugins/lv2/para_equalizer_x16_stereo"}, {"uri": "http://drobilla.net/plugins/mda/ThruZero", "next": "http://drobilla.net/plugins/mda/presets#ThruZero-phase-canceller"}, {"uri": "urn:zamaudio:ZamVerb", "preset": "urn:zamaudio:ZamVerb#preset001"},
+       {"uri": "http://calf.sourceforge.net/plugins/Saturator"}, {"uri": "http://gareus.org/oss/lv2/darc#stereo"}, {"uri": "http://lsp-plug.in/plugins/lv2/limiter_stereo"}]]}
+}
