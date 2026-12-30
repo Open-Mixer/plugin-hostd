@@ -16,7 +16,8 @@ its scheduling policy and its I/O priority class, and the stand-in omx-panel put
   the three generators with that plugin's --only, each once, at the lowest priority, for that plugin only; none for a
   known key, none with add ... no-ask, none when plugin-qualify-sync is absent; description_changed <uri> when it ends;
 - one ask runs at a time and the others wait in the order of their adds; one that waits is dropped with its plugin; a
-  program that dies, or takes too long or too much memory, ends its ask with the reason in the log, and its children;
+  program that dies, or takes too long or too much memory, ends with its children and the reason in the log, and the next
+  one runs; with the check's end, however it came, the held insert waits no longer, unless the plugin crashed it (#212);
 - the measurement that ask leads to runs below the audio threads, in no real-time class, whatever the daemon's user may
   do: plugin-hostd-probe takes a priority only from a caller that says the machine is quiet (#162);
 - the setting ask_unknown (plugin-hostd#246, declared by plugin-hostd-protocol#157): auto, the default, asks when
@@ -27,6 +28,7 @@ import glob, json, os, resource, shutil, stat, subprocess, sys, tempfile, time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
+import qual_fixture
 from desc_store_fixture import Store, have_command
 from harness import Daemon, Skip, check, resp, run_tests, wait_for
 from scan_fixture import sha, write
@@ -737,8 +739,9 @@ def an_ask_that_waits_is_dropped_with_its_plugin_and_a_later_add_asks_again():
 
 
 @test
-def a_program_of_the_ask_that_dies_or_takes_too_long_or_too_much_memory_ends_its_ask_and_the_next_one_runs():
-    """its children end with it, the log names the reason, and the plugin plays on with its declared pages"""
+def a_program_of_the_ask_that_dies_or_takes_too_long_or_too_much_memory_ends_and_the_next_one_runs():
+    """its children end with it, the log names the reason, the plugin plays on with its declared pages, and its ask goes on
+    with the programs that are left"""
     for extra, limits, reason in (
             (DYING, {}, "plugin-qualify-sync was killed by signal 11"),
             # the ask runs at the lowest priority: on a busy host its child needs seconds to say its pid
@@ -754,14 +757,216 @@ def a_program_of_the_ask_that_dies_or_takes_too_long_or_too_much_memory_ends_its
                 d.expect("add %s 0" % bad, "resp 0")
                 wait_for(lambda: qualified(w) == [bad], "the first ask runs")
                 d.expect("add %s 1" % good, "resp 1")
-                wait_for(lambda: "%s: the ask ended: %s" % (bad, reason) in d.log(), "the log names the reason: %s" % reason, 40)
+                wait_for(lambda: "%s: a program of the ask failed: %s" % (bad, reason) in d.log(), "the log names the reason: %s" % reason, 40)
                 with open(left) as f:
                     pid = int(f.read())
                 wait_for(lambda: gone(pid), "%s: no process of it is left" % reason)
-                d.expect("description_get %s" % bad, resp("DESCRIPTOR_ABSENT"))
                 check(d.holder(0)[1]["state"] == "up" and pages(d, 0) == DECLARED_PAGES, "the plugin plays on: %s" % d.workers())
-                wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 1, "the next plugin's ask runs to its end", 20)
+                wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 2, "its own ask and the next plugin's run to their ends", 20)
                 check(qualified(w) == [bad, good], "the ask that ended is not run again: %s" % qualified(w))
+            finally:
+                d.close()
+        finally:
+            w.close()
+
+
+# plugin-qualify-sync as the held insert meets it: the store it leaves (RECORDED, put beside by the test), and its exit
+RECORDS = """
+[ -n "$RECORDED" ] && cp "$RECORDED" "$RECORDED.part" && mv "$RECORDED.part" "$PLUGIN_HOSTD_TEST_QUALIFICATION_STORE"
+exit %d
+"""
+FAILS = """
+[ "$1" = describe ] && exit 1
+"""
+
+
+def held_daemon(w, env=None):
+    """The daemon under first-use over a qualification store that holds nothing: a plugin's first add is held.
+
+    PRE: w is a World.
+    POST: none: a daemon that answers; the caller closes it."""
+    assert isinstance(w, World)
+    store = os.path.join(w.dir, "qualification.sqlite")
+    if not os.path.exists(store):
+        qual_fixture.build_pins(store, [])
+    return w.daemon(conf={"require_pins": 1, "pin_mode": "first-use", "pin_store": os.path.join(w.dir, "pins.learned")},
+                    env=dict({"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}, **(env or {})))
+
+
+def recorded(w, **kw):
+    """The path of a store as a check leaves it, not yet where the daemon reads it.
+
+    PRE: kw is crashed=True for a check the plugin crashed; else the record is a suitable one, isolated by its run alone, or
+    with shares=True one that may share a worker.
+    POST: a file."""
+    path = os.path.join(w.dir, "recorded.sqlite")
+    files = [(os.path.basename(w.clap), sha(w.clap))]
+    scheme, _, layout = subprocess.check_output([FAKE, "-L"], text=True).strip().partition(":")
+    if kw.get("crashed"):
+        qual_fixture.build_pins(path, [], no_figures=[("clap", CLAP_ID, "omx-clap-host", "probe.crashed", files)])
+    else:
+        qual_fixture.build_pins(path, [{"format": "clap", "uri": CLAP_ID, "files": files, "layout": (scheme, layout), "rating": "suitable",
+                                        "steps": [] if kw.get("shares") else [("isolated", "isolated")]}])
+    assert os.path.exists(path)
+    return path
+
+
+def held(d, inst, state="no-verdict"):
+    return d.send("instance_info %d" % inst) == harness.held_info(state)
+
+
+# the children read each page and copy none: m[:] would be 150 MB more in each of them, for a moment
+SHARING = """
+[ "$1" = describe ] && exec "%s" -c 'import mmap, os, time
+m = mmap.mmap(-1, 150 << 20)
+m.write(bytes(150 << 20))
+for _ in range(3):
+    if os.fork() == 0:
+        sum(m[k] for k in range(0, len(m), 4096))
+        time.sleep(3)
+        os._exit(0)
+time.sleep(3)
+open(os.environ["ASK_LEFT"], "w").close()'
+""" % sys.executable
+
+
+@test
+def pages_that_the_programs_of_an_ask_share_count_once_against_its_memory():
+    """four processes over the same 150 MB hold some 180 MB, not 600"""
+    w = World()
+    try:
+        left = os.path.join(w.dir, "left")
+        w.exe(os.path.join("bin", "omx-panel"), STANDIN % {"name": "omx-panel", "extra": SHARING})
+        d = w.daemon(env={"PLUGIN_HOSTD_TEST_ASK_KB": str(450 << 10), "ASK_LEFT": left})
+        try:
+            d.expect("add %s 0" % w.lv2_uri, "resp 0")
+            wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 1, "the ask runs to its end", 30)
+            check(os.path.exists(left) and "was stopped" not in d.log(), "it was not stopped: %s" % d.log()[-600:])
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def a_check_that_ends_with_no_verdict_for_any_reason_makes_the_held_insert_live_alone():
+    """Dexed was silent on a 4 GB box for ever: its ask had ended, and no check was to come. Added again it waits for
+    nothing; a program that never answers is stopped at its limit"""
+    for extra, limits in ((RECORDS % 2, {}), (RECORDS % 0, {}), (DYING % "", {}),
+                          (STUCK % "", {"PLUGIN_HOSTD_TEST_ASK_MS": "4000"})):
+        w = World()
+        try:
+            hold = os.path.join(w.dir, "go")
+            w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": extra})
+            d = held_daemon(w, dict(limits, ASK_HOLD=hold, ASK_LEFT=os.path.join(w.dir, "left")))
+            try:
+                d.expect("add %s 0" % w.clap_uri, "resp 0")
+                wait_for(lambda: runs(w, "plugin-qualify-sync"), "the check runs")
+                check(d.workers() == {} and held(d, 0), "held while its check runs: %s" % d.workers())
+                write(hold, b"")
+                wait_for(lambda: d.workers() != {}, "the insert is live: %s" % extra, 20)
+                check(d.holder(0)[1]["place"] == "own", "alone: %s" % d.workers())
+                d.expect("remove 0", "resp 0")
+                d.expect("add %s 1" % w.clap_uri, "resp 1")
+                check(d.holder(1)[1]["place"] == "own", "added again it waits for nothing: %s" % d.workers())
+            finally:
+                d.close()
+        finally:
+            w.close()
+
+
+@test
+def a_check_the_plugin_crashed_keeps_the_insert_held_at_the_end_of_its_ask():
+    """the one end that holds it: the crash the check wrote into the store, read when the check ends"""
+    w = World()
+    try:
+        w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": RECORDS % 2})
+        d = held_daemon(w, {"RECORDED": recorded(w, crashed=True), "PLUGIN_HOSTD_TEST_HOLD_MS": "3000"})
+        try:
+            d.expect("add %s 0" % w.clap_uri, "resp 0")
+            wait_for(lambda: held(d, 0, "refused"), "the crash is read: %s" % d.send("instance_info 0"))
+            time.sleep(4)
+            check(d.workers() == {} and held(d, 0, "refused"), "it stays held: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def a_description_that_fails_stops_neither_the_check_nor_the_programs_after_it():
+    """the check's record is read at its end, with no word from the spool, and the generators still run"""
+    for extra, limits in ((FAILS, {}), (HUNGRY % "describe", {"PLUGIN_HOSTD_TEST_ASK_KB": str(200 << 10)})):
+        w = World()
+        try:
+            w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": RECORDS % 0})
+            w.exe(os.path.join("bin", "omx-panel"), STANDIN % {"name": "omx-panel", "extra": extra})
+            d = held_daemon(w, dict(limits, RECORDED=recorded(w), ASK_LEFT=os.path.join(w.dir, "left")))
+            try:
+                d.expect("add %s 0" % w.clap_uri, "resp 0")
+                wait_for(lambda: d.workers() != {}, "the record places it", 20)
+                check("runs alone" not in d.log(), "by its verdict: %s" % d.log()[-600:])
+                d.expect("add %s 1" % w.lv2_uri, "resp 1")
+                wait_for(lambda: len(runs(w, "omx-lv2ui-sync")) == 1, "the generators run after it", 20)
+                check("a program of the ask failed: omx-panel " in d.log(), "the log names it: %s" % d.log()[-600:])
+            finally:
+                d.close()
+        finally:
+            w.close()
+
+
+@test
+def a_held_insert_nobody_checks_goes_live_alone_when_its_wait_is_over():
+    """no program of the ask is installed and nobody answers the spool"""
+    w = World(programs=())
+    try:
+        d = held_daemon(w, {"PLUGIN_HOSTD_TEST_HOLD_MS": "2000"})
+        try:
+            d.expect("add %s 0" % w.clap_uri, "resp 0")
+            check(d.workers() == {} and held(d, 0), "held first: %s" % d.workers())
+            wait_for(lambda: d.workers() != {}, "live once the wait is over")
+            check(d.holder(0)[1]["place"] == "own", "alone: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def an_insert_whose_check_has_not_started_or_not_ended_in_time_goes_live_alone_and_the_log_tells_which():
+    """one check runs at a time: the second plugin's waits for the first's, and the time of both runs from their adds"""
+    w = World()
+    try:
+        first, second = more_plugins(w, 2)
+        d = held_daemon(w, {"PLUGIN_HOSTD_TEST_HOLD_MS": "4000", "ASK_HOLD": os.path.join(w.dir, "never")})
+        try:
+            d.expect("add %s 0" % first, "resp 0")
+            wait_for(lambda: runs(w, "plugin-qualify-sync"), "the first plugin's check runs")
+            d.expect("add %s 1" % second, "resp 1")
+            check(d.workers() == {} and held(d, 0) and held(d, 1), "both held first: %s" % d.workers())
+            wait_for(lambda: len(d.workers()) == 2, "both live, each alone", 20)
+            check(len(runs(w, "plugin-qualify-sync")) == 1, "the second check never started")
+            for uri, why in ((first, "its check has not ended in time"), (second, "it was not checked yet")):
+                check("%s: %s" % (uri[len("lv2:"):], why) in d.log(), "the log says %s: %s" % (why, d.log()[-900:]))
+        finally:
+            d.close()
+    finally:
+        w.close()
+
+
+@test
+def a_plugin_whose_files_have_a_record_is_placed_by_it_and_waits_for_no_ask():
+    """isolated it runs alone; one that may share joins the pool it is asked for, which takes no plugin without a verdict"""
+    for shares, asked, place in ((False, "", "own"), (True, " pool:p", "pool:p")):
+        w = World()
+        try:
+            w.exe(os.path.join("bin", "plugin-qualify-sync"), STANDIN % {"name": "plugin-qualify-sync", "extra": RECORDS % 2})
+            shutil.copy(recorded(w, shares=shares), os.path.join(w.dir, "qualification.sqlite"))
+            d = held_daemon(w, {"ASK_HOLD": os.path.join(w.dir, "never")})
+            try:
+                d.expect("add %s 0%s" % (w.clap_uri, asked), "resp 0")
+                check(d.holder(0)[1]["place"] == place, "placed at its add: %s" % d.workers())
+                check("no verdict" not in d.log(), "by its record: %s" % d.log()[-600:])
             finally:
                 d.close()
         finally:

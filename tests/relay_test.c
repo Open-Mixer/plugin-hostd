@@ -220,11 +220,10 @@ static void reports_are_counted(void)
     close(sv[1]);
 }
 
-/* a listener on 127.0.0.1:port, as another program's (port 0: any); -1 when it is taken */
-static int hold(int port, int *got)
+/* a listener on 127.0.0.1:port, as another program's; -1 when it is taken */
+static int hold(int port)
 {
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = htonl(INADDR_LOOPBACK) };
-    socklen_t len = sizeof(a);
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
 
     if (fd >= 0 && (bind(fd, (struct sockaddr *)&a, sizeof(a)) != 0 || listen(fd, 1) != 0))
@@ -232,8 +231,6 @@ static int hold(int port, int *got)
         close(fd);
         return -1;
     }
-    if (got && getsockname(fd, (struct sockaddr *)&a, &len) == 0)
-        *got = ntohs(a.sin_port);
     return fd;
 }
 
@@ -242,11 +239,12 @@ static void free_pair(void)
 {
     int fds[2 * RELAY_PORT_PAIRS], base = 0, k, n, tries;
 
-    /* a run of ports that are all free, held here; one another program has starts the search again elsewhere */
+    /* a run of ports that are all free, held here; one another program has starts the search again elsewhere. Below the ports
+     * the kernel gives to clients (32768 on): the closed connections of the tests before this one keep many of those taken. */
     for (tries = 0, n = 0; tries < 200 && n < 2 * RELAY_PORT_PAIRS; tries++)
     {
-        fds[0] = hold(0, &base);
-        for (n = 1; n < 2 * RELAY_PORT_PAIRS && base + n < 65536 && (fds[n] = hold(base + n, NULL)) >= 0; n++)
+        base = 20000 + (getpid() + tries) % 300 * 2 * RELAY_PORT_PAIRS;
+        for (n = 0; n < 2 * RELAY_PORT_PAIRS && (fds[n] = hold(base + n)) >= 0; n++)
             ;
         if (n < 2 * RELAY_PORT_PAIRS)
             for (k = 0; k < n; k++)

@@ -115,6 +115,8 @@ OLD_COPY_EXEMPT = {
          "how long a worker whose socket went quiet has to exit on its own before it is asked to leave; not the suspect window"),
         ("#define FINISH_MS 500",
          "how long the end of the daemon waits for the controller to take what is still queued (relay.c); not the suspect window"),
+        ("#define STOP_REACHES_ALL_MS 500",
+         "how long the test runner waits for its own stop after its child died of one (probe.c); not the suspect window"),
     ],
 }
 

@@ -20,8 +20,49 @@ The daemon reads two layers of the store, through libplugin-qualification-db:
 | what this machine measured, run as a user | `~/.local/share/omx/qualification/qualification.sqlite` |
 
 A daemon run as root reads the system layer, otherwise the user's. On an `add` it hashes the files the plugin loads and
-looks for a record of exactly those files. A record of other bytes (an upgraded plugin, a rebuilt one) is not its
-record: the plugin is treated as never qualified until it is measured again.
+looks for a record of exactly those files. That record gives the plugin its verdict.
+
+A plugin that was upgraded or rebuilt has other bytes, so it may have no such record. The daemon then looks for an older
+record of the same plugin (the same format and the same CLAP id or LV2 URI), measured on the same class of machine:
+`x86-64`, `rpi4`, `rpi5` and so on. What that record is worth depends on the version of the plugin it was measured with.
+
+**The same version, only built again.** The record counts as one of the installed files, under `pin_mode strict` too. The
+plugin is placed by its verdict as the table below says, and no check is asked for. When it crashed, the `add` answers
+`-516`. With several records of that version, the newest decides.
+
+**Another version, or a version that is not known.** The newest record is used under `pin_mode first-use` only, and only
+until the installed files are checked:
+
+- The plugin was measured, whatever its verdict, or its check ended at a memory or time limit: it plays at once, alone
+  in a worker of its own. It shares no worker, even when the record says `in-process`, and gets no thread pool.
+- The plugin crashed, or its record has no verdict: the older record is not used. The plugin waits for its check, as one
+  that was never qualified.
+
+The check of the installed files is asked for. Its verdict replaces the older record as soon as the check ends. The
+plugin that plays is not stopped and not moved; the next `add` of it is placed by the new verdict. If the check found a
+crash, the plugin that plays keeps playing and the next `add` answers `-516`, until you accept the plugin or its files
+change.
+
+**A record with no date.** The daemon cannot tell which record is newer, so it uses none that does not say when it was
+measured. When such a record is of the installed version and says that the plugin crashed or was refused, the plugin
+waits for its check, whatever milder record there is, and the log gives the reason. Under strict the `add` answers `-508`.
+
+The version of an LV2 plugin is the `lv2:minorVersion` and `lv2:microVersion` of its bundle; both must be there. The
+version of a CLAP plugin is the one in its descriptor, so it is known once the plugin was scanned. The record must say
+the version too. A version of zeros alone (`0.0`, `0.0.0`) is never the same version: it is what a plugin that counts no
+versions states.
+
+The log and the reply say that an older record is in use, with the day it was measured:
+
+- the log, for the same version: `no record of its files as installed: the record of another build of the same version, measured <day>, is used as theirs`;
+- the log, for another version: `no record of its files as installed: the record of another build of it, measured <day>, is used until their check ends`;
+- the reply of an `add` with a rack or a `place=`: the reason `needs-isolation:<day>` when the plugin runs alone, else `pinned:<day>`.
+
+The event `qualify_requested` is not sent, because no insert waits.
+
+A pin that a person wrote and your `pin_accept` hold over every older record. A pin of a package holds over the record of
+another version. What the daemon learned of earlier files at a first add holds over none. A check of another build that
+ended with no figures is not seen: the store answers that question only for files it is given.
 
 The store is read again while the daemon runs, with no restart: when a check the daemon asked for has ended, before the
 next `add` or plan, or at once on the command `pin_reload`. The daemon does not watch the store between them.
@@ -36,15 +77,20 @@ What each verdict does
 | `isolated`, for real-time faults only | the plugin runs in the worker of its own chain, which no other chain joins; after a crash, alone | `add` answers `resp 0`; `worker_list` shows it with the plugins of its chain |
 | `refused`, because the plugin crashed | nothing is loaded, until you accept the plugin | `resp -516 <reason>` |
 | `refused`, for its cost, time, memory or anything else | the plugin runs alone, in a worker of its own, and the log says what its check found | `add` answers `resp 0`; the plugin plays. Under `pin_mode strict`: `resp -516 <reason>`, and nothing is loaded |
-| nothing yet | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends, so an instrument is silent and has no ports; the log and `instance_info` (`no-verdict`) say so |
+| nothing yet, and no older record that can be used | no worker loads it; a quick check is asked for | `add` answers `resp 0`, the event `qualify_requested <uri>`; the insert passes audio through until the check ends, two minutes at most, so an instrument is silent and has no ports; the log and `instance_info` (`no-verdict`) say so |
+| still nothing when its check has ended, or after two minutes | the plugin runs alone, in a worker of its own | the insert plays; the log says why: `its check ended with no verdict`, `its check has not ended in time` or `it was not checked yet: no check of it started in time`, then `it runs alone, in a worker of its own` |
 
-A plugin with no verdict is never loaded on a guess. The daemon writes a request into its qualify spool and says
+A plugin with no verdict and no older record is not loaded before its check has had its turn. The daemon writes a request into its qualify spool and says
 `qualify_requested <uri>`. plugin-qualify's runner, `plugin-qualify-spool`, answers the request: it checks the plugin
 on the cores the audio does not use, at idle priority, and writes the result into the store. The package
 `plugin-qualification` starts the runner as a user service, `plugin-qualify-spool.service`. For a daemon that runs as
 root, enable `plugin-qualify-spool-system.service`. The insert goes live, in the worker its verdict places it in, as
 soon as the check has ended; a plugin the check refused goes live too, alone, unless it crashed the check: then the insert
-stays bypassed. Your `pin_accept` makes it live, with or without a check.
+stays bypassed. A check that ends and says nothing (its program failed or was stopped at a limit) or that does not come
+within two minutes leaves no plugin silent: it goes live alone, and a verdict that lands later counts from then on.
+The two minutes run from the `add`, also while other plugins are checked first. A plugin with no verdict is in no chain and in
+no pool, whatever its format. When its `add` is refused at that moment (its files changed, its worker did not take it) the log says it once,
+and the insert is tried again when the next check ends or the plugin is added again. Your `pin_accept` makes it live, with or without a check.
 
 When the check crashed, ran out of memory or timed out
 -------------------------------------------------------
@@ -99,7 +145,7 @@ A refusal whose cause cannot be read is refused as a crash is, since it may be o
 resp -516 its pin carries verdict=refused: why its record in the qualification store refuses it could not be read
 ```
 
-The verdict covers those exact files, and no other bytes of the plugin. A later run of plugin-qualify that takes real
+The verdict covers those exact files. For other bytes of the plugin it is an older record at most. A later run of plugin-qualify that takes real
 figures for the plugin replaces it.
 
 To see what was refused on this machine, and why:

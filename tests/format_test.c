@@ -328,6 +328,45 @@ static int kept(const char *path, const char *other, const char *hex)
     return rc;
 }
 
+/* a digest that outlives the add is given for its file unchanged and no other: any one of the device, the inode, the size, the
+ * modification time and the change time that differs hashes the file again, and so do bytes replaced in place at the same
+ * size with the modification time put back. `old` has a digest that is kept, `other` is another file. */
+static void a_digest_that_outlives_the_add_is_of_that_very_file(const char *old, const char *other)
+{
+    static const char *const field[] = { "device", "inode", "size", "modification time", "change time" };
+    char hex[PHD_SHA256_HEX_LEN + 1], want[PHD_SHA256_HEX_LEN + 1], said[128];
+    struct stat st, was;
+    size_t n;
+
+    check(digest(old, hex) == 0 && kept(old, other, hex), "kept digest: the old file's is kept still");
+    stat(old, &was);
+    for (n = 0; n < sizeof(field) / sizeof(field[0]); n++)
+    {
+        char got[PHD_SHA256_HEX_LEN + 1] = "";
+        int fd = open(other, O_RDONLY | O_CLOEXEC);
+
+        st = was;
+        st.st_dev += n == 0;
+        st.st_ino += n == 1;
+        st.st_size += n == 2;
+        st.st_mtim.tv_nsec += n == 3;
+        st.st_ctim.tv_nsec += n == 4;
+        snprintf(said, sizeof(said), "kept digest: a file whose %s differs is hashed again", field[n]);
+        /* the one before took the place of the inode's digest */
+        check(digest(old, hex) == 0 && kept(old, other, hex), "kept digest: the old file's is there to be given");
+        check(fd >= 0 && pins_fd_digest(fd, &st, got) == 0 && strcmp(got, hex) != 0, said);
+        if (fd >= 0)
+            close(fd);
+    }
+    write_file(old, "replaced here!!");
+    utimensat(AT_FDCWD, old, (const struct timespec[]){ was.st_atim, was.st_mtim }, 0);
+    stat(old, &st);
+    check(st.st_ino == was.st_ino && st.st_size == was.st_size && st.st_mtim.tv_sec == was.st_mtim.tv_sec &&
+              st.st_mtim.tv_nsec == was.st_mtim.tv_nsec, "kept digest: the bytes replaced leave the inode, the size and the modification time");
+    phd_sha256_hex("replaced here!!", 15, want);
+    check(digest(old, hex) == 0 && !strcmp(hex, want), "kept digest: a file replaced in place is hashed again");
+}
+
 /* a digest outlives the add it was taken for when its file had stood unchanged, and not when it changed a moment before: that
  * one can change again and show the same change time (plugin-hostd#198) */
 static void a_digest_outlives_the_add_when_its_file_stood_unchanged(const char *root)
@@ -348,6 +387,7 @@ static void a_digest_outlives_the_add_when_its_file_stood_unchanged(const char *
     pins_release();
     check(!kept(recent, old, hex), "kept digest: and not for the add after it");
     check(digest(recent, hex) == 0 && !kept(recent, old, hex), "kept digest: nor when it was asked for with no add being answered");
+    a_digest_that_outlives_the_add_is_of_that_very_file(old, recent);
     unlink(recent);
     unlink(old);
 }

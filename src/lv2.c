@@ -540,16 +540,20 @@ static void text_versions(const char *text, size_t size, const char *uri, long *
     free(s);
 }
 
-/* the version a bundle's data gives the plugin (proc_lv2_version_fn): its manifest, then each Turtle file the manifest
- * names for it in the bundle, as lilv reads them; 0 for what none states */
-static void bundle_version(const char *bundle, const char *uri, long *minor, long *micro)
+/** The version a bundle's data gives the plugin: its manifest, then each Turtle file the manifest names for it in the
+ * bundle, as lilv reads them. PRE: no argument is NULL. POST: a number
+ * that none states is as it was, and one that is stated is not negative. */
+static void bundle_states_version(const char *bundle, const char *uri, long *minor, long *micro)
 {
     names_t names = { NULL, 0 };
     char *manifest = NULL, *text = NULL;
     size_t size = 0;
+    long minor_was, micro_was;
     int n;
 
-    *minor = *micro = 0;
+    OMXC_PRE(bundle != NULL && uri != NULL && minor != NULL && micro != NULL);
+    minor_was = *minor;
+    micro_was = *micro;
     if (read_manifest(bundle, &manifest, &size) != 0)
     {
         free(manifest);
@@ -571,6 +575,16 @@ static void bundle_version(const char *bundle, const char *uri, long *minor, lon
         }
     names_free(&names);
     free(manifest);
+    OMXC_POST((*minor == minor_was || *minor >= 0) && (*micro == micro_was || *micro >= 0));
+}
+
+/** The same as a proc_lv2_version_fn. PRE: no argument is NULL. POST: no number is negative, 0 for what no file states. */
+static void bundle_version(const char *bundle, const char *uri, long *minor, long *micro)
+{
+    OMXC_PRE(minor != NULL && micro != NULL);
+    *minor = *micro = 0;
+    bundle_states_version(bundle, uri, minor, micro);
+    OMXC_POST(*minor >= 0 && *micro >= 0);
 }
 
 /** The uri as the manifest names the plugin: without a prefix. PRE: uri is not NULL. POST: a pointer into uri. */
@@ -586,13 +600,33 @@ static const char *bare(const char *uri)
 
 int lv2_bundle_dir(const char *uri, const char *search, char *dir, size_t size)
 {
-    char *bundle = proc_find_lv2_bundle(search, bare(uri), bundle_version);
+    char *bundle;
 
+    OMXC_PRE(uri != NULL && dir != NULL && size > 0);
+    bundle = search ? proc_find_lv2_bundle(search, bare(uri), bundle_version) : NULL;
+    OMXC_POST(bundle == NULL || search != NULL);
     if (bundle == NULL)
         return -1;
     snprintf(dir, size, "%s", bundle);
     free(bundle);
     return 0;
+}
+
+int lv2_installed_version(const char *uri, const char *search, char *out, size_t size)
+{
+    char dir[PATH_MAX];
+    long minor = -1, micro = -1;
+    int known;
+
+    OMXC_PRE(uri != NULL && out != NULL && size > 0);
+    if (lv2_bundle_dir(uri, search, dir, sizeof(dir)) == 0)
+        bundle_states_version(dir, bare(uri), &minor, &micro);
+    known = minor >= 0 && micro >= 0;
+    *out = '\0';
+    if (known)
+        snprintf(out, size, "%ld.%ld", minor, micro);
+    OMXC_POST(known == (*out != '\0'));
+    return known ? 0 : -1;
 }
 
 /* the bundle of lv2_path whose manifest names the plugin, and the manifest with the files it names for it and the

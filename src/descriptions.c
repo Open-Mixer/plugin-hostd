@@ -42,12 +42,15 @@
 #include "formats.h"
 #include "proc.h"
 #include "proctree.h"
+#include "qualify.h"
 #include "relay.h"
 #include "supervisor.h"
 
 /* the programs of the ask (omx-panel docs/descriptions-store.md, section 7): plugin-qualify's single-plugin call, then
  * omx-panel's, then the three generators of an LV2 plugin's toolkit files */
 #define ASK_QUALIFY     "plugin-qualify-sync"
+/* one program that failed ends neither the ask nor the wait of the plugin */
+#define ASK_FAILED_FMT  "plugin-hostd: %s: a program of the ask failed: "
 #define ASK_PANEL       "omx-panel"
 static const char *const ASK_GENERATORS[] = { "omx-complement-sync", "omx-modgui-sync", "omx-lv2ui-sync" };
 #define ASK_GENERATORS_N (sizeof(ASK_GENERATORS) / sizeof(ASK_GENERATORS[0]))
@@ -597,29 +600,46 @@ static void ask_end(ask_t *a, const char *why)
     OMXC_POST(a->state == ASK_ENDED);
 }
 
+/** the ask is past a program of it, which ended or could not start: with the check's, the insert that waits for a verdict
+ * waits no longer
+ * PRE: a runs, has no child, and a program at its step.
+ * POST: the ask is at its next program, or past its last. */
+static void step_over(ask_t *a)
+{
+    OMXC_PRE(a != NULL && a->pid <= 0 && a->step < a->steps);
+    if (!strcmp(a->argv[a->step][0], ASK_QUALIFY))
+        qualify_check_over(worker_form(a->uri));
+    a->step++;
+    *a->stopped = '\0';
+    OMXC_POST(a->step <= a->steps && !*a->stopped);
+}
+
 /** starts the ask's next program, or ends the ask when none is left
  * PRE: a runs and has no child.
  * POST: it has a child, or has ended. */
 static void ask_next(ask_t *a)
 {
     OMXC_PRE(a != NULL && a->state == ASK_RUNNING && a->pid <= 0);
-    for (; a->step < a->steps; a->step++)
+    while (a->step < a->steps)
     {
         if ((a->pid = step_start(a)) > 0)
         {
             a->began_ms = a->looked_ms = proc_now_ms();
+            if (!strcmp(a->argv[a->step][0], ASK_QUALIFY))
+                qualify_check_begun(worker_form(a->uri));
             asks_invariant();
             OMXC_POST(a->state == ASK_RUNNING);
             return;
         }
         fprintf(stderr, "plugin-hostd: %s: %s could not be started\n", a->uri, a->argv[a->step][0]);
+        step_over(a);
     }
     ask_end(a, NULL);
     OMXC_POST(a->state == ASK_ENDED);
 }
 
-/** stops the ask's program when it takes more than it may, with every process it started: a later tick reaps it and ends
- * the ask with the reason
+/** stops the ask's program when it takes more than it may, with every process it started: a later tick reaps it and
+ * goes on with the next one
  * PRE: a has a child, which is not reaped.
  * POST: none. */
 static void ask_hold(ask_t *a)
@@ -639,7 +659,7 @@ static void ask_hold(ask_t *a)
     else if (now - a->looked_ms >= ASK_LOOK_MS)
     {
         a->looked_ms = now;
-        if ((kb = proctree_kb(a->pid)) > most_kb && most_kb > 0)
+        if (most_kb > 0 && (kb = proctree_over_kb(a->pid, most_kb)) > 0)
             snprintf(a->stopped, sizeof(a->stopped), "%s was stopped: it and its children held %lld MB, and may hold %lld MB",
                      a->argv[a->step][0], kb / 1024, most_kb / 1024);
     }
@@ -647,13 +667,12 @@ static void ask_hold(ask_t *a)
         proctree_kill(a->pid);
 }
 
-/** reaps the ask's program when it ended and starts the next one, or ends the ask; holds one that runs to its limits
+/** reaps the ask's program when it ended and starts the next one, or ends the ask, however it ended; holds one that runs to its limits
  * PRE: a runs and has a child.
  * POST: it has a child, or has ended. */
 static void ask_watch(ask_t *a)
 {
     siginfo_t ended = { 0 };
-    char why[PATH_MAX];
     int status = 0;
 
     OMXC_PRE(a != NULL && a->state == ASK_RUNNING && a->pid > 0);
@@ -667,18 +686,12 @@ static void ask_watch(ask_t *a)
     waitpid(a->pid, &status, 0);
     a->pid = 0;
     if (*a->stopped)
-        ask_end(a, a->stopped);
+        fprintf(stderr, ASK_FAILED_FMT "%s\n", a->uri, a->stopped);
     else if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
-    {
-        snprintf(why, sizeof(why), "%s %s %d", a->argv[a->step][0], WIFSIGNALED(status) ? "was killed by signal" : "exited",
-                 WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
-        ask_end(a, why);
-    }
-    else
-    {
-        a->step++;
-        ask_next(a);
-    }
+        fprintf(stderr, ASK_FAILED_FMT "%s %s %d\n", a->uri, a->argv[a->step][0],
+                WIFSIGNALED(status) ? "was killed by signal" : "exited", WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status));
+    step_over(a);
+    ask_next(a);
     OMXC_POST(a->state == ASK_ENDED || a->pid > 0);
 }
 

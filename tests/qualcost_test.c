@@ -565,7 +565,7 @@ static const char *pin_kept(char digit, qualcost_pin_t *pin, int *asked)
     memset(digest[0], digit, 64);
     digest[0][64] = '\0';
     g_asked = 0;
-    if (!qualcost_pin(qualcost_store(), "clap", "org.example.pin", "x.clap", 1, path, (const char (*)[65])digest, pin))
+    if (qualcost_pin(qualcost_store(), "clap", "org.example.pin", "x.clap", 1, path, (const char (*)[65])digest, pin) <= 0)
         snprintf(pin->verdict, sizeof(pin->verdict), "none");
     *asked = g_asked;
     return pin->verdict;
@@ -605,24 +605,51 @@ static void a_pin_of_the_store_kept_is_asked_of_it_once(void)
     CHECK(!strcmp(v[6], "refused") && asked[6] == 1, "another store: %s after %d queries", v[6], asked[6]);
 }
 
+/* the record of another build answers only when it says when it was measured, and a refused question about the files
+ * installed is not "no record", so nobody goes on to another build's */
+static void a_record_with_no_date_is_no_older_record_and_a_refused_question_is_not_no_record(void)
+{
+    char *path[] = { "x.clap" }, digest[1][65] = { "0" };
+    qualcost_pin_t pin;
+    int dateless, refused, none;
+
+    memset(&pin, 0, sizeof(pin));
+    put_pins("in-process");
+    qualcost_use_opener(open_kept);
+    qualcost_use_platform_class("x86-64");
+    dateless = qualcost_older_pin(qualcost_store(), "clap", "org.example.pin", NULL, &pin);
+    g_refuse_each = 1;
+    refused = qualcost_pin(qualcost_store(), "clap", "org.example.pin", "x.clap", 1, path, (const char (*)[65])digest, &pin);
+    none = qualcost_pin(qualcost_store(), "clap", "org.example.pin", "x.clap", 1, path, (const char (*)[65])digest, &pin);
+    qualcost_finish();
+    qualcost_use_platform_class(NULL);
+    qualcost_use_opener(NULL);
+    CHECK(dateless == 0, "a record with no date gave a pin: %s", pin.verdict);
+    CHECK(refused == -1 && none == 0, "refused %d, then no record %d", refused, none);
+}
+
 /* the store "kept" with these records of org.example.pin, x.clap at 64 times d, each of a host class of its own: own is
  * isolated for real-time faults only, crashed is such a one that the history of the class a/2/1000 marks isolated, alone is
  * isolated by that history only */
 static void put_records(const char *words)
 {
-    char cmd[2048];
+    char cmd[2560];
 
     snprintf(cmd, sizeof(cmd),
              "python3 -c \"import os, sys; sys.path.insert(0, os.path.dirname('%s')); import qual_fixture as q; "
+             "l = lambda c: ('clap-params/1', c * 64); u = lambda w: [('unsuitable', w)]; "
              "h = {'history': [('a/2/1000', [('omx-clap-host', 1, 'isolated')])]}; "
              "k = {'own': q.own_chain_verdict(), 'crashed': dict(q.own_chain_verdict(), **h), "
              "'alone': dict(h, rating='suitable'), 'in-process': {'rating': 'suitable'}, 'refused': {'rating': 'unsuitable'}, "
              "'faulty': {'rating': 'unsuitable', 'steps': [('isolated', 'isolated')]}, "
              "'untried': {'rating': 'unsuitable', 'steps': [('isolated', 'not-run')]}, "
              "'guessed': {'rating': 'unsuitable', 'measured': 0, 'steps': [('isolated', 'isolated')]}, "
-             "'cleared': {'rating': 'unknown', 'steps': [('isolated', 'isolated')]}}; "
-             "q.build_pins('%s/pins.sqlite', [dict(k[w], format='clap', uri='org.example.pin', files=[('x.clap', 'd' * 64)], "
-             "layout=('clap-params/1', 'e' * 64), host_class='class-%%d' %% n) for n, w in enumerate('%s'.split())])\"",
+             "'cleared': {'rating': 'unknown', 'steps': [('isolated', 'isolated')]}, "
+             "'crash-a': {'rating': 'unsuitable', 'reasons': u('probe.crashed'), 'layout': l('a')}, "
+             "'signal-f': {'rating': 'unsuitable', 'reasons': u('omx-clap-host.signal-SIGABRT'), 'layout': l('f')}, "
+             "'well-f': {'rating': 'suitable', 'layout': l('f')}}; "
+             "q.build_pins('%s/pins.sqlite', [dict({'layout': l('e')}, **k[w], format='clap', uri='org.example.pin', "
+             "files=[('x.clap', 'd' * 64)], host_class='class-%%d' %% n) for n, w in enumerate('%s'.split())])\"",
              QUAL_FIXTURE, g_dir, words);
     if (system(cmd) != 0)
         exit(2);
@@ -648,6 +675,33 @@ static const char *pin_of_records(const char *words, const char *klass)
     at = (at + 1) % 8;
     snprintf(said[at], sizeof(said[at]), "%s %d", pin.verdict, pin.own_chain);
     return said[at];
+}
+
+/* of two records of the same files that ask for the same, the pin holds the reason and the layout of one of them, the same
+ * one in whichever order the store gives them */
+static void a_pin_has_the_reason_and_the_layout_of_one_record_whichever_is_read_first(void)
+{
+    static const struct { const char *words[2], *reason, *layout; } pairs[] = {
+        { { "crash-a signal-f", "signal-f crash-a" }, "probe.crashed", "clap-params/1:aaaa" },
+        { { "in-process well-f", "well-f in-process" }, "", "clap-params/1:ffff" },
+    };
+    size_t k;
+    int turn, asked;
+
+    for (k = 0; k < 2 * sizeof(pairs) / sizeof(pairs[0]); k++)
+    {
+        qualcost_pin_t pin;
+
+        memset(&pin, 0, sizeof(pin));
+        turn = (int)(k % 2);
+        put_records(pairs[k / 2].words[turn]);
+        qualcost_use_opener(open_kept);
+        pin_kept('d', &pin, &asked);
+        qualcost_finish();
+        qualcost_use_opener(NULL);
+        CHECK(strstr(pin.reason, pairs[k / 2].reason) && !strncmp(pin.layout, pairs[k / 2].layout, 18), "%s: %s, %s",
+              pairs[k / 2].words[turn], pin.reason, pin.layout);
+    }
 }
 
 /* the pin of a plugin whose isolated verdict is for real-time faults only says so, and the pin of no other does: not one the
@@ -805,6 +859,8 @@ static const struct { const char *name; void (*fn)(void); int own_chain; } g_tes
     T(a_figure_of_the_store_kept_is_asked_of_it_once),
     T(the_median_and_the_p95_of_the_store_kept_are_two_answers),
     T(a_pin_of_the_store_kept_is_asked_of_it_once),
+    T(a_record_with_no_date_is_no_older_record_and_a_refused_question_is_not_no_record),
+    T(a_pin_has_the_reason_and_the_layout_of_one_record_whichever_is_read_first),
     T_OWN(a_pin_says_that_its_isolated_verdict_is_for_real_time_faults_only),
     T(an_unsuitable_rating_stands_over_a_run_alone_that_went_well),
     T(a_refusal_whose_verdict_cannot_be_read_counts_as_a_crash_and_says_so),

@@ -1,7 +1,7 @@
 %bcond_without check
 
 Name: plugin-hostd
-Version: 0.30.0
+Version: 0.31.0
 Release: %{?omx_build}%{!?omx_build:1}%{?dist}
 License: GPL-3.0-or-later
 Summary: Run LV2 and CLAP plugins in a live rig without one crash taking down the show
@@ -294,6 +294,20 @@ systemctl --global preset %{name}.service >/dev/null 2>&1 || :
 %{omx_contract_dir}/plugin-hostd/
 
 %changelog
+* Wed Dec 30 2026 Pau Aliagas <linuxnow@gmail.com> - 0.31.0-1
+- The daemon has the JACK client mod-monitor, as mod-host does, so MOD UI
+  finds its monitor ports.
+- A first add starts its worker while the plugin's pin is checked, links go
+  to their worker together, and a remove is answered without waiting for the
+  process to end.
+- An older record of the same plugin version is trusted. An upgraded or
+  unchecked plugin plays alone until its check ends.
+- No record of the store can stop the daemon, and no checkpoint is taken in
+  the middle of a scene switch.
+- The packaged system service works on a machine with its own JACK and MOD
+  UI.
+- A check that is stopped is a cancelled run, never a crash of the plugin.
+
 * Tue Dec 29 2026 Pau Aliagas <linuxnow@gmail.com> - 0.30.0-1
 - Plugins load in less time. Adds that wait share one open store and one
   source of each plugin, the digests of a pinned bundle are kept, and what

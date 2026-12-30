@@ -32,6 +32,8 @@ limits applied before the exec, and writes the facts of the run as a JSON docume
 each ended and the limits that were applied. It gives no verdict. The runner never loads plugin code itself. On the
 deadline, on a cancel or when the child is done it kills the whole process tree, including a process the plugin
 started and orphaned.
+A stop (SIGTERM, SIGINT) that reaches the runner and its child, as a service manager sends it, is a cancelled run
+(probe.cancelled) whichever of the two it reaches first, and never a crash of the plugin.
 .PP
 A bare
 .B \-\-child

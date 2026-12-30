@@ -256,13 +256,28 @@ int lv2_pin_collect(const char *uri, const char *search, char *root, size_t size
  * @brief The directory of the bundle of the search path whose manifest names the plugin.
  *
  * @param uri the plugin's URI, with or without its lv2: prefix
- * @param search the LV2 search path
+ * @param search the LV2 search path, NULL for a format that searches no folders
  * @param[out] dir the bundle's directory
  * @param size the room in dir
  * @return 0, or -1 when no bundle names the plugin
+ * @pre uri and dir are not NULL, and size is not 0.
+ * @post dir is a path only when it returns 0; without a search path it returns -1.
  * @note Not thread-safe: it uses proc_find_lv2_bundle.
  */
 int lv2_bundle_dir(const char *uri, const char *search, char *dir, size_t size);
+
+/** @brief the version of the installed plugin, as the qualification store writes it (tested_version):
+ * lv2:minorVersion.lv2:microVersion
+ *
+ * PRE: uri and out are not NULL, size is not 0.
+ * POST: 0 and out holds the version; -1 and out is "" when the bundle does not state both numbers.
+ * @param uri the plugin's URI, with or without its prefix
+ * @param search the folders searched, as for lv2_pin_collect
+ * @param out the version
+ * @param size the size of out
+ * @return 0, or -1 for a version not known
+ */
+int lv2_installed_version(const char *uri, const char *search, char *out, size_t size);
 /**
  * @brief Makes the narrowed world of an LV2 worker: one bundle for an own worker, the union of a chain's members'.
  *

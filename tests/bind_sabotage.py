@@ -28,7 +28,7 @@ ARMS = [
     ("a feedback port that cannot listen does not stop the daemon",
      [("src/main.c", "relay_start(feedback_port, g_conf.bind_address) < 0", "(relay_start(feedback_port, g_conf.bind_address), 0)")]),
     ("a daemon given no port keeps to the default one",
-     [("src/main.c", "if (!port_named && ", "if (0 && ")]),
+     [("src/main.c", "if (find_pair && ", "if (0 && ")]),
     ("the feedback port does not follow the command port",
      [("src/main.c", "        feedback_port = socket_port + 1;\n    /* one daemon", "        (void)0;\n    /* one daemon")]),
 ]

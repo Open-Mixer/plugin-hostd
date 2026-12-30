@@ -35,6 +35,7 @@
 #include "descriptions.h"
 #include "descriptors.h"
 #include "formats.h"
+#include "monitor.h"
 #include "pins.h"
 #include "supervisor.h"
 
@@ -314,7 +315,7 @@ static char *answer(struct rec_call *c, const char *shape, int changes)
     if (changes)
         g_rec.state = mix_call(g_rec.state, c);
     /* the reply a verb declares fits one line of the protocol
-     * mutant: fuzz/recorder.c:319 `sizeof(buf)` -> `4`
+     * mutant: fuzz/recorder.c:320 `sizeof(buf)` -> `4`
      * input: mod-host-bypass */
     if (syntax_instantiate(shape, buf, sizeof(buf)) < 0)
         abort();
@@ -380,6 +381,13 @@ char *sup_call(int id, const char *line)
     return answer(c, REC_MOD_HOST_SHAPE, 1);
 }
 
+/* every instance and every link has the one worker, whose process is 1 */
+pid_t sup_call_worker(int id)
+{
+    (void)id;
+    return 1;
+}
+
 /* a line that goes ahead is recorded when its answer is read: the harness reads it before it looks */
 pid_t sup_call_send(int id, const char *line)
 {
@@ -425,6 +433,42 @@ char *sup_connect(const char *verb, const char *line, const char *port_a, const 
     arg_s(c, port_a);
     arg_s(c, port_b);
     return answer(c, REC_MOD_HOST_SHAPE, 1);
+}
+
+void sup_ahead_go(void)
+{
+}
+
+pid_t sup_connect_worker(const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    (void)verb;
+    (void)line;
+    (void)port_a;
+    (void)port_b;
+    return 1;
+}
+
+/* as sup_call_send: recorded when its answer is read */
+pid_t sup_connect_send(const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    (void)verb;
+    (void)line;
+    (void)port_a;
+    (void)port_b;
+    return 1;
+}
+
+/* the replies are read off the recorder, so none is kept back */
+void proc_hold(int fd, int hold)
+{
+    (void)fd;
+    (void)hold;
+}
+
+char *sup_connect_answer(const char *verb, const char *line, const char *port_a, const char *port_b, pid_t sent)
+{
+    (void)sent;
+    return sup_connect(verb, line, port_a, port_b);
 }
 
 char *sup_broadcast(const char *line)
@@ -777,6 +821,15 @@ char *sup_plan_get_all(void)
 void sup_pins_applied(void)
 {
     record(REC_PINS_APPLIED);
+}
+
+/* ---------------------------------------------------------------- the client mod-monitor (src/monitor.h) */
+
+/* feature_enable names the feature MOD UI says as it connects; the client is JACK's, so only the word is kept.
+ * PRE: feature is not NULL. POST: one call recorded, no answer. */
+void monitor_for_feature(const char *feature)
+{
+    arg_s(record(REC_MONITOR_FOR_FEATURE), feature);
 }
 
 /* ---------------------------------------------------------------- the pins (src/pins.h) */

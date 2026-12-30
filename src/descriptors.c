@@ -939,6 +939,31 @@ int descriptors_source(const char *uri)
     return source;
 }
 
+/** @brief the version the descriptor in place states; descriptors.h says more
+ *
+ * PRE: uri and out are not NULL, size is not 0.
+ * POST: 0 and out is not empty, or -1 and it is "".
+ */
+int descriptors_version(const char *uri, char *out, size_t size)
+{
+    char target[PATH_MAX + 16], hash[PHD_DESCRIPTOR_HASH_LEN + 1], path[PATH_MAX];
+    const char *format, *id, *version;
+    cJSON *doc = NULL;
+
+    OMXC_PRE(uri != NULL && out != NULL && size > 0);
+    *out = '\0';
+    if (g_conf && identify(uri, target, sizeof(target), &format, &id, hash) == 0 &&
+        descriptor_find(id, hash, path, sizeof(path), 1) == 0)
+        doc = read_document(path);
+    version = jstr(jget(doc, "plugin"), "version");
+    /* one that does not fit is not known: a part of it could be another version's */
+    if (version && strlen(version) < size)
+        snprintf(out, size, "%s", version);
+    cJSON_Delete(doc);
+    OMXC_POST(strlen(out) < size);
+    return *out ? 0 : -1;
+}
+
 /** @brief whether a scan of the plugin runs or is to start; descriptors.h says more
  *
  * PRE: uri is not NULL.

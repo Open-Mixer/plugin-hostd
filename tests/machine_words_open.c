@@ -3,10 +3,12 @@
 /* machine_words_open [dirs]: opens the machine domain through machine_words_open() with dirs (NULL when none is given: the
  * library entry, which ignores the environment) and prints "core=<words> clock=<words> family=<word>:<id>,... counts=<core>,
  * <clock>,<families>" (the ids are the enum machine_family values) and exit 0, or "refused: <why>" and exit 1
- * (tests/machine_domain.py, arms 5, 6 and 9). */
+ * (tests/machine_domain.py, arms 5, 6 and 9). machine_words_open platform <model> <arch> prints the machine's class as
+ * machine_platform_of() gives it, "-" for none (arm 10). */
 #include "machine.h"
 
 #include <stdio.h>
+#include <string.h>
 
 int main(int argc, char **argv)
 {
@@ -14,6 +16,11 @@ int main(int argc, char **argv)
     char why[512];
     int i;
 
+    if (argc == 4 && !strcmp(argv[1], "platform"))
+    {
+        puts(machine_platform_of(argv[2], argv[3], why, sizeof(why)) == 0 ? why : "-");
+        return 0;
+    }
     if (machine_words_open(argc > 1 ? argv[1] : NULL, &w, why, sizeof(why)) != 0)
     {
         printf("refused: %s\n", why);

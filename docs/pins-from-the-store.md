@@ -70,8 +70,24 @@ A layer of its own, read only, between the controller's `pin_set` and the host's
    the check it asked for; the store's record of those files is the check's answer) and over a named `pin_file`'s pin.
    Then the host's other pins, then the `pins_dir` pins, as today. A store refusal is overridden by `pin_accept`
    (first-use only) where the check reads the choice (`pins_check`), as a `pin_file` refusal was.
-5. **No record** of those bytes: the store layer gives nothing and the daemon goes on as with no pin file, so under
-   first-use the plugin is learned and its quick check requested (R-112), and under strict it is `-508`.
+5. **No record** of those bytes. An older record of the same plugin on the same class of machine gives the pin
+   (`qualcost_older_pin`), with the digests of the installed files and the layout unknown. The newest of the version
+   installed is taken; with none, the newest of all; of two measured at one time, the one that asks for more. A record
+   that does not say when it was measured (`measuredAt` begins with no day, `YYYY-MM-DD`) ranks below every record that
+   does, of any version, and is not used: alone it is as no record. When it is of the version
+   installed and refuses the plugin, no record that asks for less is used either and the log gives the reason. When the store refuses to give a record that
+   could be the one, no older record is used.
+   - Of the version installed (`tested_version` equal to the LV2 bundle's or the CLAP descriptor's, and not
+     zeros alone, as `0.0` and `0.0.0`): the pin is what the record says, a crash, the chain of its own and the thread
+     pool included, under first-use and strict alike. No check is requested.
+   - Of another version, or when either version is not known: `isolated`, or `refused` with its reason for a memory or
+     time limit, and no thread pool. A record that a crash refuses is not used. The quick check is requested as well, and
+     its record takes the place of the older one; when it says a crash, the next add is refused. Such a pin holds over a
+     learned pin only, not over any other. Under strict it is not used.
+
+   With no record to use, the store layer gives nothing and the daemon goes on as with no pin file: under first-use the
+   plugin is learned, held, and its quick check requested (R-112); under strict the answer is `-508`. When the store could
+   not answer, no older record is looked for ([verdicts.md](verdicts.md)).
 
 The store is opened by the daemon's scope, as `qualcost` opens it: `PQDB_SCOPE_SYSTEM` as root, `PQDB_SCOPE_USER`
 otherwise; the test build opens the file `PLUGIN_HOSTD_TEST_QUALIFICATION_STORE` names. A store that cannot be opened is
@@ -161,7 +177,7 @@ remove it on upgrade.
   no record names, the files its R-112 request carries and the files a later verdict is about. The store holds
   measurements; the pin store holds what this machine saw before any measurement. A learned pin follows its LV2 plugin into a
   bundle with the same library and other Turtle ([guide.md](guide.md), Pins); a record does not: it is of the files that were
-  checked.
+  checked, and for other files it is an older record (section 4, point 5).
 - **`pin_accept` and `<pin_store>.accepted`**: the user's choice over a refusal, the daemon's alone; it now covers a
   store refusal too.
 
@@ -198,6 +214,12 @@ remove it on upgrade.
    files after `probe.crashed`, and runs the plugin alone in a worker of its own after the other two, the reason on stderr;
    under strict it answers `-516` for all three. A record with figures put later for the plugin takes its place: the
    writer's `put` removes the plugin's figure-less records.
+
+8. **An older record is used when the installed files have none of their own** (the owner's rulings of 2026-12-29,
+   plugin-hostd#211: "If we have older qualifications for our hosts, we should use them, as the plugin does not
+   change." and "An older qualification of the same plugin should be trusted the same. For a new version the approach is
+   correct."). Of the same version it is trusted as a record of the installed files. Of another version it is used, alone
+   in a worker, until their check ends. Section 4, point 5 says which record and what it gives.
 
 ## 10. Red-first tests
 

@@ -1273,13 +1273,38 @@ static void clap_argv(const options_t *o, char **argv)
     argv[argc] = NULL;
 }
 
-/* the child `argv` under the limits, until it ends or `deadline` (ms of now_ms) passes; its log is appended to */
+/* how long the runner waits for its own stop after its child died of one */
+#define STOP_REACHES_ALL_MS 500
+
+/** Whether the run was stopped and not ended by the plugin. A service manager sends its stop to every process of a service,
+ * so the child may die of it before the runner reads its own: a child dead of SIGTERM or SIGINT waits up to
+ * STOP_REACHES_ALL_MS for that. A child that ended well before the stop keeps its result.
+ * PRE: r is not NULL, r->status is the child's when r->exited. POST: 1 only when the runner itself was told to stop. */
+static int stopped_with_child(const run_t *r)
+{
+    long until = now_ms() + STOP_REACHES_ALL_MS;
+    int stopped;
+
+    OMXC_PRE(r != NULL);
+    if (r->exited && WIFSIGNALED(r->status) && (WTERMSIG(r->status) == SIGTERM || WTERMSIG(r->status) == SIGINT))
+        while (!g_cancel && now_ms() < until)
+            usleep(5000);
+    stopped = g_cancel && !(r->exited && WIFEXITED(r->status) && WEXITSTATUS(r->status) == 0);
+    OMXC_POST(!stopped || g_cancel);
+    return stopped;
+}
+
+/** Runs the child `argv` under the limits, until it ends, the runner is stopped or `deadline` (ms of now_ms) passes; its log
+ * is appended to.
+ * PRE: o, argv, pinned and r are not NULL, argv names a program.
+ * POST: the child has ended and is reaped (r->exited), r->status is its end, what it left behind was sent a SIGKILL. */
 static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, int pin_option, run_t *r, long deadline)
 {
     int out_pipe[2], steps_pipe[2], status_pipe[2], rt_pipe[2] = { -1, -1 }, lock_pipe[2] = { -1, -1 };
     int devnull;
     int log_fd = -1;
 
+    OMXC_PRE(o != NULL && argv != NULL && argv[0] != NULL && pinned != NULL && r != NULL);
     if (pipe2(out_pipe, O_CLOEXEC) || pipe2(steps_pipe, O_CLOEXEC) || pipe2(status_pipe, O_CLOEXEC))
     {
         perror("pipe");
@@ -1417,6 +1442,8 @@ static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, 
         if (w == r->pid)
             r->exited = 1;
     }
+    if (stopped_with_child(r))
+        r->cancelled = 1;
     if (!r->exited)
     {
         /* the deadline or a cancel: the tree gets a SIGTERM, then after the grace a SIGKILL */
@@ -1462,6 +1489,7 @@ static void run_child(const options_t *o, char **argv, const cpu_set_t *pinned, 
         g_lock.reported = read(lock_pipe[0], &g_lock.report, sizeof(g_lock.report)) == (ssize_t)sizeof(g_lock.report);
         close(lock_pipe[0]);
     }
+    OMXC_POST(r->exited);
 }
 
 /* ---------------------------------------------------------------- the document */

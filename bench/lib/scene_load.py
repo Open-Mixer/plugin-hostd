@@ -21,6 +21,7 @@ HOSTS = {"base": "plugin-hostd (base)", "H2": "plugin-hostd", "H3": "mod-host", 
 OURS = "H2"
 VALUES_A_LINE = 64  # param_set_many takes no more
 SETTLE_S = 2.0
+LISTING = "list"  # a JACK client of the bench's own (jack_lsp) opened, asked and closed, which no cell counts
 CELLS = (("load", "load ms"), ("reload", "reload ms"), ("zs3", "ZS3 ms"), ("mb", "MB"), ("mb_all", "MB with the server's"), ("dsp", "DSP %"))
 
 
@@ -189,10 +190,11 @@ class Scene:
                 insts.append(self.next)
                 self.next += 1
             racks.append((first_rack + c, insts))
-        clock.run("connect", self.connect, racks)
+        clock.run("connect", self.connect, clock.run(LISTING, self.pairs, racks))
         return base
 
-    def connect(self, racks):
+    def pairs(self, racks):
+        """[(source, destination)] of the links of `racks`, by the ports the server names now"""
         graph = bench.ports(self.env)
         pairs = []
         for rack, insts in racks:
@@ -202,6 +204,9 @@ class Scene:
                     pairs += bench.fan(a["audio_out"], b["audio_in"])
             if found[-1].get("audio_out"):
                 pairs += bench.fan(found[-1]["audio_out"], ["system:playback_1", "system:playback_2"])
+        return pairs
+
+    def connect(self, pairs):
         if self.key == "H4":
             for a, b in pairs:
                 self.host.connect(a, b)
@@ -283,10 +288,10 @@ def server_share_mb(pids):
 
 
 def timed(op):
-    """(ms of `op`, its steps, what it returned)"""
+    """(ms of `op`, its steps, what it returned): the bench's own listing is a step and no part of the ms"""
     clock, t = Clock(), time.monotonic()
     out = op(clock)
-    return (time.monotonic() - t) * 1000.0, clock.ms, out
+    return (time.monotonic() - t) * 1000.0 - clock.ms.get(LISTING, 0.0), clock.ms, out
 
 
 def run_row(runner, key, chains, ports, args):

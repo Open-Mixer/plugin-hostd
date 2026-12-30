@@ -111,7 +111,8 @@ int observe_feeds(const char *from, const char *to);
 /**
  * @brief Closes the client and frees the snapshot.
  *
- * @pre main thread.
+ * @pre nothing else calls the observer any more: the daemon's loop and sup_finish are over. Any one thread calls it (the
+ *      daemon's is the one that closes its JACK clients, src/main.c).
  * @post observe_open answers 0.
  */
 void observe_finish(void);

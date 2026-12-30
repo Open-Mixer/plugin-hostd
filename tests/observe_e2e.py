@@ -65,6 +65,42 @@ def the_observer_opens_one_client_with_no_port_once_a_worker_is_up():
         d.close()
 
 
+def segments(pid):
+    """{name: kB held locked} of the server's shared segments a process maps, without the semaphore of each client: a page,
+    mapped and locked anew whenever a client comes"""
+    with open("/proc/%d/smaps" % pid) as f:
+        parts = re.split(r"^(?=[0-9a-f]+-[0-9a-f]+ )", f.read(), flags=re.M)
+    held = {}
+    for p in parts:
+        name = p.split("\n")[0].partition(" /dev/shm/")[2]
+        if name.startswith("jack") and not name.startswith("jack_sem."):
+            held[name] = held.get(name, 0) + int(re.search(r"^Locked: +(\d+) kB", p, re.M).group(1))
+    return held
+
+
+@test
+def the_observer_locks_none_of_the_servers_shared_memory():
+    """JACK2 locks its segments in every client; the daemon has no thread in the audio cycle and holds none of them"""
+    d = Daemon(EXE, CLAP_HOST, clap_worker=CLAP_HOST)
+    try:
+        d.expect("add %s 1" % STRESS, "resp 1")
+        d.wait_up(1)
+        wait_for(lambda: "the live graph is observed" in d.log(), "the observer's client: %s" % d.log()[-800:])
+        held = segments(d.proc.pid)
+        check(not JACKD or held, "JACK2's segments are mapped, so there is something to check")
+        check(not any(held.values()), "no page of them is locked: %s" % held)
+        # and it hears the graph as before
+        n = len(lines(d, "graph"))
+        d.expect("add %s 2" % STRESS, "resp 2")
+        d.wait_up(2)
+        link("effect_1:out_1", "effect_2:in_1")
+        check(d.send("plan 1 1 2").startswith("resp 0"), "a plan is made")
+        link("effect_1:out_1", "effect_2:in_1", on=False)
+        wait_for(lambda: len(lines(d, "graph")) > n, "a link broken is heard: %s" % d.log()[-800:], timeout=10)
+    finally:
+        d.close()
+
+
 @test
 def a_branch_wired_live_is_logged_as_a_sibling_and_no_worker_moves():
     d = Daemon(EXE, CLAP_HOST, clap_worker=CLAP_HOST)

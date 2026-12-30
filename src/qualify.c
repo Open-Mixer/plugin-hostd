@@ -31,6 +31,9 @@
 #include <plugin-hostd-protocol/surface.h>
 
 #include "fsutil.h"
+#include "json.h"
+#include "proc.h"
+#include "qualcost.h"
 #include "writer.h"
 #include "pins.h"
 #include "qualify.h"
@@ -96,6 +99,199 @@ static int answer_path(const char *request, char *answer, size_t size)
     return rc;
 }
 
+/* how long an insert waits for a check at most, counted from its hold, so also while the checks of other plugins run
+ * before its own: a check that takes longer, or that nobody starts, leaves the plugin to play alone in a worker of its own */
+#define WAIT_MS         (2 * 60 * 1000LL)
+/* what ends a wait without a verdict, as the log says it */
+#define WAIT_ENDED      "its check ended with no verdict"
+#define WAIT_TOO_LONG   "its check has not ended in time"
+#define WAIT_NEVER      "it was not checked yet: no check of it started in time"
+/* no answer of the runner is longer: a longer file says nothing */
+#define ANSWER_MAX      (64 * 1024)
+
+/** one plugin whose insert was held this run, and what became of the wait for its check.
+ * @invariant `over-says-why`: a wait that is over, and no other, names what ended it (wait_check). */
+typedef struct WAIT_T {
+    char *uri;
+    long long since_ms;
+    enum { WAITING, CRASHED, OVER } state;
+    int begun;                  /* the daemon saw its check start */
+    const char *why;            /* what ended the wait, for the log; NULL while it is not over */
+} wait_t;
+static wait_t *g_waits;
+static int g_nwaits;
+static int g_over;              /* a wait is over that qualify_wait_over has not told */
+static long long g_wait_ms = WAIT_MS;
+
+/** the invariant of a wait, called at the end of every function here that changes its state.
+ * PRE: w is not NULL.
+ * POST: the wait has its uri, and is unchanged. */
+static void wait_check(const wait_t *w)
+{
+    OMXC_PRE(w != NULL);
+    OMXC_INVARIANT((w->state == OVER) == (w->why != NULL));
+    OMXC_POST(w->uri != NULL);
+}
+
+/** the wait of a plugin whose insert was held this run.
+ * PRE: uri is not NULL.
+ * POST: a wait of that uri, or NULL when it never waited. */
+static wait_t *wait_of(const char *uri)
+{
+    int n;
+
+    OMXC_PRE(uri != NULL);
+    for (n = 0; n < g_nwaits; n++)
+        if (!strcmp(g_waits[n].uri, uri))
+            break;
+    OMXC_POST(n == g_nwaits || g_waits[n].uri != NULL);
+    return n < g_nwaits ? &g_waits[n] : NULL;
+}
+
+/** the longest wait for a check.
+ * PRE: ms is not negative.
+ * POST: the limit is ms, or the daemon's own for 0. */
+void qualify_use_wait(long long ms)
+{
+    OMXC_PRE(ms >= 0);
+    g_wait_ms = ms ? ms : WAIT_MS;
+    OMXC_POST(g_wait_ms > 0);
+}
+
+/** the insert of a plugin is held: its wait starts, unless it waited before.
+ * PRE: uri is not empty.
+ * POST: 0 and the uri has a wait, a new one not over; or -1 with no memory. */
+int qualify_hold(const char *uri)
+{
+    wait_t *grown;
+
+    OMXC_PRE(uri != NULL && *uri != '\0');
+    if (wait_of(uri))
+        return 0;
+    if (!(grown = realloc(g_waits, (g_nwaits + 1) * sizeof(*grown))))
+        return -1;
+    g_waits = grown;
+    if (!(grown[g_nwaits].uri = strdup(uri)))
+        return -1;
+    grown[g_nwaits].since_ms = proc_now_ms();
+    grown[g_nwaits].begun = 0;
+    grown[g_nwaits].why = NULL;
+    grown[g_nwaits++].state = WAITING;
+    wait_check(&grown[g_nwaits - 1]);
+    OMXC_POST(!qualify_unanswered(uri));
+    return 0;
+}
+
+/** whether the wait is over with no crash of the plugin, and what ended it.
+ * PRE: uri is not NULL.
+ * POST: the reason, not empty, or NULL; NULL for a uri that never waited. */
+const char *qualify_unanswered(const char *uri)
+{
+    const wait_t *w;
+    const char *why;
+
+    OMXC_PRE(uri != NULL);
+    w = wait_of(uri);
+    why = w && w->state == OVER ? w->why : NULL;
+    OMXC_POST(!why || *why);
+    return why;
+}
+
+/** a wait is over: the insert goes live alone. One that was over before is told no second time, its reason is the new one.
+ * PRE: w is a wait, why is a constant and not empty.
+ * POST: w is over. */
+static void wait_end(wait_t *w, const char *why)
+{
+    OMXC_PRE(w != NULL && why != NULL && *why != '\0');
+    g_over |= w->state != OVER;
+    w->state = OVER;
+    w->why = why;
+    wait_check(w);
+    OMXC_POST(w->state == OVER);
+}
+
+/** the check of a plugin starts.
+ * PRE: uri is not NULL.
+ * POST: its wait knows it; a plugin that never waited is not noted. */
+void qualify_check_begun(const char *uri)
+{
+    wait_t *w;
+
+    OMXC_PRE(uri != NULL);
+    if ((w = wait_of(uri)) != NULL)
+        w->begun = 1;
+    OMXC_POST(!w || w->begun);
+}
+
+/** the check of a plugin ended: a wait for it is over.
+ * PRE: uri is not NULL.
+ * POST: no wait of the uri is open; one that a crash ended stays so. */
+void qualify_check_over(const char *uri)
+{
+    wait_t *w;
+
+    OMXC_PRE(uri != NULL);
+    if ((w = wait_of(uri)) != NULL && w->state != CRASHED)
+        wait_end(w, WAIT_ENDED);
+    OMXC_POST(!w || w->state != WAITING);
+}
+
+/** what the runner's answers say of the plugins whose insert is held: the check of one ended, by a crash of the plugin or
+ * without. The verdict of an answer that stored one is the store's, which is read before a wait that is over counts. The
+ * last answer holds: a crash that comes after the wait was over keeps the plugin's next insert held, and a live one plays on
+ * PRE: none.
+ * POST: no wait whose answer could be read is still open; with no memory nothing changed. */
+static void answers_read(void)
+{
+    char path[PATH_MAX], answer[PATH_MAX], *text;
+    cJSON *o;
+    FILE *f;
+    size_t len;
+    int n;
+
+    if (!(text = malloc(ANSWER_MAX)))
+        return;
+    for (n = 0; n < g_nwaits; n++)
+    {
+        if (request_path(g_waits[n].uri, path, sizeof(path)) != 0 ||
+            answer_path(path, answer, sizeof(answer)) != 0 || !(f = fopen(answer, "re")))
+            continue;
+        len = fread(text, 1, ANSWER_MAX - 1, f);
+        fclose(f);
+        text[len] = '\0';
+        o = jparse(text);
+        if (qualcost_code_is_crash(jstr(o, "reason")))
+        {
+            g_waits[n].state = CRASHED;
+            g_waits[n].why = NULL;
+            wait_check(&g_waits[n]);
+        }
+        else
+            wait_end(&g_waits[n], WAIT_ENDED);
+        cJSON_Delete(o);
+    }
+    OMXC_POST(g_over == 0 || g_over == 1);
+    free(text);
+}
+
+/** whether a wait ended since the last call; one past its limit ends here.
+ * PRE: the limit is more than none.
+ * POST: 0 or 1; no open wait is past the limit. */
+int qualify_wait_over(void)
+{
+    const long long now = g_nwaits ? proc_now_ms() : 0;
+    int n, over;
+
+    OMXC_PRE(g_wait_ms > 0);
+    for (n = 0; n < g_nwaits; n++)
+        if (g_waits[n].state == WAITING && now - g_waits[n].since_ms >= g_wait_ms)
+            wait_end(&g_waits[n], g_waits[n].begun ? WAIT_TOO_LONG : WAIT_NEVER);
+    over = g_over;
+    g_over = 0;
+    OMXC_POST(over == 0 || over == 1);
+    return over;
+}
+
 /* the kernel's word on what lands in the spool; -1 while it is not watched */
 static int g_watch = -1;
 
@@ -122,7 +318,7 @@ static void spool_watch(const char *dir)
 }
 
 /** whether a check ended since the last look: its runner put an answer into the spool. What the answer says is not read
- * here: the verdict is the store's.
+ * into the verdict, which is the store's: only whether the check of a held insert ended without one (answers_read).
  * PRE: none.
  * POST: 1 when an answer landed, or when the kernel lost count of what did; else 0. */
 int qualify_answer_landed(void)
@@ -151,6 +347,8 @@ int qualify_answer_landed(void)
         close(g_watch);
         g_watch = -1;
     }
+    if (landed)
+        answers_read();
     OMXC_POST(landed == 0 || landed == 1);
     return landed;
 }
@@ -197,7 +395,7 @@ int qualify_request(const char *uri, writer_done_fn done, void *arg)
         len += (size_t)snprintf(body + len, cap - len, PHD_QUALIFY_REQUEST_FILE " %s %s\n", file, digest);
     OMXC_POST(qualify_asked(uri));
     /* writer_put owns body from here; its done is told on the loop once the request is on disk */
-    return writer_put(path, body, len, 0, done, arg, "the qualify request %s: %s; the plugin stays bypassed with no check asked for") == 0 ? 1 : -1;
+    return writer_put(path, body, len, 0, done, arg, "the qualify request %s: %s; the runner is not asked for its check") == 0 ? 1 : -1;
 }
 
 /** the request of the uri is answered: it goes, with the answer the runner put beside it.
@@ -207,8 +405,14 @@ int qualify_answered(const char *uri)
 {
     char path[PATH_MAX], answer[PATH_MAX];
     int n, there;
+    wait_t *w;
 
     OMXC_PRE(uri != NULL && *uri != '\0');
+    if ((w = wait_of(uri)) != NULL)
+    {
+        free(w->uri);
+        *w = g_waits[--g_nwaits];
+    }
     /* asked again if it is added again and has no verdict then */
     for (n = 0; n < g_nasked; n++)
         if (!strcmp(g_asked[n], uri))
@@ -224,4 +428,39 @@ int qualify_answered(const char *uri)
         (void)unlink(answer);
     OMXC_POST(!qualify_asked(uri));
     return there;
+}
+
+/** whether the plugin crashed the check of its files as installed.
+ * PRE: uri is a plugin's uri, not empty.
+ * POST: 1 with the wait and its request kept, or 0; a crash of files that are no longer installed is forgotten. */
+int qualify_crashed(const char *uri)
+{
+    const wait_t *w;
+    const char *file, *digest;
+    char path[PATH_MAX], *text;
+    size_t len = 0;
+    FILE *f;
+    int n, same = 1;
+
+    OMXC_PRE(uri != NULL && *uri != '\0');
+    w = wait_of(uri);
+    if (!w || w->state != CRASHED)
+        return 0;
+    /* the request names the files that were checked; one that cannot be read leaves the crash as it is */
+    if (request_path(uri, path, sizeof(path)) == 0 && (f = fopen(path, "re")) != NULL)
+    {
+        if ((text = malloc(ANSWER_MAX)) != NULL)
+        {
+            len = fread(text, 1, ANSWER_MAX - 1, f);
+            text[len] = '\0';
+            for (n = 0; len > 0 && len < ANSWER_MAX - 1 && same && pins_file_at(uri, n, &file, &digest) == 0; n++)
+                same = strstr(text, digest) != NULL;
+            free(text);
+        }
+        fclose(f);
+    }
+    if (!same)
+        qualify_answered(uri);
+    OMXC_POST(same == (wait_of(uri) != NULL));
+    return same;
 }

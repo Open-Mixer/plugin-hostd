@@ -28,6 +28,9 @@ consumer-move recipe, arms 1 to 9.
    own header (include/plugin-qualification/machine_codes.h, one source: no hand-written enum or count in src/machine.h), and a
    domain whose family codes are swapped is refused by item at the call.
 
+10. the platform class of a machine (machine_platform_of), whose records may stand in for a plugin's own: a Raspberry Pi's
+   generation, x86-64, and none for a machine of no such class.
+
 Environment: OMX_CONTRACT (the command, default omx-contract), INSTALL_CONTRACT_DIR (the installer, default found by
 pkg-config), DOMAIN_CFLAGS and DOMAIN_LIBS (the loader, default pkg-config omx-contract-domain), CC. Exit 0 all green, 1 a
 FAIL line. Arms 3, 5 and 6 also take PROBE (default ./plugin-hostd-probe), PROBE_CHILD (tests/probe-child), STRESS_CLAP
@@ -480,6 +483,21 @@ def arm9(doc, tmp):
         ok("arm 9: the call's family ids and counts are the golden ones, the header's, and a swapped domain is refused")
 
 
+def arm10(tmp):
+    """machine_platform_of: the word is one the store's records hold, or none"""
+    before = len(failures)
+    if words_open(fixture(tmp, "ten"), tmp) is None:
+        return
+    for model, arch, want in (("Raspberry Pi 5 Model B Rev 1.0", "aarch64", "rpi5"), ("Raspberry Pi 4 Model B Rev 1.5", "aarch64", "rpi4"),
+                              ("Raspberry Pi Compute Module 5 Rev 1.0", "aarch64", "rpi5"), ("Raspberry Pi 400 Rev 1.0", "aarch64", "-"),
+                              ("Raspberry Pi Zero 2 W Rev 1.0", "aarch64", "-"), ("", "x86_64", "x86-64"), ("", "aarch64", "-")):
+        p = run([os.path.join(tmp, WORDS_OPEN + "-9"), "platform", model, arch])
+        if p.stdout.strip() != want:
+            fail("arm 10: %r on %s is %s, not %s" % (model, arch, p.stdout.strip(), want))
+    if len(failures) == before:
+        ok("arm 10: a machine's platform class")
+
+
 def main():
     doc = load()
     arm1(doc)
@@ -495,6 +513,7 @@ def main():
         arm6(doc, tmp)
         arm8(doc, tmp)
         arm9(doc, tmp)
+        arm10(tmp)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     return 1 if failures else 0

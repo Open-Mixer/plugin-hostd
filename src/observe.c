@@ -29,6 +29,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 
 #include <jack/jack.h>
 #include <omx-contract/check.h>
@@ -38,6 +39,9 @@
 #ifndef JACK_SONAME
 #define JACK_SONAME "libjack.so.0"
 #endif
+
+/* where JACK2 keeps its shared segments, and how their names begin */
+#define JACK_SEGMENTS "/dev/shm/jack"
 
 /* the libjack functions the client calls, resolved from JACK_SONAME */
 static struct
@@ -180,6 +184,39 @@ int observe_quantum(void)
     return quantum;
 }
 
+/**
+ * @brief Lets go of the server's shared memory in this process. JACK2 locks every segment it maps, in every client, for
+ * the thread of the audio cycle; the observer has no such thread, and locked pages are memory held in the daemon's
+ * name. A page the client reads again comes back by itself, for these are maps of the server's own segments.
+ *
+ * PRE: the client is active, so that every segment it needs is mapped.
+ * POST: no page of the segments mapped so far is locked by this process, as far as the kernel let it (a client that comes
+ *       later adds its semaphore, one page); nothing is done on a server that maps none (PipeWire).
+ */
+static void segments_let_go(void)
+{
+    FILE *maps = fopen("/proc/self/maps", "re");
+    char *line = NULL;
+    size_t cap = 0;
+
+    OMXC_PRE(J.handle != NULL);
+    while (maps && getline(&line, &cap, maps) > 0)
+    {
+        void *from, *to;
+
+        if (!strstr(line, " " JACK_SEGMENTS) || sscanf(line, "%p-%p", &from, &to) != 2)
+            continue;
+        OMXC_INVARIANT((char *)to > (char *)from);
+        /* dropped only when unlocked: the kernel refuses to drop a locked page */
+        if (munlock(from, (size_t)((char *)to - (char *)from)) == 0)
+            madvise(from, (size_t)((char *)to - (char *)from), MADV_DONTNEED);
+    }
+    free(line);
+    if (maps)
+        fclose(maps);
+    OMXC_POST(J.handle != NULL);
+}
+
 int observe_start(const char *name)
 {
     jack_status_t status = 0;
@@ -208,6 +245,7 @@ int observe_start(const char *name)
     }
     g_rate = (int)J.get_sample_rate(c);
     atomic_store(&g_quantum, (int)J.get_buffer_size(c));
+    segments_let_go();
     g_client = c;
     g_why[0] = '\0';
     atomic_store(&g_changed, 1);

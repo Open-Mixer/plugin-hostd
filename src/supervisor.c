@@ -45,6 +45,7 @@
 /* mod-host's pseudo port of the host's own bypass, which param_info names no parameter */
 
 #include "descriptors.h"
+#include "monitor.h"
 #include "observe.h"
 #include "fsutil.h"
 #include "history.h"
@@ -179,6 +180,21 @@ static rack_t *g_rack[MAX_INSTANCE];
 static int g_rack_of[MAX_INSTANCE];     /* the rack of an instance plus one, 0 for none */
 /* 1 while the replay of some member of a rack with ports=member was refused as a member: the tick gives it a worker */
 static int g_unfit_due;
+
+/**
+ * @brief The instance of a number a controller or a caller gave. A long, as strtol reads it, so that a number too
+ *        large is never cut to another instance's.
+ *
+ * PRE: none.
+ * POST: NULL when the number is out of range or no instance has it.
+ */
+static instance_t *instance_of(long id)
+{
+    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+
+    OMXC_POST(!i || i->id == id);
+    return i;
+}
 
 /**
  * @brief Whether two JACK clients' names, a rack's at least one of them, could be one: they are the same, or one is the other
@@ -863,10 +879,67 @@ static void worker_detach(worker_t *w, instance_t *i)
     i->w = NULL;
 }
 
+/**
+ * @brief The narrowed world and the log a worker had under the runtime directory go.
+ *
+ * PRE: k is a worker's number, and its process has ended, or never started.
+ * POST: none: a file that cannot be removed goes with the runtime directory (sup_finish).
+ */
+static void worker_files_gone(int k)
+{
+    char path[PATH_MAX];
+
+    OMXC_PRE(k > 0);
+    snprintf(path, sizeof(path), "%s/world-w%d", g_root, k);
+    rm_tree(path);
+    snprintf(path, sizeof(path), "%s/w%d.log", g_root, k);
+    unlink(path);
+}
+
+/** @brief A worker let go (worker_let_go): its process, asked to end, and the number its files go by. */
+typedef struct
+{
+    pid_t pid;
+    int k;
+} left_t;
+static left_t *g_left;
+static int g_nleft, g_capleft;
+
+/**
+ * @brief The workers let go whose process has ended are reaped, and their files go.
+ *
+ * PRE: `wait`: the daemon's end, each is waited for as proc_stop waits; else none is.
+ * POST: every worker let go that ended is forgotten; with wait, all are.
+ */
+static void left_poll(int wait)
+{
+    int n, status;
+
+    OMXC_PRE(wait == 0 || wait == 1);
+    for (n = g_nleft - 1; n >= 0; n--)
+    {
+        if (wait)
+            proc_stop(g_left[n].pid);
+        else if (!proc_exited(g_left[n].pid, &status))
+            continue;
+        proc_stopped_by_us(g_left[n].pid);
+        worker_files_gone(g_left[n].k);
+        g_left[n] = g_left[--g_nleft];
+    }
+    OMXC_POST(g_nleft >= 0 && (!wait || g_nleft == 0));
+}
+
+/**
+ * @brief A worker's own memory, sockets and files go.
+ *
+ * PRE: w is not NULL and none of its instances counts on it; k is 0 for one whose files stay until its process ends.
+ * POST: w is freed and in no table.
+ */
 static void worker_free(worker_t *w)
 {
     int n;
-    char path[PATH_MAX];
+
+    OMXC_PRE(w != NULL && w->k >= 0);
 
     for (n = 0; n < g_nworkers; n++)
         if (g_workers[n] == w)
@@ -881,10 +954,8 @@ static void worker_free(worker_t *w)
     free(w->chains);
     w->chains = NULL;
     w->nchains = 0;
-    snprintf(path, sizeof(path), "%s/world-w%d", g_root, w->k);
-    rm_tree(path);
-    snprintf(path, sizeof(path), "%s/w%d.log", g_root, w->k);
-    unlink(path);
+    if (w->k > 0)
+        worker_files_gone(w->k);
     if (w->fd >= 0)
         close(w->fd);
     relay_remove(w->fb_fd);
@@ -893,6 +964,7 @@ static void worker_free(worker_t *w)
     free(w->pend);
     free(w->inst);
     free(w);
+    OMXC_POST(g_nworkers >= 0 && g_workers_freed > 0);
 }
 
 /* stop the process behind a worker and drop the worker; its instances must already be gone or moved */
@@ -905,6 +977,42 @@ static void worker_retire(worker_t *w)
     w->pid = 0;
     w->leaving_pid = 0;
     worker_free(w);
+}
+
+/**
+ * @brief Drops a worker that gave up its last instance, and asks its process to end without waiting for it: its plugins,
+ * ports and clients went with the remove it answered, so nothing it still does is heard, and no name of it is taken.
+ *
+ * PRE: w is up and has no instance; it answered the remove of its last one.
+ * POST: w is freed; its process ended, or was sent SIGTERM, with SIGKILL to follow (proc_term), and is reaped by the tick
+ *       (left_poll).
+ */
+static void worker_let_go(worker_t *w)
+{
+    OMXC_PRE(w != NULL && w->ninst == 0);
+    if (g_nleft == g_capleft)
+    {
+        const int cap = g_capleft ? g_capleft * 2 : 16;
+        left_t *grown = realloc(g_left, (size_t)cap * sizeof(*grown));
+
+        if (grown)
+        {
+            g_left = grown;
+            g_capleft = cap;
+        }
+    }
+    if (g_nleft == g_capleft || w->state != W_UP || w->pid <= 0 || w->leaving_pid > 0)
+    {
+        worker_retire(w);
+        return;
+    }
+    proc_term(w->pid);
+    g_left[g_nleft].pid = w->pid;
+    g_left[g_nleft++].k = w->k;
+    w->pid = 0;
+    w->k = 0;
+    worker_free(w);
+    OMXC_POST(g_nleft > 0);
 }
 
 static const char *bin_of(int fmt)
@@ -1357,6 +1465,315 @@ static int chain_wants_pool(const chain_t *c)
 }
 
 /**
+ * @brief The file worker k writes what it says to.
+ *
+ * PRE: file is not NULL and size is above 0.
+ * POST: file is the path, cut to size.
+ */
+static void worker_log(int k, char *file, size_t size)
+{
+    OMXC_PRE(file != NULL && size > 0);
+    snprintf(file, size, "%s/w%d.log", g_root, k);
+    OMXC_POST(file[0] != '\0');
+}
+
+/**
+ * @brief The environment of a worker's process: its format's, with the policy's cpus and the thread pool the pins grant.
+ *
+ * PRE: w and env are not NULL; uri is the plugin it starts with, or NULL.
+ * POST: env is filled, and w->thread_pool says what env does.
+ */
+static void worker_env_of(worker_t *w, const char *uri, worker_env_t *env)
+{
+    OMXC_PRE(w != NULL && env != NULL);
+    *env = g_env[w->fmt];
+    /* the CLAP thread pool is granted by the plugins' qualification, in their pins: to a worker that holds a granting
+     * plugin alone, or a chain's worker (worker_wants_pool); a pool's worker keeps the option away */
+    w->thread_pool = worker_wants_pool(w, uri);
+    env->thread_pool = w->thread_pool;
+    /* the policy pins a worker whose format worker_env gave no cpus to all the audio cores, never to one of them: a
+     * chain of workers linked in series wakes each next one in turn, and a worker pinned to a core of its own is woken
+     * on a cold core at every hop (docs/placement.md, the measurement). The child is pinned before it runs the worker,
+     * so every thread it makes is on the audio cores too, and a CLAP thread pool sizes itself from all of them. */
+    if (g_audio_cpus[0] && !env->cpus[0])
+        snprintf(env->cpus, sizeof(env->cpus), "%s", policy_cpus());
+    OMXC_POST(env->thread_pool == w->thread_pool);
+}
+
+/**
+ * @brief The worker's process started, not connected to: its world is the plugin's own search path where it has one
+ * (narrow_world), its environment worker_env_of's.
+ *
+ * PRE: w is not NULL, has no process and waits for none to leave; world is NULL for the format's search path; ports is not NULL.
+ * POST: 0 with w->pid the process and both its ports held; or -1, w->pid 0 and nothing held.
+ */
+static int worker_spawn(worker_t *w, const char *world, const worker_env_t *env, worker_ports_t *ports)
+{
+    char logfile[PATH_MAX];
+    int rc;
+
+    OMXC_PRE(w != NULL && w->pid <= 0 && w->leaving_pid <= 0 && env != NULL && ports != NULL);
+    worker_log(w->k, logfile, sizeof(logfile));
+    rc = proc_spawn(&g_conf, bin_of(w->fmt), format_at(w->fmt)->world_env, world ? world : search_of(w->fmt), env, logfile,
+                    &w->pid, ports);
+    if (rc != 0)
+        w->pid = 0;
+    OMXC_POST(rc == 0 ? w->pid > 0 : w->pid == 0);
+    return rc;
+}
+
+/* what a process in wait is told before its worker is made: the plugin's bundle, its chain's client, its place in it */
+#define EARLY_ASKED_MAX 3
+
+/* the process of a worker that does not exist yet, which holds no plugin; none while w.pid is 0. Either started by add_in
+ * for the worker it is about to make, while the plugin's pin is still being checked, so the time the files take to read is
+ * not added to the time a worker takes to start: uri is the plugin then, w the worker as add_in foresees it. Or in wait,
+ * uri NULL: started by the tick while no worker runs, so the first plugin of a scene does not wait for a process to start,
+ * as it does not with a host that is one process. That one runs in a world of its own that holds nothing yet, of a row
+ * whose worker finds each plugin at its add (world_grows). */
+static struct
+{
+    worker_t w;
+    const char *uri;
+    char *world;
+    worker_env_t env;
+    worker_ports_t ports;
+    /* once it is led (early_lead): w's sockets are its own, and these commands wait for their answers */
+    int led;
+    int nasked;
+    char asked[EARLY_ASKED_MAX][PATH_MAX + 64];
+} g_early;
+/* a process in wait ended by itself (no sound server): none is started again before a worker came up */
+static int g_wait_failed;
+
+/**
+ * @brief The process of the worker an add is about to make, started ahead of its pin's check; or, with no uri, one in wait.
+ *
+ * PRE: uri outlives early_drop, or is NULL for a row whose world grows; fmt is a row; place is an own worker's or a
+ *      chain's; none is started.
+ * POST: g_early holds the process, or none when it could not be started, which worker_start tries again.
+ */
+static void early_start(int fmt, const char *place, const char *uri)
+{
+    char dir[PATH_MAX];
+
+    OMXC_PRE(format_at(fmt) != NULL && (uri || format_at(fmt)->world_grows) && place != NULL && g_early.w.pid <= 0 && !g_early.world);
+    memset(&g_early, 0, sizeof(g_early));
+    g_early.w.fmt = fmt;
+    g_early.w.k = g_next_k;
+    snprintf(g_early.w.place, sizeof(g_early.w.place), "%s", place);
+    g_early.w.pool = chain_place(&g_early.w);
+    g_early.uri = uri;
+    snprintf(dir, sizeof(dir), "%s/world-w%d", g_root, g_early.w.k);
+    g_early.world = uri ? narrow_world(&g_early.w, uri) : format_at(fmt)->narrow_world(&g_conf, dir, NULL, 0);
+    worker_env_of(&g_early.w, uri, &g_early.env);
+    if (uri || g_early.world)
+        worker_spawn(&g_early.w, g_early.world, &g_early.env, &g_early.ports);
+    OMXC_POST(g_early.w.pid >= 0);
+}
+
+/**
+ * @brief Whether the process started ahead is what w would be started as now, with uri in its world.
+ *
+ * One started for its add was started as w is, but for the thread pool, which the pins grant now that they are checked. One
+ * in wait is asked everything: its world is w's own directory, filled here, and its program is the one installed now.
+ *
+ * PRE: w is not NULL and has no process; a process is started ahead.
+ * POST: 1 when it is; else 0.
+ */
+static int early_fits(worker_t *w, const char *uri)
+{
+    worker_env_t env;
+    char *world, link_path[64], program[PATH_MAX];
+    ssize_t n;
+    int fits;
+
+    OMXC_PRE(w != NULL && w->pid <= 0 && g_early.w.pid > 0);
+    if (g_early.w.k != w->k)
+        return 0;
+    worker_env_of(w, uri, &env);
+    fits = env.thread_pool == g_early.env.thread_pool;
+    if (g_early.uri)
+        OMXC_INVARIANT(!fits || (uri && !strcmp(g_early.uri, uri) && g_early.w.fmt == w->fmt && g_early.w.pool == w->pool));
+    else if ((fits = fits && g_early.w.fmt == w->fmt && env.nice == g_early.env.nice && !strcmp(env.cpus, g_early.env.cpus) &&
+                     !proc_dead(g_early.w.pid)))
+    {
+        /* a program put in the place of the one it runs (an upgrade) leaves " (deleted)" behind its name */
+        snprintf(link_path, sizeof(link_path), "/proc/%d/exe", (int)g_early.w.pid);
+        n = readlink(link_path, program, sizeof(program) - 1);
+        program[n > 0 ? n : 0] = '\0';
+        world = narrow_world(w, uri);
+        fits = n > 0 && !strstr(program, " (deleted)") && world && !strcmp(world, g_early.world);
+        free(world);
+    }
+    OMXC_POST(!fits || g_early.env.thread_pool == w->thread_pool);
+    return fits;
+}
+
+/**
+ * @brief One command sent to the process in wait, its answer left for early_take.
+ *
+ * PRE: the process is connected to; line is a whole command.
+ * POST: 0 with the command among those asked; or -1, the process gone.
+ */
+static int early_ask(const char *line)
+{
+    OMXC_PRE(g_early.led && line != NULL && g_early.nasked < EARLY_ASKED_MAX && strlen(line) < sizeof(g_early.asked[0]));
+    if (proc_send(g_early.w.pid, g_early.w.fd, line) != RPC_OK)
+        return -1;
+    snprintf(g_early.asked[g_early.nasked], sizeof(g_early.asked[0]), "%s", line);
+    g_early.nasked++;
+    OMXC_POST(g_early.nasked > 0);
+    return 0;
+}
+
+static void early_drop(void);
+
+/**
+ * @brief The process in wait does what the add to come needs and the plugin's pin has no say in, while the pin is checked:
+ * the host settings, the descriptions in the plugin's bundle, and the client of its chain when that has one of its own.
+ *
+ * None of it runs the plugin's code: bundle_add reads the bundle's data files into the worker's world, and the add that opens
+ * the binary is sent only once the pin holds. What it refuses it is asked again with the add, which says so.
+ *
+ * PRE: a process is in wait, not led; uri is an LV2 plugin's; c is NULL for a plugin in no chain.
+ * POST: the process is led, its answers early_take's to read; or none is started ahead.
+ */
+static void early_lead(const char *uri, int id, const struct CHAIN_T *c)
+{
+    worker_t *w = &g_early.w;
+    char logfile[PATH_MAX], dir[PATH_MAX], line[PATH_MAX + 64];
+    int rc;
+
+    OMXC_PRE(uri != NULL && w->pid > 0 && !g_early.uri && !g_early.led);
+    worker_log(w->k, logfile, sizeof(logfile));
+    w->fd = proc_connect(&g_conf, w->pid, &g_early.ports, logfile, &w->fb_fd);
+    g_early.led = w->fd >= 0;
+    rc = g_early.led ? host_settings_replay(w) : -1;
+    /* a word of the protocol holds no space */
+    if (rc == 0 && lv2_bundle_dir(uri, search_of(w->fmt), dir, sizeof(dir)) == 0 && !strchr(dir, ' '))
+    {
+        snprintf(line, sizeof(line), BUNDLE_ADD, dir);
+        rc = early_ask(line);
+    }
+    if (rc == 0 && c && c->client[0])
+    {
+        snprintf(line, sizeof(line), OMX_VERB_CHAIN_PORTS_FMT, c->wire, PHD_RACK_PORTS_MEMBER, c->client);
+        rc = early_ask(line);
+        if (rc == 0)
+        {
+            snprintf(line, sizeof(line), OMX_VERB_CHAIN_EXPECT " %d %d", id, c->wire);
+            rc = early_ask(line);
+        }
+    }
+    if (rc != 0)
+        early_drop();
+    OMXC_POST(g_early.led == (g_early.w.pid > 0));
+}
+
+/**
+ * @brief The answers to what the process in wait was asked, read; a refusal is the add's to say.
+ *
+ * PRE: the process is led.
+ * POST: 0 with none left to read; or -1, the process gone or on its way.
+ */
+static int early_answers(void)
+{
+    char *reply;
+    int n, rc = RPC_OK;
+
+    OMXC_PRE(g_early.led && g_early.w.fd >= 0);
+    for (n = 0; n < g_early.nasked && rc == RPC_OK; n++)
+    {
+        reply = NULL;
+        rc = proc_answer(&g_conf, g_early.w.pid, g_early.w.fd, g_early.asked[n], &reply);
+        free(reply);
+    }
+    g_early.nasked = 0;
+    OMXC_POST(g_early.nasked == 0);
+    return rc == RPC_OK ? 0 : -1;
+}
+
+/**
+ * @brief The process started ahead becomes w's when it fits: by its number too, which its log and its world's directory
+ * are named by.
+ *
+ * PRE: w and ports are not NULL and w has no process.
+ * POST: 1 with w->pid the process and its ports in ports, or its sockets w's when it was led; or 0, and early_drop has the
+ *       process to stop.
+ */
+static int early_take(worker_t *w, const char *uri, worker_ports_t *ports)
+{
+    OMXC_PRE(w != NULL && ports != NULL && w->pid <= 0);
+    if (g_early.w.pid <= 0 || !early_fits(w, uri))
+        return 0;
+    if (g_early.led)
+    {
+        if (early_answers() != 0)
+            return 0;
+        w->fd = g_early.w.fd;
+        w->fb_fd = g_early.w.fb_fd;
+        g_early.led = 0;
+    }
+    w->pid = g_early.w.pid;
+    *ports = g_early.ports;
+    g_early.w.pid = 0;
+    free(g_early.world);
+    g_early.world = NULL;
+    OMXC_POST(w->pid > 0 && g_early.w.pid == 0);
+    return 1;
+}
+
+/**
+ * @brief The process started ahead that no worker took leaves: its add was refused, or the worker is another.
+ *
+ * PRE: none.
+ * POST: none is started ahead.
+ */
+static void early_drop(void)
+{
+    if (g_early.w.pid > 0)
+    {
+        proc_let_go(&g_early.ports);
+        if (g_early.led)
+        {
+            close(g_early.w.fd);
+            close(g_early.w.fb_fd);
+            g_early.led = 0;
+        }
+        proc_stop(g_early.w.pid);
+        g_early.w.pid = 0;
+    }
+    free(g_early.world);
+    g_early.world = NULL;
+    OMXC_POST(g_early.w.pid <= 0 && !g_early.world);
+}
+
+/**
+ * @brief Keeps one process in wait while no worker runs, of the row an LV2 plugin with no program of its own set runs on.
+ *
+ * PRE: called from the tick, with no command waiting.
+ * POST: none is in wait while a worker runs, but one started for its add.
+ */
+static void early_wait(void)
+{
+    int row = format_route(&g_conf, format_by_name(PHD_FORMAT_LV2), "");
+
+    OMXC_PRE(g_nworkers >= 0);
+    if (g_early.w.pid > 0 && !g_early.uri && proc_dead(g_early.w.pid))
+        g_wait_failed = 1;
+    if (g_nworkers > 0 || g_wait_failed)
+        early_drop();
+    else if (g_early.w.pid <= 0 && row >= 0 && format_at(row)->world_grows && proc_have_binary(bin_of(row)))
+    {
+        early_drop();
+        early_start(row, PHD_PLACE_OWN, NULL);
+        g_wait_failed = g_early.w.pid <= 0;
+    }
+    OMXC_POST(g_nworkers == 0 || g_early.w.pid <= 0);
+}
+
+/**
  * @brief The worker's process, started and connected to: its world is the plugin's own search path where it has one (narrow_world)
  * and the controller's host settings are replayed to it.
  *
@@ -1367,36 +1784,33 @@ static int worker_start(worker_t *w, const char *uri)
 {
     char logfile[PATH_MAX];
     char *world;
-    int rc, attempt;
+    int attempt, rc, led = 0;
+    worker_env_t env;
     worker_ports_t ports;
-    worker_env_t env = g_env[w->fmt];
 
     OMXC_PRE(w != NULL && w->pid <= 0 && w->leaving_pid <= 0);
     if (!proc_have_binary(bin_of(w->fmt)))
         return OMX_REPLY_PLUGIN_HOSTD_NO_BACKEND_RESP;
-    snprintf(logfile, sizeof(logfile), "%s/w%d.log", g_root, w->k);
-    world = narrow_world(w, uri);
+    worker_log(w->k, logfile, sizeof(logfile));
     w->state = W_STARTING;
-    /* the CLAP thread pool is granted by the plugins' qualification, in their pins: to a worker that holds a granting
-     * plugin alone, or a chain's worker (worker_wants_pool); a pool's worker keeps the option away */
-    w->thread_pool = worker_wants_pool(w, uri);
-    env.thread_pool = w->thread_pool;
-    /* the policy pins a worker whose format worker_env gave no cpus to all the audio cores, never to one of them: a
-     * chain of workers linked in series wakes each next one in turn, and a worker pinned to a core of its own is woken
-     * on a cold core at every hop (docs/placement.md, the measurement). The child is pinned before it runs the worker,
-     * so every thread it makes is on the audio cores too, and a CLAP thread pool sizes itself from all of them. */
-    if (g_audio_cpus[0] && !env.cpus[0])
-        snprintf(env.cpus, sizeof(env.cpus), "%s", policy_cpus());
     for (attempt = 0;; attempt++)
     {
-        rc = proc_spawn(&g_conf, bin_of(w->fmt), format_at(w->fmt)->world_env, world ? world : search_of(w->fmt),
-                        &env, logfile, &w->pid, &ports);
-        if (rc != 0)
+        led = attempt == 0 && g_early.led;
+        if (attempt > 0 || !early_take(w, uri, &ports))
         {
+            led = 0;
+            /* the number, the log and the world's directory are w's now */
+            early_drop();
+            world = narrow_world(w, uri);
+            worker_env_of(w, uri, &env);
+            rc = worker_spawn(w, world, &env, &ports);
             free(world);
-            w->pid = 0;
-            return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
+            if (rc != 0)
+                return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
         }
+        /* one that was led is connected to and has the host settings */
+        if (led)
+            break;
         w->fd = proc_connect(&g_conf, w->pid, &ports, logfile, &w->fb_fd);
         /* a worker that was gone before it listened may have met a program told the very number of one of its ports, which
          * the daemon's hold does not stop: ask for fresh ones, a bounded few times */
@@ -1404,14 +1818,13 @@ static int worker_start(worker_t *w, const char *uri)
             break;
         w->pid = 0;
     }
-    free(world);
     if (w->fd < 0)
     {
         proc_stop(w->pid);
         w->pid = 0;
         return OMX_REPLY_PLUGIN_HOSTD_WORKER_SPAWN_RESP;
     }
-    if (host_settings_replay(w) != 0)
+    if (!led && host_settings_replay(w) != 0)
     {
         close(w->fd);
         w->fd = -1;
@@ -1435,6 +1848,7 @@ static int worker_start(worker_t *w, const char *uri)
     }
     w->state = W_UP;
     g_up_seq++;
+    g_wait_failed = 0;
     OMXC_INVARIANT(w->pid <= 0 || w->leaving_pid <= 0);
     OMXC_POST(w->pid > 0 && w->fd >= 0 && w->fb_fd >= 0);
     return SUCCESS;
@@ -1947,7 +2361,7 @@ static void death_finish(worker_t *w, int in_flight)
 
 /* ---------------------------------------------------------------- checkpoint and replay */
 
-/* how long a preset or a patch waits at most for its checkpoint while others follow it (sup_after_reply) */
+/* how long a checkpoint that is due waits at most while commands come (sup_tick) */
 #define SAVE_WAIT_MAX_MS 1000
 
 /**
@@ -1968,7 +2382,7 @@ static void checkpoint(worker_t *w)
     OMXC_PRE(w != NULL);
     if (w->state != W_UP)
         return;
-    w->save_first_ms = w->save_last_ms = 0;
+    w->save_ms = 0;
     snprintf(msg, sizeof(msg), STATE_SAVE, g_ckpt);
     rc = proc_rpc(&g_conf, w->pid, w->fd, msg, &reply);
     if (rc != RPC_OK)
@@ -2420,6 +2834,7 @@ static int replay_conns(worker_t *w, instance_t *i)
     for (m = 0; m < i->nconns; m++)
     {
         conn_now(i->conns[m], line, sizeof(line));
+        monitor_for_link(line);
         if (replay_line_code(w, line, &code) != RPC_OK)
         {
             on_death(w, i->id);
@@ -2593,18 +3008,24 @@ static void unfit_own(instance_t *i)
     OMXC_POST(!i->chain && !i->unfit);
 }
 
-/* the instances whose worker said abi_clobber (PHD_EVENT_ABI_CLOBBER): each is quarantined, so the history and the plans
+/**
+ * the instances whose worker said abi_clobber (PHD_EVENT_ABI_CLOBBER): each is quarantined, so the history and the plans
  * keep it alone from now on, and one that shares its worker or is in a chain moves to a worker of its own with its state
  * saved; the guard of the worker put its registers back, but not the other members' state. Gathered first, moved after:
  * a move retires and makes workers. A report is acted on only while the instance is still on the worker that wrote it.
  * A worker that is not up is read at the tick that finds it up; one that died has its reports dropped with its socket:
- * the crash path quarantines a member it names, and a plugin that clobbers again in its new worker says so again */
+ * the crash path quarantines a member it names, and a plugin that clobbers again in its new worker says so again
+ *
+ * PRE: none.
+ * POST: each report read was looked at once; those there was no room for wait for the next tick.
+ */
 static void abi_isolate(void)
 {
     enum { MAX_REPORTS = 256 };
     int ids[MAX_REPORTS], from[MAX_REPORTS];
     int n, k, total = 0;
 
+    OMXC_PRE(g_nworkers >= 0);
     /* almost every tick no worker reported anything: one lock-free read instead of a lock and a walk of every socket
      * for each worker (plugin-hostd#377) */
     if (!relay_reports_waiting())
@@ -2618,9 +3039,10 @@ static void abi_isolate(void)
                 from[total + k] = g_workers[n]->k;
             total += got;
         }
+    OMXC_POST(total >= 0 && total <= MAX_REPORTS);
     for (k = 0; k < total; k++)
     {
-        instance_t *i = ids[k] >= 0 && ids[k] < MAX_INSTANCE ? g_inst[ids[k]] : NULL;
+        instance_t *i = instance_of(ids[k]);
         worker_t *w = i ? i->w : NULL;
         int shared;
 
@@ -2637,16 +3059,23 @@ static void abi_isolate(void)
     }
 }
 
-/* a value the plugin moved itself is state the last checkpoint does not hold, and no verb of the controller's said so:
+/**
+ * a value the plugin moved itself is state the last checkpoint does not hold, and no verb of the controller's said so:
  * each instance the worker reported is dirty from now (from the first move, so a plugin that moves all the time is still
- * checkpointed every checkpoint_ms), and the checkpoint a respawn loads carries the value */
+ * checkpointed every checkpoint_ms), and the checkpoint a respawn loads carries the value
+ *
+ * PRE: none.
+ * POST: no worker came or went.
+ */
 static void moved_dirty(void)
 {
     enum { MAX_REPORTS = 256 };
     int ids[MAX_REPORTS];
     int n, k;
     const int64_t now = proc_now_ms();
+    const unsigned long freed = g_workers_freed;
 
+    OMXC_PRE(g_nworkers >= 0);
     /* as abi_isolate: the workers are asked only when some report waits */
     if (!relay_reports_waiting())
         return;
@@ -2657,7 +3086,7 @@ static void moved_dirty(void)
 
             for (k = 0; k < got; k++)
             {
-                instance_t *i = ids[k] >= 0 && ids[k] < MAX_INSTANCE ? g_inst[ids[k]] : NULL;
+                instance_t *i = instance_of(ids[k]);
 
                 if (!i || i->w != g_workers[n] || i->dirty)
                     continue;
@@ -2665,6 +3094,7 @@ static void moved_dirty(void)
                 i->changed_ms = now;
             }
         }
+    OMXC_POST(g_workers_freed == freed);
 }
 
 /** What the first add would have read, read while no one waits: the bundles of the LV2 path, and what each worker's program
@@ -2686,7 +3116,7 @@ static void ready_tick(void)
     OMXC_POST(done);
 }
 
-void sup_tick(void)
+void sup_tick(int quiet)
 {
     int n;
     int64_t now = proc_now_ms();
@@ -2697,6 +3127,7 @@ void sup_tick(void)
     /* no pins and no store here (the owner's ruling of 2026-12-03): they are read when a plugin loads (an add, a plan),
      * on pin_reload and on the sync's notice, never by the idle tick, which reopened the store at every turn */
     proc_term_poll();
+    left_poll(0);
     moved_dirty();
     /* one waitid for every child: a worker is asked whether it died only when some child did (#368) */
     exited = proc_any_exited();
@@ -2724,18 +3155,21 @@ void sup_tick(void)
     for (n = 0; n < g_nworkers; n++)
     {
         worker_t *w = g_workers[n];
+        const int64_t wait_ms = quiet ? 0 : SAVE_WAIT_MAX_MS;
         int i, due = 0;
 
         if (w->state != W_UP)
             continue;
         for (i = 0; i < w->ninst; i++)
-            due |= w->inst[i]->dirty && now - w->inst[i]->changed_ms >= g_conf.checkpoint_ms;
+            due |= w->inst[i]->dirty && now - w->inst[i]->changed_ms >= g_conf.checkpoint_ms + wait_ms;
         /* what a preset or a patch asked for (sup_after_reply) */
-        due |= w->save_first_ms && (now - w->save_last_ms >= g_conf.idle_ms || now - w->save_first_ms >= SAVE_WAIT_MAX_MS);
+        due |= w->save_ms && now - w->save_ms >= wait_ms;
         if (due)
             checkpoint(w);
     }
     abi_isolate();
+    if (quiet)
+        early_wait();
     if (g_unfit_due)
     {
         g_unfit_due = 0;
@@ -2842,26 +3276,35 @@ const char *sup_root(void)
     return g_root;
 }
 
+/**
+ * @brief Every process of the daemon ends, the one in wait too, and its directory goes. The daemon's own JACK clients are
+ * still open, and read what the server says of each worker's end (src/main.c closes them last).
+ *
+ * PRE: the daemon is to end: no verb is served after it.
+ * POST: every process was stopped, within one PROC_TERM_GRACE_MS for all of them, and none is in wait.
+ */
 void sup_finish(void)
 {
     int n;
 
-    observe_finish();
-
+    OMXC_PRE(g_nworkers >= 0);
+    /* all are asked before one is waited for: their grace runs together, so the end takes one of it and not one each */
+    proc_term(g_early.w.pid);
     for (n = g_nworkers - 1; n >= 0; n--)
     {
-        if (g_workers[n]->pid > 0)
-            kill(g_workers[n]->pid, SIGTERM);
-        if (g_workers[n]->leaving_pid > 0)
-            kill(g_workers[n]->leaving_pid, SIGTERM);
+        proc_term(g_workers[n]->pid);
+        proc_term(g_workers[n]->leaving_pid);
     }
+    early_drop();
     for (n = g_nworkers - 1; n >= 0; n--)
     {
         proc_stop(g_workers[n]->pid);
         proc_stop(g_workers[n]->leaving_pid);
     }
+    left_poll(1);
     rm_tree(g_root);
     pins_finish();
+    OMXC_POST(g_early.w.pid <= 0);
 }
 
 int sup_worker_count(void)
@@ -3141,22 +3584,58 @@ static int unqualified(const char *uri)
     return (!verdict || !*verdict) && !pins_accepted(uri);
 }
 
-/* the request is on disk: the service that watches the spool may read it, so it is told now and not before */
+/** a plugin with no verdict whose check may still say one, or that crashed its check: its insert is held (R-112).
+ * PRE: uri is not NULL.
+ * POST: 0 or 1; 0 for a plugin with a verdict, and for one the operator accepted. */
+static int waits_for_check(const char *uri)
+{
+    int waits;
+
+    OMXC_PRE(uri != NULL);
+    waits = unqualified(uri) && !qualify_unanswered(uri);
+    OMXC_POST(waits == 0 || waits == 1);
+    return waits;
+}
+
+/** the request is on disk: the service that watches the spool may read it, so it is told now and not before.
+ * PRE: arg is the plugin's name, this function's to free. POST: a request nobody waits for any more is not left asked. */
 static void qualify_on_disk(void *arg, int err)
 {
     char *uri = arg;
+    int asked;
 
+    OMXC_PRE(uri != NULL);
+    asked = qualify_asked(uri);
     /* a verdict landed while the request was on its way: the file that arrived late is taken away, and nothing is said */
-    if (!qualify_asked(uri))
+    if (!asked)
         qualify_answered(uri);
-    else if (err == 0)
+    /* the event says that an insert waits; one that plays by an older record does not */
+    else if (err == 0 && unqualified(uri))
         event(PHD_EVENT_QUALIFY_REQUESTED_FMT, uri);
+    OMXC_POST(asked == qualify_asked(uri));
     free(uri);
+}
+
+/** The quick check of a plugin's files as installed asked for, once however often. PRE: fwd is not NULL and has a pin.
+ * POST: 0, or -1 when no request could be written; a request made now is one asked for until its check answers. */
+static int qualify_ask(const char *fwd)
+{
+    char *uri;
+    int made;
+
+    OMXC_PRE(fwd != NULL && pins_known(fwd));
+    uri = strdup(fwd);
+    made = uri ? qualify_request(fwd, qualify_on_disk, uri) : -1;
+    if (made <= 0)
+        free(uri);
+    OMXC_POST(made <= 0 || qualify_asked(fwd));
+    return made < 0 ? -1 : 0;
 }
 
 /** the insert of a plugin with no verdict: the instance is made and no worker holds it, so it passes dry as a killed
  * insert does and its code is loaded by no worker the console listens to; one request for its quick check is in the
- * spool and said once. It goes live by itself when a pin carries a verdict that is not a refusal, or the operator accepts.
+ * spool and said once. It goes live by itself: where its verdict places it, alone when its check ended with none or the wait
+ * for it is over, or when the operator accepts. Only a check the plugin crashed keeps it held.
  * PRE: uri and fwd are not NULL, and id is a free instance number.
  * POST: the reply, the caller's to free: id, and then g_inst[id] is the held instance and stderr says that no worker
  * runs it; or ERR_MEMORY_ALLOCATION, and then g_inst[id] is as it was. */
@@ -3165,8 +3644,6 @@ static char *add_bypassed(const char *uri, const char *fwd, int fmt, int id, con
     const format_t *format = format_at(fmt);
     instance_t *i = calloc(1, sizeof(instance_t));
     char line[PATH_MAX + 640], name[32];
-    int made;
-    char *asked_uri;
 
     OMXC_PRE(uri != NULL && fwd != NULL && id >= 0 && id < MAX_INSTANCE && g_inst[id] == NULL);
     if (!i)
@@ -3190,20 +3667,46 @@ static char *add_bypassed(const char *uri, const char *fwd, int fmt, int id, con
     g_inst[id] = i;
     /* the add answers and nothing plays: said here, or it looks like a worker that failed without a word */
     fprintf(stderr, "plugin-hostd: %s: no verdict: no worker runs instance %d until its check ends or pin_accept\n", fwd, id);
-    asked_uri = strdup(fwd);
-    made = asked_uri ? qualify_request(fwd, qualify_on_disk, asked_uri) : -1;
-    if (made <= 0)
-        free(asked_uri);
-    if (made < 0)
-        fprintf(stderr, "plugin-hostd: %s: no qualify request could be written; it stays bypassed\n", fwd);
+    if (qualify_hold(fwd) != 0)
+        fprintf(stderr, "plugin-hostd: %s: no memory to end its wait; it stays bypassed until its verdict or pin_accept\n", fwd);
+    if (qualify_ask(fwd) != 0)
+        fprintf(stderr, "plugin-hostd: %s: no qualify request could be written; its check may not come\n", fwd);
     OMXC_POST(g_inst[id] == i && i->bypassed);
     return sup_resp(id);
 }
 
 static int g_promoting;
 
+/** a try to make a held insert live was refused: said once for each code, and kept, so that the insert is tried again.
+ * PRE: i is held and code is a refusal's, negative.
+ * POST: the code is the insert's. */
+static void held_refused_say(instance_t *i, int code)
+{
+    OMXC_PRE(i != NULL && i->bypassed && code < 0);
+    if (i->byp_refusal != code)
+        fprintf(stderr, "plugin-hostd: instance %d (%s): its add was refused (resp %d); it stays bypassed\n", i->id, i->uri, code);
+    i->byp_refusal = code;
+    OMXC_POST(i->byp_refusal < 0);
+}
+
+/** whether a held insert was refused by something that may be over by now: not by its verdict, which only new pins change.
+ * PRE: uri is the plugin's, as an instance holds it, or NULL for any.
+ * POST: 0 or 1. */
+static int held_refused(const char *uri)
+{
+    int id, found = 0;
+
+    OMXC_PRE(uri == NULL || *uri != '\0');
+    for (id = 0; id < MAX_INSTANCE && !found; id++)
+        found = g_inst[id] && g_inst[id]->bypassed && g_inst[id]->byp_refusal && (!uri || !strcmp(g_inst[id]->uri, uri)) &&
+                !pins_refuses(g_inst[id]->uri);
+    OMXC_POST(found == 0 || found == 1);
+    return found;
+}
+
 /** the bypassed instances against the pins as they are now: one whose pin holds a verdict, or whom the operator accepted,
- * has its request answered and, when its pin admits it, is added as it was asked: the insert stops passing dry. A refusal
+ * has its request answered and, when its pin admits it, is added as it was asked: the insert stops passing dry. One that
+ * plays by the record of another version has its request answered too, once its own files have a verdict. A refusal
  * leaves it bypassed and listed, said on stderr with its code; nothing here cuts a live instance.
  * PRE: accepted is the uri of the plugin a pin_accept names, as an instance holds it (format_of_uri's), or NULL.
  * POST: SUCCESS, or the code of the first refused add of an instance of `accepted`, negative; the refusal of another
@@ -3222,14 +3725,20 @@ static int bypassed_promote(const char *accepted)
         const char *layout = NULL;
         char *reply;
 
-        if (!i || !i->bypassed)
+        if (!i)
             continue;
         /* the store's record of its files as they are now: the verdict the check it asked for may have written */
-        pins_resolve(format_at(i->fmt), i->uri, search_of(i->fmt));
-        if (!unqualified(i->uri))
+        if (i->bypassed)
+            pins_resolve(format_at(i->fmt), i->uri, search_of(i->fmt));
+        if (!unqualified(i->uri) && !pins_other_version(i->uri) && (i->bypassed || qualify_asked(i->uri)))
             qualify_answered(i->uri);
-        if (unqualified(i->uri) || pins_check(format_at(i->fmt), i->uri, search_of(i->fmt), &layout) != SUCCESS)
+        if (!i->bypassed || waits_for_check(i->uri))
             continue;
+        if ((code = pins_check(format_at(i->fmt), i->uri, search_of(i->fmt), &layout)) != SUCCESS)
+        {
+            held_refused_say(i, code);
+            continue;
+        }
         g_inst[id] = NULL;
         reply = add(i->byp_uri, id, i->byp_place, i->byp_client, i->fmt, 0);
         if (g_inst[id] && !g_inst[id]->bypassed)
@@ -3241,7 +3750,8 @@ static int bypassed_promote(const char *accepted)
         /* the add was refused after all: it stays as it was, and whoever accepted the plugin is told the code */
         g_inst[id] = i;
         code = reply ? resp_code(reply) : ERR_MEMORY_ALLOCATION;
-        fprintf(stderr, "plugin-hostd: instance %d (%s): its add was refused (resp %d); it stays bypassed\n", id, i->uri, code);
+        if (code < 0)
+            held_refused_say(i, code);
         if (refused == SUCCESS && code < 0 && accepted && !strcmp(i->uri, accepted))
             refused = code;
         free(reply);
@@ -3254,7 +3764,8 @@ static int bypassed_promote(const char *accepted)
 /** An add with a placement word; supervisor.h says more. The plugin's pin, its check and its descriptor each ask for the
  * digest of its files: they are hashed once (pins_hold).
  * PRE: uri is not NULL.
- * POST: the add's reply; none of its digests is kept. */
+ * POST: the add's reply; none of its digests is kept. Where the plugin plays now, a held insert of it that was refused
+ * before was tried again. */
 char *sup_add(const char *uri, int id, const char *placement, const char *client)
 {
     char *reply;
@@ -3263,6 +3774,8 @@ char *sup_add(const char *uri, int id, const char *placement, const char *client
     pins_hold();
     reply = add(uri, id, placement, client, -1, 0);
     pins_release();
+    if (reply && resp_code(reply) >= 0 && g_inst[id] && g_inst[id]->w && held_refused(g_inst[id]->uri))
+        (void)bypassed_promote(NULL);
     OMXC_POST(!reply || *reply);
     return reply;
 }
@@ -3472,16 +3985,12 @@ static char *add(const char *uri, int id, const char *placement, const char *cli
 }
 
 /**
- * add, into the rack's chain seg when it is not NULL: placement is then chain:<rack>, which names the rack, and seg the
- * chain of it the member joins, one of its segments (chain_t.racked) or, with ports=member, any of them; the old placement
- * word names no segment, so only sup_add_placed passes one.
+ * @brief add_in's work; what it started ahead and did not take is add_in's to stop.
  *
- * PRE: uri is not NULL; placement and client may be NULL; row is -1 (the uri's route) or a row. An id out of range or
- *      in use is no precondition: it is refused with its reply.
- * POST: a malloc'd reply line, never NULL; on a full success (the last return) instance id exists in g_inst and is
- *       attached to a worker.
+ * PRE: uri is not NULL; row is a format's row, or below 0 for the uri's own; no process is started ahead.
+ * POST: the reply of the add, malloc'd, never NULL.
  */
-static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, int pack, chain_t *seg)
+static char *add_checked(const char *uri, int id, const char *placement, const char *client, int row, int pack, chain_t *seg)
 {
     const char *fwd;
     int fmt;
@@ -3539,6 +4048,19 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     {
         int first_use = conf_pins_first_use(&g_conf);
 
+        /* no worker runs, so this add makes one: a plugin whose pin is read and has a verdict is refused below only when
+         * its files changed, and then the process that holds nothing is stopped */
+        if (g_nworkers == 0 && g_early.w.pid <= 0 && pins_known(fwd) && !(first_use && unqualified(fwd)))
+        {
+            if (chain_id >= 0)
+                early_start(chain_start_row(fmt), PHD_PLACE_CHAIN_PREFIX, fwd);
+            else if (!strcmp(place, PHD_PLACE_OWN))
+                early_start(fmt, place, fwd);
+        }
+        /* the one in wait is this add's: it starts on what the pin does not decide */
+        else if (g_nworkers == 0 && g_early.w.pid > 0 && !g_early.uri && pins_known(fwd) && !(first_use && unqualified(fwd)) &&
+                 (chain_id >= 0 ? chain_start_row(fmt) == g_early.w.fmt : !strcmp(place, PHD_PLACE_OWN) && fmt == g_early.w.fmt))
+            early_lead(fwd, id, c);
         rc = pins_check(format, fwd, search_of(fmt), &layout);
         /* a plugin that has no pin gets one, from the files as they are now; it is not asked about again */
         if (rc == OMX_REPLY_HOST_PIN_ABSENT_RESP && first_use && !pins_known(fwd))
@@ -3551,12 +4073,27 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
         if (rc != SUCCESS)
             return sup_resp_why(rc, pins_why(fwd, rc));
         pins_warn(fwd);
-        /* R-112: a plugin with no verdict is not instantiated in any worker until it has one */
+        /* the record of another version says how it runs; its files as installed are checked all the same */
+        if (first_use && pins_other_version(fwd))
+        {
+            if (qualify_crashed(fwd))
+            {
+                fprintf(stderr, "plugin-hostd: %s: it crashed the check of its files as installed: the older record is not used\n", fwd);
+                return sup_resp_why(OMX_REPLY_PLUGIN_HOSTD_PIN_REFUSED_RESP, "it crashed the check of its files as installed");
+            }
+            /* the wait is what the answer is noted in: the instance plays meanwhile */
+            if (qualify_hold(fwd) != 0 || qualify_ask(fwd) != 0)
+                fprintf(stderr, "plugin-hostd: %s: no qualify request could be written; the older record stays in use\n", fwd);
+        }
+        /* R-112: a plugin with no verdict is not instantiated in any worker until its check has ended; with no verdict even
+         * then it shares with none, unless it crashed the check */
         if (first_use && unqualified(fwd))
         {
             if (chain_id >= 0 || (placement && !strncmp(placement, PHD_PLACE_POOL_PREFIX, strlen(PHD_PLACE_POOL_PREFIX))))
                 return sup_resp(OMX_REPLY_PLUGIN_HOSTD_PLACEMENT_INVALID_RESP);
-            return add_bypassed(uri, fwd, fmt, id, placement, client);
+            if (waits_for_check(fwd))
+                return add_bypassed(uri, fwd, fmt, id, placement, client);
+            fprintf(stderr, "plugin-hostd: %s: %s; it runs alone, in a worker of its own\n", fwd, qualify_unanswered(fwd));
         }
         /* a pool's world holds every member's files: what a format pins holds only in a world of the plugin's own,
          * unless its worker's world grows by each member (world_grows), where it shares as any plugin does */
@@ -3836,6 +4373,28 @@ static char *add_in(const char *uri, int id, const char *placement, const char *
     return reply;
 }
 
+/**
+ * add, into the rack's chain seg when it is not NULL: placement is then chain:<rack>, which names the rack, and seg the
+ * chain of it the member joins, one of its segments (chain_t.racked) or, with ports=member, any of them; the old placement
+ * word names no segment, so only sup_add_placed passes one.
+ *
+ * PRE: uri is not NULL; placement and client may be NULL; row is -1 (the uri's route) or a row. An id out of range or
+ *      in use is no precondition: it is refused with its reply.
+ * POST: a malloc'd reply line, or NULL when there was no memory even for a refusal (resp_code reads it as one, and the
+ *       controller is answered so); on a full success (the last return of add_checked) instance id exists in g_inst and
+ *       is attached to a worker. No worker is left in wait.
+ */
+static char *add_in(const char *uri, int id, const char *placement, const char *client, int row, int pack, chain_t *seg)
+{
+    char *reply;
+
+    OMXC_PRE(uri != NULL);
+    reply = add_checked(uri, id, placement, client, row, pack, seg);
+    early_drop();
+    OMXC_POST(g_early.w.pid <= 0);
+    return reply;
+}
+
 static void chain_free(chain_t *c)
 {
     int n;
@@ -4078,17 +4637,18 @@ static int ledger_verb(instance_t *i, const char *line)
  * connection set is not there. An instance that is not up (never added, or removed) holds none */
 int sup_monitor_held(int id, const char *symbol)
 {
-    instance_t *i = id >= 0 && id < MAX_INSTANCE ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     char key[160];
-    int n;
+    int n, held = 0;
 
+    OMXC_PRE(symbol != NULL);
     if (!i)
         return 0;
     snprintf(key, sizeof(key), "%.*s %s", verb_len(MONITOR_OUTPUT), MONITOR_OUTPUT, symbol);
-    for (n = 0; n < i->ntail; n++)
-        if (i->tail[n].key && !strcmp(i->tail[n].key, key))
-            return 1;
-    return 0;
+    for (n = 0; n < i->ntail && !held; n++)
+        held = i->tail[n].key && !strcmp(i->tail[n].key, key);
+    OMXC_POST(!held || i->ntail > 0);
+    return held;
 }
 
 /* monitor_output_off the way the connection that set it ends it: every instance's tail is searched for a monitor_output
@@ -4215,7 +4775,7 @@ static char *called(instance_t *i, const char *line, char *reply, int answered)
 
 char *sup_call(int id, const char *line)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     char *reply;
     int answered;
 
@@ -4228,22 +4788,66 @@ char *sup_call(int id, const char *line)
     return reply;
 }
 
+/**
+ * @brief Sends a worker a line whose answer is read later, kept with the ones before it until sup_ahead_go.
+ *
+ * PRE: w is up and line is not NULL.
+ * POST: its pid; or 0 when the line did not go.
+ */
+static pid_t send_ahead(worker_t *w, const char *line)
+{
+    pid_t sent;
+
+    OMXC_PRE(w != NULL && w->state == W_UP && line != NULL);
+    if (!w->held)
+        proc_hold(w->fd, w->held = 1);
+    sent = proc_send(w->pid, w->fd, line) == RPC_OK ? w->pid : 0;
+    OMXC_POST(w->held && sent >= 0);
+    return sent;
+}
+
+void sup_ahead_go(void)
+{
+    int n;
+
+    for (n = 0; n < g_nworkers; n++)
+    {
+        worker_t *w = g_workers[n];
+
+        if (w->held && w->state == W_UP)
+            proc_hold(w->fd, 0);
+        w->held = 0;
+        OMXC_INVARIANT(!w->held);
+    }
+}
+
+pid_t sup_call_worker(int id)
+{
+    instance_t *i = instance_of(id);
+    pid_t pid;
+
+    OMXC_PRE(g_nworkers >= 0);
+    pid = i && i->w && i->w->state == W_UP ? i->w->pid : 0;
+    OMXC_POST(pid >= 0);
+    return pid;
+}
+
 pid_t sup_call_send(int id, const char *line)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     worker_t *w = i ? i->w : NULL;
+    pid_t sent;
 
     OMXC_PRE(line != NULL);
     /* a line that did not go is left to sup_call, which finds the worker gone and says so */
-    if (!w || w->state != W_UP || proc_send(w->pid, w->fd, line) != RPC_OK)
-        return 0;
-    OMXC_POST(w->pid > 0);
-    return w->pid;
+    sent = w && w->state == W_UP ? send_ahead(w, line) : 0;
+    OMXC_POST(sent == 0 || sent == w->pid);
+    return sent;
 }
 
 char *sup_call_answer(int id, const char *line, pid_t sent)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     char *reply = NULL;
     int rc, answered;
 
@@ -4298,9 +4902,10 @@ static int keep_keyed(instance_t *i, const char *line)
 
 char *sup_call_keyed(int id, const char *line, int *answered)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     char *reply;
 
+    OMXC_PRE(line != NULL && answered != NULL);
     *answered = 0;
     if (!i)
         return sup_resp(ERR_INSTANCE_NON_EXISTS);
@@ -4313,15 +4918,17 @@ char *sup_call_keyed(int id, const char *line, int *answered)
         reply = sup_resp(ERR_MEMORY_ALLOCATION);
         *answered = 0;
     }
+    OMXC_POST(!*answered || i->nprops > 0);
     return reply;
 }
 
 char *sup_call_seen(int id, const char *line, const char *prefix, int ms, int *answered, char **seen)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     char *reply;
     int watched;
 
+    OMXC_PRE(line != NULL && prefix != NULL && answered != NULL && seen != NULL);
     *answered = 0;
     *seen = NULL;
     if (!i)
@@ -4330,15 +4937,16 @@ char *sup_call_seen(int id, const char *line, const char *prefix, int ms, int *a
     reply = call_worker(i, line, answered);
     if (watched)
         *seen = relay_watched(*answered && resp_code(reply) >= 0 ? ms : 0);
+    OMXC_POST(watched || !*seen);
     return reply;
 }
 
 char *sup_remove(int id)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     worker_t *w;
     char line[32], *reply = NULL;
-    int rc;
+    int rc, removed = 0;
 
     if (!i)
         return sup_resp(SUCCESS);   /* mod-host's remove of an instance it does not hold is not an error */
@@ -4367,7 +4975,10 @@ char *sup_remove(int id)
         else if (resp_code(reply) < 0)
             return reply;
         else
+        {
             free(reply);
+            removed = 1;
+        }
     }
     relay_instance_gone(id);
     worker_detach(w, i);
@@ -4376,10 +4987,13 @@ char *sup_remove(int id)
     ckpt_forget(id);
     instance_free(i);
     rack_forget(id);
-    if (w->ninst == 0)
+    if (w->ninst == 0 && removed)
+        worker_let_go(w);
+    else if (w->ninst == 0)
         worker_retire(w);
     else if (w->nchains)
         chain_tell(w);
+    OMXC_POST(g_inst[id] == NULL);
     return sup_resp(SUCCESS);
 }
 
@@ -4395,44 +5009,87 @@ char *sup_remove_all(void)
     return sup_resp(SUCCESS);
 }
 
-/**
- * @brief The connect and disconnect verbs; supervisor.h says more. A port of a rack with ports=member is taken by its name
- * in the graph or by its instance's own client, wherever the instance runs, and the ledger keeps the second.
+/** @brief A connect or disconnect line taken apart: the instances of its two ports, the line for the ledger and the line
+ * for the worker, each port in it by its name of now.
  *
- * PRE: verb, line, port_a and port_b are not NULL.
- * POST: the worker's reply, malloc'd, or a refusal; a connection made is in the ledger of both its instances.
+ * @invariant `link-lines-whole`: neither line was cut. */
+typedef struct LINK_T
+{
+    instance_t *a, *b; /* NULL for a port that is no instance's */
+    char ledger[LINK_LINE_SIZE], now[LINK_LINE_SIZE];
+    const char *line; /* now, or the line as it came when both ports go by the names it says */
+} link_t;
+
+/**
+ * @brief Takes a connect or disconnect line apart. A port of a rack with ports=member is taken by its name in the graph or
+ * by its instance's own client, wherever the instance runs, and the ledger keeps the second.
+ *
+ * PRE: no argument is NULL; line outlives l.
+ * POST: 0 with l filled, and the client mod-monitor is up when a connect names it and a server has room for it; or -1 when
+ *       a line has no room: a restart would lose the link, so it is not made.
  */
-char *sup_connect(const char *verb, const char *line, const char *port_a, const char *port_b)
+static int link_read(link_t *l, const char *verb, const char *line, const char *port_a, const char *port_b)
 {
     const char *own_a, *own_b;
-    instance_t *a = (OMXC_PRE(verb && line && port_a && port_b), port_owner(port_a, &own_a)), *b = port_owner(port_b, &own_b);
-    worker_t *w = NULL;
-    char *reply = NULL, ledger[LINK_LINE_SIZE], now_a[LINK_LINE_SIZE], now_b[LINK_LINE_SIZE], now[LINK_LINE_SIZE];
-    int rc, n;
+    char now_a[LINK_LINE_SIZE], now_b[LINK_LINE_SIZE];
 
+    OMXC_PRE(l != NULL && verb != NULL && line != NULL && port_a != NULL && port_b != NULL);
+    l->a = port_owner(port_a, &own_a);
+    l->b = port_owner(port_b, &own_b);
+    l->line = line;
     port_now(port_a, now_a, sizeof(now_a));
     port_now(port_b, now_b, sizeof(now_b));
-    /* a link the ledger has no room for is not made: a restart would lose it. No name JACK takes is that long */
-    if (link_line(EFFECT_CONNECT, own_a, own_b, ledger, sizeof(ledger)) != 0)
-        return sup_resp(ERR_INVALID_OPERATION);
+    /* no name JACK takes is that long */
+    if (link_line(EFFECT_CONNECT, own_a, own_b, l->ledger, sizeof(l->ledger)) != 0)
+        return -1;
     /* a port that goes by another name now: the line is written again with it, every other line goes as it came */
     if (strcmp(now_a, port_a) || strcmp(now_b, port_b))
     {
-        if (link_line(verb, now_a, now_b, now, sizeof(now)) != 0)
-            return sup_resp(ERR_INVALID_OPERATION);
-        line = now;
+        if (link_line(verb, now_a, now_b, l->now, sizeof(l->now)) != 0)
+            return -1;
+        l->line = l->now;
     }
-    if (a && a->w && a->w->state == W_UP)
-        w = a->w;
-    else if (b && b->w && b->w->state == W_UP)
-        w = b->w;
-    else if (!a && !b)
+    if (verb_is(verb, EFFECT_CONNECT))
+        monitor_for_link(l->line);
+    OMXC_POST(l->ledger[0] != '\0' && l->line[0] != '\0');
+    return 0;
+}
+
+/**
+ * @brief The worker a link's line goes to: the first port's when it is up, else the second's; the first that is up when
+ * neither port is an instance's.
+ *
+ * PRE: l was filled by link_read.
+ * POST: a worker that is up, or NULL.
+ */
+static worker_t *link_worker(const link_t *l)
+{
+    worker_t *w = NULL;
+    int n;
+
+    OMXC_PRE(l != NULL);
+    if (l->a && l->a->w && l->a->w->state == W_UP)
+        w = l->a->w;
+    else if (l->b && l->b->w && l->b->w->state == W_UP)
+        w = l->b->w;
+    else if (!l->a && !l->b)
         for (n = 0; n < g_nworkers && !w; n++)
             if (g_workers[n]->state == W_UP)
                 w = g_workers[n];
-    if (!w)
-        return (a || b) ? refuse_worker((a ? a : b)->w) : sup_resp(ERR_INVALID_OPERATION);
-    rc = proc_rpc(&g_conf, w->pid, w->fd, line, &reply);
+    OMXC_POST(!w || w->state == W_UP);
+    return w;
+}
+
+/**
+ * @brief What the worker answered to a link's line, and the ledger of both instances with it.
+ *
+ * PRE: l and w are not NULL; reply is the worker's answer when rc is RPC_OK, and NULL otherwise.
+ * POST: the reply, malloc'd, or a refusal, NULL when there was no memory for the refusal; a connection made is in the
+ *       ledger of both its instances.
+ */
+static char *link_answered(const link_t *l, const char *verb, worker_t *w, int rc, char *reply)
+{
+    OMXC_PRE(l != NULL && verb != NULL && w != NULL && (rc == RPC_OK) == (reply != NULL));
     if (rc != RPC_OK)
     {
         on_death(w, -1);
@@ -4443,7 +5100,7 @@ char *sup_connect(const char *verb, const char *line, const char *port_a, const 
         if (verb_is(verb, EFFECT_CONNECT))
         {
             /* connected, and the books cannot say so, so a restart would lose it: the controller hears */
-            if ((a && conn_add(a, ledger) != 0) || (b && conn_add(b, ledger) != 0))
+            if ((l->a && conn_add(l->a, l->ledger) != 0) || (l->b && conn_add(l->b, l->ledger) != 0))
             {
                 free(reply);
                 return sup_resp(ERR_MEMORY_ALLOCATION);
@@ -4451,13 +5108,96 @@ char *sup_connect(const char *verb, const char *line, const char *port_a, const 
         }
         else
         {
-            if (a)
-                conn_del(a, ledger);
-            if (b)
-                conn_del(b, ledger);
+            if (l->a)
+                conn_del(l->a, l->ledger);
+            if (l->b)
+                conn_del(l->b, l->ledger);
         }
     }
     OMXC_POST(reply != NULL);
+    return reply;
+}
+
+/**
+ * @brief Reads a link's line and says which worker it goes to now.
+ *
+ * PRE: no argument is NULL.
+ * POST: a worker that is up, and l is filled; or NULL when the line is no link or no worker takes it.
+ */
+static worker_t *link_to(link_t *l, const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    worker_t *w;
+
+    OMXC_PRE(l && verb && line && port_a && port_b);
+    w = link_read(l, verb, line, port_a, port_b) == 0 ? link_worker(l) : NULL;
+    OMXC_POST(!w || w->state == W_UP);
+    return w;
+}
+
+/**
+ * @brief The connect and disconnect verbs; supervisor.h says more.
+ *
+ * PRE: verb, line, port_a and port_b are not NULL.
+ * POST: the worker's reply, malloc'd, or a refusal, NULL when there was no memory for the refusal; a connection made is
+ *       in the ledger of both its instances. A disconnect the worker answered is never NULL.
+ */
+char *sup_connect(const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    link_t l;
+    worker_t *w;
+    char *reply = NULL;
+    int rc;
+
+    OMXC_PRE(verb && line && port_a && port_b);
+    if (link_read(&l, verb, line, port_a, port_b) != 0)
+        return sup_resp(ERR_INVALID_OPERATION);
+    if (!(w = link_worker(&l)))
+        return (l.a || l.b) ? refuse_worker((l.a ? l.a : l.b)->w) : sup_resp(ERR_INVALID_OPERATION);
+    rc = proc_rpc(&g_conf, w->pid, w->fd, l.line, &reply);
+    reply = link_answered(&l, verb, w, rc, reply);
+    OMXC_POST(reply || rc != RPC_OK || verb_is(verb, EFFECT_CONNECT));
+    return reply;
+}
+
+pid_t sup_connect_worker(const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    link_t l;
+    worker_t *w;
+
+    OMXC_PRE(verb && line && port_a && port_b);
+    w = link_to(&l, verb, line, port_a, port_b);
+    OMXC_POST(!w || w->pid > 0);
+    return w ? w->pid : 0;
+}
+
+pid_t sup_connect_send(const char *verb, const char *line, const char *port_a, const char *port_b)
+{
+    link_t l;
+    worker_t *w;
+    pid_t sent;
+
+    OMXC_PRE(verb && line && port_a && port_b);
+    w = link_to(&l, verb, line, port_a, port_b);
+    /* a line that did not go is left to sup_connect, which says why */
+    sent = w ? send_ahead(w, l.line) : 0;
+    OMXC_POST(sent == 0 || sent == w->pid);
+    return sent;
+}
+
+char *sup_connect_answer(const char *verb, const char *line, const char *port_a, const char *port_b, pid_t sent)
+{
+    link_t l;
+    worker_t *w;
+    char *reply = NULL;
+    int rc;
+
+    OMXC_PRE(verb && line && port_a && port_b && sent > 0);
+    /* the worker it was sent to died of a line before it: sup_connect says so, or gives the line to another */
+    if (!(w = link_to(&l, verb, line, port_a, port_b)) || w->pid != sent)
+        return sup_connect(verb, line, port_a, port_b);
+    rc = proc_answer(&g_conf, sent, w->fd, l.line, &reply);
+    reply = link_answered(&l, verb, w, rc, reply);
+    OMXC_POST(reply || rc != RPC_OK || verb_is(verb, EFFECT_CONNECT));
     return reply;
 }
 
@@ -4585,11 +5325,13 @@ const char *sup_instance_search(int id)
 
 char *sup_instance_verb(const char *line, int ledger)
 {
-    char *copy = strdup(line), **word, *end, *reply;
+    char *copy, **word, *end, *reply;
     instance_t *i = NULL;
     int count, window;
     long id;
 
+    OMXC_PRE(line != NULL);
+    copy = strdup(line);
     if (!copy)
         return sup_resp(ERR_MEMORY_ALLOCATION);
     word = words(copy, &count);
@@ -4600,7 +5342,7 @@ char *sup_instance_verb(const char *line, int ledger)
         reply = sup_resp(ERR_MEMORY_ALLOCATION);
     else if (count < 2 || *end || end == word[1])
         reply = sup_resp(ERR_INVALID_OPERATION);
-    else if (!(i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL))
+    else if (!(i = instance_of(id)))
         reply = sup_resp(ERR_INSTANCE_NON_EXISTS);
     else if (!strcmp(word[0], OMX_VERB_TRACK_INFO) && !phd_track_info_valid(word, count))
         reply = sup_resp(ERR_INVALID_OPERATION);
@@ -4708,21 +5450,21 @@ char *sup_instance_verb(const char *line, int ledger)
         reply = sup_resp(ERR_INVALID_OPERATION);
     free(word);
     free(copy);
+    OMXC_POST(i || !reply || resp_code(reply) < 0);
     return reply;
 }
 
 void sup_after_reply(int id, const char *verb)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
 
     OMXC_PRE(verb != NULL);
     if (i && i->w && i->w->state == W_UP && i->dirty &&
         (verb_is(verb, EFFECT_PRESET_LOAD) || verb_is(verb, EFFECT_PATCH_SET)))
     {
-        i->w->save_last_ms = proc_now_ms();
-        if (!i->w->save_first_ms)
-            i->w->save_first_ms = i->w->save_last_ms;
-        OMXC_POST(i->w->save_first_ms > 0 && i->w->save_first_ms <= i->w->save_last_ms);
+        if (!i->w->save_ms)
+            i->w->save_ms = proc_now_ms();
+        OMXC_POST(i->w->save_ms > 0);
     }
 }
 
@@ -4815,7 +5557,7 @@ static const char *held_state(const instance_t *i)
 
 char *sup_instance_info(int id)
 {
-    instance_t *i = (id >= 0 && id < MAX_INSTANCE) ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     const char *held;
     meta_t *m;
     char buffer[160];
@@ -4833,6 +5575,7 @@ char *sup_instance_info(int id)
     }
     snprintf(buffer, sizeof(buffer), "resp 0 w%d %d %s %d %d", i->w->k, (int)i->w->pid, g_state_states[i->w->state],
              m->crashes, m->quarantined);
+    OMXC_POST(resp_code(buffer) == SUCCESS);
     return strdup(buffer);
 }
 
@@ -5003,28 +5746,41 @@ char *sup_pin_reload(void)
     return sup_resp(SUCCESS);
 }
 
-void sup_pins_poll(void)
+/** the pins read again when they changed; supervisor.h says more.
+ * PRE: none.
+ * POST: 1 when they were read, only while pins are required, else 0. */
+int sup_pins_poll(void)
 {
     /* a reload reads the store back: not while a write of it waits, or it would read the older one; the next tick looks */
-    if (g_conf.require_pins && !writer_busy() && pins_changed())
+    const int read = g_conf.require_pins && !writer_busy() && pins_changed();
+
+    if (read)
         free(sup_pin_reload());
+    OMXC_POST(!read || g_conf.require_pins);
+    return read;
 }
 
 /** the store looked at again when a check the daemon asked for has ended, as before an add, so that the insert that waits
- * for it goes live. Nothing is read, and no file is asked for, on any other tick (the owner's ruling of 2026-12-03).
+ * for it goes live: by its verdict, or alone when the check left none and the plugin did not crash it; one that was refused
+ * is tried again. Nothing is read, and no file is asked for, on any other tick (the owner's ruling of 2026-12-03).
  * PRE: none is being promoted.
  * POST: the same; a look that had to wait for a write of the pins stays due. */
 void sup_check_ended(void)
 {
-    static int due;
+    static int due, over;
 
     OMXC_PRE(!g_promoting);
     if (qualify_answer_landed())
         due = 1;
+    if (qualify_wait_over())
+        due = over = 1;
     if (due && !writer_busy())
     {
         due = 0;
-        sup_pins_poll();
+        /* a store that did not change was not read, and says nothing of an insert whose wait is over or that was refused */
+        if (!sup_pins_poll() && (over || held_refused(NULL)))
+            (void)bypassed_promote(NULL);
+        over = 0;
     }
     OMXC_POST(!g_promoting);
 }
@@ -5156,6 +5912,7 @@ static int worker_removes(worker_t *w, int id)
 static void evict(instance_t *i)
 {
     worker_t *w = (OMXC_PRE(i != NULL), i->w);
+    int removed = 0;
 
     /* a bypassed insert is in no worker */
     if (!w)
@@ -5166,12 +5923,14 @@ static void evict(instance_t *i)
     w = i->w;
     if (w->state == W_UP)
     {
-        worker_removes(w, i->id);
+        removed = worker_removes(w, i->id);
         w = i->w;
     }
     relay_instance_gone(i->id);
     worker_detach(w, i);
-    if (w->ninst == 0)
+    if (w->ninst == 0 && removed)
+        worker_let_go(w);
+    else if (w->ninst == 0)
         worker_retire(w);
     OMXC_POST(i->w == NULL);
 }
@@ -5459,9 +6218,10 @@ out:
 }
 
 /**
- * @brief Whether an instance may be in no chain: under first-use, one with no verdict that lets it share. A chain's worker
- * sees the union of its members' worlds, so the pin of a format that pins in a world of its own holds there, is judged by
- * chain_world_found and needs no verdict: only an isolated one keeps it alone (#176). A plugin whose pin grants the CLAP
+ * @brief Whether an instance may be in no chain: under first-use, one with no verdict that lets it share. A plugin of any
+ * format that has none, and that the operator did not accept, was never checked: it runs alone (#212). A chain's worker sees
+ * the union of its members' worlds, so the pin of a format that pins in a world of its own holds there, judged by
+ * chain_world_found: only an isolated or a refused verdict keeps it alone (#176, #211). A plugin whose pin grants the CLAP
  * thread pool may share a chain: its worker then has the pool (#355). So may one that is isolated for real-time faults only
  * (pin_own_chain); one that crashed in its chain is still a member of it, in a worker of its own while it is quarantined.
  *
@@ -5473,9 +6233,11 @@ static int must_run_own(const instance_t *i)
     const char *verdict = (OMXC_PRE(i != NULL), pins_verdict(i->uri));
     int own;
 
-    own = g_conf.require_pins && conf_pins_first_use(&g_conf) && !pins_in_process(i->uri) &&
-          (!format_at(i->fmt)->pinned_own_only || (verdict && !strcmp(verdict, PHD_PIN_VERDICT_ISOLATED))) &&
+    own = !pins_in_process(i->uri) &&
+          (!format_at(i->fmt)->pinned_own_only || (verdict && (!strcmp(verdict, PHD_PIN_VERDICT_ISOLATED) ||
+                                                              !strcmp(verdict, PHD_PIN_VERDICT_REFUSED)))) &&
           !(i->chain ? pins_own_chain(i->uri) : pin_own_chain(i->uri));
+    own = g_conf.require_pins && conf_pins_first_use(&g_conf) && (own || unqualified(i->uri));
     OMXC_POST(!own || g_conf.require_pins);
     return own;
 }
@@ -5538,7 +6300,7 @@ static int chain_takes(const int *ids, int n, const chain_t *c, const chain_t *f
     OMXC_PRE(ids != NULL && n >= PHD_CHAIN_MEMBERS_MIN);
     for (k = 0; k < n; k++)
     {
-        instance_t *i = (ids[k] >= 0 && ids[k] < MAX_INSTANCE) ? g_inst[ids[k]] : NULL;
+        instance_t *i = instance_of(ids[k]);
 
         if (!i)
             return OMX_REPLY_PLUGIN_HOSTD_CHAIN_UNKNOWN_INSTANCE_RESP;
@@ -6553,7 +7315,7 @@ char *sup_plan(int id, const int *ids, int n)
         return sup_resp(ERR_INVALID_OPERATION);
     for (k = 0; k < n; k++)
     {
-        instance_t *i = (ids[k] >= 0 && ids[k] < MAX_INSTANCE) ? g_inst[ids[k]] : NULL;
+        instance_t *i = instance_of(ids[k]);
 
         if (!i)
             return sup_resp(OMX_REPLY_PLUGIN_HOSTD_CHAIN_UNKNOWN_INSTANCE_RESP);
@@ -7648,7 +8410,8 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
     char cost_text[32], percent_text[32];
     double figure, deadline = plan_deadline();
     int alone, safety = 0, perf = 0, pin = plan_pin(fwd), pool_cores = format_at(fmt)->thread_pool && pins_pool_cores(fwd);
-    int shared = 0, over, apart = 0;
+    int shared = 0, over, apart = 0, isolated;
+    const char *day;
     char binary[PHD_POOL_NAME_MAX + 1];
     int sibling = rack >= 0 && !rack_ports(rack) && descriptors_source(fwd) == 1;
     const char *alone_word = NULL;
@@ -7784,12 +8547,15 @@ static void decide(const char *fwd, int fmt, const char *mode, int by, int rack,
         snprintf(d->why, sizeof(d->why), "%s", alone_word);
         return;
     }
+    /* an older record in use is named by its day, once: by the word of the isolation, or by the pin's */
+    day = s.require_pins ? pins_older(fwd) : NULL;
+    isolated = safety && !strcmp(alone_word, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_NEEDS_ISOLATION);
     if (!s.require_pins)
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PINS_OFF, NULL);
     else if (pin != PLANNER_PIN_NONE)
-        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PINNED, NULL);
+        reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_PINNED, isolated ? NULL : day);
     if (safety)
-        reason(d, alone_word, NULL);
+        reason(d, alone_word, isolated ? day : NULL);
     else if (s.require_pins && pin == PLANNER_PIN_IN_PROCESS)
         reason(d, OMX_PLUGIN_HOSTD_PROTOCOL_PLACEMENT_REASONS_QUALIFIED_SHARED, NULL);
     if (shared)
@@ -8336,7 +9102,7 @@ static int ran_in(const instance_t *i)
  */
 char *sup_place(int id, const char *mode, int to, int seg)
 {
-    instance_t *i = id >= 0 && id < MAX_INSTANCE ? g_inst[id] : NULL;
+    instance_t *i = instance_of(id);
     rack_member_t *member = rack_member(id);
     int rack = member ? g_rack_of[id] - 1 : -1, by, rc = SUCCESS;
     char now[48], *out;

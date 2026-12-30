@@ -28,6 +28,7 @@
 
 #include <omx-contract/check.h>
 
+#include "proc.h"
 #include "proctree.h"
 
 /* a process that is stopped starts none: a round of proctree_kill that finds a new one is followed by another, and a tree
@@ -123,24 +124,50 @@ static size_t tree_read(pid_t root, process_t **out)
     return kept;
 }
 
-/** @brief the resident memory of the tree; proctree.h says of which processes
+/** a process's share of the memory it holds: a page n processes map counts 1/n (Pss)
+ * PRE: p is a process as it was read.
+ * POST: kB, 0 or more; its resident pages when the kernel gives no share, 0 when it has ended since it was read. */
+static long long share_kb(const process_t *p)
+{
+    char name[16];
+    process_t now;
+    long long kb = 0;
+
+    OMXC_PRE(p != NULL && p->pages >= 0);
+    if (proc_pss_kb(p->pid, &kb) != 0)
+    {
+        /* one that ended after the tree was read has no share either, and holds nothing: its pages are read again */
+        snprintf(name, sizeof(name), "%d", (int)p->pid);
+        kb = process_read(name, &now) == 0 && now.pages > 0 ? now.pages * (sysconf(_SC_PAGESIZE) / 1024) : 0;
+    }
+    OMXC_POST(kb >= 0);
+    return kb;
+}
+
+/** @brief whether the tree holds more than it may; proctree.h says what counts
  *
- * PRE: root > 0.
- * POST: 0 or more.
+ * PRE: root > 0, most_kb > 0.
+ * POST: 0, or more than most_kb.
  */
-long long proctree_kb(pid_t root)
+long long proctree_over_kb(pid_t root, long long most_kb)
 {
     process_t *tree;
-    long long pages = 0;
+    long long pages = 0, kb = 0;
     size_t n, k;
 
-    OMXC_PRE(root > 0);
+    OMXC_PRE(root > 0 && most_kb > 0);
     n = tree_read(root, &tree);
     for (k = 0; k < n; k++)
         pages += tree[k].pages;
+    /* the shares cost the kernel a walk of every page: asked only of a tree whose resident pages are over */
+    if (pages * (sysconf(_SC_PAGESIZE) / 1024) > most_kb)
+        for (k = 0; k < n; k++)
+            kb += share_kb(&tree[k]);
     free(tree);
-    OMXC_POST(pages >= 0);
-    return pages * (sysconf(_SC_PAGESIZE) / 1024);
+    if (kb <= most_kb)
+        kb = 0;
+    OMXC_POST(kb == 0 || kb > most_kb);
+    return kb;
 }
 
 /** @brief ends the tree; proctree.h says how

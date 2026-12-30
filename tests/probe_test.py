@@ -163,6 +163,63 @@ def a_plugin_that_hangs_ends_at_the_wall_clock_and_the_tree_is_killed():
     check(doc["steps"][-1]["outcome"] == "probe.timeout" and "wall clock" in doc["steps"][-1]["detail"], "the step says why: %s" % doc["steps"][-1])
 
 
+def run_stopped(to_child, to_runner):
+    """the runner over a plugin that hangs in process(), its measured child sent to_child and 100 ms later the runner
+    to_runner (None: not sent); returns (exit status, document, seconds from the first signal to the end)"""
+    work = tempfile.mkdtemp(prefix="plugin-hostd-probe-test.")
+    out = os.path.join(work, "probe.json")
+    log = open(os.path.join(work, "stderr"), "w+")
+    p = subprocess.Popen([PROBE, "run", "--child", CHILD, "--rates", "48000", "--quantum", "256", "--wall-s", "20", "--grace-ms", "200",
+                          "--out", out, CLAP, ID], env=dict(os.environ, STRESS_FAULT="hang"), stdout=subprocess.DEVNULL, stderr=log)
+    try:
+        until, child = time.monotonic() + 15, None
+        while child is None and time.monotonic() < until:
+            check(p.poll() is None, "the runner ended before its child hung")
+            for pid in open("/proc/%d/task/%d/children" % (p.pid, p.pid)).read().split():
+                # the measured child, past its exec and burning CPU in process()
+                try:
+                    stat = open("/proc/%s/stat" % pid).read()
+                    if os.readlink("/proc/%s/exe" % pid) == os.path.realpath(CHILD) and int(stat.rsplit(")", 1)[1].split()[11]) >= 20:
+                        child = int(pid)
+                except (FileNotFoundError, ProcessLookupError):
+                    pass
+            time.sleep(0.02)
+        check(child is not None, "the measured child was not seen hanging")
+        start = time.monotonic()
+        os.kill(child, to_child)
+        if to_runner is not None:
+            time.sleep(0.1)
+            p.send_signal(to_runner)
+        code = p.wait(timeout=15)
+        return code, json.load(open(out)), time.monotonic() - start
+    finally:
+        if p.poll() is None:
+            p.terminate()
+            p.wait(timeout=15)
+        log.close()
+
+
+@test
+def a_stop_that_reaches_the_child_first_is_a_cancelled_run_and_no_crash():
+    # as systemd stops a service: every process of it gets the SIGTERM, in no order
+    code, doc, _ = run_stopped(signal.SIGTERM, signal.SIGTERM)
+    check(code == 1, "exit status %d" % code)
+    valid(doc)
+    check(doc["run"]["outcome"] == "probe.cancelled", "outcome %s" % doc["run"]["outcome"])
+    check(doc["run"].get("cancelledBy") == "client" and not doc["run"]["complete"], "run %s" % doc["run"])
+    check("crash" not in doc, "a crash is written: %s" % doc.get("crash"))
+
+
+@test
+def a_child_that_dies_with_no_stop_to_the_runner_is_still_a_crash():
+    for sig in (signal.SIGTERM, signal.SIGSEGV):
+        code, doc, took = run_stopped(sig, None)
+        valid(doc)
+        check(code == 1 and doc["run"]["outcome"] == "probe.crashed", "%s: exit %d, outcome %s" % (sig.name, code, doc["run"]["outcome"]))
+        check(doc["crash"]["signal"] == sig.name, "crash %s" % doc["crash"])
+        check(took < 5, "%s: ended after %.1f s" % (sig.name, took))
+
+
 @test
 def a_process_the_plugin_left_in_its_own_session_is_gone_after_the_run():
     code, doc, _, pidfile, _ = run("fork")

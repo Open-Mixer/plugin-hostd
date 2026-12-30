@@ -49,6 +49,10 @@ def scenario(tmp, layout):
     """every command reaches an allocation the table of plugin-hostd#174 names"""
     pins = ["pin_set %s omx-%d.clap=%s %s verdict=in-process" % (clap_uri(tmp, n), n, sha("%s/clap/omx-%d.clap" % (tmp, n)), layout)
             for n in (1, 2, 3)]
+    # with their verdicts: a plugin nobody checked is in no chain
+    pins += ["pin_set %s %s %s verdict=in-process" % (
+        uri, ",".join("%s=%s" % (f, sha("%s/lv2/%s.lv2/%s" % (tmp, name, f))) for f in ("manifest.ttl", "pinned.so", "pinned.ttl")), layout)
+             for name, uri in (("pinned", LV2_URI), ("second", LV2_URI_2))]
     return [
         "worker_list", *pins, "pin_reload",
         "add %s 0" % LV2_URI, "add %s 1" % clap_uri(tmp, 1), "add %s 2" % clap_uri(tmp, 2), "add %s 3" % clap_uri(tmp, 3),

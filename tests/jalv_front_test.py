@@ -21,7 +21,7 @@ import threading
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import ports_given  # noqa: E402
 import harness  # noqa: E402
-from harness import Fail, alive, check, run_tests, wait_for  # noqa: E402
+from harness import Fail, alive, check, kill_left, run_tests, wait_for  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 FRONT = os.path.abspath(os.environ.get("JALV_FRONT") or os.path.join(HERE, "..", "src", "plugin-hostd-jalv"))
@@ -181,8 +181,7 @@ class Front:
         self.proc.kill()
         self.proc.wait()
         for pid in self.children:
-            if alive(pid):
-                os.kill(pid, signal.SIGKILL)
+            kill_left(pid)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
 
@@ -627,8 +626,7 @@ def a_daemon_that_dies(front):
     os.kill(daemon, signal.SIGKILL)
     equal(front.proc.wait(20), 1, "the exit status")
     no_traceback(front)
-    if alive(worker):  # the daemon had no time to end it
-        os.kill(worker, signal.SIGKILL)
+    kill_left(worker)  # the daemon had no time to end it
 
 
 def unread_bytes(port):
@@ -657,8 +655,7 @@ def a_daemon_that_dies_with_a_command_unread(front):
     equal(front.proc.wait(20), 1, "the exit status")
     check(any(e.startswith("plugin-hostd is gone: ") for e in front.errors()), "the end said: %s" % front.errors())
     no_traceback(front)
-    if alive(worker):
-        os.kill(worker, signal.SIGKILL)
+    kill_left(worker)
 
 
 LILV = """import atexit, importlib.machinery, importlib.util, os, sys, time
@@ -788,8 +785,7 @@ def a_daemon_that_ends_while_it_is_ended(front):
     front.proc.terminate()
     equal(front.end(), 0, "the exit status")
     no_traceback(front)
-    if alive(worker):
-        os.kill(worker, signal.SIGKILL)
+    kill_left(worker)
 
 
 @test()

@@ -94,7 +94,7 @@ design question of its own; until it is decided the tables stay strict.
 The panel could have been a word more of `descriptor_get`'s reply, or a member of the descriptor. The protocol's own
 conventions decide against both:
 
-- Reply size. A message is at most `line_max`, 4096 bytes, the socket's buffer, and one panel table may hold 4096
+- Reply size. A message is at most `line_max`, 4096 bytes, and one panel table may hold 4096
   entries. A panel never fits a reply, so it is a file the reply names, as the descriptor is.
 - No optional reply words. Every reply of the protocol is one fixed grammar, word by word (the protocol JSON's
   `reply`); what is optional is a verb, answered or refused with `-902`, never a field a client must guess the

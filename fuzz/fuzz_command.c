@@ -174,11 +174,11 @@ __attribute__((noinline)) static void check_reply_answer(const struct words *w)
     if (g_rec.answer)
     {
         /* a call answered: the reply is its answer, as it answered it
-         * mutant: src/verbs.c:207 `text, strlen(text) + 1` -> `text + 1, strlen(text)`
+         * mutant: src/verbs.c:208 `text, strlen(text) + 1` -> `text + 1, strlen(text)`
          * input: add-default
-         * mutant: src/verbs.c:119 `return pins_set(tok[1], tok[2], tok[3], verdict, pool);` -> `pins_set(tok[1], tok[2], tok[3], verdict, pool); return SUCCESS;`
+         * mutant: src/verbs.c:120 `return pins_set(tok[1], tok[2], tok[3], verdict, pool);` -> `pins_set(tok[1], tok[2], tok[3], verdict, pool); return SUCCESS;`
          * input: plugin-hostd-pin_set-refused
-         * mutant: src/verbs.c:465 `return reply_text;` -> `return sup_resp(SUCCESS);`
+         * mutant: src/verbs.c:470 `return reply_text;` -> `return sup_resp(SUCCESS);`
          * input: mod-host-set_bpm-refused */
         if (strcmp(g_rec.reply, g_rec.answer))
             abort();
@@ -187,11 +187,11 @@ __attribute__((noinline)) static void check_reply_answer(const struct words *w)
     /* no call answered: the reply is one the daemon makes itself, a refusal or the reply of quit, which check_reply
      * holds to "resp <code>" of a declared code and to "resp 0". Whether the message is quit the harness reads from the
      * message's own words, never from the daemon's verb_is, which is what it checks
-     * mutant: src/verbs.c:279 `return sup_resp(ERR_INVALID_OPERATION);` -> `return sup_resp(SUCCESS);`
+     * mutant: src/verbs.c:284 `return sup_resp(ERR_INVALID_OPERATION);` -> `return sup_resp(SUCCESS);`
      * input: add-too-few
-     * mutant: src/verbs.c:446 `!strcmp(verb, QUIT)` -> `verb_is(verb, QUIT)`
+     * mutant: src/verbs.c:451 `!strcmp(verb, QUIT)` -> `verb_is(verb, QUIT)`
      * input: quit-quoted-with-a-space
-     * mutant: src/verbs.c:446 `!strcmp(verb, QUIT)` -> `!strncmp(verb, QUIT, strlen(QUIT))`
+     * mutant: src/verbs.c:451 `!strcmp(verb, QUIT)` -> `!strncmp(verb, QUIT, strlen(QUIT))`
      * input: quit-prefix */
     if (sup_reply_code(g_rec.reply) >= 0 && !(w->n == 1 && !strcmp(w->w[0], QUIT)))
         abort();
@@ -207,7 +207,7 @@ __attribute__((noinline)) static void check_reply_hello(const struct words *w)
     size_t i;
 
     /* it reaches no worker, which would answer for itself and grant its own session what this one was not
-     * mutant: src/verbs.c:227 `strcmp(verb, OMX_VERB_HELLO)` -> `strcmp(verb, "hello_")`
+     * mutant: src/verbs.c:228 `strcmp(verb, OMX_VERB_HELLO)` -> `strcmp(verb, "hello_")`
      * input: hello-tags */
     if (g_rec.ncalls > 0)
         abort();
@@ -215,7 +215,7 @@ __attribute__((noinline)) static void check_reply_hello(const struct words *w)
         if (!strcmp(g_rec.reply, answers[i]))
             break;
     /* it is answered by one of the shapes above, and a hello with no version by the parse refusal
-     * mutant: src/verbs.c:228 `ntok < 2 ? strdup(MESSAGE_FEW_ARGUMENTS)` -> `ntok < 2 ? sup_resp(SUCCESS)`
+     * mutant: src/verbs.c:229 `ntok < 2 ? strdup(MESSAGE_FEW_ARGUMENTS)` -> `ntok < 2 ? sup_resp(SUCCESS)`
      * input: hello-no-version */
     if (i == sizeof(answers) / sizeof(answers[0]) || (w->n < 2) != !strcmp(g_rec.reply, MESSAGE_FEW_ARGUMENTS))
         abort();
@@ -227,14 +227,14 @@ __attribute__((noinline)) static void check_reply_hello(const struct words *w)
 __attribute__((noinline)) static void check_reply_tagged(void)
 {
     /* it reaches no worker, which would answer for itself and grant its own session what this one was not
-     * mutant: src/verbs.c:229 `verb[0] == '@'` -> `verb[0] == '\1'`
+     * mutant: src/verbs.c:230 `verb[0] == '@'` -> `verb[0] == '\1'`
      * input: tagged-command */
     if (g_rec.ncalls > 0)
         abort();
     /* it is answered `not found`, a parse refusal, and nothing else
-     * mutant: src/verbs.c:230 `strdup(MESSAGE_COMMAND_NOT_FOUND)` -> `sup_resp(ERR_INVALID_OPERATION)`
+     * mutant: src/verbs.c:231 `strdup(MESSAGE_COMMAND_NOT_FOUND)` -> `sup_resp(ERR_INVALID_OPERATION)`
      * input: tagged-command
-     * mutant: src/verbs.c:230 `strdup(MESSAGE_COMMAND_NOT_FOUND)` -> `strdup("resp 0")`
+     * mutant: src/verbs.c:231 `strdup(MESSAGE_COMMAND_NOT_FOUND)` -> `strdup("resp 0")`
      * input: tagged-nothing-after */
     if (strcmp(g_rec.reply, MESSAGE_COMMAND_NOT_FOUND))
         abort();
@@ -248,12 +248,12 @@ __attribute__((noinline)) static void check_reply(const struct words *w)
     int code;
 
     /* one reply, and nothing sent empty
-     * mutant: src/verbs.c:760 `reply(fd, text, tag, tag_len);` -> `free(text);`
+     * mutant: src/verbs.c:771 `reply(fd, text, tag, tag_len);` -> `free(text);`
      * input: add-default */
     if (g_rec.nreplies != 1 || g_rec.reply_size == 0)
         abort();
     /* the reply is a string that ends where the message the socket sends ends
-     * mutant: src/verbs.c:207 `strlen(text) + 1` -> `strlen(text)`
+     * mutant: src/verbs.c:208 `strlen(text) + 1` -> `strlen(text)`
      * input: add-default */
     if (g_rec.reply[g_rec.reply_size - 1] != '\0' || memchr(g_rec.reply, '\0', g_rec.reply_size - 1))
         abort();
@@ -273,7 +273,7 @@ __attribute__((noinline)) static void check_reply(const struct words *w)
     {
         snprintf(refusal, sizeof(refusal), "resp %d", code);
         /* a refusal is "resp <code>" of a declared code
-         * mutant: src/verbs.c:116 `return ERR_INVALID_OPERATION;` -> `return -7777;`
+         * mutant: src/verbs.c:117 `return ERR_INVALID_OPERATION;` -> `return -7777;`
          * input: pin-set-layout-unknown */
         if (!rec_code_declared(code) || strcmp(g_rec.reply, refusal))
             abort();
@@ -281,7 +281,7 @@ __attribute__((noinline)) static void check_reply(const struct words *w)
     }
     shape = w->n ? rec_shape_of(w->w[0], strlen(w->w[0])) : REC_MOD_HOST_SHAPE;
     /* anything else has the shape its verb declares, or mod-host's
-     * mutant: src/verbs.c:451 `sup_resp(SUCCESS)` -> `sup_resp(1)`
+     * mutant: src/verbs.c:456 `sup_resp(SUCCESS)` -> `sup_resp(1)`
      * input: mod-host-quit */
     if (!syntax_reply_matches(shape, g_rec.reply) && !syntax_reply_matches(REC_MOD_HOST_SHAPE, g_rec.reply))
         abort();
@@ -324,9 +324,9 @@ __attribute__((noinline)) static void check_arity(const struct words *w)
         else
             syntax_arity(g_parsed[n].syntax, &min, &max);
         /* acted on, by its own call or by a broadcast, with an argument count the declaration allows
-         * mutant: src/verbs.c:352 `ntok == 3 &&` -> `ntok >= 3 &&`
+         * mutant: src/verbs.c:357 `ntok == 3 &&` -> `ntok >= 3 &&`
          * input: plugin-hostd-pool_config-extra
-         * mutant: src/verbs.c:326 `verb_is(verb, EFFECT_REMOVE)` -> `verb_is(verb, EFFECT_REMOVE) && ntok == 2`
+         * mutant: src/verbs.c:331 `verb_is(verb, EFFECT_REMOVE)` -> `verb_is(verb, EFFECT_REMOVE) && ntok == 2`
          * input: mod-host-remove-extra */
         if (read - 1 < min || read - 1 > max)
             abort();
@@ -382,6 +382,7 @@ static const char *const g_call_words[REC_FN_COUNT] = {
     [REC_RACK_GET] = "#1",
     [REC_PLAN_GET_ALL] = "",
     [REC_PINS_APPLIED] = "",
+    [REC_MONITOR_FOR_FEATURE] = "1",
 };
 
 /* add's last word, when it is the ask word: 1 for ask, 0 for no-ask, -1 for none (plugin-hostd-protocol's PHD_ADD_ASK,
@@ -421,12 +422,12 @@ __attribute__((noinline)) static void check_words_add(const struct rec_call *cal
     client = read > next ? w[next] : "-";
     snprintf(number, sizeof(number), "%d", (int)at < read ? atoi(w[at]) : 0);
     /* the uri and the instance, the words the message has them in
-     * mutant: src/verbs.c:310 `sup_add(uri, atoi(tok[at]), placement, client)` -> `sup_add(uri, atoi(tok[1]), placement, client)`
+     * mutant: src/verbs.c:315 `sup_add(uri, atoi(tok[at]), placement, client)` -> `sup_add(uri, atoi(tok[1]), placement, client)`
      * input: add-instance-past-the-table */
     if (call->nargs != 4 || !uri || strcmp(call->args[0], uri) || strcmp(call->args[1], number))
         abort();
     /* the placement and the client, each where the message has it
-     * mutant: src/verbs.c:310 `placement, client)` -> `client, placement)`
+     * mutant: src/verbs.c:315 `placement, client)` -> `client, placement)`
      * input: add-pool-p-fuzz_client */
     if (strcmp(call->args[2], placement) || strcmp(call->args[3], client))
         abort();
@@ -471,14 +472,14 @@ __attribute__((noinline)) static void check_words_place(const struct rec_call *c
     char rack[32] = "-1";
 
     /* the line is one of the two forms
-     * mutant: src/verbs.c:367 `(strcmp(tok[3], PHD_ADD_TO) || ` -> `(`
+     * mutant: src/verbs.c:372 `(strcmp(tok[3], PHD_ADD_TO) || ` -> `(`
      * input: place-to-another-word */
     if (read != 3 && (read != 5 || strcmp(w[3], PHD_ADD_TO)))
         abort();
     if (read == 5)
         rack_as_read(w[4], rack, sizeof(rack));
     /* the rack and the segment, the word after to
-     * mutant: src/verbs.c:369 `tok[2], rack, seg)` -> `tok[2], rack, -1)`
+     * mutant: src/verbs.c:374 `tok[2], rack, seg)` -> `tok[2], rack, -1)`
      * input: place-to-segment */
     if (call->nargs != 3 || strcmp(call->args[2], rack))
         abort();
@@ -508,24 +509,24 @@ __attribute__((noinline)) static void check_words_add_placed(const struct rec_ca
     if (read > next && !strncmp(w[next], PHD_PLACE_KEY, strlen(PHD_PLACE_KEY)))
         mode = w[next++] + strlen(PHD_PLACE_KEY);
     /* the two forms do not mix: an old placement word here makes no call
-     * mutant: src/verbs.c:298 `if (placed && ntok > next && is_placement(tok[next]))` -> `if (0)`
+     * mutant: src/verbs.c:303 `if (placed && ntok > next && is_placement(tok[next]))` -> `if (0)`
      * input: add-to-rack-old-placement */
     if (read > next && is_placement(w[next]))
         abort();
     client = read > next ? w[next++] : "-";
     /* one word more than the form takes makes no call
-     * mutant: src/verbs.c:307 `if (ntok > next)` -> `if (0)`
+     * mutant: src/verbs.c:312 `if (ntok > next)` -> `if (0)`
      * input: add-to-rack-place-client-extra */
     if (read > next)
         abort();
     snprintf(number, sizeof(number), "%d", (int)at < read ? atoi(w[at]) : 0);
     /* the uri, the instance and the rack, the words the message has them in
-     * mutant: src/verbs.c:309 `sup_add_placed(uri, atoi(tok[at]), rack, seg, mode, client)` -> `sup_add_placed(uri, atoi(tok[at]), rack + 1, seg, mode, client)`
+     * mutant: src/verbs.c:314 `sup_add_placed(uri, atoi(tok[at]), rack, seg, mode, client)` -> `sup_add_placed(uri, atoi(tok[at]), rack + 1, seg, mode, client)`
      * input: add-to-rack */
     if (call->nargs != 5 || !uri || strcmp(call->args[0], uri) || strcmp(call->args[1], number) || strcmp(call->args[2], rack))
         abort();
     /* the mode and the client, each where the message has it
-     * mutant: src/verbs.c:309 `seg, mode, client)` -> `seg, client, mode)`
+     * mutant: src/verbs.c:314 `seg, mode, client)` -> `seg, client, mode)`
      * input: add-to-rack-place-client */
     if (strcmp(call->args[3], mode) || strcmp(call->args[4], client))
         abort();
@@ -542,24 +543,24 @@ __attribute__((noinline)) static void check_words_rack_set(const struct rec_call
     if (read == 4)
     {
         /* both keys are read
-         * mutant: src/verbs.c:376 `!strcmp(tok[2], PHD_RACK_PORTS_KEY PHD_RACK_PORTS_MEMBER)` -> `1`
+         * mutant: src/verbs.c:381 `!strcmp(tok[2], PHD_RACK_PORTS_KEY PHD_RACK_PORTS_MEMBER)` -> `1`
          * input: rack-set-ports-of-another-kind */
         if (strcmp(w[2], PHD_RACK_PORTS_KEY PHD_RACK_PORTS_MEMBER) || strncmp(w[3], PHD_RACK_CLIENT_KEY, name))
             abort();
         /* the name is the word past its key
-         * mutant: src/verbs.c:378 `tok[3] + strlen(PHD_RACK_CLIENT_KEY)` -> `tok[3]`
+         * mutant: src/verbs.c:383 `tok[3] + strlen(PHD_RACK_CLIENT_KEY)` -> `tok[3]`
          * input: rack-set-ports */
         if (call->nargs != 3 || strcmp(call->args[2], w[3] + name))
             abort();
         return;
     }
     /* the key is read, and a line without it is refused with no call
-     * mutant: src/verbs.c:379 `strncmp(tok[2], PHD_RACK_PLACEMENT_KEY, strlen(PHD_RACK_PLACEMENT_KEY))` -> `0`
+     * mutant: src/verbs.c:384 `strncmp(tok[2], PHD_RACK_PLACEMENT_KEY, strlen(PHD_RACK_PLACEMENT_KEY))` -> `0`
      * input: plugin-hostd-rack_set-bare-mode */
     if (read != 3 || strncmp(w[2], PHD_RACK_PLACEMENT_KEY, key))
         abort();
     /* the mode is the word past the key
-     * mutant: src/verbs.c:381 `tok[2] + strlen(PHD_RACK_PLACEMENT_KEY)` -> `tok[2]`
+     * mutant: src/verbs.c:386 `tok[2] + strlen(PHD_RACK_PLACEMENT_KEY)` -> `tok[2]`
      * input: plugin-hostd-rack_set */
     if (call->nargs != 2 || strcmp(call->args[1], w[2] + key))
         abort();
@@ -573,7 +574,7 @@ __attribute__((noinline)) static void check_words_scan(const struct rec_call *ca
     const char *uri = phd_add_uri((char *const *)w, (unsigned)read, joined, sizeof(joined), &at);
 
     /* the scan is of the uri the add ran, not its first word
-     * mutant: src/verbs.c:315 `descriptors_add(uri);` -> `descriptors_add(tok[1]);`
+     * mutant: src/verbs.c:320 `descriptors_add(uri);` -> `descriptors_add(tok[1]);`
      * input: add-clap-path-with-a-space */
     if (call->nargs != 1 || !uri || strcmp(call->args[0], uri))
         abort();
@@ -588,12 +589,12 @@ __attribute__((noinline)) static void check_words_ask(const struct rec_call *cal
 
     snprintf(number, sizeof(number), "%d", ask_word(w, read, (int)at + 1));
     /* the store is read for the uri the add ran, not its first word
-     * mutant: src/verbs.c:316 `descriptions_add(uri, ask);` -> `descriptions_add(tok[1], ask);`
+     * mutant: src/verbs.c:321 `descriptions_add(uri, ask);` -> `descriptions_add(tok[1], ask);`
      * input: add-clap-path-with-a-space */
     if (call->nargs != 2 || !uri || strcmp(call->args[0], uri))
         abort();
     /* the ask word as the add wrote it: ask asks, no-ask does not, and none leaves it to the daemon
-     * mutant: src/verbs.c:282 `DESC_ASK_YES : DESC_ASK_NO` -> `DESC_ASK_NO : DESC_ASK_YES`
+     * mutant: src/verbs.c:287 `DESC_ASK_YES : DESC_ASK_NO` -> `DESC_ASK_NO : DESC_ASK_YES`
      * input: plugin-hostd-add-full */
     if (strcmp(call->args[1], number))
         abort();
@@ -612,7 +613,7 @@ __attribute__((noinline)) static void check_words_chain(const struct rec_call *c
         o += (size_t)snprintf(list + o, sizeof(list) - o, k > 2 ? " %d" : "%d", atoi(w[k]));
     snprintf(count, sizeof(count), "%d", read - 2);
     /* every member, in the order of the message, and their count
-     * mutant: src/verbs.c:167 `sup_chain(id, ids, ntok - 2)` -> `sup_chain(id, ids, ntok - 3)`
+     * mutant: src/verbs.c:168 `sup_chain(id, ids, ntok - 2)` -> `sup_chain(id, ids, ntok - 3)`
      * input: plugin-hostd-chain */
     if (call->nargs != 3 || strcmp(call->args[1], count) || strcmp(call->args[2], list))
         abort();
@@ -708,9 +709,9 @@ __attribute__((noinline)) static void check_verb_call(const struct words *w)
     }
     /* each call is one the message's verb names, never one of another verb, and a verb the daemon acted on made its
      * own call
-     * mutant: src/verbs.c:330 `atoi(tok[1]) == -1 ? sup_remove_all() : sup_remove(atoi(tok[1]))` -> `sup_remove_all()`
+     * mutant: src/verbs.c:335 `atoi(tok[1]) == -1 ? sup_remove_all() : sup_remove(atoi(tok[1]))` -> `sup_remove_all()`
      * input: mod-host-remove
-     * mutant: src/verbs.c:323 `descriptors_get(tok[1])` -> `descriptors_panel_get(tok[1])`
+     * mutant: src/verbs.c:328 `descriptors_get(tok[1])` -> `descriptors_panel_get(tok[1])`
      * input: plugin-hostd-descriptor_get */
     if (foreign || (g_rec.ncalls > 0 && !own))
         abort();
@@ -758,7 +759,7 @@ __attribute__((noinline)) static void check_words(const struct words *w)
             }
             item += strcspn(item, " ");
             /* the argument is the word the declaration puts there, as the controller wrote it
-             * mutant: src/verbs.c:330 `sup_remove(atoi(tok[1]))` -> `sup_remove(atoi(tok[1]) + 1)`
+             * mutant: src/verbs.c:335 `sup_remove(atoi(tok[1]))` -> `sup_remove(atoi(tok[1]) + 1)`
              * input: mod-host-remove
              * mutant: src/words.c:45 `(p[1] == '"' || (quote && p[1] == '\\'))` -> `p[1] == '"'`
              * input: quoted-backslash-last-then-a-quoted-tab */
@@ -791,7 +792,7 @@ __attribute__((noinline)) static void check_refusal(uint64_t before)
     if (g_rec.reply == NULL || sup_reply_code(g_rec.reply) >= 0)
         return;
     /* nothing changed: no accepted call, no follow-up, no quit
-     * mutant: src/verbs.c:313 `reply_text && sup_reply_code(reply_text) >= 0` -> `reply_text`
+     * mutant: src/verbs.c:318 `reply_text && sup_reply_code(reply_text) >= 0` -> `reply_text`
      * input: add-instance-past-the-table */
     if (g_rec.state != before || g_quitting)
         abort();
@@ -831,12 +832,12 @@ __attribute__((noinline)) static void check_round_trip(const struct words *w, ui
     if (!rec_calls_equal(first, nfirst, g_rec.calls, g_rec.ncalls))
         abort();
     /* the same reply
-     * mutant: src/verbs.c:448 `ntok != 1` -> `ntok != 1 || line[0] != ' '`
+     * mutant: src/verbs.c:453 `ntok != 1` -> `ntok != 1 || line[0] != ' '`
      * input: quit-leading-space */
     if (g_rec.reply == NULL || strcmp(g_rec.reply, reply_first))
         abort();
     /* the same state, the same host settings, and quitting the same
-     * mutant: src/verbs.c:450 `g_quitting = 1;` -> `g_quitting = line[0] == ' ';`
+     * mutant: src/verbs.c:455 `g_quitting = 1;` -> `g_quitting = line[0] == ' ';`
      * input: quit-leading-space */
     if (g_quitting != quit_first || g_rec.state != state_first || g_rec.host_settings != host_first)
         abort();

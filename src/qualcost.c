@@ -356,6 +356,7 @@ int qualcost_memory(pqdb *db, const char *id, int rate, int quantum, qualcost_me
 /* ---------------------------------------------------------------- the pin (pins from the store, section 4) */
 
 static char g_history_class[64];   /* the class the adjusted verdicts are read under; "" is every class */
+static char g_platform_class[32];  /* the class of machine an older record must be measured on; "" uses no older record */
 
 /* a record's verdict by how much it asks for: the worst of a plugin's records is the pin's */
 enum { RANK_NONE, RANK_IN_PROCESS, RANK_OWN_CHAIN, RANK_ISOLATED, RANK_REFUSED, RANK_UNREAD, RANK_CRASHED };
@@ -370,8 +371,6 @@ struct pin_ctx {
     int rank;                           /* the worst verdict so far: a RANK_* */
     char layout[160];
     char reason[160];                   /* why the worst is a refusal, else "" */
-    char seen[32][200];                 /* the records already read: every cell of one record gives the same pin */
-    int nseen;
 };
 
 struct files_ctx {
@@ -402,6 +401,17 @@ static int code_is_crash(const char *code)
     const char *word = code ? strrchr(code, '.') : NULL;
     int crash = word && (!strcmp(word, ".crashed") || !strncmp(word, ".crashed-", 9) || !strncmp(word, ".signal-", 8) ||
                          !strcmp(word, ".died") || !strcmp(word, ".died-on-add"));
+
+    OMXC_POST(!crash || code != NULL);
+    return crash;
+}
+
+/** whether a reason code says that the plugin crashed.
+ * PRE: none, code may be NULL.
+ * POST: 0 or 1; 0 for NULL. */
+int qualcost_code_is_crash(const char *code)
+{
+    const int crash = code_is_crash(code);
 
     OMXC_POST(!crash || code != NULL);
     return crash;
@@ -526,7 +536,27 @@ static int rank_of(const pqdb *db, const pqdb_result *r, const char *verdict, in
     return rank;
 }
 
-/** One result of the plugin, its record's pin taken into the walk's when its file list is the one asked for.
+/** The pin a record gives and the rank of its verdict. PRE: db and r are not NULL, r a result of a walk of db; pin and
+ * refused are not NULL; why holds size > 0 bytes. POST: the RANK_* and *pin, or -1 for a record that gives no whole pin or
+ * a question the reader refused, which sets *refused. */
+static int record_rank(const pqdb *db, const pqdb_result *r, pqdb_pin *pin, int *refused, char *why, size_t size)
+{
+    int status, rank = -1;
+
+    OMXC_PRE(db != NULL && r != NULL && pin != NULL && refused != NULL && why != NULL && size > 0);
+    /* 1 is a record that gives no whole pin, an answer; any other status is a refusal */
+    status = pqdb_pin_of(db, r, QUALCOST_HOST_PROFILE, *g_history_class ? g_history_class : NULL, pin);
+    if (status == 0)
+        rank = rank_of(db, r, pin->verdict, refused, why, size);
+    else
+        *refused |= status != 1;
+    OMXC_POST(rank >= -1 && rank <= RANK_CRASHED && (status == 0) == (rank >= 0));
+    return rank;
+}
+
+/** One result of the plugin, its record's pin taken into the walk's when its file list is the one asked for. No result is
+ * skipped as one of a record already read: two records of one binary differ in their other files, their rate and their
+ * verdict, and which of them comes first says nothing.
  * PRE: r is a result of the walk, ctx its struct pin_ctx. POST: 0, the walk goes on; the walk's `refused` is set when the
  * reader refused a question. */
 static int pin_of(const pqdb_result *r, void *ctx)
@@ -534,17 +564,13 @@ static int pin_of(const pqdb_result *r, void *ctx)
     struct pin_ctx *c = ctx;
     struct files_ctx f = { c, 0, 1 };
     pqdb_pin pin;
-    char key[200], why[sizeof(c->reason)] = "";
-    int n, rank, status;
+    char why[sizeof(c->reason)] = "", layout[sizeof(c->layout)];
+    int rank, status, order;
 
     OMXC_PRE(r != NULL && c != NULL && c->db != NULL);
-
-    snprintf(key, sizeof(key), "%s %s %s %s", r->layer, r->sha256, r->offer, r->host_class);
-    for (n = 0; n < c->nseen; n++)
-        if (!strcmp(c->seen[n], key))
-            return 0;
-    if (c->nseen < (int)(sizeof(c->seen) / sizeof(c->seen[0])))
-        snprintf(c->seen[c->nseen++], sizeof(c->seen[0]), "%s", key);
+    /* the same files measured on another class of machine say nothing here; a machine of no known class reads them all */
+    if (*g_platform_class && (!r->host_class || strcmp(r->host_class, g_platform_class)))
+        return 0;
     /* the record is the plugin's when its list is exactly the files hashed: none missing, none beside them */
     status = pqdb_files(c->db, r, file_of, &f);
     if (!f.same)
@@ -552,19 +578,18 @@ static int pin_of(const pqdb_result *r, void *ctx)
     c->refused |= status != 0;
     if (status != 0 || f.at != c->n)
         return 0;
-    /* 1 is a record that gives no whole pin, an answer; any other status is a refusal */
-    status = pqdb_pin_of(c->db, r, QUALCOST_HOST_PROFILE, *g_history_class ? g_history_class : NULL, &pin);
-    if (status != 0)
-    {
-        c->refused |= status != 1;
+    if ((rank = record_rank(c->db, r, &pin, &c->refused, why, sizeof(why))) < 0)
         return 0;
-    }
-    rank = rank_of(c->db, r, pin.verdict, &c->refused, why, sizeof(why));
-    if (!c->found || rank > c->rank)
+    snprintf(layout, sizeof(layout), "%s:%s", r->layout_scheme, r->layout_sha256);
+    /* the reason and the layout are of one record: of two that ask for the same, always the same one */
+    order = c->found ? rank - c->rank : 1;
+    if (!order && !(order = strcmp(why, c->reason)))
+        order = strcmp(layout, c->layout);
+    if (order > 0)
     {
         c->rank = rank;
         snprintf(c->reason, sizeof(c->reason), "%s", why);
-        snprintf(c->layout, sizeof(c->layout), "%s:%s", r->layout_scheme, r->layout_sha256);
+        snprintf(c->layout, sizeof(c->layout), "%s", layout);
     }
     if (rank < RANK_REFUSED && (!pin.pool || strcmp(pin.pool, PHD_PIN_POOL_CORES)))
         c->all_cores = 0;
@@ -579,6 +604,13 @@ void qualcost_use_history_class(const char *klass)
 {
     snprintf(g_history_class, sizeof(g_history_class), "%s", klass ? klass : "");
     /* the pins kept were read under the class before */
+    answers_forget();
+    OMXC_POST(g_nanswer == 0);
+}
+
+void qualcost_use_platform_class(const char *klass)
+{
+    snprintf(g_platform_class, sizeof(g_platform_class), "%s", klass ? klass : "");
     answers_forget();
     OMXC_POST(g_nanswer == 0);
 }
@@ -669,6 +701,7 @@ static int pin_ask(pqdb *db, const char *format, const char *id, const char *bin
         snprintf(out->reason, sizeof(out->reason), "%s", c->reason);
         out->own_chain = c->rank == RANK_OWN_CHAIN;
         out->crashed = c->rank >= RANK_UNREAD;
+        out->measured[0] = '\0';
     }
     *refused = c->refused;
     OMXC_POST(!found || c->rank < RANK_REFUSED || (!out->pool[0] && out->reason[0]));
@@ -725,5 +758,253 @@ int qualcost_pin(pqdb *db, const char *format, const char *id, const char *binar
     if (a.found)
         *out = a.pin;
     OMXC_POST(a.found == 0 || a.found == 1);
+    return a.found || !refused ? a.found : -1;
+}
+
+/** The files of one record.
+ * @invariant `a-digest-for-every-path`: with n above 0 both lists are there. */
+struct older_files {
+    char **path;
+    char (*digest)[65];
+    int n;
+};
+
+/** The newest record of a plugin, whatever files it names: of the version asked for, else of any.
+ * @invariant `files-of-a-dated-record`: files are held only of a record that says when it was measured. */
+struct older_ctx {
+    pqdb *db;
+    const char *version;                /* the version installed, NULL for not known */
+    int same;                           /* the record held is of that version */
+    char measured[sizeof(((qualcost_pin_t *)0)->measured)]; /* when it was measured, "" for none yet */
+    int rank;                           /* its record_rank */
+    struct older_files files;
+    int refused;                        /* as pin_ctx's */
+    int undated;                        /* the worst refusal of that version whose record says no day: a RANK_*, or 0 */
+    char undated_why[sizeof(((struct pin_ctx *)0)->reason)]; /* and why it refuses, else "" */
+};
+
+/** The files of a record forgotten. PRE: f is not NULL. POST: it holds none. */
+static void older_files_free(struct older_files *f)
+{
+    OMXC_PRE(f != NULL);
+    OMXC_INVARIANT(f->n == 0 || (f->path && f->digest));
+    while (f->n)
+        free(f->path[--f->n]);
+    free(f->path);
+    free(f->digest);
+    f->path = NULL;
+    f->digest = NULL;
+    OMXC_POST(f->n == 0);
+}
+
+/** One file of a record kept. PRE: ctx is a struct older_files. POST: 0 and it is the last of them; 1 for no memory. */
+static int older_file(const char *path, const char *sha256, void *ctx)
+{
+    struct older_files *f = ctx;
+    char **paths, (*digests)[65];
+
+    OMXC_PRE(path != NULL && sha256 != NULL && f != NULL);
+    if ((paths = realloc(f->path, (size_t)(f->n + 1) * sizeof(*paths))))
+        f->path = paths;
+    if ((digests = realloc(f->digest, (size_t)(f->n + 1) * sizeof(*digests))))
+        f->digest = digests;
+    if (!paths || !digests || !(paths[f->n] = strdup(path)))
+        return 1;
+    snprintf(digests[f->n++], sizeof(*digests), "%s", sha256);
+    OMXC_POST(!strcmp(f->path[f->n - 1], path));
+    return 0;
+}
+
+/** Two lists of files in one order that is always the same. PRE: a and b are not NULL. POST: 0 for equal lists, else below
+ * or above 0. */
+static int older_files_order(const struct older_files *a, const struct older_files *b)
+{
+    int k, order;
+
+    OMXC_PRE(a != NULL && b != NULL);
+    order = (a->n > b->n) - (a->n < b->n);
+    for (k = 0; !order && k < a->n; k++)
+        if (!(order = strcmp(a->path[k], b->path[k])))
+            order = strcmp(a->digest[k], b->digest[k]);
+    OMXC_POST(order || a->n == b->n);
+    return order;
+}
+
+/** Whether two versions are known to be the same. A version of zeros and dots alone, 0.0 of an LV2 and 0.0.0 of a CLAP, is
+ * what a plugin that counts no versions ships: it tells no build from another. PRE: none, NULL is a version not known.
+ * POST: 1 for two equal texts that are more than zeros and dots, else 0. */
+static int same_version(const char *installed, const char *tested)
+{
+    int same = installed && tested && installed[strspn(installed, "0.")] && !strcmp(installed, tested);
+
+    OMXC_POST(!same || *installed);
+    return same;
+}
+
+/** Whether a record says when it was measured: a text that begins with a day, YYYY-MM-DD, and fits. A store is written
+ * outside the daemon, so any other text may stand there. PRE: none, NULL is a record that says nothing. POST: 1 only for a
+ * text that is not empty and shorter than size. */
+static int says_when(const char *measured, size_t size)
+{
+    static const char shape[] = "dddd-dd-dd";
+    int k, says = measured && strlen(measured) < size;
+
+    for (k = 0; says && shape[k]; k++)
+        says = shape[k] == 'd' ? measured[k] >= '0' && measured[k] <= '9' : measured[k] == shape[k];
+    OMXC_POST(!says || (*measured && strlen(measured) < size));
+    return says;
+}
+
+/** A record of the version installed that says no day: when it refuses the plugin the walk notes it, the worst of them and of
+ * two alike always the same one. It is no older record, but it is a reason to trust none that asks for less. One that went
+ * well says nothing. PRE: r is a result of the walk c. POST: undated is 0, or a refusal with its reason; the walk's `refused`
+ * is set when the reader refused a question. */
+static void older_undated(struct older_ctx *c, const pqdb_result *r)
+{
+    pqdb_pin pin;
+    char why[sizeof(c->undated_why)] = "";
+    int rank;
+
+    OMXC_PRE(c != NULL && c->db != NULL && r != NULL);
+    /* a record that gives no whole pin may still say that the plugin crashed */
+    if ((rank = record_rank(c->db, r, &pin, &c->refused, why, sizeof(why))) < 0)
+        rank = rank_of(c->db, r, NULL, &c->refused, why, sizeof(why));
+    if (rank >= RANK_REFUSED && (rank > c->undated || (rank == c->undated && strcmp(why, c->undated_why) > 0)))
+    {
+        c->undated = rank;
+        snprintf(c->undated_why, sizeof(c->undated_why), "%s", why);
+    }
+    OMXC_INVARIANT(c->undated ? c->undated >= RANK_REFUSED && *c->undated_why : !*c->undated_why);
+    OMXC_POST(rank < RANK_REFUSED || c->undated >= rank);
+}
+
+/** One result of the plugin: its record is the walk's when it is of the version installed and the one held is not; else when
+ * it was measured later; of one time, when it asks for more, then by its files, so that the order the store is read in never
+ * decides. A record that does not say when it was measured ranks below every one that does, of whatever version, and is
+ * passed over, a refusal of the version installed noted (older_undated). PRE: r is a result of the walk, ctx its struct older_ctx. POST: 0, the walk goes on; the record it holds, if
+ * any, says when it was measured; the walk's `refused` is set when the reader refused a question. */
+static int older_of(const pqdb_result *r, void *ctx)
+{
+    struct older_ctx *c = ctx;
+    struct older_files files = { 0 }, held;
+    pqdb_error err = { 0 };
+    pqdb_pin pin;
+    char *text = NULL, why[sizeof(((struct pin_ctx *)0)->reason)];
+    const char *measured;
+    cJSON *doc = NULL;
+    int same, order, rank = -1;
+
+    OMXC_PRE(r != NULL && c != NULL && c->db != NULL);
+    same = same_version(c->version, r->tested_version);
+    if (same < c->same)
+        return 0;
+    if (pqdb_record_json(c->db, r, &text, &err) != 0 || !text || !(doc = cJSON_Parse(text)))
+        c->refused = 1;
+    measured = jstr(doc, "measuredAt");
+    if (says_when(measured, sizeof(c->measured)))
+    {
+        /* a date of ISO 8601 in UTC sorts as its text does */
+        order = same > c->same ? 1 : strcmp(measured, c->measured);
+        if (order >= 0)
+        {
+            rank = record_rank(c->db, r, &pin, &c->refused, why, sizeof(why));
+            c->refused |= pqdb_files(c->db, r, older_file, &files) != 0;
+            if (!order && !(order = rank - c->rank))
+                order = older_files_order(&files, &c->files);
+        }
+        if (order > 0)
+        {
+            c->same = same;
+            c->rank = rank;
+            snprintf(c->measured, sizeof(c->measured), "%s", measured);
+            held = c->files;
+            c->files = files;
+            files = held;
+        }
+        older_files_free(&files);
+    }
+    else if (doc && same)
+        older_undated(c, r);
+    cJSON_Delete(doc);
+    free(text);
+    OMXC_INVARIANT(c->files.n == 0 || *c->measured);
+    OMXC_POST(!c->same || *c->measured);
+    return 0;
+}
+
+/** What qualcost_older_pin answers, asked of the store now. PRE: db is open, format and id are not empty, a platform class
+ * is set, out and refused are not NULL. POST: as pin_ask's. */
+static int older_ask(pqdb *db, const char *format, const char *id, const char *version, qualcost_pin_t *out, int *refused)
+{
+    struct older_ctx c = { .db = db, .version = version };
+    char plain[PATH_MAX];
+    pqdb_query q = PQDB_QUERY_ANY;
+    int found = 0, held;
+
+    OMXC_PRE(db != NULL && format != NULL && id != NULL && *g_platform_class && out != NULL && refused != NULL);
+    q.format = format;
+    q.host_class = g_platform_class;
+    q.uri = id;
+    c.refused |= pqdb_each(db, &q, older_of, &c) != 0;
+    decode(id, plain, sizeof(plain));
+    if (strcmp(plain, id))
+    {
+        q.uri = plain;
+        c.refused |= pqdb_each(db, &q, older_of, &c) != 0;
+    }
+    *refused = c.refused;
+    /* a refusal of the version installed that says no day may be the newest word on it: only a record of that version that
+     * asks for as much stands over it, else the plugin is left to its check */
+    held = c.undated && !(c.same && c.rank >= c.undated);
+    if (held && !c.refused)
+        fprintf(stderr, "plugin-hostd: %s: no older record is used: one of the version installed refuses it and does not say "
+                        "when it was measured (%s)\n", id, c.undated_why);
+    if (!c.refused && !held && c.files.n > 0)
+        found = pin_ask(db, format, id, NULL, c.files.n, c.files.path, (const char (*)[65])c.files.digest, out, refused);
+    /* of the same version the record holds as it is. Of another, a crash and a cause nobody could read say nothing for the
+     * files installed; what is left says how the plugin runs alone, and nothing of sharing a worker or of the thread pool.
+     * The layout is of the files that were measured, so it is never the pin's: it would refuse the ones installed */
+    found = found && !*refused && *out->verdict && (c.same || !out->crashed);
+    if (found && !c.same)
+    {
+        if (strcmp(out->verdict, PHD_PIN_VERDICT_REFUSED))
+            snprintf(out->verdict, sizeof(out->verdict), "%s", PHD_PIN_VERDICT_ISOLATED);
+        out->own_chain = 0;
+        out->pool[0] = '\0';
+    }
+    if (found)
+    {
+        out->other_version = !c.same;
+        snprintf(out->layout, sizeof(out->layout), "%s", PHD_PIN_LAYOUT_UNKNOWN);
+        snprintf(out->measured, sizeof(out->measured), "%s", c.measured);
+    }
+    older_files_free(&c.files);
+    OMXC_POST(!found || (*out->measured && (c.same || (!out->crashed && strcmp(out->verdict, PHD_PIN_VERDICT_IN_PROCESS)))));
+    return found;
+}
+
+int qualcost_older_pin(pqdb *db, const char *format, const char *id, const char *version, qualcost_pin_t *out)
+{
+    struct answer a = { .cost = -1.0 };
+    const struct answer *known;
+    char question[PATH_MAX + 64];
+    int refused = 0, whole;
+
+    if (!db || !id || !*id || !*g_platform_class)
+        return 0;
+    OMXC_PRE(format != NULL && out != NULL);
+    whole = db == g_store && snprintf(question, sizeof(question), "older\n%s\n%s\n%s", format, id, version ? version : "") < (int)sizeof(question);
+    if (whole && (known = answer_to(question)))
+        a = *known;
+    else
+    {
+        a.found = older_ask(db, format, id, version, &a.pin, &refused);
+        if (whole && !refused)
+            answer_keep(question, &a);
+    }
+    if (a.found)
+        *out = a.pin;
+    OMXC_INVARIANT(!a.found || !out->other_version || !out->crashed);
+    OMXC_POST(!a.found || *out->measured);
     return a.found;
 }

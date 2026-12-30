@@ -33,6 +33,7 @@
 #include "descriptions.h"
 #include "descriptors.h"
 #include "formats.h"
+#include "monitor.h"
 #include "pins.h"
 #include "session.h"
 #include "supervisor.h"
@@ -228,6 +229,10 @@ static char *handle(char *line, char **tok, int ntok)
         return ntok < 2 ? strdup(MESSAGE_FEW_ARGUMENTS) : session_hello(tok, ntok);
     if (verb[0] == '@')
         return strdup(MESSAGE_COMMAND_NOT_FOUND);
+    /* MOD UI as it connects: the client its pedalboards end at is there before the first of them (monitor.h). The verb
+     * itself goes on as every other of mod-host's */
+    if (verb_is(verb, FEATURE_ENABLE) && ntok > 1)
+        monitor_for_feature(tok[1]);
     /* the bulk verbs: several parameters of one instance, which the worker that holds it answers alone */
     if (!strcmp(verb, OMX_VERB_PARAM_GET_MANY) || !strcmp(verb, OMX_VERB_PARAM_SET_MANY))
         return ntok > 2 ? sup_call(atoi(tok[1]), line) : sup_resp(ERR_INVALID_OPERATION);
@@ -683,18 +688,24 @@ static char *unless_unwritten(char *text, int *group)
 }
 
 /* A controller that sends the values of a scene does not wait between them, and each cost the daemon a round trip to the
- * worker before it took the next. A command that sets a value or loads a preset goes to its worker as it comes, and the
- * answers are read once the messages of that read are over, or before any other command is run. */
+ * worker before it took the next. A command that sets a value, loads a preset or makes a link goes to its worker as it comes,
+ * and the answers are read once the messages of that read are over, or before any other command is run.
+ *
+ * Two workers do not wait for each other, so a link goes to one only when no other worker owes an answer, and the same holds for
+ * what comes after a link: a disconnect at one worker is done before the connect after it at another. It also leaves the wires
+ * free for a link whose worker died of a line before it, which goes to the worker of its other port. */
 typedef struct
 {
-    int fd, id;
+    int fd;
+    int link;
     pid_t sent;
     command_t command;
 } ahead_t;
 
-/* few enough to be on a worker's wire with none of it read: a send that waits for a worker that hangs has no limit */
+/* few enough to be on a worker's wire with none of it read: a send that waits for a worker that hangs has no limit. A bank's
+ * values are some 20 KB of names for two dozen plugins, which go as one */
 #define AHEAD_MAX 32
-#define AHEAD_BYTES (16 * 1024)
+#define AHEAD_BYTES (32 * 1024)
 
 static ahead_t g_ahead[AHEAD_MAX];
 static int g_nahead;
@@ -770,26 +781,89 @@ static out_t *run(int fd, const char *data, size_t size)
 /* ---------------------------------------------------------------- the commands on the wire */
 
 /**
- * @brief Whether a command is one a worker alone answers, that the host settings, the graph and the writer have no part in.
+ * @brief Whether a command is a connect or a disconnect of two ports.
  *
  * PRE: c was read by command_read.
- * POST: 1 for a param_set, a param_set_many or a preset_load with an instance and one word more; else 0.
+ * POST: 1 only for a command of three words.
  */
-static int goes_ahead(const command_t *c)
+static int links(const command_t *c)
 {
-    int ahead;
+    int link;
 
     OMXC_PRE(c != NULL && c->line != NULL);
-    ahead = c->ntok > 2 && (verb_is(c->tok[0], EFFECT_PARAM_SET) || !strcmp(c->tok[0], OMX_VERB_PARAM_SET_MANY) ||
-                            verb_is(c->tok[0], EFFECT_PRESET_LOAD));
-    OMXC_POST(!ahead || c->ntok > 2);
-    return ahead;
+    link = c->ntok == 3 && (verb_is(c->tok[0], EFFECT_CONNECT) || verb_is(c->tok[0], EFFECT_DISCONNECT));
+    OMXC_POST(!link || c->ntok == 3);
+    return link;
+}
+
+/**
+ * @brief Whether a command that is no link is one a worker alone answers, that the host settings and the writer have no part
+ * in: a param_set, a param_set_many or a preset_load with an instance and one word more.
+ *
+ * PRE: c was read by command_read.
+ * POST: 1 only for a command of three words or more.
+ */
+static int sets_value(const command_t *c)
+{
+    int sets;
+
+    OMXC_PRE(c != NULL && c->line != NULL);
+    sets = c->ntok > 2 && (verb_is(c->tok[0], EFFECT_PARAM_SET) || !strcmp(c->tok[0], OMX_VERB_PARAM_SET_MANY) ||
+                           verb_is(c->tok[0], EFFECT_PRESET_LOAD));
+    OMXC_POST(!sets || c->ntok > 2);
+    return sets;
+}
+
+/**
+ * @brief Whether a command has to wait for the answers owed: it or one of theirs is a link, and theirs is at another worker.
+ *
+ * PRE: c was read by command_read.
+ * POST: 0 when no answer is owed.
+ */
+static int waits_for_the_owed(const command_t *c)
+{
+    pid_t to = 0;
+    int n, link, waits = 0;
+
+    OMXC_PRE(c != NULL && c->line != NULL);
+    link = links(c);
+    if (g_nahead && link)
+        to = sup_connect_worker(c->tok[0], c->command, c->tok[1], c->tok[2]);
+    else if (g_nahead && sets_value(c))
+        to = sup_call_worker(atoi(c->tok[1]));
+    for (n = 0; n < g_nahead && !waits; n++)
+        waits = (link || g_ahead[n].link) && g_ahead[n].sent != to;
+    OMXC_POST(!waits || g_nahead > 0);
+    return waits;
+}
+
+/**
+ * @brief Sends a command to its worker when it is a link or sets a value.
+ *
+ * PRE: c was read by command_read.
+ * POST: the worker it went to, which owes the answer; or 0 when nothing was sent.
+ */
+static pid_t goes_ahead(const command_t *c)
+{
+    pid_t sent = 0;
+
+    OMXC_PRE(c != NULL && c->line != NULL);
+    if (links(c))
+        sent = sup_connect_send(c->tok[0], c->command, c->tok[1], c->tok[2]);
+    else if (sets_value(c))
+        sent = sup_call_send(atoi(c->tok[1]), c->command);
+    OMXC_POST(sent == 0 || (sent > 0 && c->ntok > 2));
+    return sent;
 }
 
 void verbs_answer_ahead(void)
 {
-    int n;
+    int n, held = g_nahead > 1 ? g_ahead[0].fd : -1;
 
+    sup_ahead_go();
+    /* the answers go to the controller together, as it sent the commands */
+    if (held >= 0)
+        proc_hold(held, 1);
     for (n = 0; n < g_nahead; n++)
     {
         ahead_t *a = &g_ahead[n];
@@ -798,12 +872,16 @@ void verbs_answer_ahead(void)
         int group;
 
         writer_verb_begin(0);
-        text = sup_call_answer(a->id, c->command, a->sent);
+        text = links(c) ? sup_connect_answer(c->tok[0], c->command, c->tok[1], c->tok[2], a->sent)
+                        : sup_call_answer(atoi(c->tok[1]), c->command, a->sent);
         group = writer_verb_end();
         reply(a->fd, unless_unwritten(text, &group), c->tag_len ? c->line : NULL, c->tag_len);
-        sup_after_reply(a->id, c->tok[0]);
+        if (!links(c))
+            sup_after_reply(atoi(c->tok[1]), c->tok[0]);
         command_free(c);
     }
+    if (held >= 0)
+        proc_hold(held, 0);
     g_nahead = 0;
     g_ahead_bytes = 0;
     OMXC_POST(g_nahead == 0 && g_ahead_bytes == 0);
@@ -829,13 +907,21 @@ static int send_ahead(int fd, const char *data, size_t size)
     a = &g_ahead[g_nahead];
     if (size > AHEAD_BYTES || command_read(&a->command, data, size) != 0)
         return 0;
-    if (!goes_ahead(&a->command) || (a->sent = sup_call_send(atoi(a->command.tok[1]), a->command.command)) == 0)
+    if (waits_for_the_owed(&a->command))
+    {
+        command_t c = a->command;
+
+        verbs_answer_ahead();
+        a = &g_ahead[0];
+        a->command = c;
+    }
+    a->link = links(&a->command);
+    if ((a->sent = goes_ahead(&a->command)) == 0)
     {
         command_free(&a->command);
         return 0;
     }
     a->fd = fd;
-    a->id = atoi(a->command.tok[1]);
     g_nahead++;
     g_ahead_bytes += size;
     OMXC_POST(g_nahead <= AHEAD_MAX && g_ahead_bytes <= AHEAD_BYTES);

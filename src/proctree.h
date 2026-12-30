@@ -19,12 +19,13 @@
 #include <sys/types.h>
 
 /**
- * @brief The resident memory of the tree, each process's added up: a page two of them share counts twice.
+ * @brief Whether the tree holds more memory than it may: a page several of them share counts once.
  *
  * @param root the child, leader of its process group
- * @return kB; 0 when no process of the tree is left, or none can be read
+ * @param most_kb what it may hold, kB, more than 0
+ * @return the kB it holds, more than most_kb; 0 when it holds no more, or no process of it can be read
  */
-long long proctree_kb(pid_t root);
+long long proctree_over_kb(pid_t root, long long most_kb);
 
 /**
  * @brief Ends the tree with SIGKILL. Each process is stopped first, so none starts another that is missed.

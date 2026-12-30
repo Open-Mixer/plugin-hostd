@@ -163,6 +163,17 @@ def alive(pid):
         return False
 
 
+def kill_left(pid):
+    """Kill the process if it still runs. It may end of itself between the look and the signal, which is no error.
+    PRE: pid is a process id.
+    POST: it has ended or has SIGKILL; True when it ran at the look."""
+    ran = alive(pid)
+    if ran:
+        with contextlib.suppress(ProcessLookupError):
+            os.kill(pid, signal.SIGKILL)
+    return ran
+
+
 # The ceilings below are generous on purpose: a wait ends on the thing it waits for (the daemon's reply, its feedback
 # line, a process state), never on a count of milliseconds, so a loaded runner costs time and not a verdict.
 CEILING = 60.0

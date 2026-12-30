@@ -22,11 +22,14 @@
 #include <getopt.h>
 #include <limits.h>
 #include <poll.h>
+#include <pthread.h>
 #include <pwd.h>
+#include <semaphore.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <omx-contract/check.h>
@@ -45,10 +48,14 @@
 #include "history.h"
 #include "home.h"
 #include "machine.h"
+#include "monitor.h"
+#include "observe.h"
 #include "pins.h"
 #include "proc.h"
 #include "qualcost.h"
+#include "qualify.h"
 #include "relay.h"
+#include "server_env.h"
 #include "session.h"
 #include "supervisor.h"
 #include "verbs.h"
@@ -69,9 +76,13 @@
 #define OPT_PIN_FILES           257
 #define OPT_SEARCH_PATH         258
 #define OPT_CHECK               259
-#define SOCKET_MSG_BUFFER_SIZE  PHD_LINE_MAX
+/* the values of a scene come at once, some 20 KB for two dozen plugins: a read that ends inside them ends the lines sent
+ * ahead (verbs_flush), and the rest then waits a round trip more */
+#define SOCKET_MSG_BUFFER_SIZE  (64 * 1024)
 /* how often an answer that waits for the disk is looked at: its write ends long before the next tick may come */
 #define ANSWER_WAIT_MS          1
+#define SERVICE_FIRST_PORT      5570    /* -p 0: clear of 5555 and 5556, which mod-host has and MOD UI goes to */
+#define JACK_CLOSE_SECONDS      2       /* with the workers' 2 s it stays well inside a unit's TimeoutStopSec */
 
 static volatile int running;
 static conf_t g_conf;
@@ -151,6 +162,17 @@ static long long test_number(const char *name)
     return number;
 }
 #endif
+
+/** The class of machine whose records may stand in for a plugin's own (qualcost_older_pin): this machine's, or none when it
+ * is of no class the store holds. PRE: none. POST: qualcost has it. */
+static void pins_platform_class(void)
+{
+    char klass[32];
+    const int known = machine_platform(klass, sizeof(klass)) == 0;
+
+    qualcost_use_platform_class(known ? klass : NULL);
+    OMXC_POST(known == (*klass != '\0'));
+}
 
 /* the history class the store's adjusted verdicts are read under (pins from the store, ruling 6): the one host_class
  * names, else the class of this machine; none when it cannot be told, and every class's adjustment is read */
@@ -265,7 +287,7 @@ static void idle_cb(void)
         return;
     g_tick_at = now;
     sup_check_ended();
-    sup_tick();
+    sup_tick(proc_now_ms() - g_command_at >= g_conf.idle_ms);
     added_tick();
     descriptors_tick();
     descriptions_tick();
@@ -283,7 +305,7 @@ static void idle_cb(void)
 /** The first command of a controller waits for it to open the feedback port too, as mod-host's does; every other goes on at
  * once.
  * PRE: msg is not NULL.
- * POST: none: the command is answered by verbs.h's rules, and the time it ended is kept for added_tick. */
+ * POST: none: the command is answered by verbs.h's rules, and the time it ended is kept for the tick (sup_tick, added_tick). */
 static void receive(msg_t *msg)
 {
     OMXC_PRE(msg != NULL);
@@ -445,6 +467,45 @@ static int print_search_path(const conf_t *conf, const char *lv2_path)
     return EXIT_SUCCESS;
 }
 
+/** The thread that closes the daemon's JACK clients. PRE: arg is a semaphore. POST: both are closed and it is posted. */
+static void *close_jack_clients(void *arg)
+{
+    OMXC_PRE(arg != NULL);
+    monitor_finish();
+    observe_finish();
+    OMXC_POST(!observe_open() && !monitor_open());
+    sem_post(arg);
+    return NULL;
+}
+
+/** The daemon's own JACK clients are closed, last of all it has.
+ *
+ * jack_client_close of JACK2 ends the thread that reads the server's news, and then waits for the server to answer. The
+ * server has one thread for both: when much changes at that moment (the ports of a mixer or of many plugins going) the
+ * news fills the socket nobody reads, the server waits on it, and each waits for the other, with every other client of
+ * that server, until this process is gone. So the wait has a limit, and the caller ends the process at it.
+ *
+ * PRE: the workers have ended and no verb is served after it.
+ * POST: 1 with both closed; 0 when the server did not answer in JACK_CLOSE_SECONDS: then the clients are the thread's. */
+static int jack_clients_closed(void)
+{
+    static sem_t done; /* the thread may outlive this call */
+    struct timespec until;
+    pthread_t closer;
+    int closed;
+
+    OMXC_PRE(sup_worker_count() == 0 || !running);
+    if (sem_init(&done, 0, 0) != 0 || pthread_create(&closer, NULL, close_jack_clients, &done) != 0)
+        return 0;
+    pthread_detach(closer);
+    clock_gettime(CLOCK_REALTIME, &until);
+    until.tv_sec += JACK_CLOSE_SECONDS;
+    while ((closed = sem_timedwait(&done, &until)) != 0 && errno == EINTR)
+        ;
+    OMXC_POST(closed == 0 || closed == -1);
+    return closed == 0;
+}
+
 /** The daemon: its options, the checks that may refuse the start, then the controller's connections until a signal ends it.
  * PRE: argv holds argc arguments and a NULL after them, the program's name first.
  * POST: 0 after a run a signal ended or an option that only prints; else the refusal is on stderr and the status is not
@@ -465,7 +526,7 @@ int main(int argc, char **argv)
         {"help", no_argument, 0, 'h'},
         {0, 0, 0, 0}
     };
-    int opt, opt_index = 0, socket_port = SOCKET_DEFAULT_PORT, feedback_port = 0, nofork = 0, port_named = 0, first_port;
+    int opt, opt_index = 0, socket_port = SOCKET_DEFAULT_PORT, feedback_port = 0, nofork = 0, feedback_named = 0, find_pair = 1, first_port;
     const char *config = getenv("PLUGIN_HOSTD_CONF"), *placement = NULL, *pin_files = NULL, *bind_address = NULL;
     int search_path = 0;
     const char *check = NULL;
@@ -474,7 +535,6 @@ int main(int argc, char **argv)
     struct sigaction sig;
 
     OMXC_PRE(argc > 0 && argv != NULL && argv[argc] == NULL);
-    conf_defaults(&g_conf);
     /* plugin-db's domain lv2 gives an LV2 port's unit its standard id: the installed contract directory, or the test
      * build's (OMX_CONTRACTDIR, as for the machine domain) */
 #ifdef OMX_CONTRACTDIR
@@ -495,12 +555,13 @@ int main(int argc, char **argv)
                 nofork = 1;
                 break;
             case 'p':
-                socket_port = atoi(optarg);
-                port_named = 1;
+                /* 0: any pair but mod-host's, for a service beside programs that start a mod-host of their own */
+                find_pair = !strcmp(optarg, "0");
+                socket_port = find_pair ? SERVICE_FIRST_PORT : atoi(optarg);
                 break;
             case 'f':
                 feedback_port = atoi(optarg);
-                port_named = 1;
+                feedback_named = 1;
                 break;
             case 'b':
                 bind_address = optarg;
@@ -526,7 +587,8 @@ int main(int argc, char **argv)
             case 'h':
             default:
                 printf("Usage: %s [-n] [-p <port>] [-f <port>] [-b <address>] [-c <file>] [--placement=spread|none]\n"
-                       "  -p, --socket-port=<port>       command port (default %d, or the next free pair)\n"
+                       "  -p, --socket-port=<port>       command port (default %d, or the next free pair;\n"
+                       "                                 0: the first free pair from %d on)\n"
                        "  -f, --feedback-port=<port>     feedback port (default port+1 unless -n)\n"
                        "  -b, --bind-address=<address>   IPv4 address both ports listen on (default " PHD_DEFAULT_BIND_ADDRESS ",\n"
                        "                                 this machine alone; 0.0.0.0 is every address); over the file\n"
@@ -541,12 +603,15 @@ int main(int argc, char **argv)
                        "  -n, --nofork                   accepted; the daemon never forks\n"
                        "  -V, --version                  print program version and exit\n"
                        "  -h, --help                     print this help and exit\n",
-                       argv[0], SOCKET_DEFAULT_PORT);
+                       argv[0], SOCKET_DEFAULT_PORT, SERVICE_FIRST_PORT);
                 return opt == 'h' ? EXIT_SUCCESS : EXIT_FAILURE;
         }
     }
     if (!feedback_port && !nofork)
         feedback_port = socket_port + 1;
+    /* the plugin folders of the box, where the JACK server's service alone names them; then the settings, which read them */
+    server_env_take();
+    conf_defaults(&g_conf);
 
     /*
      * --check: the settings file alone, read and checked as the start reads and checks it, and nothing started. The
@@ -608,9 +673,9 @@ int main(int argc, char **argv)
     if (!test_names_server())
         return EXIT_FAILURE;
 #endif
-    /* the daemon of another sound server may have the default ports: one that was given none takes the next free pair */
+    /* the daemon of another sound server may have the first ports: one that was given none takes the next free pair */
     first_port = socket_port;
-    if (!port_named && (socket_port = relay_free_pair(first_port, g_conf.bind_address)) != first_port && feedback_port)
+    if (find_pair && (socket_port = relay_free_pair(first_port, g_conf.bind_address)) != first_port && feedback_port && !feedback_named)
         feedback_port = socket_port + 1;
     /* one daemon for each sound server: beside another one it does not start either (claim.h) */
     if ((opt = claim_start(socket_port)) != 0)
@@ -623,12 +688,14 @@ int main(int argc, char **argv)
     qualcost_use_opener(open_test_store);
     descriptions_use_opener(open_test_descriptions);
     descriptions_use_limits(test_number("PLUGIN_HOSTD_TEST_ASK_MS"), test_number("PLUGIN_HOSTD_TEST_ASK_KB"));
+    qualify_use_wait(test_number("PLUGIN_HOSTD_TEST_HOLD_MS"));
 #endif
     if (descriptors_init(&g_conf) != 0)
         return EXIT_FAILURE;
     descriptions_ask_unknown(g_conf.ask_unknown);
     pins_accepting(conf_pins_first_use(&g_conf));
     pins_history_class(&g_conf);
+    pins_platform_class();
     if (g_conf.require_pins && pins_init(g_conf.pin_store, g_conf.pins_dir) != 0)
         return EXIT_FAILURE;
 
@@ -690,6 +757,13 @@ int main(int argc, char **argv)
     history_finish();
     writer_finish();
     relay_finish();
-    OMXC_POST(!running);
+    if (!jack_clients_closed())
+    {
+        /* the server is held by the client that does not close: the kernel closes its socket, and nothing is left to do */
+        fprintf(stderr, "plugin-hostd: the JACK server does not answer the end of this daemon's clients: it ends without\n");
+        fflush(NULL);
+        _exit(EXIT_SUCCESS);
+    }
+    OMXC_POST(!running && !observe_open() && !monitor_open());
     return 0;
 }

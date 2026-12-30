@@ -20,7 +20,8 @@
 
 /* src/proc.c's readers of /proc against text written out by hand, in the shape the kernel writes it: a stat line whose
  * command name holds spaces and parentheses, an smaps_rollup with its Pss_ lines, and then the two files of this very
- * process, whose CPU time is spent here and counted by the CPU it used, not by the clock. */
+ * process, whose CPU time is spent here and counted by the CPU it used, not by the clock. And the memory of a tree of
+ * processes (src/proctree.c), read while its children end. */
 
 #include <fcntl.h>
 #include <limits.h>
@@ -29,12 +30,18 @@
 #include <string.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/mman.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 #include "proc.h"
+#include "proctree.h"
+
+#define SHARED_MB 64L
+#define SHARERS   8
 
 static int failures;
 
@@ -45,6 +52,75 @@ static void check(int ok, const char *what)
         failures++;
         printf("FAIL proc: %s\n", what);
     }
+}
+
+/* a program whose children map the memory it shares with them and end, for ever */
+static void share_and_end(void)
+{
+    const long page = sysconf(_SC_PAGESIZE);
+    volatile char *m = mmap(NULL, SHARED_MB << 20, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+
+    if (m == MAP_FAILED)
+        _exit(1);
+    memset((void *)m, 1, SHARED_MB << 20);
+    for (;;)
+    {
+        for (int n = 0; n < SHARERS; n++)
+            if (fork() == 0)
+            {
+                for (long at = 0; at < SHARED_MB << 20; at += page)
+                    (void)m[at];
+                _exit(0);
+            }
+        while (wait(NULL) > 0)
+            ;
+    }
+}
+
+/* one reader for the numbers in /proc and for a server's environment: a list that does not fit is no list, since a cut one
+ * would name a folder that is not there */
+static void test_a_file_of_a_process_is_read_whole_or_not_at_all(void)
+{
+    static char big[1 << 20];
+    char small[8];
+    ssize_t n = proc_file(getpid(), "cmdline", big, sizeof(big));
+    char *exact = n > 0 ? malloc((size_t)n + 1) : NULL;
+
+    check(n >= (ssize_t)sizeof(small) && big[n] == '\0', "the whole command line is read, with a NUL behind it");
+    check(exact && proc_file(getpid(), "cmdline", exact, (size_t)n + 1) == n && !memcmp(exact, big, (size_t)n + 1),
+          "it fits where there is room for it and its NUL");
+    check(exact && proc_file(getpid(), "cmdline", exact, (size_t)n) == -1, "a file that does not fit is refused by one byte");
+    check(proc_file(getpid(), "cmdline", small, sizeof(small)) == -1, "a file that does not fit is refused");
+    check(proc_file(2147483000, "cmdline", small, sizeof(small)) == -1, "a process that is not there has no file");
+    free(exact);
+}
+
+/* the pages of a child that ends between the read of the tree and the read of its share were counted whole: nine
+ * programs over the same 64 MB "held" up to 576. Read one after the other while the others end, their shares come to
+ * 64 * (1 + 1/2 + ... + 1/9) = 181 MB at the most */
+static void test_a_program_that_has_ended_holds_no_memory(void)
+{
+    const pid_t root = fork();
+    long long most = 0, kb;
+
+    if (root == 0)
+    {
+        setpgid(0, 0);
+        share_and_end();
+    }
+    check(root > 0, "a program is started");
+    if (root <= 0)
+        return;
+    setpgid(root, root);
+    for (int look = 0; look < 3000; look++)
+        if ((kb = proctree_over_kb(root, (SHARED_MB * 4) << 10)) > most)
+            most = kb;
+    check(waitpid(root, NULL, WNOHANG) == 0, "the program runs through every look");
+    if (most)
+        printf("FAIL proc: the tree was said to hold %lld MB\n", most >> 10);
+    check(most == 0, "a program that ended while its tree was read holds nothing");
+    proctree_kill(root);
+    waitpid(root, NULL, 0);
 }
 
 static void write_manifest(const char *dir, const char *bundle, const char *text)
@@ -178,6 +254,67 @@ static void test_preset_bundles_remembered(void)
     check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 2 && seen == 2,
           "a bundle added to the directory is found: the walk is made again");
 }
+
+static int g_new_is_lower;
+
+/** a version of a bundle by its directory's name: new.lv2's is the higher, or the lower as the test says */
+static void version_by_name(const char *bundle, const char *uri, long *minor, long *micro)
+{
+    (void)uri;
+    *minor = strstr(bundle, "/new.lv2") ? (g_new_is_lower ? 0 : 2) : 1;
+    *micro = 0;
+}
+
+/* a bundle whose directory is there before its manifest, as every install writes it: a look between the two finds the old
+ * bundle, and what comes after changes no directory of the path. The answer is of the bundles as they are, not as that
+ * look left them: a pin held against the old bundle's files would admit the new one's code (plugin-hostd#198) */
+static void test_a_bundle_seen_half_written(void)
+{
+    static const char *const uri = "http://example.org/organ";
+    static const char *const plugin = "<http://example.org/organ> a lv2:Plugin ; lv2:binary <organ.so> .\n";
+    static const char *const preset =
+        "<p.ttl> a <http://lv2plug.in/ns/ext/presets#Preset> ; lv2:appliesTo <http://example.org/organ> .\n";
+    char root[] = "/tmp/proc_test.XXXXXX", dir[PATH_MAX], half[PATH_MAX * 2], *found;
+    struct stat before, after;
+    int k, seen = 0;
+
+    check(mkdtemp(root) != NULL, "a scratch directory");
+    snprintf(dir, sizeof(dir), "%s/lv2", root);
+    mkdir(dir, 0755);
+    write_manifest(dir, "organ.lv2", plugin);
+    /* first a directory with a manifest opened and not written yet, and one alone, looked at so */
+    write_manifest(dir, "new.lv2", "");
+    snprintf(half, sizeof(half), "%s/presets.lv2", dir);
+    mkdir(half, 0755);
+    found = proc_find_lv2_bundle(dir, uri, version_by_name);
+    check(found && strstr(found, "/organ.lv2"), "a look while the new bundle's manifest is empty finds the old one");
+    free(found);
+    /* then one written, and only then the other: each is noticed alone, and no bundle was added by the path's directory */
+    check(stat(dir, &before) == 0, "the path's directory");
+    write_manifest(dir, "new.lv2", plugin);
+    found = proc_find_lv2_bundle(dir, uri, version_by_name);
+    check(found && strstr(found, "/new.lv2"), "a manifest written in its place: the new bundle, the higher version");
+    free(found);
+    for (k = 0; k < 2; k++)
+        check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 0 && seen == 0, "no data bundle, asked twice");
+    write_manifest(dir, "presets.lv2", preset);
+    check(proc_lv2_preset_bundles(dir, uri, count_bundle, &seen) == 1 && seen == 1, "the data bundle is found once whole");
+    check(stat(dir, &after) == 0 && before.st_ctim.tv_sec == after.st_ctim.tv_sec &&
+          before.st_ctim.tv_nsec == after.st_ctim.tv_nsec, "a manifest written changes no directory of the path");
+    /* the version is in a file the manifest links, which comes after it: the higher one is the one there now */
+    free(proc_find_lv2_bundle(dir, uri, version_by_name));      // kept again: presets.lv2 has changed since
+    g_new_is_lower = 1;
+    check(strstr(found = proc_find_lv2_bundle(dir, uri, version_by_name), "/new.lv2") != NULL,
+          "nothing written: the answer is the one kept");
+    free(found);
+    snprintf(half, sizeof(half), "%s/new.lv2/organ.ttl", dir);
+    fclose(fopen(half, "w"));
+    found = proc_find_lv2_bundle(dir, uri, version_by_name);
+    check(found && strstr(found, "/organ.lv2"), "a file that came into the new bundle: the versions are read again");
+    free(found);
+    g_new_is_lower = 0;
+}
+
 
 /* a new plugin's add looks up its bundle and then its data bundles (the world of its worker): both are found by one walk
  * of the path, each manifest read once, never a walk each (plugin-hostd#422: 1027 manifests read per add from a path of
@@ -402,6 +539,7 @@ int main(void)
     test_bundle_lookup_remembers();
     test_preset_bundles_remembered();
     test_one_walk_finds_both();
+    test_a_bundle_seen_half_written();
     test_a_new_plugin_reads_no_manifest_again();
     test_a_workers_ports_are_held_for_it();
     check(proc_parse_stat("1234 (plain) S 1 1234 1234 0 -1 4194560 100 0 0 0 7 3 0 0 20 0 1 0 100 1000000 50\n", &u, &s) == 0 &&
@@ -441,6 +579,8 @@ int main(void)
     else
         printf("skip proc: no smaps_rollup for this process\n");
     check(proc_cpu_seconds(2147483000, &cpu) == -1, "a process that is not there answers -1");
+    test_a_file_of_a_process_is_read_whole_or_not_at_all();
+    test_a_program_that_has_ended_holds_no_memory();
     if (failures)
         printf("proc: %d failed\n", failures);
     else

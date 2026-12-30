@@ -258,7 +258,9 @@ the running one, and switching a ZS3 (plugin-hostd#198). The scenes of `bench/sc
 chains. plugin-hostd, mod-host and, where it is installed, jalv run the same scene on a private JACK server each, driven
 with the calls Zynthian makes: the add, the ports and their values, the preset, the values of the snapshot, the
 connections. A ZS3 sends its presets and then its values without waiting between two lines, to every host alike. The hosts
-take turns at running first, and a cell is the median of `--repeats` runs.
+take turns at running first, and a cell is the median of `--repeats` runs. The bench reads the ports to connect with
+`jack_lsp`, a client opened and closed for it: the step `list`, some 30 ms that no cell counts. A host
+with more JACK clients makes it a few milliseconds longer.
 
 The table goes to `DIR/scene-load.txt` and every run with the time of each step to `DIR/scene-load.json`. Under the table
 stand the cells where plugin-hostd is not the best; `--gate` makes them a failure. "MB" is the proportional memory of the

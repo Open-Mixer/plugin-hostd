@@ -29,6 +29,8 @@ chip.
   mod-host for LV2 when `lv2_worker` names it ([Who runs an LV2 plugin](guide.md#who-runs-an-lv2-plugin)). The daemon
   only takes commands and starts and restarts workers; audio never passes through it. The placement of each `add`, a
   `chain` or a `plan` says which plugins a worker holds.
+  While no plugin is loaded and LV2 plugins run in omx-clap-host, the daemon keeps one such process started, which
+  `status` does not list: the first LV2 plugin is served by it and does not wait for a process to start.
 - **Chain.** Plugins in series inside one worker, declared by `chain` or by a segment of a `plan`. A worker that runs a
   chain in one JACK client (omx-clap-host) passes the sound from one plugin to the next in memory; one that does not
   (mod-host) keeps a client per plugin. One crash stops the whole chain. A chain in one client is one thread, so its

@@ -40,6 +40,7 @@
 #include <plugin-hostd-protocol/surface.h>
 #include <omx-contract/check.h>
 
+#include "descriptors.h"
 #include "formats.h"
 #include "fsutil.h"
 #include "home.h"
@@ -67,6 +68,8 @@ typedef struct PIN_T {
     char reason[160];           /* why the store refuses it (qualcost_pin_t) */
     int crashed;                /* the store refuses it for a crash of the plugin, or for a cause it cannot say (qualcost_pin_t) */
     int own_chain;              /* the store's isolated verdict is for real-time faults only (qualcost_pin_t) */
+    char older[11];             /* the day the store's record of another build was measured; "" for a record of these files */
+    int other_version;          /* that build is not known to be of the version installed (qualcost_pin_t) */
     int learned;                /* the daemon recorded it: the store keeps it */
     int from_set;               /* a controller's pin_set: a reload keeps it */
 } pin_t;
@@ -208,26 +211,36 @@ static pin_t *pkg_refusal(const char *uri)
     return accepted(uri) ? NULL : pkg_refused(uri);
 }
 
-/* the pin that holds for a uri: a package refusal, else a controller's pin_set, else the store's (a refusal of it is
+/** the pin that holds for a uri: a package refusal, else a controller's pin_set, else the store's (a refusal of it is
  * overridden by the user's choice where the check reads it, pins_check), else the host's other pins, else the package's. A pin the daemon learned on first use holds
  * no verdict: it is what the daemon hashed for the check it asked for (R-112), so the store's record of those files, or
- * a package pin of the uri that carries a verdict, the service's answer, holds over it */
+ * a package pin of the uri that carries a verdict, the service's answer, holds over it. A store's pin read from the record
+ * of another version holds over a learned pin alone, never over what a person or a package pinned or the user accepted.
+ * PRE: uri is not NULL and carries no format's prefix. POST: a pin of this uri, or NULL when no table has one. */
 static pin_t *find(const char *uri)
 {
-    pin_t *p = pkg_refusal(uri), *pkg, *q;
+    pin_t *held, *p, *pkg, *q;
+    int learned;
 
-    if (p)
-        return p;
+    OMXC_PRE(uri != NULL);
+    held = pkg_refusal(uri);
     p = find_in(g_pins, g_npins, uri);
-    if (p && p->from_set)
-        return p;
-    q = find_in(g_qual, g_nqual, uri);
-    if (q)
-        return q;
-    pkg = find_in(g_pkg, g_npkg, uri);
-    if (p && p->learned && !*p->verdict && pkg && *pkg->verdict && !accepted(uri))
-        return pkg;
-    return p ? p : pkg;
+    if (!held && p && p->from_set)
+        held = p;
+    if (!held)
+    {
+        q = find_in(g_qual, g_nqual, uri);
+        pkg = find_in(g_pkg, g_npkg, uri);
+        learned = p && p->learned && !*p->verdict;
+        if (q && (!q->other_version || (!pkg && (!p || learned) && !accepted(uri))))
+            held = q;
+        else if (learned && pkg && *pkg->verdict && !accepted(uri))
+            held = pkg;
+        else
+            held = p ? p : pkg;
+    }
+    OMXC_POST(!held || !strcmp(held->uri, uri));
+    return held;
 }
 
 /** Whether a pin's verdict of refused refuses the add. One of the qualification store under first-use does not: it says
@@ -268,10 +281,39 @@ void pins_warn(const char *uri)
     OMXC_PRE(uri != NULL);
     p = find(bare(uri));
     warned = p && refused(p) && !refuses(p) && !accepted(p->uri);
-    if (warned)
+    if (p && *p->older && !p->other_version)
+        fprintf(stderr, "plugin-hostd: %s: no record of its files as installed: the record of another build of the same version, "
+                        "measured %s, is used as theirs (%s)\n", uri, p->older, p->verdict);
+    if (p && p->other_version)
+        fprintf(stderr, "plugin-hostd: %s: no record of its files as installed: the record of another build of it, measured "
+                        "%s, is used until their check ends (%s%s%s); it runs alone in a worker of its own\n", uri, p->older,
+                p->verdict, *p->reason ? ": " : "", p->reason);
+    else if (warned)
         fprintf(stderr, "plugin-hostd: %s: its pin carries " PHD_PIN_VERDICT_KEY PHD_PIN_VERDICT_REFUSED
                         "%s%s; it runs all the same, alone in a worker of its own\n", uri, *p->reason ? ": " : "", p->reason);
     OMXC_POST(!warned || !pins_refuses(uri));
+}
+
+/** PRE: uri is not NULL. POST: a day, or NULL; nothing is read from the store. */
+const char *pins_older(const char *uri)
+{
+    const pin_t *p;
+
+    OMXC_PRE(uri != NULL);
+    p = find(bare(uri));
+    OMXC_POST(!p || !p->other_version || *p->older);
+    return p && *p->older ? p->older : NULL;
+}
+
+/** PRE: uri is not NULL. POST: 1 only with a day (pins_older); nothing is read from the store. */
+int pins_other_version(const char *uri)
+{
+    const pin_t *p;
+
+    OMXC_PRE(uri != NULL);
+    p = find(bare(uri));
+    OMXC_POST(!p || !p->other_version || (*p->older && !p->crashed));
+    return p && p->other_version;
 }
 
 /* a path of a pin: relative to the bundle, never out of it, none of the separators of pin_set's words, and every
@@ -932,7 +974,7 @@ static void qual_reset(void)
 int pins_resolve(const format_t *format, const char *uri, const char *search)
 {
     const char *key, *worker_uri, *id, *store_format;
-    char root[PATH_MAX], (*hex)[PHD_SHA256_HEX_LEN + 1] = NULL, *words = NULL;
+    char root[PATH_MAX], version[48], (*hex)[PHD_SHA256_HEX_LEN + 1] = NULL, *words = NULL;
     char **sorted = NULL, (*sorted_hex)[PHD_SHA256_HEX_LEN + 1] = NULL;
     names_t files = { NULL, 0 };
     qualcost_pin_t got;
@@ -990,8 +1032,21 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
         id = worker_uri;
         store_format = "lv2";
     }
-    if (!qualcost_pin(store, store_format, id, !strcmp(store_format, "clap") && files.n == 1 ? files.name[0] : NULL,
-                      files.n, sorted, (const char (*)[65])sorted_hex, &got))
+    k = qualcost_pin(store, store_format, id, !strcmp(store_format, "clap") && files.n == 1 ? files.name[0] : NULL,
+                     files.n, sorted, (const char (*)[65])sorted_hex, &got);
+    /* no record of these files: the newest one of another build of the same version is trusted as theirs, under strict too;
+     * of another version it says, under first-use, how the plugin runs until their own check ends (the owner's rulings of
+     * 2026-12-29). An LV2 plugin's bundle states its version, a CLAP's is its descriptor's, known once its scan ran */
+    if (k == 0)
+    {
+        const int known = (!strcmp(store_format, "lv2") ? lv2_installed_version(uri, search, version, sizeof(version))
+                                                        : descriptors_version(uri, version, sizeof(version))) == 0;
+
+        k = qualcost_older_pin(store, store_format, id, known ? version : NULL, &got);
+        if (k > 0 && got.other_version && !g_accepting)
+            k = 0;
+    }
+    if (k <= 0)
         goto out;
     words = calloc(1, cap);
     if (!words)
@@ -1014,7 +1069,12 @@ int pins_resolve(const format_t *format, const char *uri, const char *search)
     g_qual = grown;
     pin.own_chain = got.own_chain;
     pin.crashed = got.crashed;
+    pin.other_version = got.other_version;
+    snprintf(pin.older, sizeof(pin.older), "%s", got.measured);
     snprintf(pin.reason, sizeof(pin.reason), "%s", got.reason);
+    /* a crash refuses the add before pins_warn: its answer names the day */
+    if (pin.crashed && *pin.older)
+        snprintf(pin.reason, sizeof(pin.reason), "%.90s, in another build of the same version, measured %s", got.reason, pin.older);
     g_qual[g_nqual++] = pin;
     found = 1;
 out:
@@ -1275,16 +1335,17 @@ typedef struct
     char *path;
     dev_t dev;
     ino_t ino;
-    struct timespec ctime;
+    struct timespec mtime, ctime;
     off_t size;
 } seen_t;
 
-/** Whether a file is the one seen and unchanged: its device, inode, size and change time.
+/** Whether a file is the one seen and unchanged: its device, inode, size, modification time and change time.
  * PRE: s and st are not NULL. POST: none: the answer is the comparison. */
 static int seen_still(const seen_t *s, const struct stat *st)
 {
     OMXC_PRE(s != NULL && st != NULL);
     return st->st_dev == s->dev && st->st_ino == s->ino && st->st_size == s->size &&
+           st->st_mtim.tv_sec == s->mtime.tv_sec && st->st_mtim.tv_nsec == s->mtime.tv_nsec &&
            st->st_ctim.tv_sec == s->ctime.tv_sec && st->st_ctim.tv_nsec == s->ctime.tv_nsec;
 }
 
@@ -1314,6 +1375,7 @@ static void seen_take(seen_t *s, const struct stat *st)
     OMXC_PRE(s != NULL && st != NULL);
     s->dev = st->st_dev;
     s->ino = st->st_ino;
+    s->mtime = st->st_mtim;
     s->ctime = st->st_ctim;
     s->size = st->st_size;
     OMXC_POST(seen_still(s, st));

@@ -129,6 +129,21 @@ def writes_deciding():
     return _writes("DECIDING")
 
 
+def writes_measured_at():
+    """Whether build_pins writes when a record was measured (MEASURED_AT)"""
+    return _writes("MEASURED_AT")
+
+
+def writes_tested_version():
+    """Whether build_pins writes the version of the plugin that was measured (TESTED_VERSION)"""
+    return _writes("TESTED_VERSION")
+
+
+def writes_json_refused():
+    """Whether build_pins writes a record whose document the reader refuses to give (JSON_REFUSED)"""
+    return _writes("JSON_REFUSED")
+
+
 def own_chain_verdict():
     """The keys of a build_pins record whose verdict is isolated for real-time faults only: a real store holds the code of
     the fault the check saw, the double's fixture the answer"""
@@ -142,7 +157,10 @@ def build_pins(out, records, user_version=None, no_figures=()):
     omx-clap-host verdict's), and optionally measured (1), reasons [(rating, code)], steps [(step, result)], step_codes
     {step: code} (a writer that writes them says so, writes_step_codes), history
     [(history class, [(host, measured, adjusted)])], the blocks of a plugin that crashed (a writer of a real store says so
-    in their summary), unpinnable, host_class (x86-64). One cell, 48000/256. own_chain (0) is
+    in their summary), unpinnable, host_class (x86-64), measured_at (the ISO 8601 text of when it was measured, in UTC; a
+    writer that writes it says so, writes_measured_at), tested_version (the plugin's own version then, "3.4" for an LV2;
+    the same, writes_tested_version), json_refused (1: the reader refuses to give the record's document; the same,
+    writes_json_refused). One cell, 48000/256. own_chain (0) is
     what the double answers of a conditional verdict, which it cannot judge from the codes in reasons: 1 for real-time
     faults only (own_chain_verdict). A writer of a real store takes no notice of it, its reader judges the codes.
     no_figures: the quick checks that ended with no figures, (format, uri, host, reason, [(path, sha256)])"""
@@ -159,12 +177,13 @@ def build_pins(out, records, user_version=None, no_figures=()):
                                            "reasons": [list(x) for x in r.get("reasons", ())],
                                            "own_chain": 1 if r.get("own_chain") else 0}},
             "steps": dict(r.get("steps", ())), "step_codes": dict(r.get("step_codes", {})),
+            "measured_at": r.get("measured_at"), "json_refused": 1 if r.get("json_refused") else 0,
             "history": [[klass, [[host, adjusted] for host, _measured, adjusted in verdicts]]
                         for klass, verdicts in r.get("history", ())]})
         doc["results"].append({
             "layer": "base", "sha256": files[0][1], "format": r["format"], "uri": r["uri"], "offer": "default",
             "host_class": r.get("host_class", "x86-64"), "set": "fixture", "binary_path": files[0][0],
-            "layout_scheme": r["layout"][0], "layout_sha256": r["layout"][1],
+            "tested_version": r.get("tested_version"), "layout_scheme": r["layout"][0], "layout_sha256": r["layout"][1],
             "unpinnable": 1 if r.get("unpinnable") else 0, "rate": 48000, "quantum": 256, "outcome": "probe.ok",
             "record": len(doc["records"]) - 1, "depth": "full"})
     doc["results"].sort(key=_key)

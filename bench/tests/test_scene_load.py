@@ -5,6 +5,7 @@ says (plugin-hostd#198)."""
 import json
 import os
 import sys
+import time
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -109,6 +110,19 @@ class Verdict(unittest.TestCase):
         good = dict(self.cells(), error=None, load_steps={"add": 3.0})
         self.assertEqual(sl.medians([good, {"error": "refused"}])["load"], 10.0)
         self.assertIsNone(sl.medians([{"error": "refused"}])["load"])
+
+
+class Timed(unittest.TestCase):
+    def test_the_benchs_own_listing_is_a_step_and_no_part_of_the_time(self):
+        def op(clock):
+            clock.run(sl.LISTING, time.sleep, 0.2)
+            return clock.run("add", lambda: time.sleep(0.02) or 7)
+
+        ms, steps, out = sl.timed(op)
+        self.assertEqual(out, 7)
+        self.assertGreaterEqual(steps[sl.LISTING], 200)
+        self.assertGreaterEqual(ms, 20)
+        self.assertLess(ms, 200)
 
 
 class Scenes(unittest.TestCase):

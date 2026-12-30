@@ -464,7 +464,8 @@ EXPORT int pqdb_verdict_of(const pqdb *db, const pqdb_result *r, const char *hos
     return 0;
 }
 
-/* the part of the reader's record document the daemon reads: run.steps, each with its step, result and code */
+/* the part of the reader's record document the daemon reads: measuredAt, and run.steps, each with its step, result and code.
+ * A record of the fixture with json_refused has a document the reader refuses to give */
 EXPORT int pqdb_record_json(const pqdb *db, const pqdb_result *r, char **json, pqdb_error *err)
 {
     const cJSON *rec = record_of(db, r), *codes = cJSON_GetObjectItemCaseSensitive(rec, "step_codes"), *s;
@@ -472,9 +473,11 @@ EXPORT int pqdb_record_json(const pqdb *db, const pqdb_result *r, char **json, p
 
     (void)err;
     *json = NULL;
-    if (!rec)
+    if (!rec || num(rec, "json_refused", 0))
         return S_UNSUPPORTED;
     doc = cJSON_CreateObject();
+    if (str(rec, "measured_at"))
+        cJSON_AddStringToObject(doc, "measuredAt", str(rec, "measured_at"));
     steps = cJSON_AddArrayToObject(cJSON_AddObjectToObject(doc, "run"), "steps");
     cJSON_ArrayForEach(s, cJSON_GetObjectItemCaseSensitive(rec, "steps"))
     {

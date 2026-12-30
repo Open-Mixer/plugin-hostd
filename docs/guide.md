@@ -9,7 +9,10 @@ Raspberry Pi, and cannot let one bad plugin stop the show.
 - A crash stays small: only the plugin's worker is lost, and it is respawned with the links the daemon made itself.
 - Nothing to change in your controller: it speaks mod-host's socket protocol, same ports, same replies.
 - LV2 through omx-clap-host's adapter and CLAP through omx-clap-host, side by side. A plugin the host cannot run is refused with a code that says why, never handed to another host.
-- Audio never passes through the daemon; every worker is a JACK client, as in mod-host.
+- Every worker is a JACK client, as in mod-host, and no plugin's audio passes through the daemon. As mod-host does, it has
+  the client `mod-monitor`, where MOD UI and Zynthian end a pedalboard: `in_1` and `in_2` go to `out_1` and `out_2`, and
+  those to the first two outputs of the sound card. It is opened when MOD UI connects (its first `feature_enable
+  processing`), or at the first `connect` that names it; with any other controller there is no such client.
 - A plugin that keeps crashing is singled out and given up on without touching its neighbours.
 
 Three things it adds, each optional and taken or left on its own:
@@ -57,8 +60,13 @@ The packages start that one daemon, as a systemd service of the sound server:
 | PipeWire in a user's session | `systemctl --user status plugin-hostd` | that user | `pipewire.service` |
 | JACK as a service of the machine | `systemctl status plugin-hostd` | root | `jack2.service`, `jackd.service` or `jack.service` |
 
-- It takes ports 5555 and 5556. Where another server's daemon, or a mod-host, has them, it takes the next free pair, and
-  its journal (`journalctl --user -u plugin-hostd`, or `journalctl -u plugin-hostd`) says which.
+- The session's takes ports 5555 and 5556, or the next free pair where another program has them. The machine's takes the
+  first free pair from 5570 on (`-p 0`) and leaves 5555 to a mod-host, which stops when it does not get it. The journal
+  (`journalctl --user -u plugin-hostd`, or `journalctl -u plugin-hostd`) says which pair it is when it is not 5555.
+- A program finds the daemon of its sound server in the claim file, whose first line is `<process> <command port>`:
+  `/dev/shm/plugin-hostd.<uid>.jack:<server name>` for a JACK server (`default` where `JACK_DEFAULT_SERVER` is not set).
+- The machine's plays the plugins its JACK service plays: an `LV2_PATH` or `CLAP_PATH` it is not given is read from the
+  environment of the running `jackd` or `jackdbus` of its own user, and the journal says so.
 - It comes back when it dies, and after `quit`: stop it with `systemctl`. Beside a daemon started by hand it ends with
   status 75 and does not try again.
 - An install starts nothing, so nothing that is playing is touched: the daemon starts with the sound server's next start,
@@ -261,12 +269,16 @@ The settings live in a file, `-c`, `$PLUGIN_HOSTD_CONF` or
 | `require_pins` | 1  | 1: add admits only a plugin that has a pin (see pin_mode), its files hashed before any worker sees it, and a plugin of a format whose pin holds only in a world of its own gets a worker of its own, its world the plugin's files (a default that resolves to a pool is placed own); 0: no pin is checked |
 <!-- END GENERATED protocol:config -->
 
+A changed ledger that is `checkpoint_ms` old is written once no command came for `idle_ms`, so a write never falls between the
+commands of a scene; a controller that never pauses gets it a second later at most.
+
 Where plugins are searched is written once, in `include/plugin-hostd-protocol/search_paths.h`. The LV2 default is Zynthian's own
 `LV2_PATH` order (`~/.lv2`, `/usr/lib/lv2`, `/usr/lib/<multiarch>/lv2`, `/usr/local/lib/lv2`, `/usr/local/lib/<multiarch>/lv2`)
 and then the lib64 folders; the CLAP rule is CLAP's own, `$CLAP_PATH`, then `~/.clap`, then `/usr/lib/clap`. A site adds
 its own folders in `lv2_extra` (a Zynthian image: `/zynthian/zynthian-plugins/lv2` and the like), searched after
 `lv2_path`. A setting is taken from the settings file, else from its variable (`LV2_PATH`; `CLAP_PATH`, searched before
-the CLAP default), else from the default: the file wins.
+the CLAP default), else from the default: the file wins. Where the variable is not set and the JACK server's process has
+it, the daemon takes the server's; `--search-path` prints what the daemon started in the same place would take.
 
 `plugin-hostd --check=<file>` reads a settings file as the daemon reads it at start, checks it and exits: 0 (`<file>: ok`)
 for a file it starts with, 1 for one it refuses, the line and the setting on stderr. A setting the daemon does not know
@@ -466,9 +478,10 @@ One plugin is asked for at a time, in the order of the adds, so a session of man
 not one for each; `description_get` answers -530 while a plugin's ask waits or runs. An ask that waits is dropped when
 its plugin is removed, and the plugin's next add asks again; one that runs already goes on to its end, for the next add.
 A program that fails, runs too long (30 minutes for `plugin-qualify-sync`, 10 for each of the others) or holds too much
-memory with what it starts (five eighths of the machine's for `plugin-qualify-sync`, a quarter for the others) ends its
-ask: the daemon stops it with every process it started and logs the reason, the plugin plays on with its declared
-groups, and the next ask runs. The daemon's end stops the ask that runs the same way.
+memory with what it starts (five eighths of the machine's for `plugin-qualify-sync`, a quarter for the others; a page
+several of its processes share counts once) is stopped with every process it started. The daemon logs `a program of the
+ask failed: <reason>` and the ask goes on with its next program: a description that fails stops neither the check nor
+the generators. The daemon's end stops the ask that runs the same way.
 A program that is not installed is skipped; with `plugin-qualify-sync` absent no child runs at all and the add answers
 as before. Meanwhile the plugin loads as it does without a store. When the ask ends, the daemon reads the entry again:
 the next `remote_pages` answer from it, and `description_changed <uri>` on the feedback port tells the clients. A key
@@ -954,8 +967,14 @@ resolves to a pool is placed `own` and an explicit `pool:<name>` answers `PHD_ER
 Where the pin comes from is `pin_mode`. `strict` takes it from `pin_set`, from the qualification store's record of
 the plugin's files or from a `pins_dir` pin, and a plugin with no pin is refused. `first-use`, the default, records it: the first `add` of a plugin with no pin hashes its
 files and keeps the pin in the pin store (`$XDG_STATE_HOME/plugin-hostd/pins`). A plugin with no verdict is not
-instantiated in any worker (R-112): the `add` answers, the instance exists and its insert passes dry, no worker holds it
-and none loads its code, until its pin carries a verdict or the user chooses with `pin_accept`. The daemon writes one
+instantiated in any worker (R-112), unless the store holds an older record of it that can be used
+([verdicts.md](verdicts.md)): the `add` answers, the instance exists and its insert passes dry, no worker holds it
+and none loads its code, until its check has ended or the user chooses with `pin_accept`. A check that ends with no verdict, for whatever reason
+(its program failed, was stopped at a limit, is not installed, or nobody answered in two minutes), makes the insert live
+alone, in a worker of its own, and stderr says so; so is the plugin's every later `add` placed while the daemon runs,
+until a verdict lands. The two minutes run from the `add`, also while the checks of other plugins run before its own; stderr then
+says that it was not checked yet. Only a check that the plugin crashed keeps the insert bypassed, also when that answer
+comes late: a live insert plays on, and the next `add` is held. The daemon writes one
 request for its quick check into the qualify spool (`qualify/` in the directory of the pin store: one `*.request` file
 per plugin, written whole by a temporary file renamed over its name, the lines `uri <uri>` and `file <path> <sha256>` for
 each file hashed) and says `qualify_requested <uri>` once the file is on disk, at most once for a plugin until a verdict

@@ -17,7 +17,7 @@
  * --only run one after the other as children of the daemon, at nice 19, SCHED_IDLE and the idle I/O class, confined.
  * One ask runs at a time, in the order of the adds: the others wait, and one whose plugin no instance has any more when its
  * turn comes is dropped, to be made again by a later add. A program that fails, or takes more time or memory than it may,
- * is stopped with every process it started and its ask ends, the reason in the log; the plugin keeps its declared groups.
+ * is stopped with every process it started, the reason in the log, and the ask goes on with its next program.
  * When the ask ends the entry is read again and description_changed tells the clients. description_get answers the key.
  * Never in a real-time path: every call reads files and takes locks; the daemon reads after an add and copies what it keeps.
  * This header names no type of the store's library: src/verbs.c and the fuzz harness that builds it include it, and need

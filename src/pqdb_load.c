@@ -20,7 +20,7 @@
  * hears 0 for every record, so an isolated plugin runs alone. pqdb_verdict_of, which says a record is rated unsuitable and
  * why: the daemon then hears 1, no verdict, and refuses a plugin whose pin refuses it, for the cause may be a crash.
  * pqdb_record_json, which holds the code of the run alone: the daemon then hears 1 and takes that code for unread. No
- * reader is refused for want of them.
+ * reader is refused for want of them; one line in the log for each that is missing says what that costs.
  *
  * Pre: none (any thread; the load is done once, under pthread_once). Post: either every function but the optional ones
  * resolves from PQDB_SONAME, or none does and the opens say why by name.
@@ -101,12 +101,45 @@ static int resolve(void *h, const char *name, void *slot)
     return 0;
 }
 
-/** PRE: none (run once, under pthread_once). POST: R.handle is set exactly when every function but the optional one
+/* the functions a reader may lack, and what the daemon does without each */
+static const struct
+{
+    const char *name;
+    void *slot;
+    const char *cost;
+} g_optional[] = {
+    { "pqdb_own_chain_of", &R.own_chain_of,
+      "a plugin isolated for real-time faults only runs alone, in a worker of its own, and takes more memory" },
+    { "pqdb_verdict_of", &R.verdict_of, "a plugin rated unsuitable is known by its pin alone, not by its rating" },
+    { "pqdb_record_json", &R.record_json, "why a plugin's run alone was refused is not read, and may be a crash" },
+};
+
+/** The optional functions resolved. PRE: h is an open library. POST: each slot holds the reader's function, or NULL when it
+ * has none, which one line in the log says with its cost. */
+static void resolve_optional(void *h)
+{
+    unsigned n, missing = 0;
+
+    OMXC_PRE(h != NULL);
+    for (n = 0; n < sizeof(g_optional) / sizeof(*g_optional); n++)
+    {
+        void *f = dlsym(h, g_optional[n].name);
+
+        memcpy(g_optional[n].slot, &f, sizeof(f));
+        missing += !f;
+        if (!f)
+            fprintf(stderr, "plugin-hostd: the qualification store's reader %s has no %s: %s\n", reader_soname(),
+                    g_optional[n].name, g_optional[n].cost);
+    }
+    OMXC_POST((missing == 0) == (R.own_chain_of && R.verdict_of && R.record_json));
+}
+
+/** PRE: none (run once, under pthread_once). POST: R.handle is set exactly when every function but the optional ones
  * resolved; else g_why says why. */
 static void load(void)
 {
     const char *soname = reader_soname();
-    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL), *f;
+    void *h = dlopen(soname, RTLD_NOW | RTLD_LOCAL);
 
     if (!h)
     {
@@ -125,12 +158,7 @@ static void load(void)
         OMXC_POST(R.handle == NULL && g_why[0] != '\0');
         return;
     }
-    f = dlsym(h, "pqdb_own_chain_of");
-    memcpy(&R.own_chain_of, &f, sizeof(f));
-    f = dlsym(h, "pqdb_verdict_of");
-    memcpy(&R.verdict_of, &f, sizeof(f));
-    f = dlsym(h, "pqdb_record_json");
-    memcpy(&R.record_json, &f, sizeof(f));
+    resolve_optional(h);
     R.handle = h;
     OMXC_POST(R.handle != NULL);
 }

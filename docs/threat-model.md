@@ -84,7 +84,7 @@ user the daemon runs as.
 What the code assumes and enforces
 ----------------------------------
 
-- Command lines: at most `line_max`, 4096 bytes, the protocol socket's buffer (`SOCKET_MSG_BUFFER_SIZE` in
+- Command lines: at most `line_max`, 4096 bytes (`PHD_LINE_MAX`), read through a larger socket buffer (`SOCKET_MSG_BUFFER_SIZE` in
   `src/main.c`); words bounded by `PHD_LINE_WORDS_MAX` (`src/verbs.c`). A verb parsed by the daemon is checked against
   its declared arity; anything else is refused with `-902` or passed to the worker to refuse. Tagged (`@`) lines never
   reach a worker. The reply queue is capped (`OUTBOX_MAX` 256, `src/verbs.c`).

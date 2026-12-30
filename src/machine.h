@@ -98,4 +98,30 @@ void machine_bands(const machine_words *w, long ncpu, long khz, const char **cor
  */
 int machine_class(const machine_words *w, char *out, size_t size);
 
+/**
+ * The class of machine a record of the qualification store is measured on (its QUALIFICATION_HOST_CLASSES: rpi5, x86-64),
+ * from what names a machine. A Raspberry Pi is its board's generation, a Compute Module with the board it shares its
+ * processor with.
+ *
+ * PRE: arch and out are not NULL, size > 0. POST: out holds a terminated word, empty when -1 is returned.
+ *
+ * @param model the board as the device tree names it, NULL or "" for a machine without one
+ * @param arch  uname's machine
+ * @param out   receives the word
+ * @param size  the size of out
+ * @return 0, or -1 when no class is known for the machine
+ */
+int machine_platform_of(const char *model, const char *arch, char *out, size_t size);
+
+/**
+ * machine_platform_of this machine.
+ *
+ * PRE: out is not NULL, size > 0. POST: as machine_platform_of's.
+ *
+ * @param out  receives the word
+ * @param size the size of out
+ * @return 0, or -1 when no class is known for this machine
+ */
+int machine_platform(char *out, size_t size);
+
 #endif

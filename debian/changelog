@@ -1,3 +1,20 @@
+plugin-hostd (0.31.0) unstable; urgency=medium
+
+  * The daemon has the JACK client mod-monitor, as mod-host does, so MOD UI
+    finds its monitor ports.
+  * A first add starts its worker while the plugin's pin is checked, links
+    go to their worker together, and a remove is answered without waiting
+    for the process to end.
+  * An older record of the same plugin version is trusted. An upgraded or
+    unchecked plugin plays alone until its check ends.
+  * No record of the store can stop the daemon, and no checkpoint is taken
+    in the middle of a scene switch.
+  * The packaged system service works on a machine with its own JACK and MOD
+    UI.
+  * A check that is stopped is a cancelled run, never a crash of the plugin.
+
+ -- Pau Aliagas <linuxnow@gmail.com>  Wed, 30 Dec 2026 12:35:33 +0100
+
 plugin-hostd (0.30.0) unstable; urgency=medium
 
   * Plugins load in less time. Adds that wait share one open store and one

@@ -121,6 +121,7 @@ typedef struct INSTANCE_T {
     char *byp_uri;              /**< the uri and the client as the add had them, for the add that makes it live */
     char *byp_place;            /**< the placement the add asked for, PHD_PLACE_DEFAULT when it named none */
     char *byp_client;           /**< the client name the add asked for; NULL when it named none */
+    int byp_refusal;            /**< the code the last try to make it live was refused with, 0 for none */
 } instance_t;
 
 /**
@@ -173,8 +174,8 @@ typedef struct WORKER_T {
     /** the last xrun count (PHD_EVENT_XRUNS) read from the process: the count the last window ended at and the
      * baseline of the next; the first count a process writes is only that baseline */
     unsigned long long xr_base;
-    int64_t save_first_ms;      /**< proc_now_ms of the first preset or patch answered that no checkpoint holds; 0: none */
-    int64_t save_last_ms;       /**< and of the last one; 0 together with the first */
+    int64_t save_ms;            /**< proc_now_ms of the first preset or patch answered that no checkpoint holds; 0: none */
+    int held;                   /**< lines sent to it wait for sup_ahead_go (proc_hold) */
 } worker_t;
 
 /** the size of a JACK client's name with its NUL, jack_client_name_size() of both servers */
@@ -245,7 +246,7 @@ int sup_placement_init(void);
  */
 const char *sup_root(void);
 /**
- * @brief Ends every worker and removes the daemon's directory.
+ * @brief Ends every worker and removes the daemon's directory; the daemon's own JACK clients stay open (src/main.c).
  *
  * Each worker with a process is sent SIGTERM, then each is stopped and reaped as proc_stop does; the directory of
  * sup_root is deleted with what it holds; the pins are closed (pins_finish).
@@ -389,10 +390,23 @@ char *sup_rack_get(int rack);
  */
 char *sup_call(int id, const char *line);
 /**
+ * @brief The worker a line of the instance goes to now.
+ *
+ * @param id the instance
+ * @return its process; 0 when there is no such instance or its worker is not up
+ * @pre none.
+ * @post nothing was sent.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+pid_t sup_call_worker(int id);
+/**
  * @brief The first half of a sup_call: the line goes to the instance's worker, and its answer waits for sup_call_answer.
  *
  * Until every line sent this way is answered, in the order they were sent, no other command may go to a worker: the
- * supervisor would read the answer of an earlier line as its own.
+ * supervisor would read the answer of an earlier line as its own. For the same reason all of them go to one worker when one
+ * of them is a link: a link whose worker died of an earlier line goes to the worker of its other port. The worker has the
+ * line once sup_ahead_go was called, with the others sent before it: it is woken once, and what a tick of it does comes
+ * after them all.
  *
  * @param id the instance
  * @param line the whole verb line
@@ -402,6 +416,16 @@ char *sup_call(int id, const char *line);
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 pid_t sup_call_send(int id, const char *line);
+/**
+ * @brief The lines sent with sup_call_send and sup_connect_send go to their workers now.
+ *
+ * To be called before the first of their answers is read, which would wait for the kernel to give the lines up.
+ *
+ * @pre none.
+ * @post no worker holds lines back.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+void sup_ahead_go(void);
 /**
  * @brief The second half: the answer sup_call gives, to the oldest line sent and not answered.
  *
@@ -426,6 +450,8 @@ char *sup_call_answer(int id, const char *line, pid_t sent);
  * @param line the command as it goes to the worker
  * @param answered set to 1 when the reply is the worker's
  * @return the reply, malloc'd
+ * @pre line and answered are not NULL.
+ * @post a line the worker did is kept, or the reply is a memory refusal and answered is 0.
  * @note Not thread-safe: call on the daemon's main thread only.
  */
 char *sup_call_keyed(int id, const char *line, int *answered);
@@ -441,6 +467,8 @@ char *sup_call_keyed(int id, const char *line, int *answered);
  * @param answered set to 1 when the reply is the worker's
  * @param seen set to the feedback line, malloc'd, or NULL when none came
  * @return the reply, malloc'd
+ * @pre No pointer is NULL.
+ * @post seen is NULL when the worker's feedback could not be watched.
  * @note Not thread-safe: call on the daemon's main thread only.
  */
 char *sup_call_seen(int id, const char *line, const char *prefix, int ms, int *answered, char **seen);
@@ -449,7 +477,7 @@ char *sup_call_seen(int id, const char *line, const char *prefix, int ms, int *a
  * @brief Removes an instance from its worker and from the ledger.
  *
  * A worker that is not up is not asked: the instance leaves the ledger alone. A worker left with no instance is
- * retired.
+ * retired: one that answered the removal is asked to end and is not waited for (its JACK clients are closed by then).
  *
  * @param id the instance
  * @return success, also when there is no such instance and when the worker died on the removal; the worker's refusal
@@ -484,6 +512,48 @@ char *sup_remove_all(void);
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_connect(const char *verb, const char *line, const char *port_a, const char *port_b);
+/**
+ * @brief The worker a link goes to now: the first port's when it is up, else the second's.
+ *
+ * @param verb the verb of the line
+ * @param line the whole line
+ * @param port_a the first port, as "\<client\>:\<port\>"
+ * @param port_b the second port
+ * @return its process; 0 when no worker takes it
+ * @pre No argument is NULL.
+ * @post nothing was sent.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+pid_t sup_connect_worker(const char *verb, const char *line, const char *port_a, const char *port_b);
+/**
+ * @brief The first half of a sup_connect: the line goes to its worker, and its answer waits for sup_connect_answer.
+ *
+ * What sup_call_send says of the lines sent and not answered holds for this one: they are answered in the order they went.
+ *
+ * @param verb the verb of the line
+ * @param line the whole line
+ * @param port_a the first port, as "\<client\>:\<port\>"
+ * @param port_b the second port
+ * @return what sup_connect_answer asks for; 0 when the line was not sent, which sup_connect then says why
+ * @pre No argument is NULL.
+ * @post no ledger is changed, and no worker was restarted.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+pid_t sup_connect_send(const char *verb, const char *line, const char *port_a, const char *port_b);
+/**
+ * @brief The second half: the answer sup_connect gives, to the oldest line sent and not answered.
+ *
+ * @param verb the verb of the line
+ * @param line the line as it was sent
+ * @param port_a the first port
+ * @param port_b the second port
+ * @param sent what sup_connect_send returned
+ * @return as sup_connect; when the worker died of an earlier line, what sup_connect makes of this one
+ * @pre No pointer is NULL and sent is above 0.
+ * @post as sup_connect.
+ * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
+ */
+char *sup_connect_answer(const char *verb, const char *line, const char *port_a, const char *port_b, pid_t sent);
 /**
  * @brief Sends a line to every worker that is up.
  *
@@ -550,6 +620,7 @@ const char *sup_instance_search(int id);
  * @return the answer; invalid-operation when the line is malformed or the verb is not one the instance's format
  *         takes; instance-non-exists for an unknown instance; a memory refusal
  * @pre line is not NULL.
+ * @post a line that names no instance is refused.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_instance_verb(const char *line, int ledger);
@@ -568,6 +639,8 @@ char *sup_worker_list(void);
  *
  * @param id the instance
  * @return "resp 0 w\<k\> \<pid\> \<state\> \<crashes\> \<quarantined\>"; instance-non-exists for no such instance
+ * @pre none.
+ * @post the reply is malloc'd; nothing is changed.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 char *sup_instance_info(int id);
@@ -623,9 +696,10 @@ char *sup_pin_reload(void);
  *
  * PRE: none.
  * POST: the pins are the ones on disk when they changed and pins are required; otherwise nothing changes.
+ * @return 1 when they were read, and the bypassed inserts looked at with them, else 0
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
-void sup_pins_poll(void);
+int sup_pins_poll(void);
 /**
  * @brief Looks at the pins as sup_pins_poll does, once each time a check the daemon asked for has ended.
  *
@@ -633,7 +707,7 @@ void sup_pins_poll(void);
  * while nothing did.
  *
  * PRE: none is being promoted.
- * POST: the same; the inserts the new verdict admits are live.
+ * POST: the same; the inserts the new verdict admits are live, and one that was refused before was tried again.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 void sup_check_ended(void);
@@ -813,18 +887,22 @@ char *sup_history_clear(const char *uri);
  * Also reads the pins again if they changed, runs the history windows, makes the plans again that are due, gathers the
  * chains that are to rejoin, says a chain that stays forming past its timeout and ends a chain its worker refused.
  *
+ * A checkpoint is the worker's for the time it takes, and the commands of a scene wait for it: a due one is taken when no
+ * command came for a tick, SAVE_WAIT_MAX_MS after it was due at most. The ledger holds what it is to save until then.
+ *
+ * @param quiet 1 when no command came for a tick; 0 for only the checkpoints that waited SAVE_WAIT_MAX_MS.
  * PRE: none (the daemon's main thread, as the note says).
  * POST: every dead worker is reaped and every due one respawned or given up; the due plans, gatherings and checkpoints
  *       are done; a member its chain's worker refused at a replay runs own.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
-void sup_tick(void);
+void sup_tick(int quiet);
 
 /**
  * @brief Asks for a checkpoint of what a preset or patch just changed, after its reply has gone to the controller.
  *
  * A checkpoint saves every instance of a worker, so a scene that loads one preset after the other gets one for all of them:
- * the tick takes it at the first moment with no other preset or patch for a tick, SAVE_WAIT_MAX_MS after the first at most.
+ * the tick takes it at the first moment with no command for a tick, SAVE_WAIT_MAX_MS after the first at most (sup_tick).
  * Until then the instance's ledger holds the verb. It is asked for when the verb is a preset load or a patch set, the
  * instance is dirty and its worker is up; nothing is done otherwise.
  *
@@ -864,6 +942,7 @@ void sup_monitors_disconnect(void);
  * @param symbol the output's port symbol
  * @return 1 when the instance's ledger holds the monitor_output entry, else 0, also for an instance that does not exist
  * @pre symbol is not NULL.
+ * @post 1 only for an instance with a line in its tail.
  * @note Not thread-safe: the supervisor's state has no lock; call on the daemon's main thread only.
  */
 int sup_monitor_held(int id, const char *symbol);

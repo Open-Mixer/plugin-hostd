@@ -98,9 +98,9 @@ jobs:
       fail-fast: false
       matrix:
         shard: ${{ fromJSON('[0, 1, 2, 3, 4]') }}
-    # 45: ~12 minutes of setup and build, then either the tests (~10 minutes) or a quarter of the ~600 arms (~11 a minute
-    # on a 4-core runner, the jack arms one at a time), ~20 minutes on the slower ARC runners
-    timeout-minutes: 45
+    # 75: a shard's cell took 37 to 40 minutes (setup and build included, measured 2026-12-30), and over 45 on a loaded
+    # machine
+    timeout-minutes: 75
     container:
       image: fedora:45
       # the jack test runs the daemon and its workers in a user, net, pid and mount namespace of their own
@@ -221,7 +221,7 @@ jobs:
           set -euo pipefail
           git config --global --add safe.directory "$PWD"
           bounded-install dnf install -y --setopt=install_weak_deps=False omx-contract $(dnf repoquery -q --available --qf '%{name}\n' '*-contract' | sort -u)
-          omx-contract restated-words . --all --known 93 --sabotage --contract-dir /usr/share/omx-contract/contract.d
+          omx-contract restated-words . --all --known 96 --sabotage --contract-dir /usr/share/omx-contract/contract.d
 
       # panel_get on the wire: the installed omx-clap-scan reads the panel and the parameter contract of
       # omx-clap-host-tests' curve plugin, which publishes both, and of its fake compressor, which publishes no panel. A

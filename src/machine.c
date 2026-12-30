@@ -18,6 +18,7 @@
  * Copyright (C) 2026 Pau Aliagas <linuxnow@gmail.com>
  */
 
+#include <omx-contract/check.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -104,4 +105,50 @@ int machine_class(const machine_words *w, char *out, size_t size)
     machine_bands(w, sysconf(_SC_NPROCESSORS_ONLN), khz, &core, &clock);
     n = snprintf(out, size, "%s/%s/%s", u.machine, core, clock);
     return n > 0 && (size_t)n < size ? 0 : -1;
+}
+
+int machine_platform_of(const char *model, const char *arch, char *out, size_t size)
+{
+    static const char *const boards[] = { "Raspberry Pi Compute Module ", "Raspberry Pi " };
+    size_t k, len;
+    int n = 0;
+
+    OMXC_PRE(arch != NULL && out != NULL && size > 0);
+    *out = '\0';
+    for (k = 0; model && k < sizeof(boards) / sizeof(*boards) && !*out; k++)
+    {
+        len = strlen(boards[k]);
+        /* one digit, and no letter after it: a Raspberry Pi 400 is no 4 */
+        if (!strncmp(model, boards[k], len) && model[len] >= '0' && model[len] <= '9' &&
+            (model[len + 1] == '\0' || model[len + 1] == ' '))
+            n = snprintf(out, size, "rpi%c", model[len]);
+    }
+    if (!*out && !strcmp(arch, "x86_64"))
+        n = snprintf(out, size, "x86-64");
+    if (n >= (int)size)
+        *out = '\0';
+    OMXC_POST(strlen(out) < size);
+    return *out ? 0 : -1;
+}
+
+int machine_platform(char *out, size_t size)
+{
+    char model[128] = "";
+    struct utsname u;
+    FILE *f;
+    int rc;
+
+    OMXC_PRE(out != NULL && size > 0);
+    *out = '\0';
+    if (uname(&u) != 0)
+        return -1;
+    if ((f = fopen("/proc/device-tree/model", "r")))
+    {
+        if (!fgets(model, sizeof(model), f))
+            model[0] = '\0';
+        fclose(f);
+    }
+    rc = machine_platform_of(model, u.machine, out, size);
+    OMXC_POST((rc == 0) == (*out != '\0'));
+    return rc;
 }

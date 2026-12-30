@@ -32,9 +32,12 @@ for CLAP plugins, each started as
 .B \-f
 .IR port ,
 a feedback port of its own that the daemon reads.
-Audio never passes through the daemon: every worker is a jack client named
+No plugin's audio passes through the daemon: every worker is a jack client named
 .BI effect_ instance
 as in mod\-host, and links are made in the graph.
+The daemon opens the client
+.B mod\-monitor
+as mod\-host does, when MOD UI connects or a connection first names it: its inputs go to its outputs.
 .PP
 It prints
 .\" BEGIN GENERATED protocol:man-ready
@@ -61,9 +64,11 @@ and starts. Nothing turns the comparison off: upgrade the named package.
 .\" BEGIN GENERATED protocol:man-port
 Command port (default 5555).
 .\" END GENERATED protocol:man-port
-With neither this option nor
+Without this option a daemon that finds the default pair taken uses the next free pair, and says so on standard error.
+0 is the first free pair from 5570 on, which leaves the default pair to a mod\-host.
+Any other port is the one it takes or does not start. A port named with
 .B \-f
-given, a daemon that finds the default pair taken uses the next free pair, and says so on standard error.
+is kept either way.
 .TP
 .BR \-f ", " \-\-feedback\-port =\fIport\fR
 Feedback port (default the command port plus one, unless
@@ -131,6 +136,12 @@ The development package installs the schema of the document the daemon's probe w
 .IR probe\-output.schema.json .
 The schema of the org.openmixer.preset file is omx\-clap's domain omx\-clap/preset, in
 .IR /usr/share/omx\-contract/contract.d/omx\-clap/preset/preset.json .
+.PP
+The daemon of a JACK server has a claim,
+.IR /dev/shm/plugin\-hostd.<uid>.jack:<server\ name> ,
+one line with its process and its command port. The name is
+.B default
+where JACK_DEFAULT_SERVER is not set.
 .SH DIRECTORIES
 What the scan of an
 .B add
@@ -270,6 +281,15 @@ does not restart a running daemon. The service comes back one second after the d
 too; only
 .B systemctl stop
 stops it. It does not try again after status 75 or 78. The journal names the command port when it is not the default.
+.PP
+The machine's service takes the first free pair of ports from 5570 on and leaves 5555 to a mod\-host. A client finds the
+port in the daemon's claim, see
+.BR FILES .
+It plays the plugins its JACK service plays: a
+.B LV2_PATH
+or
+.B CLAP_PATH
+it is not given is the one in the environment of the running jackd or jackdbus of its own user.
 .PP
 A setting is a drop-in,
 .B systemctl \-\-user edit plugin\-hostd

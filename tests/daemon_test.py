@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import harness
 import qual_fixture
 import scan_fixture
-from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, resp, run_tests, wait_for
+from harness import CEILING, Daemon, Fail, REPLY_TIMEOUT, alive, check, check_timing, held_info, kill_left, resp, run_tests, wait_for
 from scan_fixture import CLAP_ID, FIELDS, LV2_COMPRESSOR, MANIFEST, PROBE, ROOT, descriptor_name, panel_name, sha, write
 from plugin_hostd_protocol import clap_address, pin_key  # the protocol's codec of a plugin's address
 
@@ -1513,6 +1513,120 @@ def lines_sent_at_once_reach_the_worker_before_it_answers_the_first():
 
 
 @test
+def links_sent_at_once_reach_the_worker_before_it_answers_the_first_and_are_replayed():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        got = at_once(d, ["connect effect_0:needs_next system:playback_1", "connect effect_0:out_2 system:playback_2",
+                          "connect effect_0:out_3 system:playback_3", "disconnect effect_0:out_2 system:playback_2"])
+        check(got == ["resp 0"] * 4, "each its own answer: %s" % got)
+        d.expect("list_connections", "resp 0 effect_0:needs_next>system:playback_1 effect_0:out_3>system:playback_3")
+        # the replay sends one link at a time, which this one would refuse
+        d.expect("disconnect effect_0:needs_next system:playback_1", "resp 0")
+        # a link refused ahead is refused as one asked alone, and in its place
+        alone = d.send("connect nobody:out nobody:in")
+        got = at_once(d, ["param_set 0 gain 0.7", "connect nobody:out nobody:in", "param_set 0 mix 0.1"])
+        check(got == ["resp 0", alone, "resp 0"], "as alone, %s: %s" % (alone, got))
+        _, w = d.holder(0)
+        mark = d.mark()
+        os.kill(w["pid"], signal.SIGKILL)
+        d.wait_event("instance_restored 0 ", since=mark)
+        d.expect("list_connections", "resp 0 effect_0:out_3>system:playback_3")
+    finally:
+        d.close()
+
+
+@test
+def a_worker_that_dies_of_a_link_leaves_that_one_out_of_the_replay():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        mark = d.mark()
+        got = at_once(d, ["connect effect_0:out_1 system:playback_1", "connect effect_0:crashnow system:playback_2",
+                          "connect effect_0:out_3 system:playback_3"])
+        check(got == ["resp 0", resp("WORKER_SPAWN"), resp("WORKER_SPAWN")], "no worker for it, nor for the next: %s" % got)
+        d.wait_event("instance_restored 0 ", since=mark)
+        d.expect("list_connections", "resp 0 effect_0:out_1>system:playback_1")
+        deaths = [e for e in d.events[mark:] if e.startswith("worker_died")]
+        check(len(deaths) == 1, "one death: %s" % deaths)
+    finally:
+        d.close()
+
+
+@test
+def a_link_after_the_death_of_its_worker_leaves_the_other_worker_the_answers_of_its_own_lines():
+    d = daemon()
+    try:
+        d.send("add fake:a 1 place=own")
+        d.send("add fake:a 2 place=own")
+        check(d.holder(1)[1]["pid"] != d.holder(2)[1]["pid"], "a worker for each")
+        # the second link finds the first port's worker dead and goes to the other one, which refuses the third line
+        got = at_once(d, ["connect effect_1:crashnow effect_2:in_1", "connect effect_1:out_2 effect_2:in_2",
+                          "param_set_many 2 nope 1"])
+        check(got == [resp("WORKER_SPAWN"), "resp 0", "resp -103 1"], "each its own answer: %s" % got)
+        d.expect("param_get 2 nope", "resp -103")
+    finally:
+        d.close()
+
+
+@test
+def a_link_waits_for_the_lines_before_it_at_another_worker():
+    log = harness.scratch_path("plugin-hostd-fake-log.")
+    d = daemon(env={"FAKE_LOG": log})
+    try:
+        d.send("add fake:a 1 place=own")
+        d.send("add fake:a 2 place=own")
+        check(d.holder(1)[1]["pid"] != d.holder(2)[1]["pid"], "a worker for each")
+        d.expect("connect effect_1:out effect_2:in", "resp 0")
+        # each group: the first worker is busy when the last line comes, and that line is for the second worker
+        for lines in (["param_set 1 takes 200", "disconnect effect_1:out effect_2:in", "connect effect_2:out effect_1:in"],
+                      ["param_set 1 takes 200", "connect effect_1:new effect_2:in", "disconnect effect_2:out effect_1:in"],
+                      ["param_set 1 takes 200", "param_set 1 takes 1", "connect effect_2:muted effect_1:in"]):
+            with open(log) as f:
+                seen = len(f.readlines())
+            got = at_once(d, lines)
+            check(got == ["resp 0"] * len(lines), "each is done: %s" % got)
+            with open(log) as f:
+                came = [x.rstrip("\n").split(" ", 1)[1] for x in f.readlines()[seen:]]
+            came = [x for x in came if x in lines]
+            check(came == lines, "the workers did them in the order they were sent: %s" % came)
+    finally:
+        d.close()
+        os.unlink(log)
+
+
+@test
+def lines_sent_at_once_reach_the_worker_in_one_read_and_their_answers_come_in_one():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        got = at_once(d, ["param_set 0 came_with 1", "param_set 0 gain 0.5"])
+        check(got == ["resp 0", "resp 0"], "both in one read: %s" % got)
+        # the second answer is 50 ms behind the first: sent alone, the first would be read alone
+        d.sock.sendall(b"param_set 0 gain 0.4\0param_set 0 takes 50\0")
+        first = d.sock.recv(65536)
+        check(first == b"resp 0\0resp 0\0", "both answers in one read: %r" % first)
+        d.expect("param_get 0 gain", "resp 0 0.4")
+    finally:
+        d.close()
+
+
+@test
+def the_values_of_a_scene_of_two_dozen_plugins_reach_the_worker_with_no_wait_between_them():
+    d = daemon()
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        line = "param_set_many 0 " + " ".join(["gain 0.5"] * 110)   # 1000 bytes, as a Calf plugin's values
+        # the line past the first 16 KB is the one that waits for another behind it
+        lines = [line] * 16 + ["param_set 0 needs_next 1"] + [line] * 7 + ["param_set 0 gain 0.7"]
+        got = at_once(d, lines)
+        check(got == ["resp 0"] * 25, "24 KB of lines, none held back for an answer: %s" % got)
+        d.expect("param_get 0 gain", "resp 0 0.7")
+    finally:
+        d.close()
+
+
+@test
 def a_worker_that_dies_of_a_line_drops_that_one_and_those_sent_after_it_are_answered_as_after_a_death():
     d = daemon()
     try:
@@ -2418,6 +2532,8 @@ def an_lv2_instance_is_answered_by_the_daemon_and_its_worker_never_sees_the_verb
         d.expect("param_info 0 :bypass", "resp -103")
         d.expect("remote_pages 9", "resp -3")
         d.expect("param_info 9 gain", "resp -3")
+        # 2 to the 32: cut to an int it would name instance 0
+        d.expect("param_info 4294967296 gain", "resp -3")
         # the property verbs are answered from the bundle, and a plugin no bundle holds has no property
         d.expect("property_list 0", "resp 0")
         d.expect("property_info 0 0", "resp -106")
@@ -2888,6 +3004,28 @@ def a_scenes_presets_are_saved_once_after_the_last_and_a_worker_that_dies_before
             d.wait_event("instance_restored %d " % n, since=mark)
             given = sent_to(log, d.holder(n)[1]["pid"])
             check("preset_load %d file:///presets/last%d.lv2" % (n, n) in given, "instance %d has its preset: %s" % (n, given))
+    finally:
+        d.close()
+        if os.path.exists(log):
+            os.unlink(log)
+
+
+@test
+def no_checkpoint_is_taken_while_commands_come():
+    """a scene's commands waited for the checkpoint of the scene before it, half a millisecond in the middle of a switch
+    (plugin-hostd#198): it waits for a tick with no command of any kind, and comes then"""
+    log = tempfile.mktemp(prefix="plugin-hostd-fake-log.")
+    # a busy machine may leave a gap between two commands: a pause is far longer than one here
+    d, pid, saves = preset_daemon(log, idle_ms=400)
+    try:
+        time.sleep(1)
+        before, end = saves(), time.monotonic() + 0.7
+        d.expect("preset_load 0 file:///presets/one.lv2", "resp 0")
+        while time.monotonic() < end:
+            d.send("param_get 1 gain")
+            time.sleep(0.005)
+        check(saves() == before, "%d saves while commands came every 5 ms for 0.7 s" % (saves() - before))
+        wait_for(lambda: saves() > before, "the checkpoint once they stopped")
     finally:
         d.close()
         if os.path.exists(log):
@@ -3534,6 +3672,181 @@ def an_unpinned_plugin_is_refused_under_strict_and_no_worker_starts():
     finally:
         d.close()
         p.close()
+
+
+def children_of(pid):
+    with open("/proc/%d/task/%d/children" % (pid, pid)) as f:
+        return f.read().split()
+
+
+@test
+def the_first_adds_worker_starts_while_the_pin_is_checked_and_one_process_serves_it():
+    """an own worker's and a chain's: the process that started before the pin's answer is the worker, not one beside it. An
+    add that is refused then leaves no process and no worker, and the next add is served as if nothing had been"""
+    def logs(d):
+        return {n for n in os.listdir(os.path.join(d.tmp, "plugin-hostd", str(d.proc.pid))) if re.match(r"w\d+\.log$", n)}
+
+    for place in (" own", " to 9"):
+        p = Plugins()
+        starts = os.path.join(p.dir, "starts")
+        d = p.daemon(conf={"require_pins": None}, env={"FAKE_STARTS": starts})
+        try:
+            if place == " to 9":
+                d.expect("rack_add 9", "resp 0")
+            # large enough for the process to have said it started before its check ends; the refused one is not
+            write(p.clap, b"clean pad build" * (1 << 22))
+            d.expect(p.clap_pin(), "resp 0")
+            with open(p.clap, "rb") as f:
+                whole = f.read()
+            write(p.clap, b"another build")
+            before = logs(d)
+            d.expect("add %s 0%s" % (p.clap_uri, place), resp("PIN_BINARY_MISMATCH"))
+            check(len(logs(d) - before) == 1, "a process was started ahead of the answer (%s)" % place)
+            check(children_of(d.proc.pid) == [], "it left with the refusal: %s" % children_of(d.proc.pid))
+            check(d.workers() == {}, "no worker is listed: %s" % d.workers())
+            check(p.received() == [], "it was sent nothing: %s" % p.received())
+            write(p.clap, whole)
+            write(starts, b"")
+            check(d.send("add %s 0%s" % (p.clap_uri, place)).startswith("resp 0"), "the plugin's own build is added")
+            pids = [str(w["pid"]) for w in d.workers().values()]
+            with open(starts) as f:
+                check(len(pids) == 1 and f.read().split() == pids, "one process was started and it is the worker: %s" % pids)
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_process_waits_for_the_first_plugin_while_no_worker_runs_and_becomes_its_worker():
+    """an idle daemon with no worker keeps one LV2 process started, listed nowhere: the first LV2 add is served by it, a
+    plugin of another program starts its own and it leaves, and a daemon that ends leaves none"""
+    programs = Programs()
+    p = Plugins()
+    starts, keep_on = os.path.join(p.dir, "starts"), os.path.join(p.dir, "keep-on")
+    d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host"), env={"FAKE_STARTS": starts, "FAKE_KEEP_ON": keep_on})
+
+    def started():
+        if not os.path.exists(starts):
+            return []
+        with open(starts) as f:
+            return f.read().split()
+
+    try:
+        d.expect(p.lv2_pin(), "resp 0")
+        wait_for(lambda: len(started()) == 1, "a process in wait")
+        first = started()[0]
+        check(d.workers() == {}, "it is no worker yet: %s" % d.workers())
+        d.expect("add %s 0" % LV2_URI, "resp 0")
+        check([str(w["pid"]) for w in d.workers().values()] == [first] and started() == [first],
+              "the plugin is served by the process that waited, and no other started: %s, %s" % (d.workers(), started()))
+        d.expect("remove 0", "resp 0")
+        wait_for(lambda: len(started()) == 2, "another in wait once the last worker left")
+        second = started()[1]
+        d.expect("lv2_worker_set %s mod-host" % LV2_URI, "resp 0")
+        d.expect("add %s 0" % LV2_URI, "resp 0")
+        pids = [str(w["pid"]) for w in d.workers().values()]
+        check(len(started()) == 3 and pids == started()[2:], "a plugin of another program has a process of its own: %s" % pids)
+        check(programs.of(int(pids[0]))[0] == "mod-host", "and it is that program")
+        wait_for(lambda: second not in children_of(d.proc.pid), "the one that waited left")
+        # the third does not leave at SIGTERM, which is all the kernel sends it once the daemon is gone: only the daemon
+        # ends it, and before its own end
+        open(keep_on, "w").close()
+        d.expect("remove 0", "resp 0")
+        wait_for(lambda: len(children_of(d.proc.pid)) >= 1 and len(started()) >= 4, "a third in wait")
+        third = started()[-1]
+    finally:
+        d.close()
+        p.close()
+        programs.close()
+    check(not kill_left(int(third)), "the daemon ended and left none")
+
+
+@test
+def the_process_in_wait_is_told_the_bundle_and_the_chain_while_the_pin_is_checked():
+    """what a pin has no say in is done while it is checked: the process in wait reads the plugin's bundle and opens its
+    chain's client. The plugin itself is added only when the pin holds: a refused one was never sent, and the process that was
+    told of it leaves. One that ends while it is told gives way to a fresh worker, which serves the add"""
+    programs = Programs()
+    p = Plugins()
+    starts, ends = os.path.join(p.dir, "starts"), os.path.join(p.dir, "ends")
+    d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host"), env={"FAKE_STARTS": starts, "FAKE_END_AT_BUNDLE": ends})
+    binary = os.path.join(p.bundle, "pinned.so")
+
+    def started():
+        with open(starts) as f:
+            return f.read().split()
+
+    def told(pid):
+        return [c for q, c in p.received() if q == pid]
+
+    def waiting(count):
+        wait_for(lambda: os.path.exists(starts) and len(started()) == count, "process %d in wait" % count)
+        return started()[-1]
+
+    try:
+        d.expect(p.lv2_pin(), "resp 0")
+        d.expect("rack_set 4 ports=member client=ahead_rack", "resp 0")
+        with open(binary, "rb") as f:
+            whole = f.read()
+        write(binary, b"another build")
+        first = waiting(1)
+        d.expect("add %s 1 to 4" % LV2_URI, resp("PIN_BINARY_MISMATCH"))
+        check(p.verbs("add") == [], "the refused plugin was never sent: %s" % p.verbs("add"))
+        check(d.workers() == {}, "no worker is listed: %s" % d.workers())
+        wait_for(lambda: first not in [str(c) for c in children_of(d.proc.pid)], "the process told of it left")
+
+        write(binary, whole)
+        second = waiting(2)
+        check(d.send("add %s 1 to 4" % LV2_URI).startswith("resp 1"), "the plugin's own build is added")
+        check([str(w["pid"]) for w in d.workers().values()] == [second], "by the process that was told ahead: %s" % d.workers())
+        lines = told(second)
+        ahead = [c.split()[0] for c in lines if c.split()[0] in ("bundle_add", "chain_ports", "chain_expect")]
+        # the refused one above may have been stopped before it read them; this one answered them all
+        check(any(re.match(r"chain_ports \d+ member ahead_rack$", c) for c in lines), "it was told the chain's client: %s" % lines)
+        check(any(re.match(r"chain_expect 1 \d+$", c) for c in lines), "and the place in it: %s" % lines)
+        check(ahead[0] == "bundle_add" and lines.index("bundle_add %s" % p.bundle) < [c.split()[0] for c in lines].index("add"),
+              "the bundle before the plugin: %s" % lines)
+        d.expect("remove 1", "resp 0")
+
+        third = waiting(3)
+        write(ends, b"")
+        check(d.send("add %s 1 to 4" % LV2_URI).startswith("resp 1"), "an add whose process ended ahead of it is served")
+        pids = [str(w["pid"]) for w in d.workers().values()]
+        check(third not in pids and pids == started()[3:], "by one process started afresh: %s, %s" % (pids, started()))
+    finally:
+        d.close()
+        p.close()
+        programs.close()
+
+
+@test
+def a_process_in_wait_that_ends_is_not_started_again_before_a_worker_ran():
+    """with no sound server a worker ends as it starts: the daemon does not start one a tick for ever, and an add starts its
+    own process"""
+    programs = Programs()
+    p = Plugins()
+    starts = os.path.join(p.dir, "starts")
+    d = p.daemon(conf=programs.conf(lv2_worker="omx-clap-host"), env={"FAKE_STARTS": starts})
+
+    def started():
+        with open(starts) as f:
+            return f.read().split()
+
+    try:
+        d.expect(p.lv2_pin(), "resp 0")
+        wait_for(lambda: os.path.exists(starts) and len(started()) == 1, "a process in wait")
+        os.kill(int(started()[0]), signal.SIGKILL)
+        time.sleep(0.5)
+        check(len(started()) == 1, "none was started in its place: %s" % started())
+        d.expect("add %s 0" % LV2_URI, "resp 0")
+        check([str(w["pid"]) for w in d.workers().values()] == started()[1:] and len(started()) == 2,
+              "the add has one process of its own: %s" % started())
+        d.expect("remove 0", "resp 0")
+        wait_for(lambda: len(started()) == 3, "one waits again after a worker ran")
+    finally:
+        d.close()
+        p.close()
+        programs.close()
 
 
 @test
@@ -4770,10 +5083,539 @@ def a_held_insert_goes_live_when_its_check_ends_with_no_word_from_anyone_R_112()
         p.close()
 
 
+OLDER_DAY = "2026-11-02"
+
+
+def older_pin(p, rating, digest="0" * 64, at=OLDER_DAY + "T10:00:00Z", **kw):
+    """the store's record of another build of the test's CLAP: other bytes, and when it was measured"""
+    return store_pin(p, rating, digest=digest, measured_at=at, **kw)
+
+
+def needs_older_records(deciding=False):
+    """the machine and the writer a test of older records needs"""
+    if os.uname().machine != "x86_64":
+        raise harness.Skip("the records of these tests are of an x86-64")
+    if not qual_fixture.writes_measured_at():
+        raise harness.Skip("the stores of this writer do not say when a record was measured (its module sets MEASURED_AT)")
+    if deciding and not qual_fixture.writes_deciding():
+        raise harness.Skip("the stores of this writer say no deciding code (its module sets DECIDING = True when they do)")
+
+
+def first_use_over(p, records, **conf):
+    """a daemon under first-use, over a store of these records"""
+    store = os.path.join(p.dir, "qualification.sqlite")
+    put_store(store, records)
+    return p.daemon(conf={"pin_mode": "first-use", **conf}, env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+
+
+def request_written(p):
+    """whether the request of a check is in the spool under its own name: the daemon writes it beside, then renames it"""
+    spool = os.path.join(os.path.dirname(p.store), "qualify")
+    return os.path.isdir(spool) and any(n.endswith(".request") for n in os.listdir(spool))
+
+
+def held_for_its_check(p, d):
+    """the test's CLAP added as a plugin with no verdict: no worker, and its check asked for"""
+    d.expect("add %s 0" % p.clap_uri, "resp 0")
+    check(d.workers() == {}, "no worker holds it: %s" % d.workers())
+    d.wait_event("qualify_requested %s" % p.clap_uri)
+    d.expect("instance_info 0", held_info("no-verdict"))
+
+
 @test
-def a_check_that_ends_without_a_verdict_leaves_the_insert_held_and_the_store_unread():
-    """an answer that says nothing was stored: the insert stays held, and the daemon opens the store no more for it, nor
-    hashes the plugin's files to look at their pin again, since the store is the file it was"""
+def a_plugin_whose_files_have_no_record_plays_alone_by_the_newest_record_of_another_build():
+    """the owner's ruling of 2026-12-29 (plugin-hostd#211): the record of another build says how the plugin runs until its
+    own files are checked. One measured, or one past a limit, plays at its add, in a worker of its own where the policy
+    names a shared one; the placed add and the log give the day; the check of the installed files is asked for once, and
+    no event says that an insert waits"""
+    needs_older_records(deciding=True)
+    for rating, more in (("suitable", {}), ("unsuitable", {"reasons": [("unsuitable", "probe.memory-limit")]}),
+                         ("unsuitable", {"reasons": [("unsuitable", "probe.timeout")]})):
+        p = Plugins()
+        d = first_use_over(p, [older_pin(p, rating, **more)])
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            _, w = d.wait_up(0)
+            check(w["place"] == "own", "%s %s: it is alone: %s" % (rating, more, w))
+            wait_for(lambda: request_written(p), "the request of the check")
+            req = spool_requests(p)
+            check(list(req.values()) == [["uri %s" % p.clap_uri, "file omx-fault.clap %s" % sha(p.clap)]],
+                  "the check of the installed files is asked for: %s" % req)
+            _, where, why = placed(d.send("add %s 1 place=auto" % p.clap_uri))
+            check(where == "own" and "needs-isolation:" + OLDER_DAY in why, "the reply names the older record: %s %s" % (where, why))
+            check(len(spool_requests(p)) == 1, "a second add asks nothing more: %s" % spool_requests(p))
+            check("the record of another build of it, measured %s" % OLDER_DAY in d.log(), "the log says so: %s" % d.log()[-600:])
+            check(not [e for e in d.events if e.startswith("qualify_requested")], "nothing waits: %s" % d.events)
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def the_newest_record_of_another_build_decides_and_a_crash_in_it_is_not_used():
+    """one that crashed holds the plugin for its check as one with no record, over an older record that went well; a crash
+    in an older record than the newest does not"""
+    needs_older_records(deciding=True)
+    crash = {"reasons": [("unsuitable", "probe.crashed")]}
+    for newest_crashed in (True, False):
+        p = Plugins()
+        well_at, crash_at = ("2026-10-01T10:00:00Z", "2026-11-02T10:00:00Z")[::1 if newest_crashed else -1]
+        d = first_use_over(p, [older_pin(p, "suitable", digest="1" * 64, at=well_at),
+                               older_pin(p, "unsuitable", digest="2" * 64, at=crash_at, **crash)])
+        try:
+            if newest_crashed:
+                held_for_its_check(p, d)
+            else:
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(d.wait_up(0)[1]["place"] == "own", "it plays: %s" % d.workers())
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_record_of_another_build_is_not_used_from_another_platform_nor_under_strict():
+    """a record measured on another class of machine is no record here; under strict only the version installed counts"""
+    needs_older_records()
+    p = Plugins()
+    d = first_use_over(p, [older_pin(p, "suitable", host_class="rpi5")])
+    try:
+        held_for_its_check(p, d)
+    finally:
+        d.close()
+        p.close()
+    p = Plugins()
+    d = first_use_over(p, [older_pin(p, "suitable")], pin_mode="strict")
+    try:
+        d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+        check(d.workers() == {} and spool_requests(p) == {}, "nothing runs and nothing is asked: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def the_check_of_the_installed_files_replaces_the_record_of_another_build_under_a_plugin_that_plays():
+    """the check ends: the instance keeps its worker and its process, whatever the verdict. A good one lets the next add
+    share a worker; one past a limit runs alone and is a warning; a crash refuses the next add and marks the instance"""
+    needs_older_records()
+    for reason in (None, "probe.timeout", "probe.crashed"):
+        p = Plugins()
+        store = os.path.join(p.dir, "qualification.sqlite")
+        old = older_pin(p, "suitable")
+        d = first_use_over(p, [old])
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            name, before = d.wait_up(0)
+            wait_for(lambda: request_written(p), "the request of the check")
+            put_store(store, [old] + ([] if reason else [store_pin(p, "suitable")]),
+                      no_figures=[no_figures_of(p, reason)] if reason else [])
+            spool_answer(p, {"uri": p.clap_uri, "stored": True})
+            wait_for(lambda: not request_written(p), "the request taken away with its answer")
+            now, w = d.holder(0)
+            check((now, w["pid"], w["state"]) == (name, before["pid"], "up"), "%s: it plays on: %s" % (reason, d.workers()))
+            check(w["pin_refused"] == ([0] if reason == "probe.crashed" else []), "%s: the mark: %s" % (reason, w))
+            if reason == "probe.crashed":
+                r = d.send("add %s 1" % p.clap_uri)
+                check(r.startswith(resp("PIN_REFUSED")), "the next add is refused: %s" % r)
+            else:
+                d.expect("add %s 1" % p.clap_uri, "resp 1")
+                check(d.wait_up(1)[1]["place"] == ("own" if reason else "pool:shared"), "%s: the next add goes by the new verdict: %s" % (reason, d.workers()))
+                check(spool_requests(p) == {}, "and asks for no check: %s" % spool_requests(p))
+        finally:
+            d.close()
+            p.close()
+
+
+def older_lv2(p, rating, tested, digest="0" * 64, at=OLDER_DAY + "T10:00:00Z", **kw):
+    """the store's record of another build of the test's LV2 plugin, and the version it had then"""
+    return store_pin(p, rating, format="lv2", uri=LV2_URI, measured_at=at, tested_version=tested,
+                     files=[(f, digest) for f in ("pinned.so", "manifest.ttl", "pinned.ttl")], **kw)
+
+
+def version_installed(p, minor=None, micro=None):
+    """the version the installed LV2 bundle states, each number or nothing"""
+    stated = [(w, n) for w, n in (("minorVersion", minor), ("microVersion", micro)) if n is not None]
+    write(os.path.join(p.bundle, "manifest.ttl"),
+          (MANIFEST % LV2_URI + "".join("<%s> lv2:%s %d .\n" % (LV2_URI, w, n) for w, n in stated)).encode())
+
+
+def needs_tested_versions():
+    """what needs_older_records needs, and a writer that writes the version"""
+    needs_older_records()
+    if not qual_fixture.writes_tested_version():
+        raise harness.Skip("the stores of this writer do not say which version was measured (its module sets TESTED_VERSION)")
+
+
+def descriptor_of(p, folder, version):
+    """the descriptor a scan of the test's CLAP as installed wrote into folder, with the version it states"""
+    os.makedirs(folder, exist_ok=True)
+    write(descriptor_name(folder, p.clap_uri.rsplit("#", 1)[1], version, p.clap), json.dumps({"plugin": {"version": version}}).encode())
+
+
+@test
+def the_record_of_another_build_of_the_same_version_places_the_plugin_as_one_of_its_own_files():
+    """the owner's ruling of 2026-12-29 (plugin-hostd#211): the same version rebuilt is trusted the same. It goes to the
+    shared worker, under strict too, no check is asked for, and the log and the reply still give the day. The version of
+    an LV2 plugin is its bundle's, a CLAP's the one its descriptor states"""
+    needs_tested_versions()
+    for kind, mode in (("lv2", "first-use"), ("lv2", "strict"), ("clap", "first-use")):
+        p = Plugins()
+        found = os.path.join(p.dir, "found")
+        version_installed(p, 3, 4)
+        descriptor_of(p, found, "3.4")
+        uri = LV2_URI if kind == "lv2" else p.clap_uri
+        old = older_lv2(p, "suitable", "3.4") if kind == "lv2" else older_pin(p, "suitable", tested_version="3.4")
+        d = first_use_over(p, [old], pin_mode=mode, descriptor_dir=found, lv2_worker="omx-clap-host")
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % uri, "resp 0")
+            _, w = d.wait_up(0)
+            check(w["place"] == "pool:shared", "%s %s: it shares: %s" % (kind, mode, w))
+            _, _, why = placed(d.send("add %s 1 place=auto" % uri))
+            check("pinned:" + OLDER_DAY in why and "needs-isolation" not in why, "%s %s: the reply gives the day: %s" % (kind, mode, why))
+            check("another build of the same version, measured %s" % OLDER_DAY in d.log(), "so does the log: %s" % d.log()[-600:])
+            check(not request_written(p), "%s %s: no check is asked for" % (kind, mode))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_version_that_differs_or_that_one_side_does_not_state_is_another_version():
+    """nothing is guessed: with 0.0, the 0.0.0 of a CLAP, or a number missing in the bundle or in the record, the plugin
+    runs alone and its check is asked for, as with a version that differs"""
+    needs_tested_versions()
+    for installed, recorded in (((3, 5), "3.4"), ((0, 0), "0.0"), ((None, None), "0.0"), ((3, None), "3.0"), ((3, 4), None),
+                                ("0.0.0", "0.0.0")):
+        p = Plugins()
+        clap, found = isinstance(installed, str), os.path.join(p.dir, "found")
+        if clap:
+            descriptor_of(p, found, installed)
+        else:
+            version_installed(p, *installed)
+        old = older_pin(p, "suitable", tested_version=recorded) if clap else older_lv2(p, "suitable", recorded)
+        d = first_use_over(p, [old], lv2_worker="omx-clap-host", **({"descriptor_dir": found} if clap else {}))
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % (p.clap_uri if clap else LV2_URI), "resp 0")
+            check(d.wait_up(0)[1]["place"] == "own", "%s over %s: it is alone: %s" % (installed, recorded, d.workers()))
+            wait_for(lambda: request_written(p), "%s over %s: the request of the check" % (installed, recorded))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_crash_of_the_same_version_refuses_the_plugin_whatever_a_newer_record_of_another_version_says():
+    """the newest record of the version installed decides, and a crash in it counts as one of the installed files does: the
+    add is refused with its reason and the day, and no check is asked for"""
+    needs_tested_versions()
+    p = Plugins()
+    version_installed(p, 3, 4)
+    d = first_use_over(p, [older_lv2(p, "suitable", "3.4", digest="1" * 64, at="2026-10-01T10:00:00Z"),
+                           older_lv2(p, "unsuitable", "3.4", digest="2" * 64, reasons=[("unsuitable", "probe.crashed")]),
+                           older_lv2(p, "suitable", "3.5", digest="3" * 64, at="2026-12-01T10:00:00Z")])
+    try:
+        r = d.send("add %s 0" % LV2_URI)
+        check(r.startswith(resp("PIN_REFUSED")) and "measured " + OLDER_DAY in r, "the add is refused, with the day: %s" % r)
+        check(d.workers() == {} and not request_written(p), "nothing runs and nothing is asked: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+def refused_in_both_orders(why, version, records, **conf):
+    """the add is refused as a crash of a record of this day, whichever of the records the store gives first: they are of one
+    binary, which is what the store is read by, and differ in what else they hold"""
+    for order in (1, -1):
+        p = Plugins()
+        version_installed(p, *version)
+        d = first_use_over(p, records(p)[::order], lv2_worker="omx-clap-host", **conf)
+        try:
+            r = d.send("add %s 0" % LV2_URI)
+            check(r.startswith(resp("PIN_REFUSED")) and "probe.crashed" in r, "%s, read %s: %s" % (why, order, r))
+            check(d.workers() == {} and not request_written(p), "%s, read %s: nothing runs, nothing is asked" % (why, order))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def the_older_record_that_decides_is_the_same_in_whichever_order_the_store_is_read():
+    """the records of one binary differ in their other files, their version and their day: the newest of the version
+    installed decides, of one day the one that asks for more, and of two that ask for the same always the same one"""
+    needs_tested_versions()
+
+    def record(p, rating, tested, others, at=OLDER_DAY, **kw):
+        files = [("pinned.so", "1" * 64), ("manifest.ttl", others * 64), ("pinned.ttl", others * 64)]
+        return dict(older_lv2(p, rating, tested, at=at + "T10:00:00Z", **kw), files=files)
+
+    crash = {"reasons": [("unsuitable", "probe.crashed")]}
+    for why, others in (("an earlier record of the version", [("suitable", "3.4", "3", "2026-10-01")]),
+                        ("a later record of another version", [("suitable", "3.5", "3", "2026-12-01")]),
+                        ("a record of the same day", [("suitable", "3.4", "3")]),
+                        ("a second record of the same files", [("suitable", "3.4", "2")]),
+                        ("two later ones of one day", [("suitable", "3.4", n, "2026-12-01") for n in ("1", "2")])):
+        refused_in_both_orders(why, (3, 4), lambda p, o=others: [record(p, *x) for x in o] + [record(p, "unsuitable", "3.4", "2", **crash)])
+
+
+@test
+def a_crash_of_the_installed_files_refuses_them_in_whichever_order_the_store_is_read():
+    """a record of the same binary with other files beside it, or a second record of the same files, hides no crash"""
+    needs_older_records()
+
+    def record(p, rating, installed, **kw):
+        names = ("pinned.so", "manifest.ttl", "pinned.ttl")
+        files = [(f, sha(os.path.join(p.bundle, f)) if installed or f == "pinned.so" else "3" * 64) for f in names]
+        return store_pin(p, rating, format="lv2", uri=LV2_URI, files=files, **kw)
+
+    for installed in (False, True):
+        for mode in ("first-use", "strict"):
+            refused_in_both_orders("other files installed: %s, %s" % (installed, mode), (3, 4), lambda p, i=installed: [
+                record(p, "suitable", i), record(p, "unsuitable", True, reasons=[("unsuitable", "probe.crashed")])], pin_mode=mode)
+
+
+# what a record may hold where its day of measurement belongs: nothing, a word, a text too long to be one
+NO_DAY = ("", "yesterday", OLDER_DAY + "T10:00:00" + "0" * 80)
+
+
+def of_the_installed_version(p, records, **conf):
+    """a daemon over these records of other builds of the test's CLAP, installed as version 3.4 by its descriptor"""
+    found = os.path.join(p.dir, "found")
+    descriptor_of(p, found, "3.4")
+    return first_use_over(p, records, descriptor_dir=found, **conf)
+
+
+@test
+def a_record_that_does_not_say_when_it_was_measured_ranks_below_every_one_that_does():
+    """what a store holds is not the daemon's to trust: with no day, a text that is none or one too long, a record is never
+    the one that decides, first or last in the store. Alone it is no record. One that went well changes nothing"""
+    needs_tested_versions()
+    crash = {"reasons": [("unsuitable", "probe.crashed")]}
+    for at in NO_DAY:
+        for first, second in (("1", "2"), ("2", "1")):
+            why = "%r, digest %s" % (at[:24], first)
+            p = Plugins()
+            d = of_the_installed_version(p, [older_pin(p, "suitable", digest=first * 64, at=at, tested_version="3.4"),
+                                             older_pin(p, "suitable", digest=second * 64, tested_version="3.5")])
+            try:
+                d.expect("policy_set * pool:shared", "resp 0")
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                check(d.wait_up(0)[1]["place"] == "own", "%s: the dated one of another version decides: %s" % (why, d.workers()))
+                wait_for(lambda: request_written(p), "%s: the request of the check" % why)
+            finally:
+                d.close()
+                p.close()
+            for rating in ("suitable", "unsuitable"):
+                p = Plugins()
+                d = of_the_installed_version(p, [
+                    older_pin(p, rating, digest=first * 64, at=at, tested_version="3.4", **(crash if rating != "suitable" else {})),
+                    older_pin(p, "unsuitable", digest=second * 64, tested_version="3.4", **crash)])
+                try:
+                    r = d.send("add %s 0" % p.clap_uri)
+                    check(r.startswith(resp("PIN_REFUSED")) and "measured " + OLDER_DAY in r, "%s: the dated crash decides: %s" % (why, r))
+                finally:
+                    d.close()
+                    p.close()
+        p = Plugins()
+        d = of_the_installed_version(p, [older_pin(p, "suitable", at=at, tested_version="3.4")])
+        try:
+            held_for_its_check(p, d)
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_refusal_of_the_installed_version_with_no_day_leaves_the_plugin_to_its_check():
+    """it may be the newest word on that version, so no milder record is trusted over it, of that version or another, in
+    whichever order they are read, under strict too; the log names its reason. One of another version changes nothing"""
+    needs_tested_versions()
+    for code, dated, unpinnable in (("probe.crashed", "3.4", 0), ("probe.timeout", "3.4", 0), ("probe.crashed", "3.5", 0),
+                                    ("probe.crashed", "3.4", 1)):
+        for first, second in (("1", "2"), ("2", "1")):
+            for mode in ("first-use", "strict"):
+                why = "%s, dated %s, digest %s, %s" % (code, dated, first, mode)
+                p = Plugins()
+                d = of_the_installed_version(p, [
+                    older_pin(p, "unsuitable", digest=first * 64, at=NO_DAY[0], tested_version="3.4", unpinnable=unpinnable,
+                              reasons=[("unsuitable", code)]),
+                    older_pin(p, "suitable", digest=second * 64, tested_version=dated)], pin_mode=mode)
+                try:
+                    if mode == "strict":
+                        d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+                        check(d.workers() == {}, "%s: nothing runs: %s" % (why, d.workers()))
+                    else:
+                        held_for_its_check(p, d)
+                    check("does not say when it was measured (rated unsuitable (%s))" % code in d.log(), "%s: the log: %s" % (why, d.log()[-600:]))
+                finally:
+                    d.close()
+                    p.close()
+    for first, second in (("1", "2"), ("2", "1")):
+        p = Plugins()
+        d = of_the_installed_version(p, [
+            older_pin(p, "unsuitable", digest=first * 64, at=NO_DAY[0], tested_version="3.5", reasons=[("unsuitable", "probe.crashed")]),
+            older_pin(p, "suitable", digest=second * 64, tested_version="3.4")])
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            check(d.wait_up(0)[1]["place"] == "pool:shared", "of another version, digest %s: it shares: %s" % (first, d.workers()))
+            check(not request_written(p), "of another version, digest %s: no check is asked for" % first)
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def an_older_record_the_store_refuses_to_give_leaves_the_plugin_to_its_check():
+    """the daemon runs on and guesses nothing: whichever record of the version is read first, the plugin is held for its
+    check; under strict it is refused as one with no record"""
+    needs_tested_versions()
+    if not qual_fixture.writes_json_refused():
+        raise harness.Skip("the stores of this writer give every record (its module sets JSON_REFUSED = True for one refused)")
+    for digests in ("1", "12", "21"):
+        for mode in ("first-use", "strict"):
+            p = Plugins()
+            d = of_the_installed_version(p, [older_pin(p, "suitable", digest=n * 64, tested_version="3.4", json_refused=n == digests[0])
+                                             for n in digests], pin_mode=mode)
+            try:
+                if mode == "strict":
+                    d.expect("add %s 0" % p.clap_uri, resp("PIN_ABSENT"))
+                    check(d.workers() == {}, "%s: nothing runs: %s" % (digests, d.workers()))
+                else:
+                    held_for_its_check(p, d)
+            finally:
+                d.close()
+                p.close()
+
+
+@test
+def the_record_of_another_version_grants_no_chain_and_no_thread_pool():
+    """isolated for real-time faults only shares the worker of its chain, and pool=cores starts a worker with the thread pool
+    on: a record of the same version gives both, one of another version neither"""
+    needs_tested_versions()
+    for same in (True, False):
+        p = Plugins()
+        found = os.path.join(p.dir, "found")
+        descriptor_of(p, found, "3.4" if same else "3.5")
+        old = older_pin(p, tested_version="3.4", **qual_fixture.own_chain_verdict())
+        d = first_use_over(p, [old], descriptor_dir=found)
+        try:
+            for inst in (0, 1):
+                placed(d.send("add %s %d to 5" % (p.clap_uri, inst)))
+                d.wait_up(inst)
+            check((d.holder(0)[0] == d.holder(1)[0]) == same, "same version %s: the chain's worker: %s" % (same, d.workers()))
+        finally:
+            d.close()
+            p.close()
+        p = Plugins()
+        found = os.path.join(p.dir, "found")
+        descriptor_of(p, found, "3.4" if same else "3.5")
+        d = first_use_over(p, [older_pin(p, "suitable", tested_version="3.4", steps=[("pool", "cores")])], descriptor_dir=found)
+        try:
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            _, w = d.wait_up(0)
+            check(pool_arg(w["pid"]) == (["--thread-pool=on"] if same else []), "same version %s: its thread pool: %s" % (same, w))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def two_lv2_plugins_an_older_record_refuses_for_time_or_memory_share_no_worker():
+    """each runs alone, so a chain of the two is no chain of one worker"""
+    needs_older_records(deciding=True)
+    for code in ("probe.timeout", "probe.memory-limit"):
+        p = Plugins()
+        d = first_use_over(p, [older_lv2(p, "unsuitable", None, reasons=[("unsuitable", code)])], lv2_worker="omx-clap-host")
+        try:
+            for inst in (1, 2):
+                d.expect("add %s %d" % (LV2_URI, inst), "resp %d" % inst)
+                d.wait_up(inst)
+            d.expect("chain 9 1 2", resp("PLACEMENT_INVALID"))
+            check(d.wait_up(1)[0] != d.wait_up(2)[0], "%s: each has its own worker: %s" % (code, d.workers()))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_plugin_that_crashed_its_check_is_refused_over_its_older_record_until_its_files_change():
+    """the answer says the crash and that nothing was stored: the older record that still is the store's word is used no more
+    by a new add, and what plays plays on. Other files installed since were not in that check: they are asked for"""
+    needs_older_records()
+    p = Plugins()
+    d = first_use_over(p, [older_pin(p, "suitable")])
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        name, before = d.wait_up(0)
+        wait_for(lambda: request_written(p), "the request of the check")
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "probe.crashed"})
+
+        def refused():
+            if d.send("add %s 1" % p.clap_uri).startswith(resp("PIN_REFUSED")):
+                return True
+            d.send("remove 1")  # the answer is not read yet
+            return False
+        wait_for(refused, "the next add refused")
+        check(d.holder(0)[0] == name and d.holder(0)[1]["pid"] == before["pid"], "the first plays on: %s" % d.workers())
+        write(p.clap, b"the build that cures the crash")
+        d.expect("add %s 2" % p.clap_uri, "resp 2")
+        d.wait_up(2)
+        wait_for(lambda: request_written(p) and sha(p.clap) in str(spool_requests(p)), "the check of the new files asked for")
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_record_of_the_installed_files_from_another_class_of_machine_is_no_pin_here():
+    """the same files measured on a Raspberry Pi say nothing of a PC"""
+    needs_older_records()
+    p = Plugins()
+    d = first_use_over(p, [store_pin(p, "suitable", host_class="rpi5")])
+    try:
+        held_for_its_check(p, d)
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_pin_somebody_wrote_and_the_choice_of_the_user_hold_over_the_record_of_another_build():
+    """a pin of the installed files in a pins.d file or in the host's own places the plugin by its verdict, and a
+    pin_accept takes the request of the check back; the older record then neither isolates the plugin nor asks again"""
+    needs_older_records()
+    for who in ("package", "host", "accepted"):
+        p = Plugins()
+        if who == "package":
+            pins_d(p, {"10-a.pins": [pin_line(p, "in-process")]})
+        elif who == "host":
+            os.makedirs(os.path.dirname(p.store), exist_ok=True)
+            write(p.store, (pin_line(p, "in-process") + "\n").encode())
+        d = first_use_over(p, [older_pin(p, "suitable")])
+        try:
+            d.expect("policy_set * pool:shared", "resp 0")
+            if who == "accepted":
+                d.expect("add %s 1" % p.clap_uri, "resp 1")
+                wait_for(lambda: request_written(p), "the request of the check")
+                d.expect("pin_accept %s" % p.clap_uri, "resp 0")
+            d.expect("add %s 0" % p.clap_uri, "resp 0")
+            _, w = d.wait_up(0)
+            check(w["place"] == ("own" if who == "accepted" else "pool:shared"), "%s: his pin places it: %s" % (who, w))
+            check(spool_requests(p) == {}, "%s: no check is asked for: %s" % (who, spool_requests(p)))
+        finally:
+            d.close()
+            p.close()
+
+
+@test
+def a_check_that_ends_without_a_verdict_leaves_the_store_unread_and_its_insert_alone_unless_the_plugin_crashed():
+    """an answer that says nothing was stored: the daemon opens the store no more for it, since the store is the file it was.
+    The insert goes live, alone; one whose check the plugin crashed stays held, and its files are not hashed again"""
     for shim in (WAITID_COUNT, OPEN_COUNT):
         if not os.path.exists(shim):
             raise Fail("the shim %s is not built: make %s" % (shim, os.path.relpath(shim, ROOT)))
@@ -4795,15 +5637,81 @@ def a_check_that_ends_without_a_verdict_leaves_the_insert_held_and_the_store_unr
         before, read = store_opens(counter), os.path.getsize(hashes) if os.path.exists(hashes) else 0
         check(before >= 1, "positive control: the shim counted the opens of the start and the add: %d" % before)
         check(read, "positive control: the shim wrote the files the add hashed")
-        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "probe.crashed"})
         time.sleep(1.0)
-        check(d.workers() == {}, "it stays held: %s" % d.workers())
+        check(d.workers() == {}, "a crash keeps it held: %s" % d.workers())
         d.expect("instance_info 0", held_info("no-verdict"))
-        check(store_opens(counter) == before, "the store was opened again: %d, %d" % (before, store_opens(counter)))
         check(os.path.getsize(hashes) == read, "the plugin was looked at again: %s" % open(hashes).read()[read:])
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+        wait_for(lambda: d.workers() != {}, "the worker of the insert no check speaks of")
+        check(own_worker_of(d, 0), "alone: %s" % d.workers())
+        check(store_opens(counter) == before, "the store was opened again: %d, %d" % (before, store_opens(counter)))
     finally:
         d.close()
         p.close()
+
+
+@test
+def a_crash_that_is_answered_after_the_insert_went_live_holds_the_plugins_next_add():
+    """plugin-hostd#212: the wait was over, and the plugin plays alone, when the runner answers that the plugin crashed its
+    check. The live insert is not cut; the plugin added again is held"""
+    p = Plugins()
+    d = p.daemon(conf={"pin_mode": "first-use"})
+    try:
+        d.expect("add %s 0" % p.clap_uri, "resp 0")
+        d.wait_event("qualify_requested %s" % p.clap_uri)
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+        wait_for(lambda: d.workers() != {}, "live alone")
+        spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "probe.crashed"})
+        time.sleep(1.0)
+        check(own_worker_of(d, 0), "the live insert plays on: %s" % d.workers())
+        d.expect("add %s 1" % p.clap_uri, "resp 1")
+        d.expect("instance_info 1", held_info("no-verdict"))
+        check(own_worker_of(d, 0) and len(d.workers()) == 1, "no worker loads the crashed plugin again: %s" % d.workers())
+    finally:
+        d.close()
+        p.close()
+
+
+@test
+def a_held_insert_that_is_refused_when_its_wait_ends_says_so_once_and_is_tried_again():
+    """plugin-hostd#212: at the end of its wait the insert is refused, by its changed files or by its worker. The log says it
+    once, and the insert is live once the cause is gone and another check ends, or the plugin is added again"""
+    for cause, code in (("files", resp("PIN_BINARY_MISMATCH")), ("worker", "resp -101")):
+        for again in ("check", "add"):
+            p = Plugins()
+            _, other_uri = other_clap(p)
+            refuse = os.path.join(p.dir, "refuse")
+            d = p.daemon(conf={"pin_mode": "first-use"}, env={"FAKE_REFUSE_ADD": refuse})
+            try:
+                with open(p.clap, "rb") as f:
+                    build = f.read()
+                d.expect("add %s 0" % p.clap_uri, "resp 0")
+                d.wait_event("qualify_requested %s" % p.clap_uri)
+                if cause == "files":
+                    write(p.clap, b"a build put over it")
+                else:
+                    write(refuse, b"")
+                spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+                said = "instance 0 (%s): its add was refused (%s); it stays bypassed" % (p.clap_uri, code)
+                wait_for(lambda: said in d.log(), "%s: the log says it: %s" % (cause, d.log()[-600:]))
+                spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+                time.sleep(1.0)
+                check(d.log().count(said) == 1 and d.workers() == {}, "%s: tried again, said once: %s" % (cause, d.log()[-600:]))
+                if cause == "files":
+                    write(p.clap, build)
+                else:
+                    os.unlink(refuse)
+                if again == "check":
+                    spool_answer(p, {"uri": p.clap_uri, "stored": False, "reason": "no audio cpus"})
+                    wait_for(lambda: d.workers() != {}, "%s: live at the end of the next check" % cause)
+                else:
+                    d.expect("add %s 1" % p.clap_uri, "resp 1")
+                    check(own_worker_of(d, 1), "%s: the second plays: %s" % (cause, d.workers()))
+                check(own_worker_of(d, 0), "%s: the first plays: %s" % (cause, d.workers()))
+            finally:
+                d.close()
+                p.close()
 
 
 @test
@@ -9201,14 +10109,33 @@ def place_moves_a_running_plugin_and_says_the_restart():
 
 # ---------------------------------------------------------------- isolated for real-time faults only (#171)
 
-def own_chain_daemon():
+OWN_CHAIN_FUNCTION = "pqdb_own_chain_of"
+
+
+def reader_without(function, directory):
+    """a copy of these tests' reader in the directory, its export of that name renamed: a reader older than the function"""
+    name = os.environ.get("PQDB_TEST_SONAME") or os.path.join(os.path.dirname(os.path.abspath(__file__)), "libpqdb-double.so")
+    ctypes.CDLL(name)
+    with open("/proc/self/maps") as maps:
+        path = next(w[5] for w in map(str.split, maps) if len(w) == 6 and os.path.basename(w[5]).startswith(os.path.basename(name)))
+    with open(path, "rb") as f:
+        whole = f.read()
+    older = os.path.join(directory, "older-reader.so")
+    with open(older, "wb") as f:
+        f.write(whole.replace(function.encode() + b"\0", b"x" * len(function) + b"\0"))
+    check(not hasattr(ctypes.CDLL(older), function), "the older reader has no %s" % function)
+    return older
+
+
+def own_chain_daemon(older=False):
     """a daemon under first-use whose store holds plugins 1 to 5 of one CLAP file: 2 with a verdict that is isolated for
     real-time faults only, 5 with that verdict too and marked isolated by the history of this host class (it crashed where
     it was qualified), the others suitable. A reader
-    that does not answer which verdicts are for real-time faults only (pqdb_own_chain_of is optional) judges nothing here"""
+    that does not answer which verdicts are for real-time faults only (pqdb_own_chain_of is optional) judges nothing here.
+    older: the daemon reads that store with a reader that lacks that function"""
     reader = os.environ.get("PQDB_TEST_SONAME")
-    if reader and not hasattr(ctypes.CDLL(reader), "pqdb_own_chain_of"):
-        raise harness.Skip("the reader %s has no pqdb_own_chain_of" % reader)
+    if reader and not hasattr(ctypes.CDLL(reader), OWN_CHAIN_FUNCTION):
+        raise harness.Skip("the reader %s has no %s" % (reader, OWN_CHAIN_FUNCTION))
     p = Plugins()
     scheme, _, hexd = fake_layout().partition(":")
     records = []
@@ -9220,9 +10147,33 @@ def own_chain_daemon():
         records.append(r)
     store = os.path.join(p.dir, "qualification.sqlite")
     put_store(store, records)
-    d = p.daemon(conf={"pin_mode": "first-use", "host_class": HISTORY_CLASS},
-                 env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store})
+    env = {"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store}
+    if older:
+        env["PQDB_TEST_SONAME"] = reader_without(OWN_CHAIN_FUNCTION, p.dir)
+    d = p.daemon(conf={"pin_mode": "first-use", "host_class": HISTORY_CLASS}, env=env)
     return p, d
+
+
+@test
+def a_reader_that_lacks_a_function_is_named_in_the_log_with_what_it_costs():
+    """by the time the daemon is ready, and once: with a reader that has no pqdb_own_chain_of a plugin isolated for
+    real-time faults only runs alone, and nothing else said so. A reader with every function is not named"""
+    for older in (True, False):
+        p, d = own_chain_daemon(older)
+        try:
+            at_start = [line for line in d.log().splitlines() if "the qualification store's reader" in line]
+            if older:
+                check(len(at_start) == 1 and "has no %s:" % OWN_CHAIN_FUNCTION in at_start[0] and "runs alone" in at_start[0],
+                      "one line names the function and its cost: %s" % at_start)
+                where = placed(d.send("add %s 1 to 9" % clap_n(p, 1)))[1], placed(d.send("add %s 2 to 9" % clap_n(p, 2)))[1]
+                check(where == ("chain", "own"), "the plugin it speaks of runs alone: %s, %s" % where)
+                said = [line for line in d.log().splitlines() if OWN_CHAIN_FUNCTION in line]
+                check(said == at_start, "it is said once: %s" % said)
+            else:
+                check(at_start == [], "a whole reader is not named: %s" % at_start)
+        finally:
+            d.close()
+            p.close()
 
 
 def in_chain(d, p, n, inst, rack):
@@ -9434,10 +10385,9 @@ def maps_binary_of(pid, bundle):
 @test
 def an_lv2_plugin_the_store_isolates_is_in_no_chain_whichever_verb_asks():
     """plugin-hostd#176: the chain verb refuses a member whose verdict is isolated, as it refuses a CLAP one and as add
-    place=chain does; with a verdict that lets them share, the plugins of the same bundles form the chain, and with no
-    verdict too, for the pin of an LV2 plugin holds in the chain's world"""
+    place=chain does; with a verdict that lets them share, the plugins of the same bundles form the chain"""
     alone = {"measured": 0, "steps": [("isolated", "isolated")]}
-    for verdict, says, forms in (("isolated", alone, False), ("in-process", {}, True), ("no", {"measured": 0}, True)):
+    for verdict, says, forms in (("isolated", alone, False), ("in-process", {}, True)):
         p = Plugins()
         try:
             uris, store = lv2_rack(p, 3, says=says)
@@ -9457,6 +10407,33 @@ def an_lv2_plugin_the_store_isolates_is_in_no_chain_whichever_verb_asks():
                 d.close()
         finally:
             p.close()
+
+
+@test
+def lv2_plugins_nobody_checked_are_in_no_chain_until_the_operator_accepts_them():
+    """plugin-hostd#212: a plugin with no verdict runs alone, whatever its format. The chain verb refuses LV2 plugins that
+    are still held, which would load them unchecked, and those that went live alone; accepted, they form the chain"""
+    p = Plugins()
+    try:
+        uris, store = lv2_rack(p, 2, says={"measured": 0})
+        d = p.daemon(conf={"pin_mode": "first-use", "lv2_worker": "omx-clap-host"},
+                     env={"PLUGIN_HOSTD_TEST_QUALIFICATION_STORE": store, "PLUGIN_HOSTD_TEST_HOLD_MS": "3000"})
+        try:
+            for k, uri in enumerate(uris, 1):
+                d.expect("add %s %d" % (uri, k), "resp %d" % k)
+            d.expect("chain 9 1 2", resp("PLACEMENT_INVALID"))
+            check(d.workers() == {}, "held, they are loaded by no worker: %s" % d.workers())
+            wait_for(lambda: len(d.workers()) == 2, "each is live in a worker of its own")
+            d.expect("chain 9 1 2", resp("PLACEMENT_INVALID"))
+            check(own_worker_of(d, 1) and own_worker_of(d, 2), "live, they stay alone: %s" % d.workers())
+            for uri in uris:
+                d.expect("pin_accept %s" % uri, "resp 0")
+            d.expect("chain 9 1 2", "resp 0")
+            check(sorted(d.holder(1)[1]["inst"]) == [1, 2], "accepted, they share it: %s" % d.workers())
+        finally:
+            d.close()
+    finally:
+        p.close()
 
 
 @test
@@ -12495,6 +13472,91 @@ def versions_no_package_manager_knows_are_said_not_to_be_compared():
                   all(n + " " + p.floor[n] in log for n in FLOORED["rpm"]), "%s: one line says so, with what is needed: %s" % (family, log))
         finally:
             p.close()
+
+
+def worker_files(d):
+    """the logs and the narrowed worlds under the daemon's runtime directory"""
+    return sorted(n for n in os.listdir(os.path.join(d.tmp, "plugin-hostd", str(d.proc.pid)))
+                  if re.match(r"(w\d+\.log|world-w\d+)$", n))
+
+
+@test
+def a_worker_whose_last_plugin_left_ends_while_the_daemon_goes_on():
+    """a remove is answered when the worker gave the plugin up, not when its process ended: a scene of single processes
+    goes without a wait for each. The same instance is added again meanwhile, in a process of its own; the ones that left
+    are reaped and their logs go, no crash is told, and a daemon that ends leaves none of them. A file holds the workers: one
+    asked to end stays while it exists, past the SIGTERM the kernel sends it when the daemon dies, so only the daemon's own
+    wait and kill end the last one"""
+    held = tempfile.mkdtemp()
+    hold = os.path.join(held, "hold")
+    open(hold, "w").close()
+    d = daemon(env={"FAKE_LEAVE_HOLD": hold})
+    try:
+        for n in range(3):
+            d.expect("add fake:a %d" % n, "resp %d" % n)
+        pids = [d.holder(n)[1]["pid"] for n in range(3)]
+        mark = d.mark()
+        start = time.monotonic()
+        for n in range(3):
+            d.expect("remove %d" % n, "resp 0")
+        took = time.monotonic() - start
+        check(took < 1.4, "three removes are answered before one process has ended: %.2f s" % took)
+        check(all(alive(p) for p in pids), "the processes are still ending")
+        check(d.workers() == {}, "and the daemon holds no worker of theirs")
+        d.expect("add fake:a 0", "resp 0")
+        new = d.holder(0)[1]["pid"]
+        check(new not in pids, "the instance is back in another process")
+        os.unlink(hold)
+        wait_for(lambda: not any(str(p) in children_of(d.proc.pid) for p in pids), "the ended processes are reaped")
+        wait_for(lambda: len({re.sub(r"\D", "", n) for n in worker_files(d)}) == 1, "their files go with them: %s" % worker_files(d))
+        d.expect("param_set 0 gain 0.2500", "resp 0")
+        check(not any(e.startswith("worker_died") for e in d.events[mark:]), "no crash is told")
+        open(hold, "w").close()
+        d.expect("remove 0", "resp 0")
+        check(alive(new), "the last process is still ending when the daemon is told to end")
+        d.proc.terminate()
+        d.proc.wait(20)
+        check(not alive(new), "a daemon that ends leaves no process that was still ending")
+    finally:
+        d.close()
+        shutil.rmtree(held)     # a process the daemon left ends now
+
+
+@test
+def a_worker_let_go_that_does_not_end_is_killed_when_its_grace_has_passed():
+    d = daemon(env={"FAKE_LEAVE_MS": "30000"})
+    try:
+        d.expect("add fake:a 0", "resp 0")
+        pid = d.holder(0)[1]["pid"]
+        start = time.monotonic()
+        d.expect("remove 0", "resp 0")
+        wait_for(lambda: str(pid) not in children_of(d.proc.pid), "it is killed and reaped", 8)
+        took = time.monotonic() - start
+        check(1.9 < took < 15, "after its grace and not before: %.2f s" % took)
+        wait_for(lambda: worker_files(d) == [], "its log is gone")
+    finally:
+        d.close()
+
+
+@test
+def a_daemon_that_ends_gives_all_its_workers_one_grace_together():
+    """a service manager gives the daemon's end a limit of its own: with four workers stuck in a plugin the end takes the
+    grace of one, not of four, and none is left"""
+    d = daemon(env={"FAKE_LEAVE_MS": "30000"})
+    pids = []
+    try:
+        for n in range(4):
+            d.expect("add fake:a %d" % n, "resp %d" % n)
+        pids = [d.holder(n)[1]["pid"] for n in range(4)]
+        check(len(set(pids)) == 4, "each plugin has a process of its own")
+        start = time.monotonic()
+        d.proc.terminate()
+        d.proc.wait(20)
+        took = time.monotonic() - start
+        check(1.9 < took < 4, "the end takes one grace: %.2f s" % took)
+        check(not any(alive(p) for p in pids), "and leaves no worker")
+    finally:
+        d.close()
 
 
 # PLUGIN_HOSTD_TESTS=store runs the store tests alone (tests/store_tests.py derives them from this file): what

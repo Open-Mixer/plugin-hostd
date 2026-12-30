@@ -38,6 +38,7 @@ enum {
     /* the placement verbs of the ruling of 2026-11-30 and the plan read of every chain (plugin-hostd 0.23): a call of
      * src/verbs.c with no answer here was a fuzz_command that did not link (theorem-labs/oss-verify#183) */
     REC_ADD_PLACED, REC_PLACE, REC_RACK_SET, REC_RACK_GET, REC_PLAN_GET_ALL, REC_PINS_APPLIED,
+    REC_MONITOR_FOR_FEATURE,
     REC_FN_COUNT
 };
 

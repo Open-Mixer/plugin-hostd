@@ -119,6 +119,18 @@ int descriptors_busy(const char *uri);
  */
 int descriptors_source(const char *uri);
 
+/**
+ * @brief The version the plugin's descriptor states (plugin.version), read from the descriptor of its files as they are now.
+ *
+ * @param uri the plugin as an add names it
+ * @param[out] out the version, "" when none is known
+ * @param size the size of out
+ * @return 0, or -1 for none known: no descriptor in place yet, or one that states no version
+ * @pre uri and out are not NULL, size is not 0.
+ * @post nothing is started or written: no scan, no file.
+ */
+int descriptors_version(const char *uri, char *out, size_t size);
+
 /** @brief stops the scans still running and removes what they were writing; the adds that wait start none */
 void descriptors_finish(void);
 

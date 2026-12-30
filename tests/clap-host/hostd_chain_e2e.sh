@@ -128,6 +128,18 @@ expect() {
     [ "$reply" = "$3" ]
     step $? "$( [ "$1" = 3 ] && echo daemon || echo reference): $2 -> $reply"
 }
+# a port is announced to a worker's client a moment after it is registered, and a connect before that is refused: asked
+# until it is made, five seconds at most
+expect_connect() {
+    local reply
+    for _ in $(seq 50); do
+        reply=$(send 3 "$1")
+        [ "$reply" = "resp 0" ] && break
+        sleep 0.1
+    done
+    [ "$reply" = "resp 0" ]
+    step $? "daemon: $1 -> $reply"
+}
 event() {
     for _ in $(seq 150); do grep -q -E "$1" "$runtime/events.log" && return 0; sleep 0.1; done
     return 1
@@ -193,7 +205,7 @@ play() {
         last=${first#*,}
         first=${first%,*}
         if [ $n = 0 ]; then
-            expect 3 "connect identity-src:out effect_$first:in_1" "resp 0"
+            expect_connect "connect identity-src:out effect_$first:in_1"
             expect 3 "connect identity-src:out effect_$first:in_2" "resp 0"
             expect 3 "connect effect_$last:out_1 identity-rec:${recs[$n]}" "resp 0"
             expect 3 "connect effect_$last:out_2 identity-rec:${recs[$((n + 1))]}" "resp 0"

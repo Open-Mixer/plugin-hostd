@@ -318,13 +318,7 @@ static int hold_port(int *port)
     return fd;
 }
 
-/**
- * @brief The ports are the worker's own from here on, or nobody's.
- *
- * PRE: ports is not NULL.
- * POST: nothing holds them any more; the numbers stay.
- */
-static void let_go(worker_ports_t *ports)
+void proc_let_go(worker_ports_t *ports)
 {
     OMXC_PRE(ports != NULL);
     OMXC_INVARIANT((ports->hold < 0 || ports->port > 0) && (ports->fb_hold < 0 || ports->fb_port > 0));
@@ -342,6 +336,7 @@ int proc_spawn(const conf_t *conf, const char *bin, const char *world_env, const
     char port_arg[16], fb_arg[16];
     pid_t child = -1;
     int log;
+    sigset_t ends, before;
 
     OMXC_PRE(bin != NULL && logfile != NULL && pid != NULL && ports != NULL);
     (void)conf;
@@ -350,18 +345,29 @@ int proc_spawn(const conf_t *conf, const char *bin, const char *world_env, const
     snprintf(port_arg, sizeof(port_arg), "%d", ports->port);
     snprintf(fb_arg, sizeof(fb_arg), "%d", ports->fb_port);
     log = open(logfile, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    /* until the exec the child has the daemon's handlers, which end the daemon: a worker told to leave that early (one
+     * started ahead of a refused add) holds the signal until it is its own */
+    sigemptyset(&ends);
+    sigaddset(&ends, SIGTERM);
+    sigaddset(&ends, SIGINT);
+    pthread_sigmask(SIG_BLOCK, &ends, &before);
     if (log >= 0 && ports->hold >= 0 && ports->fb_hold >= 0)
         child = fork();
+    if (child != 0)
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
     if (child < 0)
     {
         if (log >= 0)
             close(log);
-        let_go(ports);
+        proc_let_go(ports);
         OMXC_POST(ports->hold < 0 && ports->fb_hold < 0);
         return -1;
     }
     if (child == 0)
     {
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        pthread_sigmask(SIG_SETMASK, &before, NULL);
         prctl(PR_SET_PDEATHSIG, SIGTERM);
         if (getppid() == 1)
             _exit(127);
@@ -486,7 +492,7 @@ int proc_connect(const conf_t *conf, pid_t pid, worker_ports_t *ports, const cha
         }
         usleep(CONNECT_LOOK_US);
     }
-    let_go(ports);
+    proc_let_go(ports);
     if (*fb_fd < 0)
     {
         if (fd >= 0)
@@ -713,6 +719,16 @@ int proc_limit_ms(const conf_t *conf, const char *msg)
             limit = conf->add_timeout_ms;
     OMXC_POST(limit == conf->rpc_timeout_ms || (limit == conf->add_timeout_ms && limit > conf->rpc_timeout_ms));
     return limit;
+}
+
+void proc_hold(int fd, int hold)
+{
+    int value = hold != 0, rc;
+
+    OMXC_PRE(fd >= 0);
+    /* a socket that is no TCP one, or whose other end is gone, keeps nothing */
+    rc = setsockopt(fd, IPPROTO_TCP, TCP_CORK, &value, sizeof(value));
+    OMXC_POST(rc == 0 || errno != EBADF);
 }
 
 int proc_send(pid_t pid, int fd, const char *msg)
@@ -1152,6 +1168,8 @@ static struct
     {
         char *bundle, *text;    // text NULL: no manifest to read
         struct stat seen;       // the file the text is of, all 0 when there was none
+        struct stat dir;        // of an unfinished bundle its directory, taken before anything but the manifest was read
+        int unfinished;         // whether the bundle may still be being written (walk_unfinished)
     } *bundle;
     int n;
 } g_walk;
@@ -1220,6 +1238,45 @@ static int walk_add_dir(const char *dir)
     return whole ? 0 : -1;
 }
 
+/* a manifest this young when it is read may be of a bundle that is still being written: a package's files come one after
+ * another, the manifest before the Turtle that holds the version */
+#define UNFINISHED_S 60
+
+/** whether a file's last change is so recent that its bundle may still be being written; one in the future is
+ *
+ * PRE: st is not NULL.
+ * POST: none: 0 or 1.
+ */
+static int young(const struct stat *st, time_t now)
+{
+    OMXC_PRE(st != NULL);
+    return st->st_ctim.tv_sec > now - UNFINISHED_S;
+}
+
+/** says of each bundle g_walk holds whether it may still be being written, and of such a one what its directory is now: a
+ * bundle's directory is there before its manifest, and what is then written into it changes no directory of the path
+ *
+ * PRE: every bundle g_walk holds has its manifest as it was read.
+ * POST: a bundle without a manifest is unfinished.
+ */
+static void walk_unfinished(void)
+{
+    const time_t now = time(NULL);
+    int k;
+
+    for (k = 0; k < g_walk.n; k++)
+    {
+        struct manifest *m = &g_walk.bundle[k];
+
+        OMXC_PRE(m->bundle != NULL);
+        /* no manifest: its time is 0, and it is no less unfinished for that */
+        m->unfinished = !m->text || young(&m->seen, now);
+        if (m->unfinished)
+            m->dir = proc_file_now(m->bundle, ".");
+        OMXC_POST(m->text || m->unfinished);
+    }
+}
+
 /** g_walk is made the bundles of lv2_path as they are now, and their manifests; dirs and ndirs are path_dir_times() of it,
  * taken just before: a bundle added while the path is read changes them, and the next lookup lists it again
  *
@@ -1260,6 +1317,7 @@ static int walk_of(const char *lv2_path, const struct timespec *dirs, int ndirs)
         if (!whole)
             walk_drop();
     }
+    walk_unfinished();
     OMXC_POST(whole ? !strcmp(g_walk.path, lv2_path) : !g_walk.path);
     return whole ? 0 : -1;
 }
@@ -1280,16 +1338,115 @@ void proc_lv2_look(const char *lv2_path)
  * there is a choice this lookup does not make yet */
 _Static_assert(OMX_PLUGIN_DB_BUNDLE_RULES_COUNT == 1u, "plugin-db declares one bundle rule, newest-version");
 
+/* more unfinished bundles than this and the answer is not kept: the next lookup looks at every manifest, which costs the
+ * same */
+#define UNFINISHED_MAX 64
+
+/** the bundles of a look at the path that were unfinished then: an answer is kept with them, and only while each is as it was
+ *
+ * @invariant `unfinished-has-its-bundles`: a list of n > 0 bundles has them.
+ */
+struct unfinished_list
+{
+    struct unfinished
+    {
+        char *bundle;
+        struct stat manifest, dir;
+    } *bundle;
+    int n;
+};
+
+/** the list's memory given back
+ *
+ * PRE: l is not NULL.
+ * POST: the list holds nothing.
+ */
+static void unfinished_free(struct unfinished_list *l)
+{
+    OMXC_PRE(l != NULL);
+    OMXC_INVARIANT(l->n == 0 || l->bundle != NULL);
+    while (l->n > 0)
+        free(l->bundle[--l->n].bundle);
+    free(l->bundle);
+    l->bundle = NULL;
+    OMXC_POST(l->n == 0);
+}
+
+/** the unfinished bundles of the path g_walk is of, into l
+ *
+ * PRE: l is not NULL and holds nothing.
+ * POST: 0 and l holds every one of them; -1 when they are more than UNFINISHED_MAX or there is no memory, and l is empty.
+ */
+static int unfinished_take(struct unfinished_list *l)
+{
+    int k, n = 0;
+
+    OMXC_PRE(l != NULL && l->n == 0 && l->bundle == NULL);
+    for (k = 0; k < g_walk.n; k++)
+        n += g_walk.bundle[k].unfinished;
+    if (n == 0)
+        return 0;
+    if (n > UNFINISHED_MAX || !(l->bundle = calloc((size_t)n, sizeof(*l->bundle))))
+        return -1;
+    for (k = 0; k < g_walk.n; k++)
+    {
+        const struct manifest *m = &g_walk.bundle[k];
+
+        if (!m->unfinished)
+            continue;
+        if (!(l->bundle[l->n].bundle = strdup(m->bundle)))
+        {
+            unfinished_free(l);
+            return -1;
+        }
+        l->bundle[l->n].manifest = m->seen;
+        l->bundle[l->n++].dir = m->dir;
+    }
+    OMXC_POST(l->n == n);
+    return 0;
+}
+
+/** whether every bundle of the list is as it was: no manifest came or changed, and no file came into it or left it. A bundle
+ * that is as it was and has become old enough leaves the list: a look now would call it finished
+ *
+ * PRE: l is not NULL.
+ * POST: 1 for an empty list, else 0 or 1; every bundle without a manifest stays in it.
+ */
+static int unfinished_same(struct unfinished_list *l)
+{
+    const time_t now = time(NULL);
+    int k;
+
+    OMXC_PRE(l != NULL && (l->n == 0 || l->bundle != NULL));
+    for (k = 0; k < l->n; k++)
+    {
+        const struct stat manifest = proc_file_now(l->bundle[k].bundle, MANIFEST_FILE);
+        const struct stat dir = proc_file_now(l->bundle[k].bundle, ".");
+
+        if (!proc_same_file(&manifest, &l->bundle[k].manifest) || !proc_same_file(&dir, &l->bundle[k].dir))
+            return 0;
+        if (manifest.st_ino == 0 || young(&manifest, now))
+            continue;
+        free(l->bundle[k].bundle);
+        l->bundle[k--] = l->bundle[--l->n];
+    }
+    OMXC_INVARIANT(l->n == 0 || l->bundle != NULL);
+    return 1;
+}
+
 /* the bundles found holding a plugin's binary, by search path and uri: a repeat lookup reads that one manifest again
  * and looks at no other. Only an answer that holds the binary is kept, only while its manifest still holds it, and
  * only while no directory of the path has changed since (no bundle added or removed: a newer version installed beside
- * it is found as a walk finds it). The daemon's lookups run on its one control thread. */
+ * it is found as a walk finds it), and only while each bundle that was unfinished then is as it was: a look between a new
+ * bundle's directory and its manifest finds the old one, and nothing that comes after changes the path's directory. The
+ * daemon's lookups run on its one control thread. */
 #define BUNDLE_MEMO_MAX 4096
 static struct bundle_memo
 {
     char *path, *uri, *bundle;
     struct timespec *dirs;      // each directory of the path when the bundle was found, as path_dir_times gives them
     int ndirs;
+    struct unfinished_list open;        // the bundles of the path that were unfinished then
 } g_bundle_memo[BUNDLE_MEMO_MAX];
 static int g_bundle_memos;
 
@@ -1303,15 +1460,24 @@ static struct bundle_memo *bundle_memo_find(const char *lv2_path, const char *ur
     return NULL;
 }
 
-/* remembers a bundle that holds the plugin's binary, with the path's directory times `dirs` it takes over; with no
- * memory for it, or no times, nothing is remembered and the next lookup walks the path */
+/** remembers a bundle that holds the plugin's binary, with the path's directory times `dirs` it takes over; with no
+ * memory for it, no times or too many unfinished bundles, nothing is remembered and the next lookup walks the path
+ *
+ * PRE: lv2_path, uri and bundle are texts, and g_walk is of lv2_path; ndirs is -1 when there are no times.
+ * POST: none: whether it is remembered shows in nothing but the next lookup's time.
+ */
 static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *bundle, struct timespec *dirs, int ndirs)
 {
-    struct bundle_memo *m = bundle_memo_find(lv2_path, uri);
-    char *copy = ndirs < 0 ? NULL : strdup(bundle);
+    struct unfinished_list open = { NULL, 0 };
+    struct bundle_memo *m;
+    char *copy;
 
+    OMXC_PRE(lv2_path && uri && bundle);
+    m = bundle_memo_find(lv2_path, uri);
+    copy = ndirs < 0 || unfinished_take(&open) != 0 ? NULL : strdup(bundle);
     if (!copy)
     {
+        unfinished_free(&open);
         free(dirs);
         return;
     }
@@ -1319,6 +1485,8 @@ static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *
     {
         free(m->bundle);
         free(m->dirs);
+        unfinished_free(&m->open);
+        m->open = open;
         m->bundle = copy;
         m->dirs = dirs;
         m->ndirs = ndirs;
@@ -1326,6 +1494,7 @@ static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *
     }
     if (g_bundle_memos == BUNDLE_MEMO_MAX)
     {
+        unfinished_free(&open);
         free(copy);
         free(dirs);
         return;
@@ -1337,6 +1506,7 @@ static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *
     {
         free(m->path);
         free(m->uri);
+        unfinished_free(&open);
         free(copy);
         free(dirs);
         return;
@@ -1344,6 +1514,7 @@ static void bundle_memo_keep(const char *lv2_path, const char *uri, const char *
     m->bundle = copy;
     m->dirs = dirs;
     m->ndirs = ndirs;
+    m->open = open;
     g_bundle_memos++;
 }
 
@@ -1447,7 +1618,8 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
     OMXC_PRE(lv2_path != NULL && uri != NULL);
     m = bundle_memo_find(lv2_path, uri);
     ndirs = path_dir_times(lv2_path, &now);
-    if (m && same_times(now, ndirs, m->dirs, m->ndirs) && manifest_names(m->bundle, uri) == MANIFEST_REALISES)
+    if (m && same_times(now, ndirs, m->dirs, m->ndirs) && unfinished_same(&m->open) &&
+        manifest_names(m->bundle, uri) == MANIFEST_REALISES)
     {
         free(now);
         return strdup(m->bundle);
@@ -1495,7 +1667,7 @@ char *proc_find_lv2_bundle(const char *lv2_path, const char *uri, proc_lv2_versi
 
 /** the data bundles of a plugin by search path and uri, as the last walk found them, with the time each directory of the
  * path was last changed then: a bundle added to or removed from a directory changes it, so while none has changed the
- * same bundles are answered, and no manifest is looked at. A memo that cannot be kept is no memo: the next call looks.
+ * same bundles are answered, and no manifest is looked at but those of the bundles that were unfinished then. A memo that cannot be kept is no memo: the next call looks.
  *
  * @invariant `found-with-its-times`: a memo that holds bundles holds the times they were found at.
  */
@@ -1505,6 +1677,7 @@ struct preset_memo
     struct bundle_list data;
     struct timespec *dirs;      // each directory of the path, in order: its st_ctim, or tv_sec -1 when it is not there
     int ndirs;
+    struct unfinished_list open;        // the bundles of the path that were unfinished then
 };
 static struct preset_memo g_preset_memo[PRESET_MEMO_MAX];
 static int g_preset_memos;
@@ -1519,6 +1692,7 @@ static void preset_memo_clear(struct preset_memo *m)
     OMXC_PRE(m != NULL);
     OMXC_INVARIANT(m->data.n == 0 || m->dirs != NULL);
     list_free(&m->data);
+    unfinished_free(&m->open);
     free(m->dirs);
     m->dirs = NULL;
     m->ndirs = 0;
@@ -1537,7 +1711,7 @@ int proc_lv2_preset_bundles(const char *lv2_path, const char *uri, int (*fn)(voi
     for (k = 0; k < g_preset_memos && !m; k++)
         if (!strcmp(g_preset_memo[k].uri, uri) && !strcmp(g_preset_memo[k].path, lv2_path))
             m = &g_preset_memo[k];
-    if (m && m->dirs && same_times(now, ndirs, m->dirs, m->ndirs))
+    if (m && m->dirs && same_times(now, ndirs, m->dirs, m->ndirs) && unfinished_same(&m->open))
     {
         free(now);
         for (k = 0; k < m->data.n; k++)
@@ -1596,7 +1770,7 @@ static void preset_memo_keep(const char *lv2_path, const char *uri, struct bundl
     /* no times to hold it by: a memo that is kept is one that would answer a walk's question, or none at all */
     if (m)
         preset_memo_clear(m);
-    if (m && copy)
+    if (m && copy && unfinished_take(&m->open) == 0)
     {
         memcpy(copy, dirs, (size_t)ndirs * sizeof(*copy));
         m->data = *data;
@@ -1665,20 +1839,25 @@ int proc_parse_pss(const char *text, long long *kb)
     return -1;
 }
 
-static int read_proc(pid_t pid, const char *name, char *buf, size_t size)
+ssize_t proc_file(pid_t pid, const char *name, char *buf, size_t size)
 {
     char path[64];
-    int fd, n;
+    size_t held = 0;
+    ssize_t n = 0;
+    int fd;
 
+    OMXC_PRE(name != NULL && buf != NULL && size > 0);
     snprintf(path, sizeof(path), "/proc/%d/%s", (int)pid, name);
     if ((fd = open(path, O_RDONLY | O_CLOEXEC)) < 0)
         return -1;
-    n = read(fd, buf, size - 1);
+    while (held < size && (n = read(fd, buf + held, size - held)) > 0)
+        held += (size_t)n;
     close(fd);
-    if (n <= 0)
+    if (n < 0 || held == size)
         return -1;
-    buf[n] = '\0';
-    return 0;
+    buf[held] = '\0';
+    OMXC_POST(held < size);
+    return (ssize_t)held;
 }
 
 int proc_cpu_seconds(pid_t pid, double *seconds)
@@ -1687,9 +1866,11 @@ int proc_cpu_seconds(pid_t pid, double *seconds)
     long long u = 0, s = 0;
     long hz = sysconf(_SC_CLK_TCK);
 
-    if (hz <= 0 || read_proc(pid, "stat", text, sizeof(text)) != 0 || proc_parse_stat(text, &u, &s) != 0)
+    OMXC_PRE(seconds != NULL);
+    if (hz <= 0 || proc_file(pid, "stat", text, sizeof(text)) <= 0 || proc_parse_stat(text, &u, &s) != 0)
         return -1;
     *seconds = (double)(u + s) / (double)hz;
+    OMXC_POST(*seconds >= 0);
     return 0;
 }
 
@@ -1697,5 +1878,9 @@ int proc_pss_kb(pid_t pid, long long *kb)
 {
     char text[4096];
 
-    return read_proc(pid, "smaps_rollup", text, sizeof(text)) == 0 ? proc_parse_pss(text, kb) : -1;
+    OMXC_PRE(kb != NULL);
+    if (proc_file(pid, "smaps_rollup", text, sizeof(text)) <= 0 || proc_parse_pss(text, kb) != 0)
+        return -1;
+    OMXC_POST(*kb >= 0);
+    return 0;
 }

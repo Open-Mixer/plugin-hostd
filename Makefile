@@ -7,6 +7,7 @@ VERSION = $(shell sed -n "s/^Version: *//p" packaging/plugin-hostd.spec)
 FAKE = tests/fake-host
 # LD_PRELOAD into the daemon under test: fsync as slow as a disk under contention (tests/slow_fsync.c)
 SLOW_FSYNC = tests/slow-fsync.so
+SLOW_JOIN = tests/slow-join.so
 # LD_PRELOAD into the daemon under test: every waitid counted by its idtype (tests/waitid_count.c)
 WAITID_COUNT = tests/waitid-count.so
 # LD_PRELOAD into the daemon under test: scandir lists in the order the bundle rule's test sets (tests/scandir_listing.c)
@@ -161,7 +162,7 @@ LDFLAGS += -Wl,--no-undefined
 
 # source and object files
 SRC = src/main.c src/conf.c src/proc.c src/confine.c src/supervisor.c src/verbs.c src/pins.c src/pin_words.c src/relay.c src/formats.c src/lv2.c \
-      src/added.c src/descriptors.c src/descriptions.c src/proctree.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c src/floors.c src/claim.c
+      src/added.c src/descriptors.c src/descriptions.c src/proctree.c src/describe.c src/transforms.c src/json.c src/fsutil.c src/writer.c src/domain_words.c src/machine.c src/history.c src/planner.c src/qualcost.c src/pqdb_load.c src/placement.c src/session.c src/words.c src/qualify.c src/observe.c src/monitor.c src/floors.c src/claim.c src/server_env.c
 OBJ = $(SRC:.c=.o)
 
 # the C names of the words of this tree's domains plugin-hostd/grouping and plugin-hostd/history (contract.d/plugin-hostd/), rendered by omx-contract
@@ -697,7 +698,7 @@ fuzz-corpus-check:
 
 # clean rule
 clean:
-	@rm -f $(CLAIM_TEST) src/*.o src/*.d $(REPLY_WORDS) $(FLOOR_ROWS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/order.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
+	@rm -f $(CLAIM_TEST) src/*.o src/*.d $(REPLY_WORDS) $(FLOOR_ROWS) $(PROG) $(PROG_TEST) $(PROG_TEST_EMPTY) $(PROBE) $(PROBE_LOCK) tests/probe-child tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so tests/plugin-hostd-plan-refused tests/plan-refused.out $(FAKE) $(SLOW_FSYNC) $(SLOW_JOIN) $(WAITID_COUNT) $(SCANDIR_LISTING) $(OPEN_COUNT) $(HISTORY_TEST) $(PROC_TEST) $(PROC_TERM_TEST) $(CONF_TEST) $(MULTIARCH_TEST) $(PLANNER_TEST) $(QUALCOST_TEST) $(RELAY_TEST) $(RELAY_SEQ_TEST) tests/relay-test-relay.o $(FORMAT_TEST) tests/plugin-hostd-alloc-fail $(GESTURE_ALLOC_TEST) $(LV2_ALLOC_TEST) tests/lv2-alloc-lv2.o $(VERBS_ALLOC_TEST) $(TRANSFORMS_TEST) $(GEN) tests/stress.clap tests/order.clap tests/jack_levels tests/host_scenarios $(LV2_FIXTURE) $(PLACEMENT_TEST) $(PQDB_DOUBLE)
 	@rm -rf build tests/service-units $(TEST_CONTRACT_TREE) $(TEST_CONTRACT_EMPTY) tests/alloc-fail-objs tests/plan-refused-objs $(STORE_TESTS_BUILD)
 
 # the daemon against workers that are not plugin hosts at all (tests/fake-host speaks the same protocol and can be
@@ -846,6 +847,9 @@ test-panel-wire: $(PROG_TEST) $(PROBE) $(FAKE)
 $(FAKE): tests/fake_host.c src/verbs.h $(PROTOCOL_LIB)
 	$(CC) $(INCS) $(CFLAGS) -Werror -o $@ $< $(PROTOCOL_LIBS) $(PIN_LIBS) -lm
 
+$(SLOW_JOIN): tests/slow_join.c
+	$(CC) -O2 -Wall -Wextra -fPIC -shared -o $@ $< -ldl
+
 $(SLOW_FSYNC): tests/slow_fsync.c
 	$(CC) $(CFLAGS) -Werror -shared -o $@ $< -ldl
 
@@ -910,8 +914,8 @@ test-voices-cores-diag:
 test-proc: $(PROC_TEST)
 	./$(PROC_TEST)
 
-$(PROC_TEST): tests/proc_test.c src/proc.c src/confine.c src/proc.h src/confine.h src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
-	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/proc_test.c src/proc.c src/confine.c -pthread $(PIN_LIBS) -lm
+$(PROC_TEST): tests/proc_test.c src/proc.c src/proctree.c src/confine.c src/proc.h src/proctree.h src/confine.h src/conf.h $(PROTOCOL_HEADERS) $(RENDERED)
+	$(CC) $(INCS) -Isrc $(CFLAGS) -Werror -o $@ tests/proc_test.c src/proc.c src/proctree.c src/confine.c -pthread $(PIN_LIBS) $(DOMAIN_LIBS) -lm
 
 # a worker the daemon gives up on is sent SIGTERM and has two seconds to leave before SIGKILL (src/proc.c)
 .PHONY: test-proc-term
@@ -1111,6 +1115,23 @@ test-observe: $(PROG_TEST) tests/stress.clap tests/jack_levels
 
 test-observe-jack2:
 	$(MAKE) test-observe JACK_SERVER=jackd
+
+# the client mod-monitor, which MOD UI and Zynthian end a pedalboard at (src/monitor.h; tests/monitor_e2e.py): what goes
+# in comes out, on PipeWire's jack (default) or JACK2's jackd
+.PHONY: test-monitor test-monitor-jack2
+test-monitor: $(PROG_TEST) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=monitor_e2e.py JACK_SERVER=$(JACK_SERVER) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
+
+test-monitor-jack2:
+	$(MAKE) test-monitor JACK_SERVER=jackd
+
+# the daemon beside a jackd that is a service of the machine, as on a Zynthian (tests/jack_service_e2e.py): the server's
+# plugins, mod-host's ports, MOD UI's monitor and the daemon's end; JACK2's jackd only, the server such a box runs
+.PHONY: test-jack-service
+test-jack-service: $(PROG_TEST) $(SLOW_JOIN) tests/stress.clap tests/jack_levels
+	JACK_E2E_PY=jack_service_e2e.py JACK_SERVER=jackd SLOW_JOIN=$(abspath $(SLOW_JOIN)) PLUGIN_HOSTD=$(abspath $(PROG_TEST)) OMX_CLAP_HOST=$(OMX_CLAP_HOST) \
+	STRESS_CLAP=$(abspath tests/stress.clap) JACK_LEVELS=$(abspath tests/jack_levels) ./tests/jack_e2e.sh
 
 # crash attribution in a packed worker (the planner design v2.1 slice (b); tests/pack_e2e.py), real omx-clap-host workers
 # and the stress plugin, scans by the built probe: a pack killed from outside starts again as the same pack; a member that
@@ -1564,5 +1585,5 @@ test-reader-optional: $(PROG)
 # empty there, and the LV2 fixture was built only by the tests that ran before it in one job.
 SABOTAGE_FIXTURES = $(PROG) $(PROG_TEST) $(FAKE) $(OPEN_COUNT) $(SLOW_FSYNC) $(WAITID_COUNT) $(PLAN_REFUSED_DAEMON) $(CONF_TEST) $(MULTIARCH_TEST) \
 	$(PROBE) $(PROBE_LOCK) tests/probe-child tests/stress.clap tests/lv2-probe-child tests/rt_interpose.so tests/sched-refuse.so \
-	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply tests/order.clap
+	$(LV2_FIXTURE) tests/jack_levels tests/host_scenarios tests/curve_reply tests/order.clap $(SLOW_JOIN)
 sabotage: $(SABOTAGE_FIXTURES)

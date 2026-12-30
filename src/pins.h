@@ -86,12 +86,14 @@ int pins_changed(void);
 /** @brief the store's pin of a uri, from the files the format loads for it as they are now
  *
  * The files are collected (format->pin_collect) and hashed, and the qualification store's records of the plugin whose
- * file list is exactly them give the pin (qualcost_pin); it replaces the store's earlier pin of the uri, and no record
- * leaves it none. pins_check does this first; a caller that asks pins_verdict before any pins_check does it itself.
+ * file list is exactly them give the pin (qualcost_pin). With none, a record of another build of the plugin gives it
+ * (qualcost_older_pin), beside the digests of the files installed (pins_older): one of the version installed always, one of
+ * another version under first-use only. The pin replaces the store's earlier one of the uri, and no record leaves it none.
+ * pins_check does this first; a caller that asks pins_verdict before any pins_check does it itself.
  *
  * PRE: format and uri are not NULL.
  * POST: 1 with the store's pin of uri kept (replacing any earlier one) when the store has a record whose file list is
- *       exactly the files format->pin_collect gives; 0 with no store pin of uri kept otherwise.
+ *       exactly the files format->pin_collect gives, or an older one that is used; 0 with no store pin of uri kept otherwise.
  *
  * @param format the plugin's format.
  * @param uri the plugin.
@@ -191,9 +193,30 @@ int pins_accepted(const char *uri);
  * @note Not thread-safe: call on the daemon's main thread.
  */
 int pins_refuses(const char *uri);
-/** @brief Says on stderr that a plugin the qualification store refuses is loaded all the same, and why it was refused.
+/** @brief The day the record behind a uri's pin was measured, when that record is of another build of the plugin.
+ *
+ * Such a record is used while the files as installed have none (docs/verdicts.md): one of the version installed as theirs,
+ * one of another version until their check ends (pins_other_version). A pin a person wrote and the user's choice
+ * (pins_accepted) hold over both, a package's over the second.
+ *
+ * @param uri the plugin's uri, not NULL
+ * @return the day, YYYY-MM-DD, valid until the pins are read again; NULL when the pin that holds is no such one
+ */
+const char *pins_older(const char *uri);
+
+/** @brief whether that older record is not known to be of the version installed, so that a check of the files is due
+ *
+ * PRE: uri is not NULL.
+ * POST: 1 only when pins_older gives a day.
+ * @param uri the plugin's uri
+ * @return 1 for the record of another version, or of a version the store or the plugin does not state; else 0
+ */
+int pins_other_version(const char *uri);
+/** @brief Says on stderr that a plugin the qualification store refuses is loaded all the same, and why it was refused; and
+ * that a plugin runs by the record of another build of it.
  * @param uri the plugin's uri, not NULL, which pins_check admitted
- * @post nothing is changed; a plugin whose pin carries no refusal, or that the user accepted, writes no line */
+ * @post nothing is changed; a plugin whose pin carries no refusal and is of its own files, or that the user accepted,
+ *       writes no line */
 void pins_warn(const char *uri);
 /**
  * @brief The n-th file the pin of the uri holds, relative to its bundle, and its SHA-256.

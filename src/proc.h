@@ -91,6 +91,15 @@ typedef struct WORKER_PORTS_T {
 int proc_spawn(const conf_t *conf, const char *bin, const char *world_env, const char *world, const worker_env_t *env,
                const char *logfile, pid_t *pid, worker_ports_t *ports);
 
+/**
+ * @brief The ports are the worker's own from here on, or nobody's.
+ *
+ * @param ports the ports proc_spawn gave
+ * @pre ports is not NULL.
+ * @post nothing holds them any more; the numbers stay.
+ */
+void proc_let_go(worker_ports_t *ports);
+
 /** @brief The answer of proc_connect when the process was gone before it became ready. */
 #define PROC_EXITED (-2)
 /**
@@ -126,6 +135,18 @@ int proc_connect(const conf_t *conf, pid_t pid, worker_ports_t *ports, const cha
  * @post the result is conf->rpc_timeout_ms, or conf->add_timeout_ms where that is longer.
  */
 int proc_limit_ms(const conf_t *conf, const char *msg);
+
+/**
+ * @brief Keeps the lines sent on a connection from now on for one packet, or sends what was kept and ends that.
+ *
+ * Whoever reads them is then woken once for all of them, not once a line. The kernel keeps a line no longer than 200 ms.
+ *
+ * @param fd a connected TCP socket; on any other nothing is kept
+ * @param hold 1 to keep them, 0 to send them
+ * @pre fd is a descriptor, 0 or above.
+ * @post with hold 0 every line sent is on its way.
+ */
+void proc_hold(int fd, int hold);
 
 /**
  * @brief Sends one command, whose reply proc_answer reads.
@@ -446,12 +467,25 @@ int proc_parse_stat(const char *text, long long *utime, long long *stime);
  */
 int proc_parse_pss(const char *text, long long *kb);
 /**
+ * @brief One file of a process under /proc, whole and with a NUL behind it.
+ *
+ * @param pid the process
+ * @param name the file, as "stat" or "environ"
+ * @param[out] buf where it goes
+ * @param size the bytes of buf, one of them the NUL's
+ * @return the bytes read, 0 for an empty file; -1 when it cannot be read or does not fit, and buf then holds nothing to use
+ * @pre name and buf are not NULL and size is above 0.
+ * @post The file is closed; on 0 or more, buf[result] is NUL.
+ */
+ssize_t proc_file(pid_t pid, const char *name, char *buf, size_t size);
+/**
  * @brief Seconds of CPU (utime + stime) the process has used.
  *
  * @param pid the process
  * @param[out] seconds the CPU time, written on 0 only
  * @return 0, or -1 when the process or the file is gone, or its text is not what the kernel writes
  * @pre seconds is not NULL.
+ * @post On 0 *seconds is 0 or more; on -1 it is as it was.
  */
 int proc_cpu_seconds(pid_t pid, double *seconds);
 /**
@@ -461,6 +495,7 @@ int proc_cpu_seconds(pid_t pid, double *seconds);
  * @param[out] kb the value, written on 0 only
  * @return 0, or -1 when the process or the file is gone, or it holds no Pss line
  * @pre kb is not NULL.
+ * @post On 0 *kb is 0 or more; on -1 it is as it was.
  */
 int proc_pss_kb(pid_t pid, long long *kb);
 

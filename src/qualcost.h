@@ -158,7 +158,8 @@ int qualcost_memory(pqdb *db, const char *id, int rate, int quantum, qualcost_me
 #define QUALCOST_HOST_PROFILE "omx-clap-host"
 
 /** What the store's records of one installed plugin give its pin (docs/pins-from-the-store.md,
- * section 4). */
+ * section 4).
+ * @invariant `other-version-is-no-crash`: a pin from the record of another version is never one of a crash. */
 typedef struct QUALCOST_PIN_T {
     char verdict[16];   /**< in-process, isolated, refused, or "" for none */
     char pool[8];       /**< cores, off, or "" for none */
@@ -168,6 +169,8 @@ typedef struct QUALCOST_PIN_T {
                                   own word; else empty */
     int crashed;        /**< 1 with verdict refused when what refused it is a crash of the plugin, or could not be
                              read and so may be one */
+    char measured[40];  /**< of an older record (qualcost_older_pin), when it was measured, as the store writes it; else empty */
+    int other_version;  /**< 1 when that older record is not known to be of the version installed */
 } qualcost_pin_t;
 
 /** The history class the adjusted verdicts are read under (the host_class setting, else the class of this machine).
@@ -179,11 +182,11 @@ typedef struct QUALCOST_PIN_T {
 void qualcost_use_history_class(const char *klass);
 
 /** The pin the store gives the files of an installed plugin: every record of the plugin (format, id, and for a CLAP the
- * main binary's name) whose file list is exactly these files and digests, read through pqdb_pin_of under
+ * main binary's name) from this machine's platform class, or from any when that is not known, whose file list is exactly these files and digests, read through pqdb_pin_of under
  * QUALCOST_HOST_PROFILE and the history class (qualcost_use_history_class). Of several, the worst verdict stands (refused
  * for a crash over refused over isolated over isolated for real-time faults only, pqdb_own_chain_of, over in-process over
- * none), and the pool word only when every one that gives a verdict other than refused says it. A quick check of exactly these files that ended
- * with no figures (pqdb_no_figures_of) is a refusal, its layout unknown when no record gives one; it is said on stderr,
+ * none), and the pool word only when every one that gives a verdict other than refused says it. A quick check of exactly
+ * these files that ended with no figures (pqdb_no_figures_of) is a refusal, its layout unknown when no record gives one; it is said on stderr,
  * once for the store qualcost_store keeps.
  *
  * A refused pin says why (reason).
@@ -199,9 +202,55 @@ void qualcost_use_history_class(const char *klass);
  * @param path the files, relative to the bundle, as the pin holds them
  * @param digest their SHA-256s in hex
  * @param out the pin, set when 1 is returned
- * @return 1 when a record holds exactly these files and gives a whole pin, 0 otherwise
+ * @return 1 when a record holds exactly these files and gives a whole pin, 0 when none does, -1 when none was found and
+ *         the reader refused a question, so that one may be there
  */
 int qualcost_pin(pqdb *db, const char *format, const char *id, const char *binary, int n, char *const *path,
                  const char (*digest)[65], qualcost_pin_t *out);
+
+/** The class of machine an older record must have been measured on (machine_platform).
+ *
+ * PRE: none.
+ * POST: the next older record is looked for in this class, whatever was read before.
+ * @param klass a word of QUALIFICATION_HOST_CLASSES; NULL or "" uses no older record
+ */
+void qualcost_use_platform_class(const char *klass);
+
+/** The pin the newest record of a plugin gives, whatever build of it was measured: for a plugin whose files as installed
+ * have no record (qualcost_pin says 0). Only a record of the platform class counts, and only the newest: of the version
+ * installed when there is one, else of any. Of two measured at one time, the one that asks for more. The order in which the
+ * store gives them never decides.
+ *
+ * A record whose measuredAt begins with no day, YYYY-MM-DD, ranks below every one that says its day, of any version, and
+ * gives no pin. When it is of the version installed and refuses the plugin, no record that asks for less gives one either, and
+ * the log says why; one that went well, or of another version, changes nothing. A record the reader refuses to give is not guessed: no older record gives a pin then.
+ *
+ * A record of the same version (the store's tested_version) gives its pin whole, a crash too, as one of the installed files
+ * does; only the layout is unknown, a digest of the files that were measured. A version that the record or the caller does
+ * not know, or of zeros alone (0.0, 0.0.0), is no same version.
+ *
+ * A record of another version says how the plugin runs alone and nothing more: isolated for one that was measured, whatever
+ * its verdict, and refused with its reason for one past a limit. No own chain, no thread pool, the layout unknown. A record
+ * that a crash refuses, or a cause that could not be read, gives no pin. Neither does one of any version with no verdict.
+ * A quick check of another build that ended with no figures is not seen: the reader answers for files it is given (pqdb_no_figures_of), and those are not known.
+ *
+ * PRE: with a store and an id: format and out are not NULL.
+ * POST: 1 and *out the pin, its measured not empty, and its crashed 0 for another version; or 0 and *out as it was.
+ * @param db the open store, or NULL for none
+ * @param format the store's format word: clap or lv2
+ * @param id the CLAP id or the LV2 URI, in either spelling of an IRI
+ * @param version the version installed, as the store writes tested_version; NULL for one not known
+ * @param out the pin, set when 1 is returned
+ * @return 1 when such a record gives a pin, 0 otherwise
+ */
+int qualcost_older_pin(pqdb *db, const char *format, const char *id, const char *version, qualcost_pin_t *out);
+
+/**
+ * @brief Whether a reason code of a check says that the plugin crashed.
+ *
+ * @param code the code, "probe.crashed" for one, or NULL
+ * @return 1 for a crash of the plugin, 0 for every other code and for none
+ */
+int qualcost_code_is_crash(const char *code);
 
 #endif

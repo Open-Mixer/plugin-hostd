@@ -50,10 +50,14 @@
  *   param_set <n> crashnow <v>  v other than 0 aborts before the reply, with the command on the wire
  *   param_set <n> needs_next <v>  answers -902 unless another line reaches it within 2 s, as only a daemon that does not
  *                               wait for this answer sends
+ *   param_set <n> came_with <v>  answers -902 unless another line came in the same read, as only a daemon that keeps the
+ *                               lines sent ahead for one packet makes them
+ *   param_set <n> takes <ms>    answers that much later
  *   param_set <n> hang <v>      v other than 0 never answers
  *   param_set <n> wedge <v>     v other than 0 never answers and ignores SIGTERM, as a worker stuck in a plugin does
  *   connect <a> <b>             with FAKE_CONNECT_AFTER_MS set, answers -205 until that long after the worker started,
  *                               as a jack client does for a port it has not been told of yet
+ *   connect <a>:needs_next <b>  as param_set needs_next; connect <a>:crashnow <b> aborts before the reply
  *   list_connections            "resp 0 <a>><b> ..."
  *   pin_layout <n>              resp 0 <the layout pin>, the layout of the instance n (FAKE_NO_PIN_LAYOUT: the verb
  *                               is unknown, -902)
@@ -62,6 +66,10 @@
  *                               FAKE_PIN_EXPECT_HANG: it is never answered)
  *   add (FAKE_REFUSE_ADD=<file>) every add answers -101 while the file exists, as a worker refuses a plugin it cannot
  *                               load: made after the first adds, a chain's worker refuses its replay
+ *   FAKE_KEEP_ON=<file>         a worker started while the file exists ignores SIGTERM, as one stuck in a plugin does
+ *   FAKE_LEAVE_MS=<ms>          the end takes that long after SIGTERM; a second SIGTERM, the one of the daemon's death too, cuts
+ *                               it short
+ *   FAKE_LEAVE_HOLD=<file>      a worker asked to end stays while the file exists, whatever SIGTERM it gets
  *   --capabilities              omx-clap-host's words; FAKE_CHAIN_MEMBERS=<n> adds chain_members=<n> and refuses a
  *                               chain line of more members -902, as the host refuses one past its capacity
  *   add <uri slow_add_<ms>...>  answered only after <ms>, as a plugin that is slow to instantiate
@@ -153,9 +161,12 @@
  *
  * Its layout is one CLAP parameter whose default is FAKE_LAYOUT_DEFAULT (0.5 without it); "fake-host -L" prints its
  * layout pin; "fake-host -D <file>" prints the digest a pin holds for the file (plugin-db's phd_pin_fd_digest) and its
- * scheme. With FAKE_LOG set, every command received is appended to that file as "<pid> <command>".
+ * scheme. With FAKE_LOG set, every command received is appended to that file as "<pid> <command>"; with FAKE_STARTS set,
+ * the pid of every worker process as it starts.
  * FAKE_WARN_BEFORE_READY=<n> writes n warning lines to stderr before "ready!", as lilv writes one for every entry of
  * a world that is no bundle (plugin-hostd#105: a world of a few dozen stray files buries the marker under 5 KB).
+ * FAKE_END_AT_BUNDLE=<file> ends the process told a bundle_add while the file is there, unanswered: its connection first,
+ * the process 2 s after; it takes the file away.
  * FAKE_READY_AFTER_MS=<ms> holds the "ready!" line that long after the start: a worker slow to come up, as on a host
  * loaded past its cores, so the daemon's first answer about it is late (plugin-hostd#108).
  */
@@ -176,6 +187,7 @@
 #include <sys/mman.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -270,6 +282,20 @@ static void term_signal(int sig)
     (void)sig;
     running = 0;
     socket_finish();
+}
+
+/**
+ * @brief Whether another line is there behind the one being answered: read with it, or come within a time.
+ *
+ * PRE: msg was read by socket_run from fd.
+ * POST: 0 or 1; nothing was read from fd.
+ */
+static int next_line_comes(int fd, const msg_t *msg, int within_ms)
+{
+    struct pollfd wire = { fd, POLLIN, 0 };
+
+    /* a line that came with this one stands behind its NUL (socket_run ends what it read with another) */
+    return msg->data[msg->data_size + 1] || (within_ms > 0 && poll(&wire, 1, within_ms) == 1);
 }
 
 static void set_param(inst_t *i, const char *name, const char *text)
@@ -672,6 +698,13 @@ static void receive(msg_t *msg)
         goto out;
     }
     verb = tok[0];
+    if (verb_is(verb, BUNDLE_ADD) && getenv("FAKE_END_AT_BUNDLE") && unlink(getenv("FAKE_END_AT_BUNDLE")) == 0)
+    {
+        /* its connection ends before its process does, as with one the kernel still writes a core of */
+        shutdown(fd, SHUT_RDWR);
+        sleep(2);
+        _exit(1);
+    }
     /* hello and a tagged line are answered by the protocol library, as a worker built on it answers them */
     if (verb_is(verb, OMX_VERB_HELLO) || verb[0] == '@')
     {
@@ -967,16 +1000,13 @@ static void receive(msg_t *msg)
         }
         if (!strcmp(tok[2], "crashnow") && atof(tok[3]) != 0.0)
             crash();
-        if (!strcmp(tok[2], "needs_next"))
+        if (!strcmp(tok[2], "takes"))
+            usleep(atoi(tok[3]) * 1000);
+        if ((!strcmp(tok[2], "needs_next") && !next_line_comes(fd, msg, 2000)) ||
+            (!strcmp(tok[2], "came_with") && !next_line_comes(fd, msg, 0)))
         {
-            struct pollfd wire = { fd, POLLIN, 0 };
-
-            /* a line that came with this one stands behind its NUL (socket_run ends what it read with another) */
-            if (!msg->data[msg->data_size + 1] && poll(&wire, 1, 2000) != 1)
-            {
-                answer(fd, "resp -902");
-                return;
-            }
+            answer(fd, "resp -902");
+            return;
         }
         set_param(&g_inst[n], tok[2], tok[3]);
         say_file();
@@ -1336,8 +1366,12 @@ static void receive(msg_t *msg)
     else if (verb_is(verb, EFFECT_CONNECT) && ntok == 3 && getenv("FAKE_CONNECT_AFTER_MS") &&
              since_start_ms() < atol(getenv("FAKE_CONNECT_AFTER_MS")))
         answer(fd, "resp -205");
+    else if (verb_is(verb, EFFECT_CONNECT) && ntok == 3 && strstr(tok[1], ":needs_next") && !next_line_comes(fd, msg, 2000))
+        answer(fd, "resp -902");
     else if (verb_is(verb, EFFECT_CONNECT) && ntok == 3)
     {
+        if (strstr(tok[1], ":crashnow"))
+            crash();
         if (g_nconns < MAX_CONNS)
             snprintf(g_conns[g_nconns++], sizeof(g_conns[0]), "%s>%s", tok[1], tok[2]);
         answer(fd, "resp 0");
@@ -1441,6 +1475,21 @@ int main(int argc, char **argv)
         }
     /* the daemon holds a worker's ports against whoever asks for any port, not against a program that is told the number: a
      * worker that finds one taken exits before it listens. FAKE_BIND_FAIL_ONCE=<file> is that, once; FAKE_BIND_FAIL_ALWAYS, always */
+    /* before the start is told: whoever reads it may count on what SIGTERM does */
+    memset(&sig, 0, sizeof(sig));
+    sig.sa_handler = getenv("FAKE_KEEP_ON") && access(getenv("FAKE_KEEP_ON"), F_OK) == 0 ? SIG_IGN : term_signal;
+    sigemptyset(&sig.sa_mask);
+    sigaction(SIGTERM, &sig, NULL);
+    if (getenv("FAKE_STARTS"))
+    {
+        FILE *starts = fopen(getenv("FAKE_STARTS"), "a");
+
+        if (starts)
+        {
+            fprintf(starts, "%d\n", (int)getpid());
+            fclose(starts);
+        }
+    }
     if (getenv("FAKE_BIND_FAIL_ALWAYS"))
         return EXIT_FAILURE;
     if (getenv("FAKE_BIND_FAIL_ONCE") && access(getenv("FAKE_BIND_FAIL_ONCE"), F_OK) != 0)
@@ -1457,10 +1506,6 @@ int main(int argc, char **argv)
     protocol_add_hello();
     socket_set_idle_cb(idle);
     socket_set_idle_interval(20);
-    memset(&sig, 0, sizeof(sig));
-    sig.sa_handler = term_signal;
-    sigemptyset(&sig.sa_mask);
-    sigaction(SIGTERM, &sig, NULL);
     if (getenv("FAKE_WARN_BEFORE_READY"))
     {
         int n = atoi(getenv("FAKE_WARN_BEFORE_READY")), i;
@@ -1482,5 +1527,10 @@ int main(int argc, char **argv)
     while (running)
         socket_run(0);
     socket_finish();
+    /* FAKE_LEAVE_MS: the end takes that long after the signal, as a real worker's plugins and libraries can take */
+    if (getenv("FAKE_LEAVE_MS"))
+        usleep((useconds_t)atoi(getenv("FAKE_LEAVE_MS")) * 1000u);
+    while (getenv("FAKE_LEAVE_HOLD") && access(getenv("FAKE_LEAVE_HOLD"), F_OK) == 0)
+        usleep(10000);
     return 0;
 }
